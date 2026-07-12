@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import socket
+import ssl
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
-from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from core.agent.credential_store import AgentCredentialStore, CredentialOriginMismatch, normalize_origin
 from core.agent.store import AgentStore
@@ -45,28 +45,33 @@ def _is_forbidden_internet_ip(address: str) -> bool:
     )
 
 
-def validate_provider_base_url(url: str, network_profile: str, resolver=socket.getaddrinfo) -> str:
+def _provider_endpoint(url: str, network_profile: str, resolver=socket.getaddrinfo) -> dict:
     parsed = urlparse(str(url or "").strip())
     if parsed.username or parsed.password:
         raise ProviderNetworkError("provider base_url must not include userinfo")
     if not parsed.scheme or not parsed.hostname:
         raise ProviderNetworkError("provider base_url must include scheme and hostname")
+    scheme = parsed.scheme.lower()
     profile = str(network_profile or "internet")
-    if profile == "internet" and parsed.scheme.lower() != "https":
+    if profile == "internet" and scheme != "https":
         raise ProviderNetworkError("internet provider base_url must use HTTPS")
-    if profile == "local" and parsed.scheme.lower() not in {"http", "https"}:
+    if profile == "local" and scheme not in {"http", "https"}:
         raise ProviderNetworkError("local provider base_url must use HTTP or HTTPS")
     if profile not in {"internet", "local"}:
         raise ProviderNetworkError(f"unsupported provider network profile: {profile}")
 
-    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    port = parsed.port or (443 if scheme == "https" else 80)
     try:
         resolved = resolver(parsed.hostname, port, type=socket.SOCK_STREAM)
     except TypeError:
         resolved = resolver(parsed.hostname, port)
     except OSError as exc:
         raise ProviderNetworkError(f"provider host resolution failed: {parsed.hostname}") from exc
-    addresses = [item[4][0] for item in resolved]
+    addresses = []
+    for item in resolved:
+        address = item[4][0]
+        if address not in addresses:
+            addresses.append(address)
     if not addresses:
         raise ProviderNetworkError("provider host did not resolve")
     for address in addresses:
@@ -75,32 +80,83 @@ def validate_provider_base_url(url: str, network_profile: str, resolver=socket.g
             raise ProviderNetworkError(f"internet provider resolved to forbidden address: {address}")
         if profile == "local" and not ip.is_loopback:
             raise ProviderNetworkError(f"local provider must resolve to loopback: {address}")
-    return normalize_origin(url)
+    host = parsed.hostname.lower()
+    return {
+        "origin": normalize_origin(url),
+        "scheme": scheme,
+        "host": host,
+        "port": port,
+        "host_header": _host_header(host, port, scheme),
+        "path": _request_path(parsed),
+        "addresses": addresses,
+    }
 
 
-class _NoRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+def validate_provider_base_url(url: str, network_profile: str, resolver=socket.getaddrinfo) -> str:
+    return _provider_endpoint(url, network_profile, resolver=resolver)["origin"]
+
+
+def _request_path(parsed) -> str:
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    return path
+
+
+def _host_header(host: str, port: int, scheme: str) -> str:
+    value = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    default_port = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    return value if default_port else f"{value}:{port}"
+
+
+class _PinnedHTTPSConnection(http.client.HTTPConnection):
+    def __init__(self, connect_host: str, port: int, timeout: float, server_hostname: str, context=None):
+        super().__init__(connect_host, port=port, timeout=timeout)
+        self._server_hostname = server_hostname
+        self._context = context or ssl.create_default_context()
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._server_hostname)
+
+
+def _default_connection_factory(scheme: str, connect_host: str, port: int, timeout: float, server_hostname: str):
+    if scheme == "https":
+        return _PinnedHTTPSConnection(connect_host, port, timeout, server_hostname)
+    return http.client.HTTPConnection(connect_host, port=port, timeout=timeout)
 
 
 def _default_transport(request: dict) -> dict:
-    req = Request(request["url"], headers=request.get("headers") or {}, method=request.get("method") or "GET")
-    opener = build_opener(_NoRedirectHandler)
-    try:
-        response = opener.open(req, timeout=request.get("timeout", 10))
-    except HTTPError as exc:
-        response = exc
-    with response:
-        raw = response.read(1024 * 1024)
-        data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
-        return {"status": response.status, "headers": dict(response.headers.items()), "json": data}
+    endpoint = request["endpoint"]
+    timeout = request.get("timeout", 10)
+    headers = dict(request.get("headers") or {})
+    headers["Host"] = endpoint["host_header"]
+    factory = request.get("connection_factory") or _default_connection_factory
+    last_error = None
+    for address in endpoint["addresses"]:
+        conn = None
+        try:
+            conn = factory(endpoint["scheme"], address, endpoint["port"], timeout, endpoint["host"])
+            conn.request(request.get("method") or "GET", endpoint["path"], body=None, headers=headers)
+            response = conn.getresponse()
+            raw = response.read(1024 * 1024)
+            data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+            return {"status": response.status, "headers": dict(response.getheaders()), "json": data}
+        except OSError as exc:
+            last_error = exc
+            continue
+        finally:
+            if conn is not None:
+                conn.close()
+    raise ProviderNetworkError("provider connection failed for all validated addresses") from last_error
 
 
 class ProviderService:
-    def __init__(self, store: AgentStore, data_root: str | Path, resolver=socket.getaddrinfo):
+    def __init__(self, store: AgentStore, data_root: str | Path, resolver=socket.getaddrinfo, connection_factory=None):
         self.store = store
         self.data_root = Path(data_root)
         self.resolver = resolver
+        self.connection_factory = connection_factory
         self.credentials = AgentCredentialStore(store, self.data_root)
 
     def default_model_ref(self) -> dict:
@@ -118,6 +174,8 @@ class ProviderService:
         provider_id = str(config.get("id") or "").strip()
         if not provider_id:
             raise ValueError("provider id is required")
+        if provider_id == "1xm":
+            raise ValueError("built-in provider 1xm is immutable")
         merged = self._merge_provider_config(config)
         self._validate_provider_config(merged)
         self.store.upsert_agent_provider_config(provider_id, merged)
@@ -133,7 +191,6 @@ class ProviderService:
 
     def refresh_models(self, provider_id: str, transport=None, max_redirects: int = 1) -> dict:
         provider = self._provider_config(provider_id)
-        self._validate_provider_config(provider)
         url = provider["base_url"].rstrip("/") + "/models"
         response = self._authorized_request(provider, url, transport or _default_transport, max_redirects)
         payload = response.get("json") or {}
@@ -141,7 +198,8 @@ class ProviderService:
         models = self._refreshed_model_ids(provider_id, remote_models)
         if models:
             provider["models"] = self._model_infos_for_refresh(provider_id, models, set(remote_models))
-            self.store.upsert_agent_provider_config(provider_id, provider)
+            if provider_id != "1xm":
+                self.store.upsert_agent_provider_config(provider_id, provider)
         return {"provider_id": provider_id, "models": models}
 
     def test_provider(self, provider_id: str, transport=None) -> dict:
@@ -160,13 +218,20 @@ class ProviderService:
         provider_id = provider["id"]
         current_url = url
         for _ in range(max_redirects + 1):
+            endpoint = _provider_endpoint(
+                current_url,
+                provider.get("network_profile", "internet"),
+                resolver=self.resolver,
+            )
             credential = self.credentials.read_for_worker(provider_id, current_url)
             response = transport(
                 {
                     "method": "GET",
                     "url": current_url,
+                    "endpoint": endpoint,
                     "headers": {"Authorization": f"Bearer {credential}"},
                     "timeout": 10,
+                    "connection_factory": self.connection_factory,
                 }
             )
             status = int(response.get("status") or 0)
@@ -194,7 +259,7 @@ class ProviderService:
             if stored:
                 return stored["config"]
             raise UnknownProviderError(provider_id)
-        return self._merge_provider_config(self._seed_1xm())
+        return self._seed_1xm()
 
     def _merge_provider_config(self, config: dict) -> dict:
         provider_id = str(config.get("id") or "")

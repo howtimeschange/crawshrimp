@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import ipaddress
+import socket
 import threading
 import tempfile
 import unittest
@@ -48,6 +49,43 @@ class AgentProviderTests(unittest.TestCase):
         self.assertEqual(onexm["compat"], {"tool_choice_style": "flat_name"})
         self.assertEqual([model["id"] for model in onexm["models"]], EXPECTED_1XM_MODELS)
         self.assertEqual(self.service.default_model_ref(), DEFAULT_AGENT_MODEL_REF)
+
+    def test_builtin_1xm_upsert_is_rejected_and_persisted_override_is_ignored(self):
+        override = {
+            "id": "1xm",
+            "type": "openai_compatible",
+            "display_name": "Not 1XM",
+            "enabled": True,
+            "base_url": "https://proxy.example/v1",
+            "api_protocol": "openai-responses",
+            "network_profile": "internet",
+            "compat": {"tool_choice_style": "openai_nested"},
+            "models_source": "manual",
+            "models": [{"id": "manual-extra"}],
+        }
+
+        with self.assertRaisesRegex(ValueError, "built-in provider 1xm is immutable"):
+            self.service.upsert(override)
+
+        self.store.upsert_agent_provider_config("1xm", override)
+        public = self.service.list_public()[0]
+        self.assertEqual(public["display_name"], "1XM")
+        self.assertEqual(public["base_url"], DEFAULT_1XM_BASE_URL)
+        self.assertEqual(public["api_protocol"], "openai-completions")
+        self.assertEqual(public["network_profile"], "internet")
+        self.assertEqual(public["compat"], {"tool_choice_style": "flat_name"})
+        self.assertEqual([model["id"] for model in public["models"]], EXPECTED_1XM_MODELS)
+
+        self.service.store_credential("1xm", "sk-unit-secret")
+        seen = {}
+
+        def transport(request):
+            seen.update(request)
+            return {"status": 200, "json": {"data": [{"id": "manual-extra"}]}}
+
+        self.service.refresh_models("1xm", transport=transport)
+
+        self.assertEqual(seen["url"], "https://api.1xm.ai/v1/models")
 
     def test_upserted_custom_provider_is_listed_without_credentials(self):
         self.service.upsert(
@@ -228,6 +266,93 @@ class AgentProviderTests(unittest.TestCase):
         self.assertEqual(result["models"], EXPECTED_1XM_MODELS)
         self.assertEqual(observed[1]["url"], "https://api.1xm.ai/v1/models?after=1")
         self.assertEqual(observed[1]["headers"]["Authorization"], "Bearer sk-unit-secret")
+
+    def test_default_transport_connects_to_vetted_ip_while_preserving_original_host_identity(self):
+        resolver_calls = []
+
+        def resolver(host, port, *args, **kwargs):
+            resolver_calls.append((host, port))
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, None, "", ("93.184.216.34", port)),
+                (socket.AF_INET, socket.SOCK_STREAM, None, "", ("93.184.216.35", port)),
+            ]
+
+        connection_attempts = []
+
+        class FakeConnection:
+            def __init__(self, connect_host, port, timeout, server_hostname):
+                self.connect_host = connect_host
+                self.port = port
+                self.timeout = timeout
+                self.server_hostname = server_hostname
+
+            def request(self, method, path, body=None, headers=None):
+                connection_attempts.append(
+                    {
+                        "connect_host": self.connect_host,
+                        "port": self.port,
+                        "timeout": self.timeout,
+                        "server_hostname": self.server_hostname,
+                        "method": method,
+                        "path": path,
+                        "headers": dict(headers or {}),
+                    }
+                )
+
+            def getresponse(self):
+                class Response:
+                    status = 200
+
+                    def getheaders(self):
+                        return [("Content-Type", "application/json")]
+
+                    def read(self, _limit):
+                        return b'{"data":[{"id":"custom-model"}]}'
+
+                    def close(self):
+                        return None
+
+                return Response()
+
+            def close(self):
+                return None
+
+        def connection_factory(scheme, connect_host, port, timeout, server_hostname):
+            self.assertEqual(scheme, "https")
+            if connect_host == "93.184.216.34":
+                raise OSError("first vetted address unavailable")
+            return FakeConnection(connect_host, port, timeout, server_hostname)
+
+        service = ProviderService(
+            self.store,
+            data_root=self.root,
+            resolver=resolver,
+            connection_factory=connection_factory,
+        )
+        service.upsert(
+            {
+                "id": "custom_internet",
+                "type": "openai_compatible",
+                "display_name": "Custom Internet",
+                "enabled": True,
+                "base_url": "https://api.example.test/v1",
+                "api_protocol": "openai-completions",
+                "network_profile": "internet",
+                "models_source": "list_endpoint",
+                "models": [{"id": "custom-model"}],
+            }
+        )
+        service.store_credential("custom_internet", "sk-unit-secret")
+
+        result = service.refresh_models("custom_internet")
+
+        self.assertEqual(result["models"], ["custom-model"])
+        self.assertEqual(resolver_calls, [("api.example.test", 443), ("api.example.test", 443), ("api.example.test", 443)])
+        self.assertEqual([attempt["connect_host"] for attempt in connection_attempts], ["93.184.216.35"])
+        self.assertEqual(connection_attempts[0]["server_hostname"], "api.example.test")
+        self.assertEqual(connection_attempts[0]["headers"]["Host"], "api.example.test")
+        self.assertEqual(connection_attempts[0]["headers"]["Authorization"], "Bearer sk-unit-secret")
+        self.assertEqual(connection_attempts[0]["path"], "/v1/models")
 
     def test_default_transport_does_not_follow_cross_origin_redirect_with_authorization(self):
         evil_requests = []

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import stat
+import threading
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -12,6 +13,9 @@ from core.agent.store import AgentStore
 
 class AgentCredentialStoreError(RuntimeError):
     pass
+
+
+_MASTER_KEY_LOCK = threading.Lock()
 
 
 class CredentialOriginMismatch(RuntimeError):
@@ -85,30 +89,41 @@ class AgentCredentialStore:
     def _master_key(self) -> bytes:
         path = self.data_root / "agent-master.key"
         self.data_root.mkdir(parents=True, exist_ok=True)
-        if path.exists():
-            mode = path.lstat().st_mode
-            if not stat.S_ISREG(mode):
-                raise AgentCredentialStoreError("agent-master.key must be a regular file")
-            if os.name == "posix":
-                os.chmod(path, 0o600)
-                mode = path.lstat().st_mode
-                if stat.S_IMODE(mode) != 0o600:
-                    raise AgentCredentialStoreError("agent-master.key must have POSIX mode 0600")
-            key = path.read_bytes()
-            if len(key) != 32:
-                raise AgentCredentialStoreError("agent-master.key must be exactly 32 bytes")
-            return key
-        key = os.urandom(32)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(key)
-        except Exception:
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            raise
+        with _MASTER_KEY_LOCK:
+            while True:
+                try:
+                    return self._read_existing_master_key(path)
+                except FileNotFoundError:
+                    pass
+
+                key = os.urandom(32)
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    continue
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(key)
+                except Exception:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                    raise
+                if os.name == "posix":
+                    os.chmod(path, 0o600)
+                return key
+
+    def _read_existing_master_key(self, path: Path) -> bytes:
+        mode = path.lstat().st_mode
+        if not stat.S_ISREG(mode):
+            raise AgentCredentialStoreError("agent-master.key must be a regular file")
         if os.name == "posix":
             os.chmod(path, 0o600)
+            mode = path.lstat().st_mode
+            if stat.S_IMODE(mode) != 0o600:
+                raise AgentCredentialStoreError("agent-master.key must have POSIX mode 0600")
+        key = path.read_bytes()
+        if len(key) != 32:
+            raise AgentCredentialStoreError("agent-master.key must be exactly 32 bytes")
         return key

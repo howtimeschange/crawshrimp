@@ -4,6 +4,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.agent.credential_store import (
     AgentCredentialStore,
@@ -99,6 +100,26 @@ class AgentCredentialStoreTests(unittest.TestCase):
 
         self.assertTrue(key_path.is_symlink())
         self.assertEqual(external_key.read_bytes(), b"k" * 32)
+
+    def test_first_time_master_key_creation_rereads_concurrent_winner(self):
+        key_path = self.root / "agent-master.key"
+        real_open = os.open
+        created_by_winner = b"w" * 32
+
+        def racing_open(path, flags, mode=0o777, *args, **kwargs):
+            if Path(path) == key_path and flags & os.O_EXCL:
+                key_path.write_bytes(created_by_winner)
+                if os.name == "posix":
+                    os.chmod(key_path, 0o600)
+                raise FileExistsError(path)
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        with patch("core.agent.credential_store.os.open", side_effect=racing_open):
+            self.credentials.put("1xm", "sk-unit-secret", "https://api.1xm.ai/v1")
+
+        self.assertEqual(key_path.read_bytes(), created_by_winner)
+        reopened = AgentCredentialStore(AgentStore(self.root / "agent-runtime.db"), self.root)
+        self.assertEqual(reopened.read_for_worker("1xm", "https://api.1xm.ai/v1/models"), "sk-unit-secret")
 
     def test_normalize_origin_rejects_userinfo_and_handles_default_ports_and_ipv6(self):
         self.assertEqual(normalize_origin("https://api.1xm.ai:443/v1"), "https://api.1xm.ai")
