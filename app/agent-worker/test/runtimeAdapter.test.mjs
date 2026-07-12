@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { test } from 'node:test'
 import { adaptProviderPayload, validateBootstrap, createWorkerRuntime } from '../src/runtimeAdapter.mjs'
-import { PROTOCOL_VERSION } from '../src/protocol.mjs'
+import { configureProviders } from '../src/providerRegistry.mjs'
+import { MESSAGE_TYPES, PROTOCOL_VERSION } from '../src/protocol.mjs'
 
 test('1xm payload adapter flattens only a named nested tool choice', () => {
   assert.deepEqual(adaptProviderPayload('1xm', {
@@ -23,7 +25,7 @@ test('1xm payload adapter flattens only a named nested tool choice', () => {
 test('worker bootstrap accepts only supplied safe tools and selected credential', () => {
   assert.throws(() => validateBootstrap({ tools: [{ name: 'bash' }] }), /forbidden tool/i)
   assert.throws(() => validateBootstrap({ tools: Array.from({ length: 16 }, (_, index) => ({ name: `tool_${index}` })) }), /too many tools/i)
-  assert.throws(() => validateBootstrap({ credentials: [{ id: 'one' }, { id: 'two' }] }), /single credential/i)
+  assert.throws(() => validateBootstrap({ provider: { id: '1xm', model: 'm', credentialRef: 'one' }, credentials: [{ id: 'one' }, { id: 'two' }] }), /selected credential/i)
 
   const bootstrap = validateBootstrap({
     turnId: 'turn-1',
@@ -36,6 +38,56 @@ test('worker bootstrap accepts only supplied safe tools and selected credential'
   assert.deepEqual(bootstrap.tools.map((tool) => tool.name), ['scripts_search'])
   assert.equal(bootstrap.provider.id, '1xm')
   assert.equal(bootstrap.workerToken, 'worker-token')
+})
+
+test('bootstrap credentialRef must select exactly the supplied credential', () => {
+  assert.doesNotThrow(() => validateBootstrap({
+    provider: { id: '1xm', model: 'm', credentialRef: 'cred-1' },
+    credentials: [{ id: 'cred-1', apiKey: 'short-lived' }],
+    tools: [],
+  }))
+
+  assert.doesNotThrow(() => validateBootstrap({
+    provider: { id: 'faux', model: 'm' },
+    credentials: [],
+    tools: [],
+  }))
+
+  assert.throws(() => validateBootstrap({
+    provider: { id: '1xm', model: 'm', credentialRef: 'cred-1' },
+    credentials: [],
+    tools: [],
+  }), /selected credential/i)
+
+  assert.throws(() => validateBootstrap({
+    provider: { id: '1xm', model: 'm', credentialRef: 'cred-1' },
+    credentials: [{ id: 'wrong', apiKey: 'short-lived' }],
+    tools: [],
+  }), /credentialRef/i)
+
+  assert.throws(() => validateBootstrap({
+    provider: { id: '1xm', model: 'm' },
+    credentials: [{ id: 'unexpected', apiKey: 'short-lived' }],
+    tools: [],
+  }), /credentialRef/i)
+})
+
+test('configureProviders refuses credentials that do not match credentialRef', () => {
+  assert.throws(() => configureProviders([{
+    id: '1xm',
+    model: 'm',
+    credentialRef: 'cred-1',
+    credentials: [{ id: 'wrong', apiKey: 'short-lived' }],
+  }]), /credentialRef/i)
+})
+
+test('bootstrap rejects forbidden tool names case-insensitively', () => {
+  for (const name of ['BASH', 'Read_File', 'writeFile', 'EDIT-FILE', 'pi-coding-agent']) {
+    assert.throws(() => validateBootstrap({
+      provider: { id: 'faux', model: 'm' },
+      tools: [{ name }],
+    }), /forbidden tool/i)
+  }
 })
 
 test('faux provider can run two consecutive tool rounds sequentially', async () => {
@@ -176,6 +228,105 @@ test('runtime executes Pi native toolcall_end events', async () => {
   assert.deepEqual(executed.map((call) => call.id), ['pi-call-1'])
 })
 
+async function readJsonLine(stream, predicate, timeoutMs = 1000) {
+  let buffer = ''
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      cleanup()
+      reject(new Error('Timed out waiting for worker message'))
+    }, timeoutMs)
+    function cleanup() {
+      clearTimeout(timeout)
+      stream.off('data', onData)
+      stream.off('end', onEnd)
+    }
+    function onEnd() {
+      cleanup()
+      reject(new Error('Worker stdout ended before expected message'))
+    }
+    function onData(chunk) {
+      buffer += chunk.toString('utf8')
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+      for (const line of lines) {
+        if (!line.trim()) continue
+        const message = JSON.parse(line)
+        if (predicate(message)) {
+          cleanup()
+          resolve(message)
+          return
+        }
+      }
+    }
+    stream.on('data', onData)
+    stream.on('end', onEnd)
+  })
+}
+
+test('spawned NDJSON worker accepts abort while a tool call is active', async () => {
+  const requests = []
+  let markToolCall
+  const toolCallStarted = new Promise((resolve) => { markToolCall = resolve })
+  const server = createServer((req, res) => {
+    requests.push(req.url)
+    if (req.url === '/agent-worker/turns/turn-ndjson/bootstrap') {
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({
+        turnId: 'turn-ndjson',
+        workerToken: 'worker-token',
+        provider: { id: 'faux-test', model: 'faux-model' },
+        credentials: [],
+        tools: [{ name: 'scripts_search', description: 'Search scripts', parameters: { type: 'object' } }],
+      }))
+      return
+    }
+    if (req.url === '/agent-worker/events') {
+      res.statusCode = 204
+      res.end()
+      return
+    }
+    if (req.url === '/agent-worker/tools/call') {
+      markToolCall()
+      req.on('close', () => {})
+      return
+    }
+    res.statusCode = 404
+    res.end()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const worker = spawn(process.execPath, ['agent-worker/src/index.mjs'], {
+    cwd: new URL('../..', import.meta.url),
+    env: {
+      ...process.env,
+      NODE_ENV: 'test',
+      AGENT_WORKER_GATEWAY_URL: 'http://127.0.0.1:' + port,
+      AGENT_WORKER_TOKEN: 'worker-token',
+      AGENT_WORKER_TEST_FAUX_PROVIDER: 'tool-hang',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+
+  try {
+    const settledPromise = readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.TURN_SETTLED && message.turnId === 'turn-ndjson', 1500)
+    worker.stdin.write(JSON.stringify({ type: 'start_turn', turnId: 'turn-ndjson', messages: [{ role: 'user', content: 'go' }] }) + '\n')
+    await readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.HELLO, 1000)
+    await toolCallStarted
+    worker.stdin.write(JSON.stringify({ type: 'abort_turn', turnId: 'turn-ndjson' }) + '\n')
+    const ack = await readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.ABORT_ACK && message.turnId === 'turn-ndjson', 1000)
+    assert.equal(ack.status, 'accepted')
+    const settled = await settledPromise
+    assert.equal(settled.status, 'aborted')
+    worker.stdin.end()
+    const [code] = await once(worker, 'exit')
+    assert.equal(code, 0)
+    assert.ok(requests.includes('/agent-worker/tools/call'))
+  } finally {
+    worker.kill('SIGTERM')
+    server.close()
+  }
+})
+
 test('self-test hello exposes protocol version and supplied tools only', async () => {
   const worker = spawn(process.execPath, ['agent-worker/src/index.mjs', '--self-test'], {
     cwd: new URL('../..', import.meta.url),
@@ -191,7 +342,7 @@ test('self-test hello exposes protocol version and supplied tools only', async (
 
   assert.equal(code, 0, stderr)
   const hello = JSON.parse(stdout.trim().split('\n')[0])
-  assert.equal(hello.type, 'hello')
+  assert.equal(hello.type, MESSAGE_TYPES.HELLO)
   assert.equal(hello.protocolVersion, PROTOCOL_VERSION)
   assert.deepEqual(hello.tools, ['scripts_search'])
   assert.doesNotMatch(stdout + stderr, /bash|read_file|write_file|edit_file|dynamic require/i)

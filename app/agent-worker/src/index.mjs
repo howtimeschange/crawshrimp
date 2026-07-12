@@ -1,16 +1,21 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline'
 import { GatewayClient } from './gatewayClient.mjs'
-import { makeHello, encodeMessage, parseMessage } from './protocol.mjs'
+import { MESSAGE_TYPES, makeHello, encodeMessage, parseMessage } from './protocol.mjs'
 import { configureProviders } from './providerRegistry.mjs'
 import { adaptProviderPayload, createWorkerRuntime, validateBootstrap } from './runtimeAdapter.mjs'
 
 let runtime
 let gateway
 let configuredModels
+let writeQueue = Promise.resolve()
 
 function writeMessage(message) {
-  process.stdout.write(encodeMessage(message))
+  writeQueue = writeQueue.then(() => new Promise((resolve, reject) => {
+    process.stdout.write(encodeMessage(message), (error) => error ? reject(error) : resolve())
+  }))
+  writeQueue.catch(() => {})
+  return writeQueue
 }
 
 function publicErrorMessage(error) {
@@ -19,7 +24,24 @@ function publicErrorMessage(error) {
     .replace(/(api[_-]?key|token|authorization)([=:]\s*)[^\s,;]+/gi, '$1$2[redacted]')
 }
 
+function makeTestProvider(bootstrap) {
+  if (process.env.NODE_ENV !== 'test') return undefined
+  if (process.env.AGENT_WORKER_TEST_FAUX_PROVIDER !== 'tool-hang') return undefined
+  if (bootstrap.provider.id !== 'faux-test') return undefined
+  return {
+    async *stream({ toolResults }) {
+      if (toolResults.length === 0) {
+        yield { type: 'tool_call', id: 'faux-call-1', name: 'scripts_search', arguments: { query: 'hang' } }
+        return
+      }
+      yield { type: 'done' }
+    },
+  }
+}
+
 function makeProviderFromModels(bootstrap) {
+  const testProvider = makeTestProvider(bootstrap)
+  if (testProvider) return testProvider
   const model = configuredModels.getModel(bootstrap.provider.id, bootstrap.provider.model)
   if (!model) throw new Error('Selected model is not configured')
   return {
@@ -43,12 +65,15 @@ export { PROTOCOL_VERSION } from './protocol.mjs'
 export async function startTurn({ turnId, messages = [] }) {
   if (!runtime) {
     const bootstrap = validateBootstrap(await gateway.bootstrap(turnId))
-    configuredModels = configureProviders([{ ...bootstrap.provider, credential: bootstrap.credentials[0] }])
-    runtime = createWorkerRuntime({ bootstrap, provider: makeProviderFromModels(bootstrap), gateway })
-    writeMessage(makeHello({ tools: bootstrap.tools }))
+    const provider = makeTestProvider(bootstrap)
+    if (!provider) {
+      configuredModels = configureProviders([{ ...bootstrap.provider, credential: bootstrap.selectedCredential }])
+    }
+    runtime = createWorkerRuntime({ bootstrap, provider: provider || makeProviderFromModels(bootstrap), gateway })
+    await writeMessage(makeHello({ tools: bootstrap.tools }))
   }
   const result = await runtime.startTurn({ turnId, messages })
-  writeMessage({ type: 'turn_settled', ...result })
+  await writeMessage({ type: MESSAGE_TYPES.TURN_SETTLED, ...result })
   return result
 }
 
@@ -61,36 +86,65 @@ async function selfTest() {
   const bootstrap = validateBootstrap({
     turnId: 'self-test',
     workerToken: 'self-test-token',
-    provider: { id: 'faux', model: 'faux-model', credentialRef: 'self-test-credential' },
-    credentials: [{ id: 'self-test-credential' }],
+    provider: { id: 'faux', model: 'faux-model' },
+    credentials: [],
     tools: [{ name: 'scripts_search', description: 'Search scripts', parameters: { type: 'object' } }],
   })
-  writeMessage(makeHello({ tools: bootstrap.tools }))
+  await writeMessage(makeHello({ tools: bootstrap.tools }))
 }
 
 async function main() {
   if (process.argv.includes('--self-test')) {
     await selfTest()
+    await writeQueue
     return
   }
 
   const baseUrl = process.env.AGENT_WORKER_GATEWAY_URL
   const workerToken = process.env.AGENT_WORKER_TOKEN
   gateway = new GatewayClient({ baseUrl, workerToken })
+  const activeTurns = new Map()
   const rl = createInterface({ input: process.stdin })
+
+  function runTurn(message) {
+    const turnId = message.turnId
+    if (!turnId) {
+      void writeMessage({ type: MESSAGE_TYPES.START_REJECTED, status: 'error', error: 'turnId is required' })
+      return
+    }
+    if (activeTurns.has(turnId)) {
+      void writeMessage({ type: MESSAGE_TYPES.START_REJECTED, turnId, status: 'duplicate' })
+      return
+    }
+    const promise = startTurn({ turnId, messages: message.messages || [] })
+      .catch((error) => writeMessage({ type: MESSAGE_TYPES.TURN_SETTLED, turnId, status: 'error', error: publicErrorMessage(error) }))
+      .finally(() => activeTurns.delete(turnId))
+    activeTurns.set(turnId, promise)
+  }
+
+  async function acknowledgeAbort(turnId) {
+    const result = await abortTurn(turnId)
+    const status = result.status === 'accepted' ? 'accepted' : 'not_found'
+    await writeMessage({ type: MESSAGE_TYPES.ABORT_ACK, turnId, status })
+  }
+
   for await (const line of rl) {
     if (!line.trim()) continue
     try {
       const message = parseMessage(line)
-      if (message.type === 'start_turn') {
-        await startTurn({ turnId: message.turnId, messages: message.messages || [] })
-      } else if (message.type === 'abort_turn') {
-        await abortTurn(message.turnId)
+      if (message.type === MESSAGE_TYPES.START_TURN) {
+        runTurn(message)
+      } else if (message.type === MESSAGE_TYPES.ABORT_TURN) {
+        void acknowledgeAbort(message.turnId).catch((error) => writeMessage({ type: MESSAGE_TYPES.ABORT_ACK, turnId: message.turnId, status: 'error', error: publicErrorMessage(error) }))
       }
     } catch (error) {
-      writeMessage({ type: 'turn_settled', status: 'error', error: publicErrorMessage(error) })
+      await writeMessage({ type: MESSAGE_TYPES.PROTOCOL_ERROR, status: 'error', error: publicErrorMessage(error) })
     }
   }
+
+  await Promise.allSettled([...activeTurns.keys()].map((turnId) => abortTurn(turnId)))
+  await Promise.allSettled(activeTurns.values())
+  await writeQueue
 }
 
 if (process.argv[1] && (process.argv[1].endsWith('index.mjs') || process.argv[1].endsWith('index.cjs'))) {

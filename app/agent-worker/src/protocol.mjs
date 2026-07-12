@@ -1,8 +1,18 @@
 export const PROTOCOL_VERSION = 'agent-worker.v1'
 
+export const MESSAGE_TYPES = Object.freeze({
+  HELLO: 'hello',
+  START_TURN: 'start_turn',
+  ABORT_TURN: 'abort_turn',
+  ABORT_ACK: 'abort_ack',
+  TURN_SETTLED: 'turn_settled',
+  START_REJECTED: 'start_rejected',
+  PROTOCOL_ERROR: 'protocol_error',
+})
+
 export function makeHello({ tools = [] } = {}) {
   return {
-    type: 'hello',
+    type: MESSAGE_TYPES.HELLO,
     protocolVersion: PROTOCOL_VERSION,
     tools: tools.map((tool) => tool.name),
   }

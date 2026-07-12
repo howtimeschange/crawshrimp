@@ -1,5 +1,32 @@
-const FORBIDDEN_TOOL_NAMES = new Set(['shell', 'bash', 'read', 'write', 'edit', 'read_file', 'write_file', 'edit_file'])
+const FORBIDDEN_TOOL_NAMES = new Set([
+  'shell',
+  'sh',
+  'bash',
+  'powershell',
+  'read',
+  'write',
+  'edit',
+  'read_file',
+  'write_file',
+  'edit_file',
+  'read-file',
+  'write-file',
+  'edit-file',
+  'readfile',
+  'writefile',
+  'editfile',
+  'pi-coding-agent',
+  'pi_coding_agent',
+])
 const TOOL_ROUND_LIMIT = 12
+
+function normalizeToolName(name) {
+  return String(name || '').trim().toLowerCase()
+}
+
+function isAbortError(error) {
+  return error?.name === 'AbortError' || /aborted/i.test(String(error?.message || error))
+}
 
 function normalizeToolCallEvent(event) {
   if (event?.type === 'tool_call') {
@@ -15,6 +42,25 @@ function normalizeToolCallEvent(event) {
   return undefined
 }
 
+function validateCredentialSelection(input) {
+  const credentials = Array.isArray(input.credentials) ? input.credentials : []
+  const credentialRef = input.provider?.credentialRef
+  if (!credentialRef) {
+    if (credentials.length > 0) {
+      throw new Error('Bootstrap credentials require provider.credentialRef')
+    }
+    return { credentials, selectedCredential: undefined }
+  }
+  if (credentials.length !== 1) {
+    throw new Error('Bootstrap must include exactly one selected credential')
+  }
+  const [selectedCredential] = credentials
+  if (selectedCredential?.id !== credentialRef) {
+    throw new Error('Bootstrap credentialRef must match the supplied credential id')
+  }
+  return { credentials, selectedCredential }
+}
+
 export function adaptProviderPayload(providerId, payload) {
   if (providerId !== '1xm') return payload
   const choice = payload?.tool_choice
@@ -27,15 +73,17 @@ export function validateBootstrap(input = {}) {
   if (tools.length > 15) throw new Error('Bootstrap has too many tools')
   for (const tool of tools) {
     if (!tool?.name) throw new Error('Bootstrap tool name is required')
-    if (FORBIDDEN_TOOL_NAMES.has(tool.name)) throw new Error(`Forbidden tool name: ${tool.name}`)
+    if (FORBIDDEN_TOOL_NAMES.has(normalizeToolName(tool.name))) {
+      throw new Error(`Forbidden tool name: ${tool.name}`)
+    }
   }
-  const credentials = Array.isArray(input.credentials) ? input.credentials : []
-  if (credentials.length > 1) throw new Error('Bootstrap must include a single credential')
   if (!input.provider?.id) throw new Error('Bootstrap provider is required')
+  const { credentials, selectedCredential } = validateCredentialSelection(input)
   return {
     ...input,
     tools,
     credentials,
+    selectedCredential,
   }
 }
 
@@ -76,7 +124,13 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
             return { turnId, status: 'tool_round_limit', toolRounds }
           }
           await gateway.emit?.({ type: 'tool_started', turnId, toolCall })
-          const result = await gateway.callTool(toolCall)
+          let result
+          try {
+            result = await gateway.callTool(toolCall, { signal: controller.signal })
+          } catch (error) {
+            if (state.aborted || isAbortError(error)) return { turnId, status: 'aborted', toolRounds }
+            throw error
+          }
           if (state.aborted) return { turnId, status: 'aborted', toolRounds }
           toolRounds += 1
           toolResults.push({ toolCallId: toolCall.id, name: toolCall.name, result })
@@ -85,6 +139,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
             return { turnId, status: 'tool_round_limit', toolRounds }
           }
         }
+        if (state.aborted) return { turnId, status: 'aborted', toolRounds }
         if (!sawToolCall) {
           return { turnId, status: 'completed', toolRounds }
         }
@@ -100,7 +155,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     if (!turn) return { turnId, status: 'not_found' }
     turn.aborted = true
     turn.controller.abort()
-    return { turnId, status: 'aborting' }
+    return { turnId, status: 'accepted' }
   }
 
   return { startTurn, abortTurn, tools: safeBootstrap.tools }

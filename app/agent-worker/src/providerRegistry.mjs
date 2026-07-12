@@ -19,11 +19,32 @@ function normalizeModel(providerConfig) {
   }
 }
 
+function selectCredential(config) {
+  const credentials = Array.isArray(config.credentials) ? config.credentials : []
+  const inlineCredential = config.credential
+  const credentialRef = config.credentialRef
+  if (!credentialRef) {
+    if (inlineCredential || credentials.length > 0) {
+      throw new Error('Provider credentials require credentialRef')
+    }
+    return undefined
+  }
+  const supplied = inlineCredential ? [inlineCredential] : credentials
+  if (supplied.length !== 1) {
+    throw new Error('Provider credentialRef requires exactly one credential')
+  }
+  const [credential] = supplied
+  if (credential?.id !== credentialRef) {
+    throw new Error('Provider credentialRef must match the supplied credential id')
+  }
+  return credential
+}
+
 export function configureProviders(configs = []) {
   const models = createModels()
   for (const config of configs) {
     if (!config?.id) throw new Error('Provider id is required')
-    const credential = config.credential || config.credentials?.[0]
+    const credential = selectCredential(config)
     const provider = createProvider({
       id: config.id,
       name: config.name || config.id,

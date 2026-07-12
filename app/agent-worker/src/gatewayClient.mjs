@@ -11,10 +11,11 @@ export class GatewayClient {
     return this.#request(`/agent-worker/turns/${encodeURIComponent(turnId)}/bootstrap`, { method: 'POST' })
   }
 
-  async callTool(toolCall) {
+  async callTool(toolCall, { signal } = {}) {
     return this.#request('/agent-worker/tools/call', {
       method: 'POST',
       body: JSON.stringify({ toolCall }),
+      signal,
     })
   }
 
