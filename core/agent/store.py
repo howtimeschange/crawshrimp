@@ -237,6 +237,21 @@ class AgentStore:
                 CREATE INDEX IF NOT EXISTS idx_agent_approvals_turn
                     ON agent_approvals(turn_id, created_at);
 
+                CREATE TABLE IF NOT EXISTS agent_approval_grants (
+                    grant_id TEXT PRIMARY KEY,
+                    approval_id TEXT NOT NULL REFERENCES agent_approvals(approval_id) ON DELETE CASCADE,
+                    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    canonical_tool TEXT NOT NULL,
+                    risk_effect_level TEXT NOT NULL,
+                    risk_egress_level TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_approval_grants_lookup
+                    ON agent_approval_grants(session_id, canonical_tool, risk_effect_level, risk_egress_level, state);
+
                 CREATE TABLE IF NOT EXISTS agent_capability_tokens (
                     token TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
@@ -1484,9 +1499,11 @@ class AgentStore:
             if owned:
                 conn.close()
 
-    def update_approval_state(self, approval_id: str, state: str) -> dict:
+    def update_approval_state(self, approval_id: str, state: str, conn: sqlite3.Connection | None = None) -> dict:
+        owned = conn is None
+        conn = conn or self._connect()
         now = _now_iso()
-        with self._connect() as conn:
+        try:
             cursor = conn.execute(
                 """
                 UPDATE agent_approvals
@@ -1503,7 +1520,80 @@ class AgentStore:
                 if existing is None:
                     raise KeyError(approval_id)
                 raise ApprovalStateConflict(approval_id, existing["state"], {"pending"})
-        return self.get_approval(approval_id)
+            result = self.get_approval(approval_id, conn=conn)
+            if owned:
+                conn.commit()
+            return result
+        finally:
+            if owned:
+                conn.close()
+
+    def create_approval_grant(self, ticket: dict, conn: sqlite3.Connection | None = None) -> dict:
+        owned = conn is None
+        conn = conn or self._connect()
+        now = _now_iso()
+        grant_id = f"approval-grant-{uuid4().hex}"
+        try:
+            conn.execute(
+                """
+                INSERT INTO agent_approval_grants(
+                    grant_id, approval_id, session_id, canonical_tool,
+                    risk_effect_level, risk_egress_level, state,
+                    expires_at, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    grant_id,
+                    ticket["approval_id"],
+                    ticket["session_id"],
+                    ticket["canonical_tool"],
+                    ticket["risk_effect_level"],
+                    ticket["risk_egress_level"],
+                    "active",
+                    ticket["expires_at"],
+                    now,
+                    now,
+                ),
+            )
+            result = conn.execute(
+                "SELECT * FROM agent_approval_grants WHERE grant_id=?",
+                (grant_id,),
+            ).fetchone()
+            if owned:
+                conn.commit()
+            return dict(result)
+        finally:
+            if owned:
+                conn.close()
+
+    def find_active_approval_grant(self, ticket: dict, conn: sqlite3.Connection | None = None) -> dict | None:
+        owned = conn is None
+        conn = conn or self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT * FROM agent_approval_grants
+                WHERE session_id=?
+                  AND canonical_tool=?
+                  AND risk_effect_level=?
+                  AND risk_egress_level=?
+                  AND state='active'
+                  AND expires_at>?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (
+                    ticket["session_id"],
+                    ticket["canonical_tool"],
+                    ticket["risk_effect_level"],
+                    ticket["risk_egress_level"],
+                    _now_iso(),
+                ),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            if owned:
+                conn.close()
 
     def expire_approval(self, approval_id: str, conn: sqlite3.Connection | None = None) -> dict:
         return self._set_approval_state(approval_id, "expired", conn=conn)

@@ -172,6 +172,112 @@ class AgentApprovalTests(unittest.TestCase):
 
         self.assertEqual(consumed["state"], "consumed")
 
+    def test_allow_session_reuses_same_session_tool_and_risk_after_current_ticket_consumes(self):
+        ticket = self.approvals.issue(self.invocation(tool_call_id="call-session-1"), expires_in=60)
+        decided = self.approvals.decide(ticket["approval_id"], "allow_session")
+
+        current = self.approvals.consume(
+            ticket["approval_id"],
+            self.approved_invocation(ticket, tool_call_id="call-session-1"),
+        )
+        next_ticket = self.approvals.issue(
+            self.invocation(
+                tool_call_id="call-session-2",
+                turn_id=self.turn["turn_id"],
+                args={"path": "different.xlsx"},
+                artifact_hash="sha256:artifact-b",
+                approval_scope=None,
+                approval_nonce=None,
+            ),
+            expires_in=60,
+        )
+        reused = self.approvals.consume(
+            next_ticket["approval_id"],
+            self.invocation(
+                tool_call_id="call-session-2",
+                turn_id=self.turn["turn_id"],
+                args={"path": "different.xlsx"},
+                artifact_hash="sha256:artifact-b",
+            ),
+        )
+
+        self.assertEqual(decided["state"], "approved")
+        self.assertEqual(current["state"], "consumed")
+        self.assertEqual(reused["state"], "consumed")
+
+    def test_allow_session_grant_persists_and_does_not_cross_binding_boundaries(self):
+        ticket = self.approvals.issue(self.invocation(tool_call_id="call-grant-source"), expires_in=60)
+        self.approvals.decide(ticket["approval_id"], "allow_session")
+
+        persisted_service = ApprovalService(AgentStore(self.store.db_path))
+        same_risk = persisted_service.issue(self.invocation(tool_call_id="call-grant-reuse"), expires_in=60)
+        reused = persisted_service.consume(
+            same_risk["approval_id"],
+            self.invocation(tool_call_id="call-grant-reuse"),
+        )
+        different_tool = persisted_service.issue(
+            self.invocation(tool_call_id="call-other-tool", canonical_tool="scripts.run", tool_name="scripts.run"),
+            expires_in=60,
+        )
+        different_effect = persisted_service.issue(
+            self.invocation(
+                tool_call_id="call-other-effect",
+                risk={"effect_level": "remote_mutate", "egress_level": "business_detail"},
+            ),
+            expires_in=60,
+        )
+        other_session = self.store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        other_turn = self.store.create_turn(other_session["session_id"], "inspect", "auto", other_session["model_ref"])
+        different_session = persisted_service.issue(
+            self.invocation(
+                session_id=other_session["session_id"],
+                turn_id=other_turn["turn_id"],
+                tool_call_id="call-other-session",
+            ),
+            expires_in=60,
+        )
+
+        self.assertEqual(reused["state"], "consumed")
+        with self.assertRaises(ApprovalNotUsable):
+            persisted_service.consume(
+                different_tool["approval_id"],
+                self.approved_invocation(different_tool, tool_call_id="call-other-tool", canonical_tool="scripts.run", tool_name="scripts.run"),
+            )
+        with self.assertRaises(ApprovalNotUsable):
+            persisted_service.consume(
+                different_effect["approval_id"],
+                self.approved_invocation(
+                    different_effect,
+                    tool_call_id="call-other-effect",
+                    risk={"effect_level": "remote_mutate", "egress_level": "business_detail"},
+                ),
+            )
+        with self.assertRaises(ApprovalNotUsable):
+            persisted_service.consume(
+                different_session["approval_id"],
+                self.approved_invocation(
+                    different_session,
+                    session_id=other_session["session_id"],
+                    turn_id=other_turn["turn_id"],
+                    tool_call_id="call-other-session",
+                ),
+            )
+
+    def test_allow_session_rejects_irreversible_risk_without_granting_reuse(self):
+        irreversible = self.approvals.issue(
+            self.invocation(
+                tool_call_id="call-irreversible",
+                risk={"effect_level": "irreversible", "egress_level": "business_detail"},
+            ),
+            expires_in=60,
+        )
+
+        with self.assertRaisesRegex(ValueError, "irreversible approvals can only be allowed once"):
+            self.approvals.decide(irreversible["approval_id"], "allow_session")
+
+        persisted = self.store.get_approval(irreversible["approval_id"])
+        self.assertEqual(persisted["state"], "pending")
+
     def test_consumed_ticket_cannot_be_reapproved(self):
         ticket = self.approvals.issue(self.invocation(tool_call_id="call-resurrect"), expires_in=60)
         self.approvals.decide(ticket["approval_id"], "allow_once")
@@ -254,7 +360,7 @@ class AgentApprovalTests(unittest.TestCase):
         )
 
         self.assertEqual(invalid_status, 400)
-        self.assertIn("allow_once or reject", invalid_body["detail"])
+        self.assertIn("allow_once, allow_session, or reject", invalid_body["detail"])
 
         consumed = self.approvals.issue(self.invocation(tool_call_id="call-conflict-consumed"), expires_in=60)
         self.approvals.decide(consumed["approval_id"], "allow_once")
@@ -283,6 +389,18 @@ class AgentApprovalTests(unittest.TestCase):
 
         self.assertEqual(rejected_status, 409)
         self.assertIn("state conflict", rejected_body["detail"])
+
+    def test_http_decision_accepts_allow_session(self):
+        ticket = self.approvals.issue(self.invocation(tool_call_id="call-http-session"), expires_in=60)
+
+        status, body = self._api_request(
+            "POST",
+            f"/agent/approvals/{ticket['approval_id']}/decision",
+            {"decision": "allow_session"},
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "approved")
 
 
 if __name__ == "__main__":

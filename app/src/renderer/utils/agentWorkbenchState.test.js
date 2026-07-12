@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  currentTurnCursor,
   emptyAgentWorkbenchState,
   reduceAgentEvents,
   selectAgentSession,
@@ -51,4 +52,36 @@ test('approval decision events clear approval without erasing run status', () =>
 
   assert.equal(state.pendingApproval, null)
   assert.equal(state.runStatus, 'awaiting_approval')
+})
+
+test('event reducer de-duplicates by turn and sequence inside one session', () => {
+  const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-a'), [
+    { sequence: 1, session_id: 'session-a', turn_id: 'turn-a', type: 'message_delta', payload: { message_id: 'msg-a', text: 'A' } },
+    { sequence: 1, session_id: 'session-a', turn_id: 'turn-b', type: 'message_delta', payload: { message_id: 'msg-b', text: 'B' } },
+    { sequence: 1, session_id: 'session-a', turn_id: 'turn-b', type: 'message_delta', payload: { message_id: 'msg-b-dupe', text: 'B duplicate' } },
+  ])
+
+  assert.deepEqual(state.messages.map(item => item.text), ['A', 'B'])
+  assert.equal(state.sessions['session-a'].turnCursors['turn-a'], 1)
+  assert.equal(state.sessions['session-a'].turnCursors['turn-b'], 1)
+  assert.equal(currentTurnCursor(state), 1)
+})
+
+test('event reducer keeps the polling cursor scoped to the selected turn', () => {
+  let state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-a'), [
+    { sequence: 4, session_id: 'session-a', turn_id: 'turn-a', type: 'message_delta', payload: { message_id: 'msg-a', text: 'A' } },
+    { sequence: 2, session_id: 'session-a', turn_id: 'turn-b', type: 'message_delta', payload: { message_id: 'msg-b', text: 'B' } },
+  ])
+
+  assert.equal(state.sessions['session-a'].lastSequence, 4)
+  assert.equal(state.sessions['session-a'].turnId, 'turn-b')
+  assert.equal(currentTurnCursor(state), 2)
+
+  state = reduceAgentEvents(state, [
+    { sequence: 3, session_id: 'session-a', turn_id: 'turn-b', type: 'message_delta', payload: { message_id: 'msg-b2', text: 'B2' } },
+  ])
+
+  assert.equal(state.sessions['session-a'].turnCursors['turn-a'], 4)
+  assert.equal(state.sessions['session-a'].turnCursors['turn-b'], 3)
+  assert.equal(currentTurnCursor(state), 3)
 })

@@ -50,12 +50,7 @@
             <button type="button" @click="loadProviders">重试</button>
           </div>
           <template v-else>
-            <p class="agent-user-bubble">
-              检查 Temu 近 7 天商品数据，导出异常 SKU，并告诉我哪些商品需要优先处理。
-            </p>
-            <p v-if="!state.messages.length" class="agent-assistant-copy">
-              已找到可复用的 Temu 商品数据导出脚本，参数可直接使用当前登录账号与近 7 天范围。执行前需要你确认一次；确认前任务保持暂停。
-            </p>
+            <p v-if="!state.messages.length" class="agent-assistant-copy">等待智能体运行事件...</p>
             <p
               v-for="message in state.messages"
               :key="message.id"
@@ -107,6 +102,7 @@ import {
   reduceAgentEvents,
   selectAgentSession,
   updateAgentModel,
+  currentTurnCursor,
 } from '../utils/agentWorkbenchState.js'
 
 const state = reactive(emptyAgentWorkbenchState())
@@ -128,11 +124,7 @@ const selectedProviderModels = computed(() => {
 const providerLabel = computed(() => selectedProvider.value?.display_name || selectedProvider.value?.id || '1XM')
 const sessionList = computed(() => Object.values(state.sessions || {}))
 const turnBusy = computed(() => ['queued', 'running', 'awaiting_approval'].includes(state.runStatus))
-const displaySteps = computed(() => state.steps.length ? state.steps : [
-  { id: 'find', label: '查找可复用脚本', code: 'scripts.search', status: 'completed' },
-  { id: 'inspect', label: '检查任务参数', code: 'scripts.inspect', status: 'completed' },
-  { id: 'approval', label: '等待执行确认', code: 'approval', status: state.pendingApproval ? 'pending' : 'idle' },
-])
+const displaySteps = computed(() => state.steps)
 
 function ObjectAssign(target, source) {
   for (const key of Object.keys(target)) delete target[key]
@@ -184,7 +176,6 @@ async function ensureSession() {
   const created = await window.cs.agent.createSession({ mode: state.mode, model: state.model })
   const sessionId = created.session_id || created.sessionId
   ObjectAssign(state, selectAgentSession(state, sessionId))
-  state.sessions[sessionId].title = 'Temu 数据检查'
   return sessionId
 }
 
@@ -214,7 +205,7 @@ async function pollEvents() {
   const turnId = current?.turnId
   if (!turnId || typeof window.cs?.agent?.listEvents !== 'function') return
   try {
-    const payload = await window.cs.agent.listEvents(turnId, current.lastSequence || 0)
+    const payload = await window.cs.agent.listEvents(turnId, currentTurnCursor(state))
     const events = Array.isArray(payload) ? payload : (payload.events || [])
     ObjectAssign(state, reduceAgentEvents(state, events))
     connection.reconnecting = false
@@ -227,9 +218,9 @@ async function pollEvents() {
 async function decideApproval(decision) {
   const approval = state.pendingApproval
   if (!approval?.approval_id) return
-  const safeDecision = decision === 'reject' ? 'reject' : 'allow_once'
+  const safeDecision = ['allow_once', 'allow_session', 'reject'].includes(decision) ? decision : 'reject'
   try {
-    await window.cs.agent.decideApproval(approval.approval_id, safeDecision)
+    await window.cs.agent.decideApproval(approval.approval_id, decision)
     ObjectAssign(state, reduceAgentEvents(state, [{
       sequence: (state.lastSequence || 0) + 1,
       type: 'approval_decided',
@@ -242,10 +233,6 @@ async function decideApproval(decision) {
 
 onMounted(async () => {
   await loadProviders()
-  ObjectAssign(state, reduceAgentEvents(state, [
-    { sequence: 1, type: 'message_delta', payload: { text: '已找到可复用的 Temu 商品数据导出脚本，参数可直接使用当前登录账号与近 7 天范围。' } },
-    { sequence: 2, type: 'approval_required', payload: { approval_id: 'demo-ap-1', title: '运行 Temu 商品数据导出', scope: '近 7 天；当前登录账号；预计生成 1 个 Excel 文件', description: '读取业务数据，并写入本地数据目录', risk: 'L2' } },
-  ]))
   pollTimer = setInterval(pollEvents, 1800)
 })
 

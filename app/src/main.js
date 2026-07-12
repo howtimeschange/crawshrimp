@@ -2137,7 +2137,9 @@ secureHandle('agent:list-events', async (_, turnId, after = 0) => {
 secureHandle('agent:decide-approval', async (_, approvalId, decision) => {
   const safeApprovalId = assertShortText(approvalId, 'approvalId', 200)
   const safeDecision = String(decision || '').trim()
-  if (!['allow_once', 'reject'].includes(safeDecision)) throw new Error('decision must be allow_once or reject')
+  if (!['allow_once', 'allow_session', 'reject'].includes(safeDecision)) {
+    throw new Error('decision must be allow_once, allow_session, or reject')
+  }
   return apiCall('POST', `/agent/approvals/${encodeURIComponent(safeApprovalId)}/decision`, { decision: safeDecision })
 })
 

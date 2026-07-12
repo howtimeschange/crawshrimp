@@ -60,22 +60,39 @@ class ApprovalService:
 
     def decide(self, approval_id: str, decision: str) -> dict:
         normalized = str(decision or "").strip()
-        if normalized == "allow_once":
+        if normalized in {"allow_once", "allow_session"}:
             state = "approved"
         elif normalized == "reject":
             state = "rejected"
         else:
-            raise ValueError("approval decision must be allow_once or reject")
-        return self.store.update_approval_state(approval_id, state)
+            raise ValueError("approval decision must be allow_once, allow_session, or reject")
+        with self.store.transaction(immediate=True) as conn:
+            ticket = self.store.get_approval(approval_id, conn=conn)
+            if normalized == "allow_session" and ticket["risk_effect_level"] == "irreversible":
+                raise ValueError("irreversible approvals can only be allowed once")
+            updated = self.store.update_approval_state(approval_id, state, conn=conn)
+            if normalized == "allow_session":
+                self.store.create_approval_grant(updated, conn=conn)
+            return updated
 
     def consume(self, approval_id: str, invocation: ToolInvocation) -> dict:
         expired = False
         consumed = None
         with self.store.transaction(immediate=True) as conn:
             ticket = self.store.get_approval(approval_id, conn=conn)
-            self._assert_binding(ticket, invocation)
             if ticket["state"] == "consumed":
+                self._assert_binding(ticket, invocation)
                 raise ApprovalAlreadyConsumed(approval_id)
+            if ticket["state"] == "pending":
+                grant = self.store.find_active_approval_grant(ticket, conn=conn)
+                if grant is None:
+                    self._assert_binding(ticket, invocation)
+                    raise ApprovalNotUsable(ticket["state"])
+                self._assert_session_grant_binding(ticket, invocation)
+                self.store.update_approval_state(approval_id, "approved", conn=conn)
+                ticket = self.store.get_approval(approval_id, conn=conn)
+            else:
+                self._assert_binding(ticket, invocation)
             if ticket["state"] != "approved":
                 raise ApprovalNotUsable(ticket["state"])
             if parse_iso(ticket["expires_at"]) <= utc_now():
@@ -102,6 +119,18 @@ class ApprovalService:
             "scope",
             "nonce",
             "browser_generation",
+        ]
+        for field in fields:
+            if ticket.get(field) != normalized.get(field):
+                raise ApprovalBindingMismatch(field)
+
+    def _assert_session_grant_binding(self, ticket: dict, invocation: ToolInvocation) -> None:
+        normalized = self._normalized_invocation(invocation)
+        fields = [
+            "session_id",
+            "canonical_tool",
+            "risk_effect_level",
+            "risk_egress_level",
         ]
         for field in fields:
             if ticket.get(field) != normalized.get(field):

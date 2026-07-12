@@ -34,6 +34,19 @@ test('Agent workbench source declares auto mode and two-level provider model con
   assert.doesNotMatch(source, /screencast|Screencast|canvas/i)
 })
 
+test('Agent workbench does not inject demo events by default and preserves approval decisions', () => {
+  const source = read('app/src/renderer/views/AgentWorkbench.vue')
+  const main = read('app/src/main.js')
+
+  assert.doesNotMatch(source, /demo-ap-1/)
+  assert.doesNotMatch(source, /Temu/)
+  assert.doesNotMatch(source, /onMounted[\s\S]{0,220}reduceAgentEvents\(state,\s*\[/)
+  assert.match(source, /decideApproval\(approval\.approval_id,\s*decision\)/)
+  assert.doesNotMatch(source, /decision === 'reject' \? 'reject' : 'allow_once'/)
+  assert.match(main, /\['allow_once', 'allow_session', 'reject'\]/)
+  assert.match(main, /decision must be allow_once, allow_session, or reject/)
+})
+
 test('Provider settings expose agent provider panel without raw image-key fallback', () => {
   const settings = read('app/src/renderer/views/SettingsPage.vue')
   const preload = read('app/src/preload.js')

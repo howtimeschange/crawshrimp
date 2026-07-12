@@ -29,7 +29,8 @@ export function createSessionState(sessionId, patch = {}) {
     messages: Array.isArray(patch.messages) ? patch.messages : [],
     steps: Array.isArray(patch.steps) ? patch.steps : [],
     pendingApproval: patch.pendingApproval || null,
-    seenSequences: new Set(Array.isArray(patch.seenSequences) ? patch.seenSequences : []),
+    turnCursors: patch.turnCursors && typeof patch.turnCursors === 'object' ? { ...patch.turnCursors } : {},
+    seenSequences: new Set(Array.isArray(patch.seenSequences) ? patch.seenSequences.map(String) : []),
   }
 }
 
@@ -69,13 +70,18 @@ function reduceAgentEvent(state, event) {
   const sessionId = String(event.session_id || event.sessionId || state.selectedSessionId || 'local-agent-session')
   const sessions = { ...(state.sessions || {}) }
   const current = cloneSession(sessions[sessionId] || createSessionState(sessionId))
-  if (sequence > 0 && current.seenSequences.has(sequence)) {
+  const turnId = String(event.turn_id || event.turnId || current.turnId || '')
+  const sequenceKey = turnSequenceKey(turnId, sequence)
+  if (sequence > 0 && current.seenSequences.has(sequenceKey)) {
     sessions[sessionId] = current
     return { ...state, sessions }
   }
-  if (sequence > 0) current.seenSequences.add(sequence)
+  if (sequence > 0) {
+    current.seenSequences.add(sequenceKey)
+    current.turnCursors[turnId || '__session__'] = Math.max(current.turnCursors[turnId || '__session__'] || 0, sequence)
+  }
   current.lastSequence = Math.max(current.lastSequence || 0, sequence)
-  current.turnId = String(event.turn_id || event.turnId || current.turnId || '')
+  current.turnId = turnId
 
   const type = String(event.type || event.event_type || '').trim()
   const payload = event.payload && typeof event.payload === 'object' ? event.payload : {}
@@ -116,8 +122,20 @@ function cloneSession(session) {
     ...session,
     messages: [...(session.messages || [])],
     steps: [...(session.steps || [])],
+    turnCursors: { ...(session.turnCursors || {}) },
     seenSequences: new Set(session.seenSequences || []),
   }
+}
+
+function turnSequenceKey(turnId, sequence) {
+  return `${String(turnId || '__session__')}:${Number(sequence || 0) || 0}`
+}
+
+export function currentTurnCursor(state) {
+  const sessionId = state?.selectedSessionId || Object.keys(state?.sessions || {})[0] || 'local-agent-session'
+  const session = state?.sessions?.[sessionId]
+  const turnId = session?.turnId || '__session__'
+  return Number(session?.turnCursors?.[turnId] || 0) || 0
 }
 
 function appendMessage(session, event, payload) {
