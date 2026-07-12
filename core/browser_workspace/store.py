@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from core import data_sink
+from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
+
+
+ACTIVE_STATES = ("allocating", "bound", "paused", "human_controlled")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class BrowserBindingStore:
+    def _connect(self) -> sqlite3.Connection:
+        return data_sink._get_conn()
+
+    def upsert_runtime(self, identity: ManagedRuntimeIdentity, identity_hash: str) -> dict[str, Any]:
+        now = utc_now()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM browser_runtimes WHERE runtime_id = ?",
+                (identity.runtime_id,),
+            ).fetchone()
+            if row and row["runtime_generation"] != identity.runtime_generation:
+                conn.execute(
+                    """
+                    UPDATE browser_bindings
+                    SET state = 'invalid', released_at = COALESCE(released_at, ?), lease_epoch = lease_epoch + 1
+                    WHERE runtime_id = ?
+                      AND runtime_generation = ?
+                      AND state IN ('allocating','bound','paused','human_controlled')
+                    """,
+                    (now, identity.runtime_id, row["runtime_generation"]),
+                )
+            conn.execute(
+                """
+                INSERT INTO browser_runtimes (
+                    runtime_id, profile_id, runtime_generation, status, identity_hash,
+                    last_heartbeat_at, pid, profile_path, port, cdp_base_url, browser_ws_url, managed
+                )
+                VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(runtime_id) DO UPDATE SET
+                    profile_id = excluded.profile_id,
+                    runtime_generation = excluded.runtime_generation,
+                    status = 'active',
+                    identity_hash = excluded.identity_hash,
+                    last_heartbeat_at = excluded.last_heartbeat_at,
+                    pid = excluded.pid,
+                    profile_path = excluded.profile_path,
+                    port = excluded.port,
+                    cdp_base_url = excluded.cdp_base_url,
+                    browser_ws_url = excluded.browser_ws_url,
+                    managed = excluded.managed
+                """,
+                (
+                    identity.runtime_id,
+                    identity.profile_id,
+                    identity.runtime_generation,
+                    identity_hash,
+                    now,
+                    identity.pid,
+                    identity.profile_path,
+                    identity.port,
+                    identity.cdp_base_url,
+                    identity.browser_ws_url,
+                    1 if identity.managed else 0,
+                ),
+            )
+            return dict(conn.execute("SELECT * FROM browser_runtimes WHERE runtime_id = ?", (identity.runtime_id,)).fetchone())
+
+    def get_runtime(self, runtime_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM browser_runtimes WHERE runtime_id = ?", (runtime_id,)).fetchone()
+            return dict(row) if row else None
+
+    def insert_binding(self, request: BrowserBindingRequest) -> dict[str, Any]:
+        binding_id = f"bb_{uuid.uuid4().hex}"
+        now = utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO browser_bindings (
+                    binding_id, runtime_id, runtime_generation, target_id, target_generation,
+                    run_uid, instance_uid, adapter_id, task_id, site_scope, state,
+                    lease_epoch, created_at, released_at, url, title, is_main, owner
+                )
+                VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 'bound', 1, ?, NULL, ?, ?, ?, ?)
+                """,
+                (
+                    binding_id,
+                    request.runtime_id,
+                    request.runtime_generation,
+                    request.target_id,
+                    request.run_uid,
+                    request.instance_uid,
+                    request.adapter_id,
+                    request.task_id,
+                    request.site_scope,
+                    now,
+                    request.url,
+                    request.title,
+                    1 if request.main else 0,
+                    request.owner,
+                ),
+            )
+            return dict(conn.execute("SELECT * FROM browser_bindings WHERE binding_id = ?", (binding_id,)).fetchone())
+
+    def get_binding(self, binding_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM browser_bindings WHERE binding_id = ?", (binding_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_binding_with_runtime(self, binding_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT b.*, r.pid, r.profile_path, r.port, r.cdp_base_url, r.browser_ws_url, r.identity_hash
+                FROM browser_bindings b
+                JOIN browser_runtimes r ON r.runtime_id = b.runtime_id
+                WHERE b.binding_id = ?
+                """,
+                (binding_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def active_main_for_run(self, run_uid: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM browser_bindings
+                WHERE run_uid = ? AND is_main = 1 AND state IN ('allocating','bound','paused','human_controlled')
+                LIMIT 1
+                """,
+                (run_uid,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def release_binding(self, binding_id: str, owner: str) -> dict[str, Any] | None:
+        now = utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM browser_bindings WHERE binding_id = ?", (binding_id,)).fetchone()
+            if not row:
+                return None
+            if row["owner"] != owner:
+                return {"owner_mismatch": True, **dict(row)}
+            if row["state"] == "released":
+                return dict(row)
+            conn.execute(
+                """
+                UPDATE browser_bindings
+                SET state = 'released', released_at = ?, lease_epoch = lease_epoch + 1
+                WHERE binding_id = ? AND owner = ? AND state IN ('allocating','bound','paused','human_controlled')
+                """,
+                (now, binding_id, owner),
+            )
+            updated = conn.execute("SELECT * FROM browser_bindings WHERE binding_id = ?", (binding_id,)).fetchone()
+            return dict(updated) if updated else None
+
+    def invalidate_generation(self, runtime_id: str, old_generation: str) -> int:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE browser_bindings
+                SET state = 'invalid', released_at = COALESCE(released_at, ?), lease_epoch = lease_epoch + 1
+                WHERE runtime_id = ? AND runtime_generation = ?
+                  AND state IN ('allocating','bound','paused','human_controlled')
+                """,
+                (utc_now(), runtime_id, old_generation),
+            )
+            return int(cursor.rowcount or 0)
+
+    @staticmethod
+    def row_to_public(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "browser_binding_id": row["binding_id"],
+            "binding_id": row["binding_id"],
+            "runtime_id": row["runtime_id"],
+            "runtime_generation": row["runtime_generation"],
+            "target_generation": row["target_generation"],
+            "run_uid": row["run_uid"],
+            "instance_uid": row["instance_uid"],
+            "adapter_id": row["adapter_id"],
+            "task_id": row["task_id"],
+            "site_scope": row["site_scope"],
+            "state": row["state"],
+            "lease_epoch": row["lease_epoch"],
+            "url": row["url"],
+            "title": row["title"],
+            "main": bool(row["is_main"]),
+            "created_at": row["created_at"],
+            "released_at": row["released_at"],
+        }
+
+    @staticmethod
+    def row_to_private_bootstrap(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "browser_binding_id": row["binding_id"],
+            "binding_id": row["binding_id"],
+            "runtime_id": row["runtime_id"],
+            "runtime_generation": row["runtime_generation"],
+            "target_id": row["target_id"],
+            "target_generation": row["target_generation"],
+            "run_uid": row["run_uid"],
+            "state": row["state"],
+            "lease_epoch": row["lease_epoch"],
+            "cdp_base_url": row["cdp_base_url"],
+            "browser_ws_url": row["browser_ws_url"],
+        }
+
+    @staticmethod
+    def as_json(value: dict[str, Any]) -> str:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)

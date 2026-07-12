@@ -64,6 +64,18 @@ from core import odps_sync
 from core import scheduler as sched_module
 from core.cdp_bridge import CDPBridge, get_bridge, reset_bridge
 from core.browser_session import open_browser_session
+from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
+from core.browser_workspace.service import (
+    BindingNotFound,
+    BindingNotOwned,
+    BrowserRuntimeService,
+    BrowserWorkspaceError,
+    InvalidRuntimeIdentity,
+    RunAlreadyBound,
+    RuntimeNotReady,
+    TargetAlreadyBound,
+)
+from core.browser_workspace.store import BrowserBindingStore
 from core.dev_harness import run_harness_capture, run_harness_eval, run_harness_snapshot
 from core.dev_harness_models import DevHarnessCaptureRequest, DevHarnessEvalRequest, DevHarnessSnapshotRequest
 from core.knowledge_service import ensure_knowledge_index, rebuild_knowledge_index, search_knowledge
@@ -92,6 +104,7 @@ _run_controls: dict = {}  # job_id -> {'task', 'pause_requested', 'stop_requeste
 _task_locks: dict[str, asyncio.Lock] = {}
 agent_service: AgentService | None = None
 _agent_service_lock = threading.Lock()
+browser_workspace = BrowserRuntimeService(BrowserBindingStore())
 
 
 class AgentRuntimeBridge:
@@ -5396,7 +5409,83 @@ class AgentWorkerTokenIssueRequest(BaseModel):
     expires_in: int = 300
 
 
+class BrowserBindingReleaseRequest(BaseModel):
+    owner: str
+
+
+class BrowserRuntimeInvalidateRequest(BaseModel):
+    runtime_id: str
+    old_generation: str
+
+
 WORKER_TOKEN_HEADER = "x-crawshrimp-worker-token"
+
+
+def _browser_workspace_http_error(exc: BrowserWorkspaceError) -> HTTPException:
+    status = 400
+    if isinstance(exc, BindingNotFound):
+        status = 404
+    elif isinstance(exc, (TargetAlreadyBound, RunAlreadyBound, RuntimeNotReady, BindingNotOwned)):
+        status = 409
+    elif isinstance(exc, InvalidRuntimeIdentity):
+        status = 400
+    return HTTPException(status_code=status, detail={"code": exc.code, "message": str(exc)})
+
+
+@app.post("/browser/runtime/ensure")
+def ensure_browser_runtime(req: ManagedRuntimeIdentity):
+    try:
+        runtime = browser_workspace.ensure_runtime(req)
+        return {
+            "runtime_id": runtime["runtime_id"],
+            "profile_id": runtime["profile_id"],
+            "runtime_generation": runtime["runtime_generation"],
+            "status": runtime["status"],
+            "last_heartbeat_at": runtime["last_heartbeat_at"],
+        }
+    except BrowserWorkspaceError as exc:
+        raise _browser_workspace_http_error(exc) from exc
+
+
+@app.post("/browser/bindings")
+def allocate_browser_binding(req: BrowserBindingRequest):
+    try:
+        binding = browser_workspace.allocate_binding(req)
+        return browser_workspace.get_public_binding(binding.binding_id)
+    except BrowserWorkspaceError as exc:
+        raise _browser_workspace_http_error(exc) from exc
+
+
+@app.get("/browser/bindings/{binding_id}")
+def get_browser_binding(binding_id: str):
+    try:
+        return browser_workspace.get_public_binding(binding_id)
+    except BrowserWorkspaceError as exc:
+        raise _browser_workspace_http_error(exc) from exc
+
+
+@app.post("/browser/bindings/{binding_id}/release")
+def release_browser_binding(binding_id: str, req: BrowserBindingReleaseRequest):
+    try:
+        binding = browser_workspace.release_binding(binding_id, req.owner)
+        return browser_workspace.get_public_binding(binding.binding_id)
+    except BrowserWorkspaceError as exc:
+        raise _browser_workspace_http_error(exc) from exc
+
+
+@app.post("/browser/runtime/invalidate-generation")
+def invalidate_browser_runtime_generation(req: BrowserRuntimeInvalidateRequest):
+    return {
+        "invalidated": browser_workspace.invalidate_generation(req.runtime_id, req.old_generation),
+    }
+
+
+@app.post("/browser/bindings/{binding_id}/media-bootstrap")
+def browser_binding_media_bootstrap(binding_id: str):
+    try:
+        return browser_workspace.media_bootstrap(binding_id)
+    except BrowserWorkspaceError as exc:
+        raise _browser_workspace_http_error(exc) from exc
 
 
 @app.middleware("http")

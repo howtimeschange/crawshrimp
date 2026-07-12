@@ -218,6 +218,64 @@ def init_db():
             ON cloud_job_completion_results (next_attempt_at, created_at)
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS browser_runtimes (
+                runtime_id TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL,
+                runtime_generation TEXT NOT NULL,
+                status TEXT NOT NULL,
+                identity_hash TEXT NOT NULL,
+                last_heartbeat_at TEXT NOT NULL,
+                pid INTEGER NOT NULL DEFAULT 0,
+                profile_path TEXT NOT NULL DEFAULT '',
+                port INTEGER NOT NULL DEFAULT 0,
+                cdp_base_url TEXT NOT NULL DEFAULT '',
+                browser_ws_url TEXT NOT NULL DEFAULT '',
+                managed INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        _ensure_column(conn, "browser_runtimes", "pid", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "browser_runtimes", "profile_path", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "browser_runtimes", "port", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "browser_runtimes", "cdp_base_url", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "browser_runtimes", "browser_ws_url", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "browser_runtimes", "managed", "INTEGER NOT NULL DEFAULT 0")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS browser_bindings (
+                binding_id TEXT PRIMARY KEY,
+                runtime_id TEXT NOT NULL,
+                runtime_generation TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                target_generation INTEGER NOT NULL DEFAULT 1,
+                run_uid TEXT NOT NULL,
+                instance_uid TEXT NOT NULL DEFAULT '',
+                adapter_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                site_scope TEXT NOT NULL,
+                state TEXT NOT NULL,
+                lease_epoch INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                released_at TEXT,
+                url TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                is_main INTEGER NOT NULL DEFAULT 1,
+                owner TEXT NOT NULL DEFAULT ''
+            )
+        """)
+        _ensure_column(conn, "browser_bindings", "url", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "browser_bindings", "title", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "browser_bindings", "is_main", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "browser_bindings", "owner", "TEXT NOT NULL DEFAULT ''")
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_active_browser_target
+            ON browser_bindings(runtime_id, runtime_generation, target_id)
+            WHERE state IN ('allocating','bound','paused','human_controlled')
+        """)
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_active_browser_run_main
+            ON browser_bindings(run_uid)
+            WHERE is_main = 1 AND state IN ('allocating','bound','paused','human_controlled')
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS ai_image_jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_uid TEXT NOT NULL UNIQUE,

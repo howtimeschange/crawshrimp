@@ -2,6 +2,7 @@
 
 const fs = require('fs')
 const path = require('path')
+const crypto = require('crypto')
 
 function normalizePathForIdentity(rawPath = '') {
   const resolved = path.resolve(String(rawPath || ''))
@@ -22,6 +23,49 @@ function readManagedChromeState(stateFile) {
     return JSON.parse(fs.readFileSync(stateFile, 'utf8') || '{}')
   } catch {
     return null
+  }
+}
+
+function buildManagedRuntimeIdentity(options = {}) {
+  const pid = Number(options.pid || 0)
+  const profileDir = String(options.profileDir || '')
+  const cdpPort = Number(options.cdpPort || 0)
+  const cdpBaseUrl = String(options.cdpBaseUrl || '')
+  const browserWsUrl = String(options.browserWsUrl || '')
+  let parsed
+  try {
+    parsed = new URL(cdpBaseUrl)
+  } catch {
+    throw new Error('managed Chrome CDP URL must be http://127.0.0.1:9222')
+  }
+  if (!Number.isInteger(pid) || pid <= 0) {
+    throw new Error('managed Chrome PID is required')
+  }
+  if (!profileDir) {
+    throw new Error('managed Chrome profile path is required')
+  }
+  if (cdpPort !== 9222 || parsed.port !== '9222') {
+    throw new Error('managed Chrome CDP port must be 9222')
+  }
+  if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1') {
+    throw new Error('managed Chrome CDP URL must use 127.0.0.1')
+  }
+  const normalizedProfile = normalizePathForIdentity(profileDir)
+  const generationHash = crypto
+    .createHash('sha256')
+    .update(`${pid}|${normalizedProfile}|${cdpPort}|${cdpBaseUrl}|${browserWsUrl}`)
+    .digest('hex')
+    .slice(0, 16)
+  return {
+    runtime_id: 'managed-chrome-9222',
+    profile_id: 'default',
+    runtime_generation: `pid-${pid}-${generationHash}`,
+    pid,
+    profile_path: profileDir,
+    port: cdpPort,
+    cdp_base_url: cdpBaseUrl,
+    browser_ws_url: browserWsUrl,
+    managed: true,
   }
 }
 
@@ -70,6 +114,7 @@ async function stopManagedChrome(options = {}) {
 }
 
 module.exports = {
+  buildManagedRuntimeIdentity,
   readManagedChromeState,
   sameRuntimePath,
   stopManagedChrome,

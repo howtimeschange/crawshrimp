@@ -15,7 +15,11 @@ const { fileURLToPath } = require('url')
 const { spawn, execSync, execFileSync } = require('child_process')
 const { createBackendController } = require('./backendController')
 const { createLifecycleController } = require('./lifecycleController')
-const { stopManagedChrome: stopManagedChromeFromState } = require('./managedChrome')
+const {
+  buildManagedRuntimeIdentity,
+  readManagedChromeState,
+  stopManagedChrome: stopManagedChromeFromState,
+} = require('./managedChrome')
 const { startDesktopServices } = require('./startupServices')
 const { requestBackendApi } = require('./backendApi')
 const { collectCrawshrimpDataDirCandidates } = require('./dataDirRecovery')
@@ -1001,6 +1005,41 @@ function rememberManagedChromeProcess(proc, chromePath, profileDir) {
   })
 }
 
+function managedRuntimeIdentityFromDiagnostic(diagnostic = {}) {
+  const profileDir = getManagedChromeProfileDir()
+  let pid = managedChromeProcess?.pid && isPidAlive(managedChromeProcess.pid)
+    ? managedChromeProcess.pid
+    : 0
+  if (!pid) {
+    const state = readManagedChromeState(getManagedChromeStateFile())
+    const statePid = Number(state?.pid || 0)
+    if (
+      statePid &&
+      Number(state?.cdpPort || 0) === CDP_PORT &&
+      sameRuntimePath(String(state?.profileDir || ''), profileDir) &&
+      isPidAlive(statePid) &&
+      isManagedChromePid(statePid)
+    ) {
+      pid = statePid
+    }
+  }
+  if (!pid) {
+    throw new Error('9222 CDP is ready but no managed Chrome process identity matched')
+  }
+  return buildManagedRuntimeIdentity({
+    pid,
+    profileDir,
+    cdpPort: CDP_PORT,
+    cdpBaseUrl: `http://127.0.0.1:${CDP_PORT}`,
+    browserWsUrl: String(diagnostic.webSocketDebuggerUrl || ''),
+  })
+}
+
+async function ensureManagedBrowserRuntime(diagnostic = {}) {
+  const identity = managedRuntimeIdentityFromDiagnostic(diagnostic)
+  return apiCall('POST', '/browser/runtime/ensure', identity)
+}
+
 async function performLaunchChrome(customPath = '') {
   const isWin = process.platform === 'win32'
   const candidates = getChromeCandidates()
@@ -1013,8 +1052,18 @@ async function performLaunchChrome(customPath = '') {
   })
   ready = recovery.diagnostic
   if (recovery.action === 'ready') {
-    sendStatus('chrome', true)
-    return { ok: true, code: 'CDP_READY', msg: `Chrome CDP already ready (port ${CDP_PORT})`, diagnostic: ready }
+    try {
+      await ensureManagedBrowserRuntime(ready)
+      sendStatus('chrome', true)
+      return { ok: true, code: 'CDP_READY', msg: `Chrome CDP already ready (port ${CDP_PORT})`, diagnostic: ready }
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'CDP_READY_NOT_MANAGED',
+        msg: `9222 CDP is ready but not owned by managed Chrome: ${error.message}`,
+        diagnostic: ready,
+      }
+    }
   }
   if (recovery.action === 'blocked') {
     return {
@@ -1094,8 +1143,18 @@ async function performLaunchChrome(customPath = '') {
     await new Promise(r => setTimeout(r, 600))
     const cdp = await probeChromeCdp()
     if (cdp.ok) {
-      sendStatus('chrome', true)
-      return { ok: true, msg: `Chrome started, CDP port ${CDP_PORT}` }
+      try {
+        await ensureManagedBrowserRuntime(cdp)
+        sendStatus('chrome', true)
+        return { ok: true, msg: `Chrome started, CDP port ${CDP_PORT}` }
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'CDP_READY_NOT_REGISTERED',
+          msg: `Chrome CDP ready but managed runtime registration failed: ${error.message}`,
+          diagnostic: cdp,
+        }
+      }
     }
   }
   if (spawnError) {
@@ -1727,6 +1786,14 @@ async function startBackend() {
 async function startChromeOnLaunch() {
   const chromeState = await probeChromeCdp()
   if (chromeState.ok) {
+    try {
+      await ensureManagedBrowserRuntime(chromeState)
+    } catch (error) {
+      const msg = `CDP already ready on port ${CDP_PORT} but not managed: ${error.message}`
+      log('[chrome] ' + msg)
+      sendStatus('chrome', false)
+      return { ok: false, msg, diagnostic: chromeState }
+    }
     const msg = 'CDP already ready on port ' + CDP_PORT
     log('[chrome] ' + msg)
     sendStatus('chrome', true)

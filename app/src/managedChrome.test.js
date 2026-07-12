@@ -4,7 +4,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
-const { stopManagedChrome } = require('./managedChrome')
+const { buildManagedRuntimeIdentity, stopManagedChrome } = require('./managedChrome')
 
 test('stopManagedChrome kills only the recorded managed Chrome instance', async () => {
   const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-chrome-'))
@@ -94,4 +94,43 @@ test('stopManagedChrome refuses an alive pid that no longer matches the managed 
   assert.equal(result.reason, 'pid-identity-mismatch')
   assert.deepEqual(killed, [])
   assert.equal(fs.existsSync(stateFile), true)
+})
+
+test('buildManagedRuntimeIdentity includes stable private process and profile material', () => {
+  const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-chrome-'))
+  const profileDir = path.join(tmpdir, 'profile')
+  fs.mkdirSync(profileDir)
+
+  const identity = buildManagedRuntimeIdentity({
+    pid: 4321,
+    profileDir,
+    cdpPort: 9222,
+    cdpBaseUrl: 'http://127.0.0.1:9222',
+    browserWsUrl: 'ws://127.0.0.1:9222/devtools/browser/browser-1',
+  })
+
+  assert.equal(identity.runtime_id, 'managed-chrome-9222')
+  assert.equal(identity.pid, 4321)
+  assert.equal(identity.profile_path, profileDir)
+  assert.equal(identity.port, 9222)
+  assert.equal(identity.cdp_base_url, 'http://127.0.0.1:9222')
+  assert.equal(identity.browser_ws_url, 'ws://127.0.0.1:9222/devtools/browser/browser-1')
+  assert.match(identity.runtime_generation, /^pid-4321-/)
+  assert.equal(identity.managed, true)
+})
+
+test('buildManagedRuntimeIdentity fails closed for non-localhost CDP material', () => {
+  assert.throws(() => buildManagedRuntimeIdentity({
+    pid: 4321,
+    profileDir: '/tmp/profile',
+    cdpPort: 9222,
+    cdpBaseUrl: 'http://localhost:9222',
+  }), /127\.0\.0\.1/)
+
+  assert.throws(() => buildManagedRuntimeIdentity({
+    pid: 4321,
+    profileDir: '/tmp/profile',
+    cdpPort: 9333,
+    cdpBaseUrl: 'http://127.0.0.1:9333',
+  }), /9222/)
 })
