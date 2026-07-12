@@ -75,7 +75,7 @@
 
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { drawJpegFrame } from '../utils/browserViewport.js'
+import { createBrowserFrameRenderer } from '../utils/browserViewport.js'
 
 const props = defineProps({
   binding: { type: Object, default: null },
@@ -86,6 +86,7 @@ const props = defineProps({
 defineEmits(['start-watch', 'stop-watch', 'open-real-window', 'retry'])
 
 const canvasRef = ref(null)
+const frameRenderer = createBrowserFrameRenderer()
 let resizeObserver = null
 
 const bindingId = computed(() => props.binding?.browser_binding_id || '')
@@ -127,6 +128,7 @@ watch(() => props.lastFrame, () => {
 })
 
 onMounted(() => {
+  frameRenderer.setMounted(true)
   resizeObserver = new ResizeObserver(() => {
     void renderFrame()
   })
@@ -135,13 +137,15 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  frameRenderer.setMounted(false)
   resizeObserver?.disconnect()
 })
 
 async function renderFrame() {
-  if (!canvasRef.value || !props.lastFrame?.jpeg || devFixture.value) return
+  const frame = props.lastFrame
+  if (!canvasRef.value || !frame?.jpeg || devFixture.value) return
   try {
-    await drawJpegFrame(canvasRef.value, props.lastFrame.jpeg, props.lastFrame.metadata)
+    await frameRenderer.render(canvasRef.value, frame, bindingId.value)
   } catch (error) {
     console.warn('Failed to draw browser preview frame', error)
   }

@@ -59,7 +59,7 @@ import {
   nextWatchRequest,
 } from '../utils/browserWorkspaceState.js'
 import {
-  isFreshFrame,
+  createBrowserWatchFrameGuard,
   normalizeBrowserWatchFrame,
 } from '../utils/browserViewport.js'
 
@@ -86,6 +86,7 @@ let unlistenWatchPort = null
 let activePort = null
 let resizeStart = null
 let activeWatchRequest = null
+const frameGuard = createBrowserWatchFrameGuard()
 
 const normalizedBindings = computed(() => normalizeBrowserBindings(props.bindings))
 const browserPanelExpanded = computed(() => localExpanded.value)
@@ -221,6 +222,7 @@ async function stopActiveWatch() {
   activeSubscriptionId = ''
   watchState.subscriptionId = ''
   watchState.bindingId = ''
+  frameGuard.clearSubscription(subscriptionId)
   if (activePort) {
     try { activePort.close?.() } catch {}
     activePort = null
@@ -236,28 +238,37 @@ async function stopActiveWatch() {
 
 function attachPort(port, subscriptionId) {
   activePort = port
-  postPort({ type: 'consumer-ready', subscriptionId })
+  postPort({ type: 'consumer-ready', subscriptionId }, port)
   port.onmessage = event => {
     const frame = normalizeBrowserWatchFrame(event.data || {})
     if (frame.type !== 'frame' || !frame.bindingId || !frame.jpeg) return
-    const current = framesByBinding[frame.bindingId]
-    if (!isFreshFrame(frame, current)) {
-      postPort({ type: 'ack', subscriptionId, frameSeq: frame.frameSeq, stale: true })
+    const decision = frameGuard.accept(frame, {
+      subscriptionId,
+      activeSubscriptionId,
+      expectedBindingId: watchState.bindingId,
+      browserPanelExpanded: browserPanelExpanded.value,
+      shouldWatch: shouldWatchFocusedBinding(watchPlanState.value),
+    })
+    if (!decision.accept) {
+      if (decision.reason === 'stale') {
+        postPort({ type: 'ack', subscriptionId, frameSeq: frame.frameSeq, stale: true }, port)
+      }
       return
     }
     framesByBinding[frame.bindingId] = frame
     watchState.status = 'live'
-    postPort({ type: 'ack', subscriptionId, frameSeq: frame.frameSeq, viewportRevision: frame.viewportRevision })
+    postPort({ type: 'ack', subscriptionId, frameSeq: frame.frameSeq, viewportRevision: frame.viewportRevision }, port)
   }
   port.onmessageerror = () => {
+    if (subscriptionId !== activeSubscriptionId) return
     watchState.status = 'reconnecting'
   }
   port.start?.()
 }
 
-function postPort(message) {
+function postPort(message, targetPort = activePort) {
   try {
-    activePort?.postMessage?.(message)
+    targetPort?.postMessage?.(message)
   } catch {}
 }
 

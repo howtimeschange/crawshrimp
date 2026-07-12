@@ -48,6 +48,20 @@ export function isFreshFrame(nextFrame, currentFrame) {
   return (Number(nextFrame?.frameSeq || 0) || 0) > (Number(currentFrame?.frameSeq || 0) || 0)
 }
 
+export function frameIdentity(frame = {}, bindingId = '') {
+  return {
+    bindingId: String(frame.bindingId || bindingId || ''),
+    viewportRevision: Number(frame.viewportRevision || 0) || 0,
+    frameSeq: Number(frame.frameSeq || 0) || 0,
+  }
+}
+
+export function sameFrameIdentity(left = {}, right = {}) {
+  return String(left.bindingId || '') === String(right.bindingId || '') &&
+    (Number(left.viewportRevision || 0) || 0) === (Number(right.viewportRevision || 0) || 0) &&
+    (Number(left.frameSeq || 0) || 0) === (Number(right.frameSeq || 0) || 0)
+}
+
 export function normalizeBrowserWatchFrame(message = {}) {
   const metadata = {}
   const source = message.metadata && typeof message.metadata === 'object' ? message.metadata : {}
@@ -65,18 +79,94 @@ export function normalizeBrowserWatchFrame(message = {}) {
   }
 }
 
-export async function drawJpegFrame(canvas, arrayBuffer, metadata = {}) {
+export function createBrowserFrameRenderer() {
+  let renderGeneration = 0
+  let mounted = true
+  let currentIdentity = null
+
+  return {
+    setMounted(value) {
+      mounted = value !== false
+      if (!mounted) renderGeneration += 1
+    },
+    isCurrent(token) {
+      return Boolean(
+        mounted &&
+        token &&
+        token.generation === renderGeneration &&
+        sameFrameIdentity(token.identity, currentIdentity)
+      )
+    },
+    async render(canvas, frame = {}, bindingId = '') {
+      const token = {
+        generation: renderGeneration + 1,
+        identity: frameIdentity(frame, bindingId),
+      }
+      renderGeneration = token.generation
+      currentIdentity = token.identity
+      if (!frame?.jpeg) return null
+      return drawJpegFrame(canvas, frame.jpeg, frame.metadata || {}, {
+        shouldDraw: () => this.isCurrent(token),
+      })
+    },
+  }
+}
+
+export function acceptBrowserWatchFrame(frame = {}, plan = {}, latestBySubscription = new Map()) {
+  const subscriptionId = String(plan.subscriptionId || '')
+  const activeSubscriptionId = String(plan.activeSubscriptionId || '')
+  const bindingId = String(frame.bindingId || '')
+  const expectedBindingId = String(plan.expectedBindingId || '')
+  if (!subscriptionId || subscriptionId !== activeSubscriptionId) return { accept: false, reason: 'subscription' }
+  if (!plan.browserPanelExpanded) return { accept: false, reason: 'collapsed' }
+  if (!plan.shouldWatch) return { accept: false, reason: 'inactive' }
+  if (!bindingId || bindingId !== expectedBindingId) return { accept: false, reason: 'binding' }
+
+  const key = `${subscriptionId}:${bindingId}`
+  const current = latestBySubscription.get(key)
+  if (!isFreshFrame(frame, current)) return { accept: false, reason: 'stale' }
+  latestBySubscription.set(key, {
+    frameSeq: frame.frameSeq,
+    viewportRevision: frame.viewportRevision,
+  })
+  return { accept: true, reason: 'fresh' }
+}
+
+export function createBrowserWatchFrameGuard() {
+  const latestBySubscription = new Map()
+  return {
+    accept(frame, plan) {
+      return acceptBrowserWatchFrame(frame, plan, latestBySubscription)
+    },
+    clearSubscription(subscriptionId) {
+      const prefix = `${String(subscriptionId || '')}:`
+      for (const key of latestBySubscription.keys()) {
+        if (key.startsWith(prefix)) latestBySubscription.delete(key)
+      }
+    },
+    reset() {
+      latestBySubscription.clear()
+    },
+  }
+}
+
+export async function drawJpegFrame(canvas, arrayBuffer, metadata = {}, options = {}) {
   if (!canvas || !arrayBuffer) return null
   const bitmap = await createImageBitmap(new Blob([arrayBuffer], { type: 'image/jpeg' }))
-  const dpr = globalThis.devicePixelRatio || 1
-  resizeCanvasForDpr(canvas, dpr)
-  const rect = computeContainRect(canvas.clientWidth, canvas.clientHeight, bitmap.width, bitmap.height)
-  const ctx = canvas.getContext('2d')
-  ctx.clearRect(0, 0, canvas.width, canvas.height)
-  ctx.save()
-  ctx.scale(dpr, dpr)
-  ctx.drawImage(bitmap, rect.x, rect.y, rect.width, rect.height)
-  ctx.restore()
-  bitmap.close()
-  return { rect, metadata }
+  try {
+    if (typeof options.shouldDraw === 'function' && !options.shouldDraw()) return null
+    const dpr = globalThis.devicePixelRatio || 1
+    resizeCanvasForDpr(canvas, dpr)
+    const rect = computeContainRect(canvas.clientWidth, canvas.clientHeight, bitmap.width, bitmap.height)
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('Missing 2d canvas context')
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    ctx.save()
+    ctx.scale(dpr, dpr)
+    ctx.drawImage(bitmap, rect.x, rect.y, rect.width, rect.height)
+    ctx.restore()
+    return { rect, metadata }
+  } finally {
+    bitmap.close?.()
+  }
 }
