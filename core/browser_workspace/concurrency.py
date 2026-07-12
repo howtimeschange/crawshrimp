@@ -5,6 +5,13 @@ from dataclasses import dataclass
 from typing import Any
 
 
+_RUNTIME_FOREGROUND_LOCK = asyncio.Lock()
+
+
+def runtime_foreground_lock() -> asyncio.Lock:
+    return _RUNTIME_FOREGROUND_LOCK
+
+
 class BrowserConcurrencyError(RuntimeError):
     code = "browser_concurrency_error"
 
@@ -103,12 +110,12 @@ class BrowserLockLease:
 
 
 class RunConcurrency:
-    def __init__(self, global_limit: int = 2):
+    def __init__(self, global_limit: int = 2, foreground_lock: asyncio.Lock | None = None):
         self.global_limit = int(global_limit)
         self._global_guard = asyncio.Lock()
         self._active_count = 0
         self._site_locks: dict[str, _SiteReadWriteLock] = {}
-        self._foreground_lock = asyncio.Lock()
+        self._foreground_lock = foreground_lock or runtime_foreground_lock()
 
     @property
     def active_count(self) -> int:

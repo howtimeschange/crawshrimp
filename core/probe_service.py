@@ -10,6 +10,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from core import runtime_paths
 from core.browser_session import open_browser_session
+from core.browser_workspace.concurrency import runtime_foreground_lock
 from core.probe_analyzer import (
     analyze_endpoints,
     build_page_map,
@@ -399,6 +400,7 @@ async def run_probe_request(req: ProbeRequest) -> ProbeRunResponse:
         current_tab_id=str(req.current_tab_id or ""),
         entry_url_override=merged_entry_url,
         tab_match_prefixes_override=merged_tab_prefixes,
+        foreground_lock=runtime_foreground_lock(),
     )
     runner = session.runner
     dom_snapshot = await _evaluate_row(runner, DOM_SNAPSHOT_EXPR)

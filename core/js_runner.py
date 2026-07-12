@@ -92,9 +92,12 @@ class JSRunner:
     async def _bridge_get_tab(self, tab_id: str) -> Optional[dict]:
         return await self._bridge_call_async("get_tab_async", "get_tab", tab_id)
 
-    async def _bridge_new_tab(self, url: str) -> dict:
+    async def _bridge_get_child_targets(self, parent_target_ids) -> list:
+        return await self._bridge_call_async("get_child_targets_async", "get_child_targets", parent_target_ids)
+
+    async def _bridge_new_tab(self, url: str, kind: str = "page") -> dict:
         tab = await self._bridge_call_async("new_tab_async", "new_tab", url)
-        await self._register_child_target(tab, "page")
+        await self._register_child_target(tab, kind)
         return tab
 
     async def _bridge_close_tab(self, tab_id: str) -> None:
@@ -118,6 +121,32 @@ class JSRunner:
         if not register:
             return
         await self._maybe_await(register(self.binding_id, target_id, kind))
+
+    async def _owned_target_ids(self) -> set[str]:
+        target_ids = {str(self.tab_id or "").strip()} if str(self.tab_id or "").strip() else set()
+        if self._owner_scoped():
+            list_children = getattr(self.child_target_registry, "list_children", None)
+            if list_children:
+                for child in await self._maybe_await(list_children(self.binding_id)) or []:
+                    child_id = str((child or {}).get("target_id") or "").strip()
+                    if child_id:
+                        target_ids.add(child_id)
+        return target_ids
+
+    async def _discover_owned_child_targets(self, kind: str = "popup") -> list[dict]:
+        if not self._owner_scoped():
+            return []
+        owned_ids = await self._owned_target_ids()
+        discovered = []
+        for tab in await self._bridge_get_child_targets(owned_ids) or []:
+            tab_id = str((tab or {}).get("id") or "").strip()
+            opener_id = str((tab or {}).get("openerId") or "").strip()
+            if not tab_id or not opener_id or opener_id not in owned_ids:
+                continue
+            owned_ids.add(tab_id)
+            discovered.append(tab)
+            await self._register_child_target(tab, kind)
+        return discovered
 
     async def _acquire_foreground_lock(self) -> bool:
         if not self.binding_id or self.foreground_lock is None:
@@ -146,12 +175,16 @@ class JSRunner:
         if not self._owner_scoped():
             return
         target_id = str((tab or {}).get("id") or "").strip()
-        if not target_id or target_id != str(self.tab_id or ""):
+        if not target_id:
             raise RuntimeError("browser binding target mismatch")
-        validate = getattr(self.child_target_registry, "validate_binding_target", None)
-        if validate is None:
-            return
-        valid = await self._maybe_await(validate(self.binding_id, target_id, self.target_generation))
+        validate_owned = getattr(self.child_target_registry, "validate_owned_target", None)
+        if validate_owned is not None:
+            valid = await self._maybe_await(validate_owned(self.binding_id, target_id, self.target_generation))
+        else:
+            if target_id != str(self.tab_id or ""):
+                raise RuntimeError("browser binding target mismatch")
+            validate = getattr(self.child_target_registry, "validate_binding_target", None)
+            valid = True if validate is None else await self._maybe_await(validate(self.binding_id, target_id, self.target_generation))
         if not valid:
             raise RuntimeError("browser binding is inactive or generation changed")
 
@@ -1407,8 +1440,7 @@ class JSRunner:
         temp_tab_id = ""
         temp_download_dir: Optional[Path] = None
         try:
-            temp_tab = await self._bridge_new_tab("about:blank")
-            await self._register_child_target(temp_tab, "download")
+            temp_tab = await self._bridge_new_tab("about:blank", kind="download")
             temp_tab_id = str(temp_tab.get("id") or "")
             temp_ws_url = bridge.get_tab_ws_url(temp_tab)
             if not temp_ws_url:
@@ -1502,6 +1534,7 @@ class JSRunner:
 
     async def _close_new_page_tabs(self, baseline_tab_ids: set[str]) -> None:
         if self._owner_scoped():
+            await self._discover_owned_child_targets("popup")
             await self.close_owned_child_targets({"popup", "download", "transient", "page"})
             return
         for tab in await self._bridge_get_tabs():
@@ -1520,6 +1553,7 @@ class JSRunner:
 
     async def _close_transient_download_tabs(self) -> None:
         if self._owner_scoped():
+            await self._discover_owned_child_targets("transient")
             await self.close_owned_child_targets({"download", "transient", "page"})
             return
         for tab in await self._bridge_get_tabs():
@@ -1655,6 +1689,7 @@ class JSRunner:
         expression = self._build_region_switch_confirm_expression()
 
         if self._owner_scoped():
+            await self._discover_owned_child_targets("transient")
             child_targets = [
                 child for child in await self._maybe_await(self.child_target_registry.list_children(self.binding_id)) or []
                 if str((child or {}).get("kind") or "") in {"download", "transient", "page"}
@@ -1694,6 +1729,8 @@ class JSRunner:
                 tab_id=tab_id,
                 tab_url=url,
                 artifact_dir=str(self.artifact_dir),
+                binding_id=self.binding_id,
+                target_generation=self.target_generation,
                 child_target_registry=self.child_target_registry,
                 foreground_lock=self.foreground_lock,
             )

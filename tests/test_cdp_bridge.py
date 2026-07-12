@@ -31,6 +31,25 @@ class CDPBridgeTests(unittest.TestCase):
         self.assertIn("%26refer_page_name%3Dgoods", request_url)
         self.assertNotIn("&top_gallery_url=", request_url)
 
+    def test_get_child_targets_filters_by_exact_opener_chain(self):
+        payload = (
+            b"["
+            b"{\"id\":\"main-a\",\"type\":\"page\",\"url\":\"https://a.test\"},"
+            b"{\"id\":\"main-b\",\"type\":\"page\",\"url\":\"https://b.test\"},"
+            b"{\"id\":\"popup-a\",\"type\":\"page\",\"openerId\":\"main-a\",\"url\":\"https://a.test/popup\"},"
+            b"{\"id\":\"popup-b\",\"type\":\"page\",\"openerId\":\"main-b\",\"url\":\"https://b.test/popup\"},"
+            b"{\"id\":\"nested-b\",\"type\":\"page\",\"openerId\":\"popup-b\",\"url\":\"https://b.test/nested\"},"
+            b"{\"id\":\"orphan\",\"type\":\"page\",\"url\":\"https://unknown.test\"}"
+            b"]"
+        )
+
+        with patch("core.cdp_bridge.cdp_urlopen", return_value=DummyResponse(payload)):
+            bridge = CDPBridge("http://127.0.0.1:9222")
+            children = bridge.get_child_targets({"main-b"})
+
+        self.assertEqual([item["id"] for item in children], ["popup-b", "nested-b"])
+        self.assertEqual(children[0]["openerId"], "main-b")
+
 
 if __name__ == "__main__":
     unittest.main()

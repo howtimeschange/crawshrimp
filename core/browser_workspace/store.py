@@ -212,6 +212,30 @@ class BrowserBindingStore:
             ).fetchone()
             return bool(row)
 
+    def validate_owned_target(self, binding_id: str, target_id: str, target_generation: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1
+                FROM browser_bindings b
+                JOIN browser_runtimes r
+                  ON r.runtime_id = b.runtime_id
+                 AND r.runtime_generation = b.runtime_generation
+                 AND r.status = 'active'
+                LEFT JOIN browser_child_targets c
+                  ON c.binding_id = b.binding_id
+                 AND c.target_id = ?
+                 AND c.state = 'open'
+                WHERE b.binding_id = ?
+                  AND b.target_generation = ?
+                  AND b.state IN ('allocating','bound','paused','human_controlled')
+                  AND (b.target_id = ? OR c.target_id IS NOT NULL)
+                LIMIT 1
+                """,
+                (target_id, binding_id, int(target_generation or 0), target_id),
+            ).fetchone()
+            return bool(row)
+
     def register_child_target(self, binding_id: str, target_id: str, kind: str) -> dict[str, Any]:
         now = utc_now()
         safe_kind = str(kind or "page").strip() or "page"

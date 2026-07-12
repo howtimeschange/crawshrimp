@@ -303,6 +303,9 @@ class BrowserRuntimeService:
     def validate_binding_target(self, binding_id: str, target_id: str, target_generation: int) -> bool:
         return self.store.validate_binding_target(binding_id, target_id, target_generation)
 
+    def validate_owned_target(self, binding_id: str, target_id: str, target_generation: int) -> bool:
+        return self.store.validate_owned_target(binding_id, target_id, target_generation)
+
     def register_child_target(self, binding_id: str, target_id: str, kind: str) -> dict:
         if not binding_id:
             raise BindingNotFound("browser binding not found")

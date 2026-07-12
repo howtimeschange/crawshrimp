@@ -7645,6 +7645,7 @@ async def probe_task_params(adapter_id: str, task_id: str, req: ProbeTaskParamsR
             task_id,
             mode=str(run_params.get("mode") or "current").strip().lower() or "current",
             current_tab_id=current_tab_id,
+            foreground_lock=run_concurrency.foreground_lock,
         )
         prelude = (
             f"window.__CRAWSHRIMP_PARAMS__ = {json.dumps(run_params, ensure_ascii=False)};\n"

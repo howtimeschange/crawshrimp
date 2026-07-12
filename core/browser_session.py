@@ -5,11 +5,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
 import asyncio
 
 from core import adapter_loader
+from core.browser_workspace.concurrency import runtime_foreground_lock
 from core.cdp_bridge import get_bridge
 from core.js_runner import JSRunner
 
@@ -84,6 +85,9 @@ async def open_browser_session(
     entry_url_override: str = "",
     tab_match_prefixes_override: Optional[list[str]] = None,
     artifact_dir: Optional[str] = None,
+    binding_context: Optional[Any] = None,
+    child_target_registry: Optional[Any] = None,
+    foreground_lock: Optional[Any] = None,
 ) -> BrowserSessionContext:
     adapter = adapter_loader.get_adapter(adapter_id)
     if not adapter:
@@ -105,9 +109,26 @@ async def open_browser_session(
     selected_mode = str(mode or "current").strip().lower() or "current"
     configured_match_prefixes = list(tab_match_prefixes_override or task.tab_match_prefixes or adapter.tab_match_prefixes or [])
     preferred_prefixes = configured_match_prefixes or [target_entry_url]
+    session_foreground_lock = foreground_lock or runtime_foreground_lock()
 
     tab = None
-    if selected_mode == "current":
+    if binding_context is not None:
+        binding_id = str(getattr(binding_context, "binding_id", "") or "").strip()
+        target_id = str(getattr(binding_context, "target_id", "") or "").strip()
+        target_generation = int(getattr(binding_context, "target_generation", 0) or 0)
+        if not binding_id or not target_id or target_generation <= 0:
+            raise RuntimeError("browser binding context is incomplete")
+        validator = getattr(child_target_registry, "validate_owned_target", None) or getattr(child_target_registry, "validate_binding_target", None)
+        if validator is not None:
+            valid = validator(binding_id, target_id, target_generation)
+            if asyncio.iscoroutine(valid):
+                valid = await valid
+            if not valid:
+                raise RuntimeError("browser binding is inactive or generation changed")
+        tab = await _bridge_call_async(bridge, "get_tab_async", "get_tab", target_id)
+        if not tab:
+            raise RuntimeError(f"browser binding target not found: {target_id}")
+    elif selected_mode == "current":
         all_tabs = [item for item in await _bridge_call_async(bridge, "get_tabs_async", "get_tabs") if item.get("type") == "page"]
         if current_tab_id:
             tab = next((item for item in all_tabs if str(item.get("id")) == str(current_tab_id)), None)
@@ -147,6 +168,10 @@ async def open_browser_session(
         tab_id=str(tab.get("id") or ""),
         tab_url=str(tab.get("url") or ""),
         artifact_dir=artifact_dir,
+        binding_id=str(getattr(binding_context, "binding_id", "") or "") if binding_context is not None else "",
+        target_generation=int(getattr(binding_context, "target_generation", 0) or 0) if binding_context is not None else None,
+        child_target_registry=child_target_registry if binding_context is not None else None,
+        foreground_lock=session_foreground_lock,
     )
 
     if not task.skip_auth and adapter.auth and adapter.auth.check_script:

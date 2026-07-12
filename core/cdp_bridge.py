@@ -51,11 +51,39 @@ class CDPBridge:
     def get_tab_ws_url(self, tab: dict) -> str:
         return tab.get("webSocketDebuggerUrl", "")
 
+    def get_child_targets(self, parent_target_ids: set[str] | list[str] | tuple[str, ...], timeout: float = 5) -> list[dict]:
+        owned_ids = {str(item or "").strip() for item in parent_target_ids or [] if str(item or "").strip()}
+        if not owned_ids:
+            return []
+        remaining = [
+            tab for tab in self.get_tabs(timeout=timeout)
+            if str(tab.get("type") or "") == "page" and str(tab.get("id") or "").strip()
+        ]
+        discovered: list[dict] = []
+        while True:
+            batch = []
+            next_remaining = []
+            for tab in remaining:
+                opener_id = str(tab.get("openerId") or "").strip()
+                tab_id = str(tab.get("id") or "").strip()
+                if opener_id and opener_id in owned_ids and tab_id not in owned_ids:
+                    batch.append(tab)
+                    owned_ids.add(tab_id)
+                else:
+                    next_remaining.append(tab)
+            if not batch:
+                return discovered
+            discovered.extend(batch)
+            remaining = next_remaining
+
     async def get_tabs_async(self, timeout: float = 5) -> list:
         return await asyncio.to_thread(self.get_tabs, timeout)
 
     async def get_tab_async(self, tab_id: str) -> Optional[dict]:
         return await asyncio.to_thread(self.get_tab, tab_id)
+
+    async def get_child_targets_async(self, parent_target_ids: set[str] | list[str] | tuple[str, ...], timeout: float = 5) -> list[dict]:
+        return await asyncio.to_thread(self.get_child_targets, parent_target_ids, timeout)
 
     async def find_tab_async(self, url_pattern: str) -> Optional[dict]:
         return await asyncio.to_thread(self.find_tab, url_pattern)
