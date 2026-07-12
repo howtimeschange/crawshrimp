@@ -64,8 +64,13 @@ class FakeChildTargetRegistry:
     def validate_owned_target(self, binding_id, target_id, target_generation):
         if self.validate_binding_target(binding_id, target_id, target_generation):
             return True
+        binding = self.binding_targets.get(binding_id, {})
         row = self.children.get((binding_id, target_id)) or {}
-        return row.get("state") == "open" and bool(self.binding_targets.get(binding_id, {}).get("active"))
+        return (
+            row.get("state") == "open"
+            and bool(binding.get("active"))
+            and int(binding.get("target_generation") or 0) == int(target_generation)
+        )
 
 
 class FakeForegroundLock:
@@ -390,6 +395,73 @@ class JSRunnerBindingOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured["tab_id"], "popup-b")
         self.assertIs(captured["registry"], registry)
         self.assertTrue(captured["allow_navigation_retry"])
+
+    async def test_cdp_target_eval_child_runner_preserves_binding_identity(self):
+        registry = FakeChildTargetRegistry()
+        registry.bind("bb-b", "target-b", generation=1)
+        registry.register_child_target("bb-b", "child-b", "page")
+        lock = FakeForegroundLock()
+        runner = DiscoveryRunner(
+            [],
+            [{"id": "child-b", "type": "page", "url": "https://seller.example/child", "webSocketDebuggerUrl": "ws://child-b"}],
+            "ws://target-b",
+            tab_id="target-b",
+            binding_id="bb-b",
+            target_generation=1,
+            child_target_registry=registry,
+            foreground_lock=lock,
+            foreground_owner="run-b",
+        )
+        captured = {}
+
+        async def fake_evaluate_raw(child_runner, expression, user_gesture=False):
+            captured.update({
+                "binding_id": child_runner.binding_id,
+                "target_generation": child_runner.target_generation,
+                "tab_id": child_runner.tab_id,
+                "tab_url": child_runner.tab_url,
+                "registry": child_runner.child_target_registry,
+                "foreground_lock": child_runner.foreground_lock,
+                "foreground_owner": child_runner.foreground_owner,
+                "expression": expression,
+            })
+            return {"result": {"result": {"value": {"success": True, "data": [{"ok": True}], "meta": {"has_more": False}}}}}
+
+        with patch.object(JSRunner, "_evaluate_raw", fake_evaluate_raw):
+            result = await runner.evaluate_cdp_target("1 + 1", target_url_contains=["/child"])
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(captured["binding_id"], "bb-b")
+        self.assertEqual(captured["target_generation"], 1)
+        self.assertEqual(captured["tab_id"], "child-b")
+        self.assertIs(captured["registry"], registry)
+        self.assertIs(captured["foreground_lock"], lock)
+        self.assertEqual(captured["foreground_owner"], "run-b")
+
+    async def test_cdp_target_eval_owned_child_reconnect_fails_closed_on_wrong_generation(self):
+        registry = FakeChildTargetRegistry()
+        registry.bind("bb-b", "target-b", generation=2)
+        registry.register_child_target("bb-b", "child-b", "page")
+        runner = DiscoveryRunner(
+            [],
+            [{"id": "child-b", "type": "page", "url": "https://seller.example/child", "webSocketDebuggerUrl": "ws://child-b"}],
+            "ws://target-b",
+            tab_id="target-b",
+            binding_id="bb-b",
+            target_generation=1,
+            child_target_registry=registry,
+            foreground_owner="run-b",
+        )
+
+        async def fake_evaluate_raw(child_runner, expression, user_gesture=False):
+            await child_runner._validate_bound_target({"id": "child-b"})
+            return {"result": {"result": {"value": {"success": True, "data": [], "meta": {"has_more": False}}}}}
+
+        with patch.object(JSRunner, "_evaluate_raw", fake_evaluate_raw):
+            result = await runner.evaluate_cdp_target("1 + 1", target_url_contains=["/child"])
+
+        self.assertFalse(result["ok"])
+        self.assertIn("generation", result["error"])
 
     async def test_bring_to_front_requires_runtime_foreground_lock_and_releases_on_error(self):
         lock = FakeForegroundLock()

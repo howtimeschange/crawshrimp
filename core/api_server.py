@@ -4660,6 +4660,7 @@ async def _execute_task(
             target_generation=binding_context.target_generation if binding_context else None,
             child_target_registry=browser_workspace if binding_context else None,
             foreground_lock=run_concurrency.foreground_lock if binding_context else None,
+            foreground_owner=run_uid if binding_context else "",
         )
 
         async def navigate_runner_to(url: str, wait_seconds: float = 2.0, via_page: bool = False):

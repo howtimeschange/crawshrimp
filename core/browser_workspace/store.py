@@ -13,6 +13,10 @@ from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeI
 ACTIVE_STATES = ("allocating", "bound", "paused", "human_controlled")
 
 
+class BrowserChildTargetConflict(RuntimeError):
+    pass
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -240,6 +244,22 @@ class BrowserBindingStore:
         now = utc_now()
         safe_kind = str(kind or "page").strip() or "page"
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conflict = conn.execute(
+                """
+                SELECT binding_id
+                FROM browser_child_targets
+                WHERE target_id = ?
+                  AND binding_id != ?
+                  AND state IN ('open','closing')
+                LIMIT 1
+                """,
+                (target_id, binding_id),
+            ).fetchone()
+            if conflict:
+                raise BrowserChildTargetConflict(
+                    f"browser child target already owned by another binding: {target_id}"
+                )
             conn.execute(
                 """
                 INSERT INTO browser_child_targets (

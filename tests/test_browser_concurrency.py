@@ -4,8 +4,27 @@ import unittest
 from core.browser_workspace.concurrency import (
     BrowserConcurrencyBusy,
     BrowserConcurrencyPolicy,
+    RuntimeForegroundLock,
     RunConcurrency,
 )
+from core.js_runner import JSRunner
+
+
+class ForegroundOpRunner(JSRunner):
+    def __init__(self, *args, fail_on_mouse=False, cancel_on_mouse=False, **kwargs):
+        self.cdp_calls = []
+        self.fail_on_mouse = fail_on_mouse
+        self.cancel_on_mouse = cancel_on_mouse
+        super().__init__(*args, **kwargs)
+
+    async def _cdp_send(self, method, params):
+        self.cdp_calls.append((method, params))
+        if method == "Input.dispatchMouseEvent" and params.get("type") == "mousePressed":
+            if self.cancel_on_mouse:
+                raise asyncio.CancelledError()
+            if self.fail_on_mouse:
+                raise RuntimeError("foreground op failed")
+        return {}
 
 
 class BrowserConcurrencyTests(unittest.IsolatedAsyncioTestCase):
@@ -162,6 +181,94 @@ class BrowserConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(lease.acquire_order, ["global", "site:temu-seller:write", "foreground"])
         await lease.release()
+
+    async def test_run_level_foreground_lease_allows_same_owner_jsrunner_without_deadlock(self):
+        concurrency = RunConcurrency(global_limit=2)
+        lease = await concurrency.acquire(
+            {"binding_id": "bb_1", "run_uid": "run_1", "site_scope": "temu-seller"},
+            BrowserConcurrencyPolicy(mode="exclusive", site_scope="temu-seller", requires_foreground=True),
+        )
+        runner = ForegroundOpRunner(
+            "ws://target-a",
+            tab_id="target-a",
+            binding_id="bb_1",
+            foreground_lock=concurrency.foreground_lock,
+            foreground_owner="run_1",
+        )
+        try:
+            await asyncio.wait_for(runner.cdp_mouse_click(1, 2, delay_ms=0), timeout=1)
+        finally:
+            await lease.release()
+
+        self.assertEqual(runner.cdp_calls[0], ("Page.bringToFront", {}))
+        next_lease = await concurrency.acquire(
+            {"binding_id": "bb_2", "run_uid": "run_2", "site_scope": "temu-seller"},
+            BrowserConcurrencyPolicy(mode="exclusive", site_scope="temu-seller", requires_foreground=True),
+        )
+        await next_lease.release()
+
+    async def test_foreground_lock_is_owner_reentrant_and_blocks_other_owners_until_depth_zero(self):
+        lock = RuntimeForegroundLock()
+        await lock.acquire("run_1")
+        await lock.acquire("run_1")
+        other_acquired = asyncio.Event()
+
+        async def acquire_other():
+            await lock.acquire("run_2")
+            other_acquired.set()
+            lock.release("run_2")
+
+        waiter = asyncio.create_task(acquire_other())
+        await asyncio.sleep(0.05)
+        self.assertFalse(other_acquired.is_set())
+
+        lock.release("run_1")
+        await asyncio.sleep(0.05)
+        self.assertFalse(other_acquired.is_set())
+
+        with self.assertRaises(RuntimeError):
+            lock.release("wrong_owner")
+
+        lock.release("run_1")
+        await asyncio.wait_for(other_acquired.wait(), timeout=1)
+        await waiter
+
+    async def test_nested_foreground_jsrunner_error_and_cancel_release_same_owner_depth(self):
+        concurrency = RunConcurrency(global_limit=2)
+        lease = await concurrency.acquire(
+            {"binding_id": "bb_1", "run_uid": "run_1", "site_scope": "temu-seller"},
+            BrowserConcurrencyPolicy(mode="exclusive", site_scope="temu-seller", requires_foreground=True),
+        )
+        try:
+            error_runner = ForegroundOpRunner(
+                "ws://target-a",
+                tab_id="target-a",
+                binding_id="bb_1",
+                foreground_lock=concurrency.foreground_lock,
+                foreground_owner="run_1",
+                fail_on_mouse=True,
+            )
+            with self.assertRaises(RuntimeError):
+                await error_runner.cdp_mouse_click(1, 2, delay_ms=0)
+
+            cancel_runner = ForegroundOpRunner(
+                "ws://target-a",
+                tab_id="target-a",
+                binding_id="bb_1",
+                foreground_lock=concurrency.foreground_lock,
+                foreground_owner="run_1",
+                cancel_on_mouse=True,
+            )
+            with self.assertRaises(asyncio.CancelledError):
+                await cancel_runner.cdp_mouse_click(1, 2, delay_ms=0)
+        finally:
+            await lease.release()
+
+        next_lease = await asyncio.wait_for(concurrency.acquire(
+            {"binding_id": "bb_2", "run_uid": "run_2", "site_scope": "temu-seller"},
+            BrowserConcurrencyPolicy(mode="exclusive", site_scope="temu-seller", requires_foreground=True),
+        ), timeout=1)
+        await next_lease.release()
 
 
 if __name__ == "__main__":

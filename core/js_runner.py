@@ -57,6 +57,7 @@ class JSRunner:
         target_generation: Optional[int] = None,
         child_target_registry: Optional[Any] = None,
         foreground_lock: Optional[Any] = None,
+        foreground_owner: str = "",
     ):
         self.ws_url = ws_url
         self.timeout = min(timeout, MAX_TIMEOUT)
@@ -66,6 +67,7 @@ class JSRunner:
         self.target_generation = int(target_generation or 0)
         self.child_target_registry = child_target_registry
         self.foreground_lock = foreground_lock
+        self.foreground_owner = str(foreground_owner or "").strip()
         self._msg_id = 0
         self._file_payload_cache: dict[str, dict] = {}
         self._page_file_cache_keys: set[str] = set()
@@ -154,7 +156,7 @@ class JSRunner:
         acquire = getattr(self.foreground_lock, "acquire", None)
         if acquire is None:
             return False
-        owner_label = self.binding_id or str(self.tab_id or "").strip() or "legacy-browser-session"
+        owner_label = self.foreground_owner or self.binding_id or str(self.tab_id or "").strip() or "legacy-browser-session"
         try:
             await self._maybe_await(acquire(owner_label))
         except TypeError:
@@ -167,7 +169,7 @@ class JSRunner:
         release = getattr(self.foreground_lock, "release", None)
         if release is None:
             return
-        owner_label = self.binding_id or str(self.tab_id or "").strip() or "legacy-browser-session"
+        owner_label = self.foreground_owner or self.binding_id or str(self.tab_id or "").strip() or "legacy-browser-session"
         try:
             await self._maybe_await(release(owner_label))
         except TypeError:
@@ -323,6 +325,11 @@ class JSRunner:
             tab_id=str(target.get("id") or ""),
             tab_url=str(target.get("url") or ""),
             artifact_dir=str(self.artifact_dir),
+            binding_id=self.binding_id,
+            target_generation=self.target_generation,
+            child_target_registry=self.child_target_registry,
+            foreground_lock=self.foreground_lock,
+            foreground_owner=self.foreground_owner,
         )
         try:
             response = await target_runner._evaluate_raw(expression, user_gesture=user_gesture)
@@ -1735,6 +1742,7 @@ class JSRunner:
                 target_generation=self.target_generation,
                 child_target_registry=self.child_target_registry,
                 foreground_lock=self.foreground_lock,
+                foreground_owner=self.foreground_owner,
             )
             try:
                 result = await tab_runner.evaluate_with_reconnect(expression, allow_navigation_retry=True)

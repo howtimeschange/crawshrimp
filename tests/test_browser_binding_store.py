@@ -11,7 +11,7 @@ from core.browser_workspace.service import (
     RunAlreadyBound,
     TargetAlreadyBound,
 )
-from core.browser_workspace.store import BrowserBindingStore
+from core.browser_workspace.store import BrowserBindingStore, BrowserChildTargetConflict
 
 
 class BrowserBindingStoreTests(unittest.TestCase):
@@ -96,6 +96,35 @@ class BrowserBindingStoreTests(unittest.TestCase):
         released = self.service.release_binding(binding.binding_id, owner="owner-a")
         self.assertEqual(released.state, "released")
         self.assertEqual(released.lease_epoch, binding.lease_epoch + 1)
+
+    def test_live_child_target_cannot_be_registered_to_two_bindings(self):
+        first = self.service.allocate_binding(self.request(run_uid="r1", target_id="main-1"))
+        second = self.service.allocate_binding(self.request(run_uid="r2", target_id="main-2"))
+
+        self.store.register_child_target(first.binding_id, "popup-1", "popup")
+
+        with self.assertRaises(BrowserChildTargetConflict):
+            self.store.register_child_target(second.binding_id, "popup-1", "popup")
+
+    def test_closed_child_target_can_be_registered_to_new_owner(self):
+        first = self.service.allocate_binding(self.request(run_uid="r1", target_id="main-1"))
+        second = self.service.allocate_binding(self.request(run_uid="r2", target_id="main-2"))
+
+        self.store.register_child_target(first.binding_id, "popup-1", "popup")
+        self.store.mark_closed(first.binding_id, "popup-1")
+        row = self.store.register_child_target(second.binding_id, "popup-1", "popup")
+
+        self.assertEqual(row["binding_id"], second.binding_id)
+        self.assertEqual(row["state"], "open")
+
+    def test_child_target_claim_is_scoped_and_single_winner(self):
+        first = self.service.allocate_binding(self.request(run_uid="r1", target_id="main-1"))
+        second = self.service.allocate_binding(self.request(run_uid="r2", target_id="main-2"))
+        self.store.register_child_target(first.binding_id, "popup-1", "popup")
+
+        self.assertTrue(self.store.claim_for_close(first.binding_id, "popup-1"))
+        self.assertFalse(self.store.claim_for_close(first.binding_id, "popup-1"))
+        self.assertFalse(self.store.claim_for_close(second.binding_id, "popup-1"))
 
 
 if __name__ == "__main__":

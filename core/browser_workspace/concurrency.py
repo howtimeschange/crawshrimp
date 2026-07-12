@@ -5,10 +5,38 @@ from dataclasses import dataclass
 from typing import Any
 
 
-_RUNTIME_FOREGROUND_LOCK = asyncio.Lock()
+class RuntimeForegroundLock:
+    def __init__(self) -> None:
+        self._condition = asyncio.Condition()
+        self._owner: str = ""
+        self._depth = 0
+
+    async def acquire(self, owner: str = "") -> None:
+        owner_label = str(owner or "legacy-browser-session").strip() or "legacy-browser-session"
+        async with self._condition:
+            while self._owner and self._owner != owner_label:
+                await self._condition.wait()
+            self._owner = owner_label
+            self._depth += 1
+
+    def release(self, owner: str = "") -> None:
+        owner_label = str(owner or "legacy-browser-session").strip() or "legacy-browser-session"
+        if self._depth <= 0 or self._owner != owner_label:
+            raise RuntimeError("foreground lock owner mismatch")
+        self._depth -= 1
+        if self._depth == 0:
+            self._owner = ""
+            condition = self._condition
+            async def notify_waiters() -> None:
+                async with condition:
+                    condition.notify_all()
+            asyncio.get_running_loop().create_task(notify_waiters())
 
 
-def runtime_foreground_lock() -> asyncio.Lock:
+_RUNTIME_FOREGROUND_LOCK = RuntimeForegroundLock()
+
+
+def runtime_foreground_lock() -> RuntimeForegroundLock:
     return _RUNTIME_FOREGROUND_LOCK
 
 
@@ -104,13 +132,17 @@ class BrowserLockLease:
                 elif kind == "site_write":
                     await lock.release_write()
                 elif kind == "foreground":
-                    lock.release()
+                    foreground_lock, owner = lock
+                    try:
+                        foreground_lock.release(owner)
+                    except TypeError:
+                        foreground_lock.release()
             except BaseException:
                 continue
 
 
 class RunConcurrency:
-    def __init__(self, global_limit: int = 2, foreground_lock: asyncio.Lock | None = None):
+    def __init__(self, global_limit: int = 2, foreground_lock: Any | None = None):
         self.global_limit = int(global_limit)
         self._global_guard = asyncio.Lock()
         self._active_count = 0
@@ -122,7 +154,7 @@ class RunConcurrency:
         return self._active_count
 
     @property
-    def foreground_lock(self) -> asyncio.Lock:
+    def foreground_lock(self) -> Any:
         return self._foreground_lock
 
     async def acquire(self, binding: dict[str, Any] | Any, manifest_policy: BrowserConcurrencyPolicy | dict | None) -> BrowserLockLease:
@@ -148,8 +180,11 @@ class RunConcurrency:
                 acquire_order.append(f"site:{site_scope}:write")
 
             if policy.requires_foreground:
-                await self._foreground_lock.acquire()
-                releases.append(("foreground", self._foreground_lock))
+                try:
+                    await self._foreground_lock.acquire(run_uid)
+                except TypeError:
+                    await self._foreground_lock.acquire()
+                releases.append(("foreground", (self._foreground_lock, run_uid)))
                 acquire_order.append("foreground")
 
             return BrowserLockLease(self, run_uid, releases, acquire_order)

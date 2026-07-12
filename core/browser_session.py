@@ -88,6 +88,7 @@ async def open_browser_session(
     binding_context: Optional[Any] = None,
     child_target_registry: Optional[Any] = None,
     foreground_lock: Optional[Any] = None,
+    foreground_owner: str = "",
 ) -> BrowserSessionContext:
     adapter = adapter_loader.get_adapter(adapter_id)
     if not adapter:
@@ -110,6 +111,7 @@ async def open_browser_session(
     configured_match_prefixes = list(tab_match_prefixes_override or task.tab_match_prefixes or adapter.tab_match_prefixes or [])
     preferred_prefixes = configured_match_prefixes or [target_entry_url]
     session_foreground_lock = foreground_lock or runtime_foreground_lock()
+    session_foreground_owner = str(foreground_owner or getattr(binding_context, "run_uid", "") or "").strip()
 
     tab = None
     if binding_context is not None:
@@ -172,6 +174,7 @@ async def open_browser_session(
         target_generation=int(getattr(binding_context, "target_generation", 0) or 0) if binding_context is not None else None,
         child_target_registry=child_target_registry if binding_context is not None else None,
         foreground_lock=session_foreground_lock,
+        foreground_owner=session_foreground_owner,
     )
 
     if not task.skip_auth and adapter.auth and adapter.auth.check_script:
