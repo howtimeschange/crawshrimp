@@ -161,6 +161,113 @@ test('stop is idempotent and closes the CDP session after stopping screencast', 
   assert.deepEqual(delivered, [])
 })
 
+test('stop before connect resolves cancels start without enabling or leaking a session', async () => {
+  const connectReady = deferred()
+  const session = makeSession()
+  const delivered = []
+  const unhandled = []
+  const onUnhandled = reason => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const pump = new ScreencastPump({
+      bindingId: 'bb-a',
+      connect: async () => connectReady.promise,
+      onFrameReady: async payload => delivered.push(payload.frameSeq),
+    })
+
+    const starting = pump
+      .start({ webSocketDebuggerUrl: 'ws://private.test/devtools/page/1' })
+      .then(() => 'resolved', error => error)
+    await new Promise(resolve => setImmediate(resolve))
+
+    await pump.stop()
+    connectReady.resolve(session)
+    const result = await starting
+    frame(session, 1)
+    await new Promise(resolve => setImmediate(resolve))
+
+    assert.ok(result instanceof Error)
+    assert.match(String(result.message), /stopped|cancel/i)
+    assert.equal(session.sent.some(call => call.method === 'Page.startScreencast'), false)
+    assert.equal(session.closed, 1)
+    assert.equal(pump.session, null)
+    assert.equal(pump.acceptingFrames, false)
+    assert.equal(pump.screencastStarted, false)
+    assert.deepEqual(delivered, [])
+    assert.deepEqual(unhandled, [])
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+})
+
+test('stop while a start command is in flight prevents later screencast commands', async () => {
+  const pageEnableReady = deferred()
+  const session = makeSession()
+  session.send = async (method, params = {}) => {
+    session.sent.push({ method, params })
+    if (method === 'Page.enable') await pageEnableReady.promise
+    return {}
+  }
+  const pump = new ScreencastPump({
+    bindingId: 'bb-a',
+    connect: async () => session,
+    onFrameReady: async () => {},
+  })
+
+  const starting = pump
+    .start({ webSocketDebuggerUrl: 'ws://private.test/devtools/page/1' })
+    .then(() => 'resolved', error => error)
+  await new Promise(resolve => setImmediate(resolve))
+
+  await pump.stop()
+  pageEnableReady.resolve()
+  const result = await starting
+
+  assert.ok(result instanceof Error)
+  assert.match(String(result.message), /stopped|cancel/i)
+  assert.deepEqual(session.sent.map(call => call.method), ['Page.enable'])
+  assert.equal(session.closed, 1)
+  assert.equal(pump.session, null)
+  assert.equal(pump.acceptingFrames, false)
+  assert.equal(pump.screencastStarted, false)
+})
+
+test('stop while startScreencast is in flight leaves the pump fully stopped', async () => {
+  const startScreencastReady = deferred()
+  const session = makeSession()
+  session.send = async (method, params = {}) => {
+    session.sent.push({ method, params })
+    if (method === 'Page.startScreencast') await startScreencastReady.promise
+    return {}
+  }
+  const pump = new ScreencastPump({
+    bindingId: 'bb-a',
+    connect: async () => session,
+    onFrameReady: async () => {},
+  })
+
+  const starting = pump
+    .start({ webSocketDebuggerUrl: 'ws://private.test/devtools/page/1' })
+    .then(() => 'resolved', error => error)
+  await new Promise(resolve => setImmediate(resolve))
+
+  await pump.stop()
+  startScreencastReady.resolve()
+  const result = await starting
+
+  assert.ok(result instanceof Error)
+  assert.match(String(result.message), /stopped|cancel/i)
+  assert.deepEqual(session.sent.map(call => call.method), [
+    'Page.enable',
+    'Runtime.enable',
+    'Page.startScreencast',
+  ])
+  assert.equal(session.closed, 1)
+  assert.equal(pump.session, null)
+  assert.equal(pump.acceptingFrames, false)
+  assert.equal(pump.screencastStarted, false)
+})
+
 test('start failure cleans up the CDP session and redacts private bootstrap from errors', async () => {
   const session = makeSession()
   session.send = async method => {

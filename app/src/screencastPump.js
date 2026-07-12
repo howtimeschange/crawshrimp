@@ -115,6 +115,8 @@ class ScreencastPump {
     this.screencastStarted = false
     this.stopped = false
     this.stopping = null
+    this.starting = false
+    this.sessionCleanups = new WeakMap()
     this.latestFrame = null
     this.transferInFlight = false
     this.frameSeq = 0
@@ -125,18 +127,25 @@ class ScreencastPump {
   }
 
   async start(bootstrap = {}) {
-    if (this.session) throw new Error('screencast pump already started')
+    if (this.session || this.starting) throw new Error('screencast pump already started')
     const wsUrl = String(bootstrap.webSocketDebuggerUrl || bootstrap.target_ws_url || '').trim()
     if (!wsUrl) throw new Error('target WebSocket URL is required')
     this.stopped = false
+    this.stopping = null
+    this.starting = true
+    this.fatalHandled = false
+    let session = null
     try {
-      this.session = await this.connect(wsUrl)
-      this.acceptingFrames = true
-      this.session.on('Page.screencastFrame', this._onFrame)
-      this.session.on?.('fatal', this._onFatal)
-      await this.session.send('Page.enable')
-      await this.session.send('Runtime.enable')
-      await this.session.send('Page.startScreencast', {
+      session = await this.connect(wsUrl)
+      this.session = session
+      if (typeof session.on === 'function') session.on('Page.screencastFrame', this._onFrame)
+      if (typeof session.on === 'function') session.on('fatal', this._onFatal)
+      await this.abortStartIfStopped(session)
+      await session.send('Page.enable')
+      await this.abortStartIfStopped(session)
+      await session.send('Runtime.enable')
+      await this.abortStartIfStopped(session)
+      await session.send('Page.startScreencast', {
         format: 'jpeg',
         quality: 55,
         maxWidth: 1280,
@@ -144,9 +153,15 @@ class ScreencastPump {
         everyNthFrame: 1,
       })
       this.screencastStarted = true
+      await this.abortStartIfStopped(session)
+      this.acceptingFrames = true
+      this.starting = false
+      return
     } catch (error) {
       await this.stop()
       throw publicError(error)
+    } finally {
+      this.starting = false
     }
   }
 
@@ -201,17 +216,44 @@ class ScreencastPump {
   async stop() {
     if (this.stopping) return this.stopping
     this.stopping = this._stop()
-    return this.stopping
+    try {
+      return await this.stopping
+    } finally {
+      this.stopping = null
+    }
   }
 
   async _stop() {
-    if (this.stopped) return
+    if (this.stopped && !this.session) return
     this.stopped = true
     this.acceptingFrames = false
     this.latestFrame = null
     const session = this.session
     this.session = null
     if (!session) return
+    await this.cleanupSession(session)
+  }
+
+  async abortStartIfStopped(session) {
+    if (!this.stopped) return
+    this.acceptingFrames = false
+    this.latestFrame = null
+    if (this.session === session) this.session = null
+    await this.cleanupSession(session)
+    this.screencastStarted = false
+    throw new Error('screencast start cancelled because pump was stopped')
+  }
+
+  async cleanupSession(session) {
+    if (!session) return
+    const existing = this.sessionCleanups.get(session)
+    if (existing) return existing
+    const cleanup = this._cleanupSession(session)
+    this.sessionCleanups.set(session, cleanup)
+    return cleanup
+  }
+
+  async _cleanupSession(session) {
     if (typeof session.off === 'function') session.off('Page.screencastFrame', this._onFrame)
     if (typeof session.off === 'function') session.off('fatal', this._onFatal)
     const errors = []
