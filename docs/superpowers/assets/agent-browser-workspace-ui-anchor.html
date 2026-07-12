@@ -1,0 +1,1517 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1440, height=1024" />
+<title>抓虾 · 智能体 Browser Workspace Anchor</title>
+<style>
+  :root {
+    --orange: #FF6B2B;
+    --orange-bg: rgba(255, 107, 43, 0.12);
+    --bg: #141418;
+    --bg2: #1c1c22;
+    --bg3: #242430;
+    --border: #2e2e3a;
+    --text: #e2e0f0;
+    --text2: #8b8aa0;
+    --text3: #555468;
+    --green: #4ade80;
+    --red: #f87171;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 1440px;
+    height: 1024px;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .app {
+    display: grid;
+    grid-template-columns: 168px 1fr;
+    grid-template-rows: 40px 1fr;
+    width: 1440px;
+    height: 1024px;
+    background: var(--bg);
+  }
+
+  /* ========== Titlebar ========== */
+  .titlebar {
+    grid-column: 1 / -1;
+    background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    padding: 0 12px 0 88px;
+    gap: 8px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .logo-mark {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    background: linear-gradient(145deg, #FF8A4C, var(--orange));
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .logo-text {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .collapse-btn {
+    width: 24px;
+    height: 24px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text2);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .status-bar {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .dot {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--text2);
+  }
+  .dot i {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 6px rgba(74, 222, 128, 0.45);
+  }
+
+  /* Browser preview toggle — fixed at titlebar far right in both states */
+  .preview-toggle {
+    position: relative;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    cursor: default;
+  }
+  .preview-toggle:hover {
+    background: var(--bg3);
+    color: var(--text);
+    border-color: var(--border);
+  }
+  .preview-toggle:focus-visible {
+    outline: 2px solid var(--orange);
+    outline-offset: 1px;
+    color: var(--text);
+  }
+  .preview-toggle svg {
+    width: 18px;
+    height: 18px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .preview-toggle .tip {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 80;
+    padding: 6px 9px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 7px;
+    background: #292932;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+  /* Anchor frames always show tooltip so reviewers can verify both states */
+  .preview-toggle .tip { opacity: 1; visibility: visible; }
+  .session-strip {
+    padding-right: 8px;
+  }
+
+  /* ========== Sidebar ========== */
+  .sidebar {
+    background: var(--bg2);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    padding: 10px 0;
+    min-height: 0;
+  }
+  .nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 0 8px;
+    flex: 1;
+  }
+  .nav-btn {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: transparent;
+    border: none;
+    color: var(--text2);
+    font-size: 13px;
+    text-align: left;
+  }
+  .nav-btn.active {
+    background: var(--orange-bg);
+    color: var(--orange);
+    font-weight: 600;
+  }
+  .nav-btn .icon {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .nav-btn .icon svg {
+    width: 16px;
+    height: 16px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .sidebar-footer {
+    padding: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .user-chip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text2);
+    font-size: 12px;
+  }
+  .user-avatar {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9px;
+    color: var(--text2);
+  }
+
+  /* ========== Main workspace ========== */
+  .workspace {
+    display: grid;
+    grid-template-columns: 492px 1px 1fr;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg);
+  }
+  /* Collapsed: agent fills entire main content; no empty right rail */
+  .app.preview-collapsed .workspace {
+    grid-template-columns: 1fr;
+  }
+  .app.preview-collapsed .splitter,
+  .app.preview-collapsed .right-pane {
+    display: none;
+  }
+  .app.preview-collapsed .left-pane {
+    max-width: none;
+  }
+
+  .splitter {
+    background: var(--border);
+    width: 1px;
+  }
+
+  /* ========== Left pane ========== */
+  .left-pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg);
+  }
+  .agent-header {
+    height: 52px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .agent-title {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text);
+    margin-right: 12px;
+  }
+  .agent-header-spacer {
+    flex: 1;
+    min-width: 8px;
+  }
+  .chip {
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg2);
+    color: var(--text2);
+    font-size: 12px;
+  }
+  .chip .caret { color: var(--text2); font-size: 9px; }
+
+  .thread {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    padding: 16px 16px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  /* Collapsed: control surface fills main content; readable max line length, left-aligned */
+  .app.preview-collapsed .thread {
+    width: 100%;
+    max-width: none;
+    margin: 0;
+    padding: 20px 28px 16px;
+  }
+  .app.preview-collapsed .msg-user {
+    max-width: 640px;
+  }
+  .app.preview-collapsed .msg-agent {
+    max-width: 720px;
+  }
+  .app.preview-collapsed .agent-header {
+    padding: 0 28px;
+  }
+  .app.preview-collapsed .composer-wrap {
+    padding: 12px 28px 12px;
+  }
+  .app.preview-collapsed .composer {
+    max-width: 720px;
+  }
+
+  .msg-user {
+    align-self: flex-end;
+    max-width: 92%;
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--text);
+  }
+  .msg-agent {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .msg-agent-text {
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--text);
+  }
+
+  .steps {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg2);
+    overflow: hidden;
+  }
+  .step {
+    display: grid;
+    grid-template-columns: 18px 1fr auto;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .step:last-child { border-bottom: none; }
+  .step.done { color: var(--text2); }
+  .step.current {
+    color: var(--text);
+    background: rgba(255, 107, 43, 0.06);
+    box-shadow: inset 3px 0 0 var(--orange);
+  }
+  .step-icon {
+    width: 14px;
+    height: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .step-icon svg { width: 14px; height: 14px; }
+  .step.done .step-icon { color: var(--text2); }
+  .step.current .step-icon { color: var(--orange); }
+  .step-tool {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    color: var(--text2);
+  }
+
+  /* Approval */
+  .approval {
+    margin-top: 2px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--orange);
+    border-radius: 10px;
+    background: var(--bg2);
+    padding: 12px 14px 12px 12px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  }
+  .approval-kicker {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--orange);
+    margin-bottom: 6px;
+  }
+  .approval-action {
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--text);
+    margin-bottom: 10px;
+    line-height: 1.4;
+  }
+  .approval-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+  .approval-row {
+    display: grid;
+    grid-template-columns: 36px 1fr;
+    gap: 8px;
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+  .approval-row .label {
+    color: var(--text2);
+    font-size: 12px;
+  }
+  .approval-row .value {
+    color: var(--text2);
+    font-size: 12.5px;
+  }
+  .approval-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .btn-primary {
+    height: 30px;
+    padding: 0 12px;
+    border: none;
+    border-radius: 8px;
+    background: var(--orange);
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .btn-secondary {
+    height: 30px;
+    padding: 0 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text);
+    font-size: 12.5px;
+  }
+  .btn-danger-text {
+    height: 30px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--red);
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+
+  /* Composer */
+  .composer-wrap {
+    flex-shrink: 0;
+    border-top: 1px solid var(--border);
+    padding: 12px 16px 10px;
+    background: var(--bg);
+  }
+  .composer {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    min-height: 56px;
+    padding: 10px 10px 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--bg2);
+  }
+  .composer-icon {
+    width: 28px;
+    height: 28px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text2);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .composer-icon svg {
+    width: 16px;
+    height: 16px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .composer-input {
+    flex: 1;
+    min-height: 36px;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text2);
+    font-size: 13px;
+    line-height: 1.5;
+    resize: none;
+    font-family: inherit;
+  }
+  .send-btn {
+    width: 30px;
+    height: 30px;
+    border: none;
+    border-radius: 8px;
+    background: var(--bg3);
+    color: var(--text2);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .send-btn svg {
+    width: 14px;
+    height: 14px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .composer-meta {
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--text2);
+    padding-left: 2px;
+  }
+
+  /* ========== Right pane ========== */
+  .right-pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg);
+  }
+
+  .session-strip {
+    flex-shrink: 0;
+    display: flex;
+    align-items: stretch;
+    gap: 0;
+    padding: 0 12px;
+    height: 52px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .session-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 14px;
+    border-bottom: 2px solid transparent;
+    color: var(--text2);
+    min-width: 0;
+  }
+  .session-item.active {
+    color: var(--text);
+    border-bottom-color: var(--orange);
+  }
+  .session-thumb {
+    width: 40px;
+    height: 26px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: #f3f4f6;
+    overflow: hidden;
+    flex-shrink: 0;
+    position: relative;
+  }
+  .session-thumb .mini-top {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 6px;
+    background: #fff;
+    border-bottom: 1px solid #e5e6eb;
+  }
+  .session-thumb .mini-side {
+    position: absolute;
+    top: 6px; left: 0; bottom: 0;
+    width: 8px;
+    background: #fff;
+    border-right: 1px solid #e5e6eb;
+  }
+  .session-thumb .mini-row {
+    position: absolute;
+    left: 11px;
+    right: 3px;
+    height: 2px;
+    border-radius: 1px;
+    background: #d0d3db;
+  }
+  .session-thumb .mini-row.r1 { top: 10px; }
+  .session-thumb .mini-row.r2 { top: 14px; width: 55%; }
+  .session-thumb .mini-row.r3 { top: 18px; width: 70%; }
+  .session-thumb.running .mini-row.r1 { background: rgba(74, 222, 128, 0.55); }
+  .session-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+  .session-name {
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .session-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1;
+  }
+  .session-item.active .session-status { color: var(--orange); }
+  .session-item.running .session-status { color: var(--green); }
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text2);
+    flex-shrink: 0;
+  }
+  .session-item.active .status-dot { background: var(--orange); }
+  .session-item.running .status-dot { background: var(--green); }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid transparent;
+  }
+  .status-pill.paused {
+    color: var(--orange);
+    background: var(--orange-bg);
+    border-color: rgba(255, 107, 43, 0.28);
+  }
+  .status-pill.running {
+    color: #2f9e58;
+    background: rgba(74, 222, 128, 0.12);
+    border-color: rgba(74, 222, 128, 0.28);
+  }
+  .session-sep {
+    width: 1px;
+    height: 24px;
+    background: var(--border);
+    align-self: center;
+    margin: 0 2px;
+  }
+  .profile-hint {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text2);
+    white-space: nowrap;
+    padding-right: 4px;
+    flex-shrink: 0;
+  }
+  .profile-hint svg {
+    width: 12px;
+    height: 12px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.6;
+  }
+
+  .browser-bar {
+    height: 42px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg2);
+    min-width: 0;
+  }
+  .live {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--green);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .live i {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 6px rgba(74, 222, 128, 0.5);
+  }
+  .live-sub {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text2);
+    margin-left: 2px;
+  }
+  .page-title {
+    font-size: 12.5px;
+    color: var(--text);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .page-url {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+    color: var(--text2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  .latency, .readonly {
+    font-size: 12px;
+    color: var(--text2);
+    flex-shrink: 0;
+  }
+  .readonly {
+    padding: 2px 7px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text2);
+    font-weight: 500;
+  }
+  .open-chrome {
+    height: 26px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text2);
+    font-size: 12px;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .viewport {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    background: #0f0f12;
+    overflow: hidden;
+  }
+  .web-frame {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    background: #f5f6f8;
+    color: #1f2329;
+    font-family: -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    font-size: 12px;
+  }
+
+  .temu-top {
+    height: 44px;
+    background: #fff;
+    border-bottom: 1px solid #e8e8ed;
+    display: flex;
+    align-items: center;
+    padding: 0 16px;
+    gap: 16px;
+    flex-shrink: 0;
+  }
+  .temu-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 13px;
+    color: #fb7701;
+  }
+  .temu-brand .mark {
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    background: #fb7701;
+    color: #fff;
+    font-size: 10px;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .temu-nav-items {
+    display: flex;
+    gap: 14px;
+    color: #646a73;
+    font-size: 12px;
+  }
+  .temu-nav-items span.active {
+    color: #1f2329;
+    font-weight: 600;
+  }
+  .temu-shop {
+    margin-left: auto;
+    color: #646a73;
+    font-size: 12px;
+  }
+
+  .temu-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+  .temu-side {
+    width: 148px;
+    background: #fff;
+    border-right: 1px solid #e8e8ed;
+    padding: 12px 0;
+    flex-shrink: 0;
+  }
+  .temu-side .side-item {
+    padding: 8px 16px;
+    color: #646a73;
+    font-size: 12px;
+  }
+  .temu-side .side-item.active {
+    color: #fb7701;
+    background: #fff7f0;
+    font-weight: 600;
+    border-right: 2px solid #fb7701;
+  }
+  .temu-side .side-group {
+    padding: 10px 16px 4px;
+    font-size: 11px;
+    color: #8f959e;
+    font-weight: 600;
+  }
+
+  .temu-main {
+    flex: 1;
+    min-width: 0;
+    padding: 14px 16px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    background: #f5f6f8;
+  }
+  .temu-page-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: #1f2329;
+  }
+  .temu-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .filter-chip {
+    height: 28px;
+    padding: 0 12px;
+    border: 1px solid #dcdfe5;
+    border-radius: 4px;
+    background: #fff;
+    color: #4e5969;
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .filter-chip.active {
+    border-color: #fb7701;
+    color: #fb7701;
+    background: #fff7f0;
+  }
+  .search-box {
+    height: 28px;
+    width: 180px;
+    padding: 0 10px;
+    border: 1px solid #dcdfe5;
+    border-radius: 4px;
+    background: #fff;
+    color: #8f959e;
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .search-box svg {
+    width: 12px;
+    height: 12px;
+    stroke: #8f959e;
+    fill: none;
+    stroke-width: 1.6;
+  }
+  .export-btn {
+    margin-left: auto;
+    height: 28px;
+    padding: 0 12px;
+    border: none;
+    border-radius: 4px;
+    background: #fb7701;
+    color: #fff;
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .table-wrap {
+    flex: 1;
+    min-height: 0;
+    background: #fff;
+    border: 1px solid #e5e6eb;
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.5px;
+  }
+  thead th {
+    background: #fafafa;
+    color: #646a73;
+    font-weight: 500;
+    text-align: left;
+    padding: 9px 10px;
+    border-bottom: 1px solid #e5e6eb;
+    white-space: nowrap;
+  }
+  tbody td {
+    padding: 8px 10px;
+    border-bottom: 1px solid #f0f1f5;
+    color: #1f2329;
+    vertical-align: middle;
+  }
+  tbody tr.abnormal { background: #fff8f6; }
+  tbody tr.abnormal td:first-child {
+    box-shadow: inset 2px 0 0 #f87171;
+  }
+  .prod {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .prod-img {
+    width: 28px;
+    height: 28px;
+    border-radius: 4px;
+    border: 1px solid #e5e6eb;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9px;
+    color: #fff;
+    font-weight: 600;
+  }
+  .prod-img.c1 { background: linear-gradient(135deg, #5b8def, #3b6fd4); }
+  .prod-img.c2 { background: linear-gradient(135deg, #6bcb77, #3da34d); }
+  .prod-img.c3 { background: linear-gradient(135deg, #f7a15a, #e07b2f); }
+  .prod-img.c4 { background: linear-gradient(135deg, #b08dea, #7c5cbf); }
+  .prod-img.c5 { background: linear-gradient(135deg, #5ec4d4, #2f9fb0); }
+  .prod-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .prod-name {
+    font-size: 11.5px;
+    color: #1f2329;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 148px;
+  }
+  .prod-sku {
+    font-size: 10.5px;
+    color: #8f959e;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .num-down { color: #f53f3f; font-weight: 500; }
+  .num-warn { color: #ff7d00; font-weight: 500; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 3px;
+    font-size: 10.5px;
+    font-weight: 500;
+  }
+  .badge.low { background: #ffece8; color: #f53f3f; }
+  .badge.out { background: #fff0e8; color: #ff7d00; }
+  .badge.ok { background: #e8ffea; color: #00b42a; }
+
+  /* Canvas overlay — paused / awaiting approval, not agent-running */
+  .await-tip {
+    position: absolute;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 5;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 12px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 107, 43, 0.4);
+    background: rgba(20, 20, 24, 0.9);
+    color: #e2e0f0;
+    font-size: 12px;
+    font-weight: 500;
+    pointer-events: none;
+    white-space: nowrap;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+  }
+  .await-tip .mark {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--orange);
+    flex-shrink: 0;
+  }
+
+  .frame-meta {
+    position: absolute;
+    right: 10px;
+    bottom: 8px;
+    z-index: 5;
+    font-size: 11px;
+    color: rgba(226, 224, 240, 0.72);
+    background: rgba(20, 20, 24, 0.62);
+    padding: 3px 7px;
+    border-radius: 4px;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <!-- Titlebar -->
+  <header class="titlebar">
+    <div class="brand">
+      <div class="logo-mark">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+          <path d="M2 7.5C2 5 4 3.5 6 3.5S10 5 10 7.5" stroke="#fff" stroke-width="1.4" stroke-linecap="round"/>
+          <circle cx="4" cy="5.2" r="0.9" fill="#fff"/>
+          <circle cx="8" cy="5.2" r="0.9" fill="#fff"/>
+        </svg>
+      </div>
+      <span class="logo-text">抓虾</span>
+      <div class="collapse-btn">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+          <path d="M7.5 3L4.5 6l3 3" stroke="#8b8aa0" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+    </div>
+    <div class="status-bar">
+      <div class="dot"><i></i>核心</div>
+      <div class="dot"><i></i>Chrome 9222</div>
+      <!-- Browser preview toggle: same slot expanded/collapsed -->
+      <button class="preview-toggle" id="previewToggle" type="button" aria-label="收起浏览器预览" title="收起浏览器预览">
+        <!-- Lucide panel-right-close (expanded state) -->
+        <svg class="icon-close" viewBox="0 0 24 24" aria-hidden="true">
+          <rect width="18" height="18" x="3" y="3" rx="2"></rect>
+          <path d="M15 3v18"></path>
+          <path d="m8 9 3 3-3 3"></path>
+        </svg>
+        <!-- Lucide panel-right-open (collapsed state) -->
+        <svg class="icon-open" viewBox="0 0 24 24" aria-hidden="true" style="display:none">
+          <rect width="18" height="18" x="3" y="3" rx="2"></rect>
+          <path d="M15 3v18"></path>
+          <path d="m10 15-3-3 3-3"></path>
+        </svg>
+        <span class="tip" id="previewTip">收起浏览器预览</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Sidebar -->
+  <aside class="sidebar">
+    <nav class="nav">
+      <div class="nav-btn active">
+        <span class="icon">
+          <svg viewBox="0 0 16 16"><path d="M3 4.5h10M3 8h7M3 11.5h8"/><circle cx="12.5" cy="8" r="1.3"/></svg>
+        </span>
+        <span>智能体</span>
+      </div>
+      <div class="nav-btn">
+        <span class="icon">
+          <svg viewBox="0 0 16 16"><path d="M4 2.5h6l2.5 2.5V13.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1z"/><path d="M10 2.5V5h2.5"/><path d="M5.5 8.5h5M5.5 11h3.5"/></svg>
+        </span>
+        <span>我的脚本</span>
+      </div>
+      <div class="nav-btn">
+        <span class="icon">
+          <svg viewBox="0 0 16 16"><rect x="2.5" y="3" width="11" height="10.5" rx="1.2"/><path d="M5 6.5h6M5 9h4"/></svg>
+        </span>
+        <span>任务中心</span>
+      </div>
+      <div class="nav-btn">
+        <span class="icon">
+          <svg viewBox="0 0 16 16"><rect x="2.5" y="3.5" width="11" height="9" rx="1.2"/><circle cx="6" cy="7.5" r="1.2"/><path d="M2.8 11.2l3-2.4 2.2 1.6 2.4-2.2 2.6 3"/></svg>
+        </span>
+        <span>AI 生图</span>
+      </div>
+      <div class="nav-btn">
+        <span class="icon">
+          <svg viewBox="0 0 16 16"><path d="M3.5 11.5 5 7l2 2.5L9.5 4.5 12.5 11.5"/><path d="M2.5 12.5h11"/></svg>
+        </span>
+        <span>提示词库</span>
+      </div>
+      <div class="nav-btn">
+        <span class="icon">
+          <svg viewBox="0 0 16 16"><path d="M3 4.5h4l1.2 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1z"/></svg>
+        </span>
+        <span>数据文件</span>
+      </div>
+      <div class="nav-btn">
+        <span class="icon">
+          <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.5v1.4M8 12.1v1.4M2.5 8h1.4M12.1 8h1.4M4.1 4.1l1 1M10.9 10.9l1 1M11.9 4.1l-1 1M5.1 10.9l-1 1"/></svg>
+        </span>
+        <span>设置</span>
+      </div>
+    </nav>
+    <div class="sidebar-footer">
+      <div class="user-chip">
+        <div class="user-avatar">V</div>
+        <span>vcdev</span>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Workspace -->
+  <main class="workspace">
+    <section class="left-pane">
+      <div class="agent-header">
+        <div class="agent-title">智能体</div>
+        <div class="chip">auto <span class="caret">▾</span></div>
+        <div class="chip">1XM · gpt-5.6-terra <span class="caret">▾</span></div>
+        <div class="agent-header-spacer"></div>
+      </div>
+
+      <div class="thread">
+        <div class="msg-user">检查 Temu 近 7 天商品数据，导出异常 SKU，并告诉我哪些商品需要优先处理。</div>
+
+        <div class="msg-agent">
+          <div class="msg-agent-text">已找到可复用的 Temu 商品数据导出脚本，参数可直接使用当前登录账号与近 7 天范围。执行前需要你确认一次；确认前任务保持暂停。</div>
+
+          <div class="steps">
+            <div class="step done">
+              <span class="step-icon">
+                <svg viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.5" stroke="currentColor" stroke-width="1.3"/><path d="M4.4 7.1l1.7 1.7 3.5-3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+              <span>查找可复用脚本</span>
+              <span class="step-tool">scripts.search</span>
+            </div>
+            <div class="step done">
+              <span class="step-icon">
+                <svg viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.5" stroke="currentColor" stroke-width="1.3"/><path d="M4.4 7.1l1.7 1.7 3.5-3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+              <span>检查任务参数</span>
+              <span class="step-tool">scripts.inspect</span>
+            </div>
+            <div class="step current">
+              <span class="step-icon">
+                <svg viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.5" stroke="currentColor" stroke-width="1.3"/><circle cx="7" cy="7" r="2" fill="currentColor"/></svg>
+              </span>
+              <span>等待执行确认</span>
+              <span class="step-tool">approval</span>
+            </div>
+          </div>
+
+          <div class="approval">
+            <div class="approval-kicker">需要确认后继续</div>
+            <div class="approval-action">运行 Temu 商品数据导出</div>
+            <div class="approval-meta">
+              <div class="approval-row">
+                <span class="label">范围</span>
+                <span class="value">近 7 天 · 当前登录账号 · 预计生成 1 个 Excel 文件</span>
+              </div>
+              <div class="approval-row">
+                <span class="label">影响</span>
+                <span class="value">读取业务数据，并写入本地数据目录</span>
+              </div>
+            </div>
+            <div class="approval-actions">
+              <button class="btn-primary">允许一次</button>
+              <button class="btn-secondary">本会话允许同类操作</button>
+              <button class="btn-danger-text">拒绝</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="composer-wrap">
+        <div class="composer">
+          <button class="composer-icon" aria-label="添加上下文">
+            <svg viewBox="0 0 16 16"><path d="M8 3.5v9M3.5 8h9"/></svg>
+          </button>
+          <textarea class="composer-input" rows="2" readonly>继续描述任务，或补充限制条件…</textarea>
+          <button class="send-btn" aria-label="发送">
+            <svg viewBox="0 0 16 16"><path d="M3 8h9M8.5 4.5 12 8l-3.5 3.5"/></svg>
+          </button>
+        </div>
+        <div class="composer-meta">auto · 1XM / gpt-5.6-terra</div>
+      </div>
+    </section>
+
+    <div class="splitter"></div>
+
+    <section class="right-pane">
+      <div class="session-strip">
+        <div class="session-item active">
+          <div class="session-thumb">
+            <div class="mini-top"></div>
+            <div class="mini-side"></div>
+            <div class="mini-row r1"></div>
+            <div class="mini-row r2"></div>
+            <div class="mini-row r3"></div>
+          </div>
+          <div class="session-meta">
+            <div class="session-name">Temu 商品数据</div>
+            <div class="session-status">
+              <span class="status-dot"></span>
+              <span class="status-pill paused">已暂停 · 等待确认</span>
+            </div>
+          </div>
+        </div>
+        <div class="session-sep"></div>
+        <div class="session-item running">
+          <div class="session-thumb running">
+            <div class="mini-top"></div>
+            <div class="mini-side"></div>
+            <div class="mini-row r1"></div>
+            <div class="mini-row r2"></div>
+            <div class="mini-row r3"></div>
+          </div>
+          <div class="session-meta">
+            <div class="session-name">Temu 活动数据</div>
+            <div class="session-status">
+              <span class="status-dot"></span>
+              <span class="status-pill running">运行中 1/4</span>
+            </div>
+          </div>
+        </div>
+        <div class="profile-hint">
+          <svg viewBox="0 0 12 12"><circle cx="6" cy="4.2" r="2"/><path d="M2.2 10c.4-1.8 1.8-2.8 3.8-2.8s3.4 1 3.8 2.8"/></svg>
+          同一登录 Profile · 并行 2 任务
+        </div>
+      </div>
+
+      <div class="browser-bar">
+        <div class="live"><i></i>直播中<span class="live-sub">· Screencast</span></div>
+        <div class="page-title">Temu 卖家中心 · 商品数据</div>
+        <div class="page-url">agentseller.temu.com/newon/goods-data</div>
+        <div class="latency">86 ms</div>
+        <div class="readonly">只读</div>
+        <button class="open-chrome">在真实 Chrome 中打开</button>
+      </div>
+
+      <div class="viewport">
+        <div class="web-frame">
+          <div class="temu-top">
+            <div class="temu-brand"><span class="mark">T</span>Temu 卖家中心</div>
+            <div class="temu-nav-items">
+              <span>首页</span>
+              <span class="active">商品</span>
+              <span>订单</span>
+              <span>活动</span>
+              <span>数据</span>
+              <span>资产</span>
+            </div>
+            <div class="temu-shop">店铺：星程优选旗舰店</div>
+          </div>
+          <div class="temu-body">
+            <div class="temu-side">
+              <div class="side-group">商品管理</div>
+              <div class="side-item">商品列表</div>
+              <div class="side-item active">商品数据</div>
+              <div class="side-item">库存管理</div>
+              <div class="side-group">流量分析</div>
+              <div class="side-item">访客分析</div>
+              <div class="side-item">转化漏斗</div>
+            </div>
+            <div class="temu-main">
+              <div class="temu-page-title">商品数据</div>
+              <div class="temu-toolbar">
+                <div class="filter-chip">今天</div>
+                <div class="filter-chip active">近 7 日 ▾</div>
+                <div class="filter-chip">近 30 日</div>
+                <div class="search-box">
+                  <svg viewBox="0 0 12 12"><circle cx="5.2" cy="5.2" r="3.2"/><path d="M7.6 7.6 10 10"/></svg>
+                  搜索商品 / SKU
+                </div>
+                <button class="export-btn">导出数据</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:38%">商品</th>
+                      <th>SKU</th>
+                      <th>访客数</th>
+                      <th>支付件数</th>
+                      <th>转化率</th>
+                      <th>库存状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr class="abnormal">
+                      <td>
+                        <div class="prod">
+                          <div class="prod-img c1">P1</div>
+                          <div class="prod-meta">
+                            <div class="prod-name">便携折叠收纳箱 大号</div>
+                            <div class="prod-sku">TM-BX-88421</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td>88421-A</td>
+                      <td class="num-down">1,284</td>
+                      <td class="num-down">9</td>
+                      <td class="num-down">0.70%</td>
+                      <td><span class="badge low">库存紧张</span></td>
+                    </tr>
+                    <tr class="abnormal">
+                      <td>
+                        <div class="prod">
+                          <div class="prod-img c2">P2</div>
+                          <div class="prod-meta">
+                            <div class="prod-name">不锈钢厨房置物架</div>
+                            <div class="prod-sku">TM-KT-55201</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td>55201-B</td>
+                      <td class="num-warn">2,041</td>
+                      <td class="num-warn">18</td>
+                      <td class="num-warn">0.88%</td>
+                      <td><span class="badge out">即将售罄</span></td>
+                    </tr>
+                    <tr>
+                      <td>
+                        <div class="prod">
+                          <div class="prod-img c3">P3</div>
+                          <div class="prod-meta">
+                            <div class="prod-name">硅胶隔热垫 4 件套</div>
+                            <div class="prod-sku">TM-KT-33018</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td>33018-C</td>
+                      <td>3,562</td>
+                      <td>146</td>
+                      <td>4.10%</td>
+                      <td><span class="badge ok">正常</span></td>
+                    </tr>
+                    <tr>
+                      <td>
+                        <div class="prod">
+                          <div class="prod-img c4">P4</div>
+                          <div class="prod-meta">
+                            <div class="prod-name">桌面显示器增高架</div>
+                            <div class="prod-sku">TM-OF-19044</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td>19044-A</td>
+                      <td>2,890</td>
+                      <td>97</td>
+                      <td>3.36%</td>
+                      <td><span class="badge ok">正常</span></td>
+                    </tr>
+                    <tr>
+                      <td>
+                        <div class="prod">
+                          <div class="prod-img c5">P5</div>
+                          <div class="prod-meta">
+                            <div class="prod-name">多功能数据线收纳盒</div>
+                            <div class="prod-sku">TM-EL-77102</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td>77102-D</td>
+                      <td>1,956</td>
+                      <td>72</td>
+                      <td>3.68%</td>
+                      <td><span class="badge ok">正常</span></td>
+                    </tr>
+                    <tr>
+                      <td>
+                        <div class="prod">
+                          <div class="prod-img c1">P6</div>
+                          <div class="prod-meta">
+                            <div class="prod-name">北欧风陶瓷马克杯</div>
+                            <div class="prod-sku">TM-HM-44120</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td>44120-E</td>
+                      <td>1,120</td>
+                      <td>41</td>
+                      <td>3.66%</td>
+                      <td><span class="badge ok">正常</span></td>
+                    </tr>
+                    <tr>
+                      <td>
+                        <div class="prod">
+                          <div class="prod-img c3">P7</div>
+                          <div class="prod-meta">
+                            <div class="prod-name">简约木质手机支架</div>
+                            <div class="prod-sku">TM-OF-22091</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td>22091-F</td>
+                      <td>1,478</td>
+                      <td>53</td>
+                      <td>3.59%</td>
+                      <td><span class="badge ok">正常</span></td>
+                    </tr>
+                    <tr>
+                      <td>
+                        <div class="prod">
+                          <div class="prod-img c2">P8</div>
+                          <div class="prod-meta">
+                            <div class="prod-name">防水运动腰包</div>
+                            <div class="prod-sku">TM-SP-66310</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td>66310-G</td>
+                      <td>2,210</td>
+                      <td>84</td>
+                      <td>3.80%</td>
+                      <td><span class="badge ok">正常</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="await-tip"><span class="mark"></span>等待确认，尚未执行导出</div>
+        <div class="frame-meta">1280×720 · 最新帧 0.1s 前</div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+  // Query param: ?state=collapsed | expanded (default)
+  const params = new URLSearchParams(location.search);
+  const collapsed = params.get('state') === 'collapsed';
+  const app = document.getElementById('app');
+  const btn = document.getElementById('previewToggle');
+  const tip = document.getElementById('previewTip');
+  const iconClose = btn.querySelector('.icon-close');
+  const iconOpen = btn.querySelector('.icon-open');
+
+  if (collapsed) {
+    app.classList.add('preview-collapsed');
+    iconClose.style.display = 'none';
+    iconOpen.style.display = 'block';
+    tip.textContent = '展开浏览器预览';
+    btn.setAttribute('aria-label', '展开浏览器预览');
+    btn.setAttribute('title', '展开浏览器预览');
+  } else {
+    app.classList.remove('preview-collapsed');
+    iconClose.style.display = 'block';
+    iconOpen.style.display = 'none';
+    tip.textContent = '收起浏览器预览';
+    btn.setAttribute('aria-label', '收起浏览器预览');
+    btn.setAttribute('title', '收起浏览器预览');
+  }
+</script>
+</body>
+</html>
