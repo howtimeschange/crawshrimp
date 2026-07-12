@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from core.agent.store import AgentStore
+
+
+class AgentCredentialStoreError(RuntimeError):
+    pass
 
 
 class CredentialOriginMismatch(RuntimeError):
@@ -81,7 +86,18 @@ class AgentCredentialStore:
         path = self.data_root / "agent-master.key"
         self.data_root.mkdir(parents=True, exist_ok=True)
         if path.exists():
-            return path.read_bytes()
+            mode = path.stat().st_mode
+            if not stat.S_ISREG(mode):
+                raise AgentCredentialStoreError("agent-master.key must be a regular file")
+            if os.name == "posix":
+                os.chmod(path, 0o600)
+                mode = path.stat().st_mode
+                if stat.S_IMODE(mode) != 0o600:
+                    raise AgentCredentialStoreError("agent-master.key must have POSIX mode 0600")
+            key = path.read_bytes()
+            if len(key) != 32:
+                raise AgentCredentialStoreError("agent-master.key must be exactly 32 bytes")
+            return key
         key = os.urandom(32)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:

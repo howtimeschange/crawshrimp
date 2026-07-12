@@ -7,6 +7,7 @@ from pathlib import Path
 
 from core.agent.credential_store import (
     AgentCredentialStore,
+    AgentCredentialStoreError,
     CredentialOriginMismatch,
     mask_api_key,
     normalize_origin,
@@ -63,6 +64,26 @@ class AgentCredentialStoreTests(unittest.TestCase):
 
         reopened = AgentCredentialStore(AgentStore(self.root / "agent-runtime.db"), self.root)
         self.assertEqual(reopened.read_for_worker("1xm", "https://api.1xm.ai/v1/models"), "sk-unit-secret")
+
+    def test_existing_master_key_with_wrong_length_fails_closed(self):
+        key_path = self.root / "agent-master.key"
+        key_path.write_bytes(b"too-short")
+
+        with self.assertRaisesRegex(AgentCredentialStoreError, "agent-master.key must be exactly 32 bytes"):
+            self.credentials.put("1xm", "sk-unit-secret", "https://api.1xm.ai/v1")
+
+        self.assertEqual(key_path.read_bytes(), b"too-short")
+
+    def test_existing_master_key_posix_mode_is_tightened_before_use(self):
+        if os.name != "posix":
+            self.skipTest("POSIX mode tightening is only meaningful on POSIX")
+        key_path = self.root / "agent-master.key"
+        key_path.write_bytes(b"k" * 32)
+        os.chmod(key_path, 0o644)
+
+        self.credentials.put("1xm", "sk-unit-secret", "https://api.1xm.ai/v1")
+
+        self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
 
     def test_normalize_origin_rejects_userinfo_and_handles_default_ports_and_ipv6(self):
         self.assertEqual(normalize_origin("https://api.1xm.ai:443/v1"), "https://api.1xm.ai")
