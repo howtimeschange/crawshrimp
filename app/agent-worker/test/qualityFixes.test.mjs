@@ -1,0 +1,212 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { test } from 'node:test'
+import { GatewayClient } from '../src/gatewayClient.mjs'
+import { MESSAGE_TYPES, parseMessage } from '../src/protocol.mjs'
+import { validateBootstrap } from '../src/runtimeAdapter.mjs'
+
+async function listen(server) {
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  return server.address().port
+}
+
+async function readJsonLine(stream, predicate, timeoutMs = 1000) {
+  let buffer = ''
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      cleanup()
+      reject(new Error('Timed out waiting for worker message'))
+    }, timeoutMs)
+    function cleanup() {
+      clearTimeout(timeout)
+      stream.off('data', onData)
+      stream.off('end', onEnd)
+    }
+    function onEnd() {
+      cleanup()
+      reject(new Error('Worker stdout ended before expected message'))
+    }
+    function onData(chunk) {
+      buffer += chunk.toString('utf8')
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+      for (const line of lines) {
+        if (!line.trim()) continue
+        const message = JSON.parse(line)
+        if (predicate(message)) {
+          cleanup()
+          resolve(message)
+          return
+        }
+      }
+    }
+    stream.on('data', onData)
+    stream.on('end', onEnd)
+  })
+}
+
+function spawnWorker(env, args = ['agent-worker/src/index.mjs']) {
+  return spawn(process.execPath, args, {
+    cwd: new URL('../..', import.meta.url),
+    env: { ...process.env, NODE_ENV: 'test', ...env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+}
+
+test('bootstrap can be aborted before Gateway responds', async () => {
+  const server = createServer((req, res) => {
+    if (req.url === '/agent-worker/turns/bootstrap-hang/bootstrap') {
+      req.on('close', () => {})
+      return
+    }
+    res.statusCode = 404
+    res.end()
+  })
+  const port = await listen(server)
+  const worker = spawnWorker({
+    AGENT_WORKER_GATEWAY_URL: 'http://127.0.0.1:' + port,
+    AGENT_WORKER_TOKEN: 'worker-token',
+    AGENT_WORKER_TEST_FAUX_PROVIDER: 'complete',
+  })
+
+  try {
+    worker.stdin.write(JSON.stringify({ type: MESSAGE_TYPES.START_TURN, turnId: 'bootstrap-hang', messages: [] }) + '\n')
+    worker.stdin.write(JSON.stringify({ type: MESSAGE_TYPES.ABORT_TURN, turnId: 'bootstrap-hang' }) + '\n')
+    const ack = await readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.ABORT_ACK, 1000)
+    assert.equal(ack.status, 'accepted')
+    const settled = await readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.TURN_SETTLED, 1000)
+    assert.equal(settled.turnId, 'bootstrap-hang')
+    assert.equal(settled.status, 'aborted')
+  } finally {
+    worker.kill('SIGTERM')
+    server.close()
+  }
+})
+
+test('each NDJSON start_turn gets a fresh bootstrap and tool set', async () => {
+  const bootstraps = []
+  const server = createServer((req, res) => {
+    if (req.url?.startsWith('/agent-worker/turns/')) {
+      const turnId = decodeURIComponent(req.url.split('/')[3])
+      bootstraps.push(turnId)
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({
+        turnId,
+        workerToken: 'worker-token',
+        provider: { id: 'faux-test', model: 'faux-model' },
+        credentials: [],
+        tools: [{ name: turnId === 'turn-a' ? 'scripts_search' : 'scripts_lookup', description: 'Tool', parameters: { type: 'object' } }],
+      }))
+      return
+    }
+    if (req.url === '/agent-worker/events' || req.url === '/agent-worker/tools/call') {
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    res.statusCode = 404
+    res.end()
+  })
+  const port = await listen(server)
+  const worker = spawnWorker({
+    AGENT_WORKER_GATEWAY_URL: 'http://127.0.0.1:' + port,
+    AGENT_WORKER_TOKEN: 'worker-token',
+    AGENT_WORKER_TEST_FAUX_PROVIDER: 'complete',
+  })
+
+  try {
+    worker.stdin.write(JSON.stringify({ type: MESSAGE_TYPES.START_TURN, turnId: 'turn-a', messages: [] }) + '\n')
+    const first = await readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.TURN_SETTLED && message.turnId === 'turn-a', 1000)
+    assert.equal(first.status, 'completed')
+    worker.stdin.write(JSON.stringify({ type: MESSAGE_TYPES.START_TURN, turnId: 'turn-b', messages: [] }) + '\n')
+    const second = await readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.TURN_SETTLED && message.turnId === 'turn-b', 1000)
+    assert.equal(second.status, 'completed')
+    assert.deepEqual(bootstraps, ['turn-a', 'turn-b'])
+  } finally {
+    worker.kill('SIGTERM')
+    server.close()
+  }
+})
+
+test('protocol rejects oversized, unknown, and malformed control messages deterministically', () => {
+  assert.throws(() => parseMessage('{'), /invalid json/i)
+  assert.throws(() => parseMessage(JSON.stringify({ type: 'unknown' })), /unknown message type/i)
+  assert.throws(() => parseMessage(JSON.stringify({ type: MESSAGE_TYPES.START_TURN })), /turnId/i)
+  assert.throws(() => parseMessage(JSON.stringify({ type: MESSAGE_TYPES.START_TURN, turnId: '../bad' })), /turnId/i)
+  assert.throws(() => parseMessage(JSON.stringify({ type: MESSAGE_TYPES.START_TURN, turnId: 't', messages: 'bad' })), /messages/i)
+  assert.throws(() => parseMessage(' '.repeat(1024 * 1024 + 1)), /too large/i)
+})
+
+test('gateway requests time out and do not follow redirects with Authorization', async () => {
+  let redirectedAuthorization
+  const target = createServer((req, res) => {
+    redirectedAuthorization = req.headers.authorization
+    res.end('leaked')
+  })
+  const targetPort = await listen(target)
+  const gateway = createServer((req, res) => {
+    if (req.url === '/agent-worker/turns/slow/bootstrap') return
+    if (req.url === '/agent-worker/turns/redirect/bootstrap') {
+      res.statusCode = 302
+      res.setHeader('location', 'http://127.0.0.1:' + targetPort + '/leak')
+      res.end()
+      return
+    }
+    res.statusCode = 404
+    res.end()
+  })
+  const gatewayPort = await listen(gateway)
+  const client = new GatewayClient({ baseUrl: 'http://127.0.0.1:' + gatewayPort, workerToken: 'secret-token', timeoutMs: 50 })
+
+  try {
+    await assert.rejects(() => client.bootstrap('slow'), /timed out|aborted/i)
+    await assert.rejects(() => client.bootstrap('redirect'), /redirect|302/i)
+    assert.equal(redirectedAuthorization, undefined)
+  } finally {
+    gateway.close()
+    target.close()
+  }
+})
+
+test('tool names use strict ASCII grammar and reject namespace/confusable shapes', () => {
+  for (const name of ['Scripts.Search', 'scripts/search', ' scripts_search', 'édit', 'ｂash', 'pi_coding_agent', 'read_file', '_hidden', 'a'.repeat(129)]) {
+    assert.throws(() => validateBootstrap({
+      provider: { id: 'faux', model: 'm' },
+      credentials: [],
+      tools: [{ name }],
+    }), /tool name|forbidden tool/i)
+  }
+  assert.doesNotThrow(() => validateBootstrap({
+    provider: { id: 'faux', model: 'm' },
+    credentials: [],
+    tools: [{ name: 'scripts_search' }],
+  }))
+})
+
+test('dist bundle self-test emits hello without dynamic require errors', async () => {
+  const build = spawn(process.execPath, ['scripts/build-agent-worker.mjs'], {
+    cwd: new URL('../..', import.meta.url),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const [buildCode] = await once(build, 'exit')
+  assert.equal(buildCode, 0)
+
+  const worker = spawn(process.execPath, ['dist/agent-worker/index.cjs', '--self-test'], {
+    cwd: new URL('../..', import.meta.url),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const stdoutChunks = []
+  const stderrChunks = []
+  worker.stdout.on('data', (chunk) => stdoutChunks.push(chunk))
+  worker.stderr.on('data', (chunk) => stderrChunks.push(chunk))
+  const [code] = await once(worker, 'exit')
+  const stdout = Buffer.concat(stdoutChunks).toString('utf8')
+  const stderr = Buffer.concat(stderrChunks).toString('utf8')
+  assert.equal(code, 0, stderr)
+  const hello = JSON.parse(stdout.trim().split('\n')[0])
+  assert.equal(hello.type, MESSAGE_TYPES.HELLO)
+  assert.deepEqual(hello.tools, ['scripts_search'])
+  assert.doesNotMatch(stdout + stderr, /dynamic require|Cannot find module/i)
+})

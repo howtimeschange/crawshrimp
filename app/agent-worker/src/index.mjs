@@ -1,14 +1,12 @@
 #!/usr/bin/env node
-import { createInterface } from 'node:readline'
 import { GatewayClient } from './gatewayClient.mjs'
-import { MESSAGE_TYPES, makeHello, encodeMessage, parseMessage } from './protocol.mjs'
+import { MAX_MESSAGE_BYTES, MESSAGE_TYPES, makeHello, encodeMessage, parseMessage } from './protocol.mjs'
 import { configureProviders } from './providerRegistry.mjs'
 import { adaptProviderPayload, createWorkerRuntime, validateBootstrap } from './runtimeAdapter.mjs'
 
-let runtime
 let gateway
-let configuredModels
 let writeQueue = Promise.resolve()
+const activeTurns = new Map()
 
 function writeMessage(message) {
   writeQueue = writeQueue.then(() => new Promise((resolve, reject) => {
@@ -24,14 +22,19 @@ function publicErrorMessage(error) {
     .replace(/(api[_-]?key|token|authorization)([=:]\s*)[^\s,;]+/gi, '$1$2[redacted]')
 }
 
+function isAbortError(error) {
+  return error?.name === 'AbortError' || /aborted|abort/i.test(String(error?.message || error))
+}
+
 function makeTestProvider(bootstrap) {
   if (process.env.NODE_ENV !== 'test') return undefined
-  if (process.env.AGENT_WORKER_TEST_FAUX_PROVIDER !== 'tool-hang') return undefined
   if (bootstrap.provider.id !== 'faux-test') return undefined
+  const mode = process.env.AGENT_WORKER_TEST_FAUX_PROVIDER
+  if (mode !== 'tool-hang' && mode !== 'complete') return undefined
   return {
-    async *stream({ toolResults }) {
+    async *stream({ toolResults, tools }) {
       if (toolResults.length === 0) {
-        yield { type: 'tool_call', id: 'faux-call-1', name: 'scripts_search', arguments: { query: 'hang' } }
+        yield { type: 'tool_call', id: 'faux-call-1', name: tools[0]?.name || 'scripts_search', arguments: { query: mode } }
         return
       }
       yield { type: 'done' }
@@ -39,7 +42,7 @@ function makeTestProvider(bootstrap) {
   }
 }
 
-function makeProviderFromModels(bootstrap) {
+function makeProviderFromModels(configuredModels, bootstrap) {
   const testProvider = makeTestProvider(bootstrap)
   if (testProvider) return testProvider
   const model = configuredModels.getModel(bootstrap.provider.id, bootstrap.provider.model)
@@ -63,23 +66,49 @@ export { adaptProviderPayload, createWorkerRuntime, validateBootstrap } from './
 export { PROTOCOL_VERSION } from './protocol.mjs'
 
 export async function startTurn({ turnId, messages = [] }) {
-  if (!runtime) {
-    const bootstrap = validateBootstrap(await gateway.bootstrap(turnId))
-    const provider = makeTestProvider(bootstrap)
-    if (!provider) {
-      configuredModels = configureProviders([{ ...bootstrap.provider, credential: bootstrap.selectedCredential }])
-    }
-    runtime = createWorkerRuntime({ bootstrap, provider: provider || makeProviderFromModels(bootstrap), gateway })
+  if (activeTurns.has(turnId)) throw new Error(`Turn already active: ${turnId}`)
+  const controller = new AbortController()
+  const state = { controller, runtime: undefined, aborted: false }
+  activeTurns.set(turnId, state)
+
+  try {
+    const bootstrap = validateBootstrap(await gateway.bootstrap(turnId, { signal: controller.signal }))
+    if (state.aborted || controller.signal.aborted) return await settleAborted(turnId)
+
+    const testProvider = makeTestProvider(bootstrap)
+    const configuredModels = testProvider ? undefined : configureProviders([{ ...bootstrap.provider, credential: bootstrap.selectedCredential }])
+    const provider = testProvider || makeProviderFromModels(configuredModels, bootstrap)
+    const runtime = createWorkerRuntime({ bootstrap, provider, gateway })
+    state.runtime = runtime
     await writeMessage(makeHello({ tools: bootstrap.tools }))
+    if (state.aborted || controller.signal.aborted) return await settleAborted(turnId)
+
+    const result = await runtime.startTurn({ turnId, messages })
+    await writeMessage({ type: MESSAGE_TYPES.TURN_SETTLED, ...result })
+    return result
+  } catch (error) {
+    if (state.aborted || controller.signal.aborted || isAbortError(error)) {
+      return await settleAborted(turnId)
+    }
+    throw error
+  } finally {
+    activeTurns.delete(turnId)
   }
-  const result = await runtime.startTurn({ turnId, messages })
+}
+
+async function settleAborted(turnId) {
+  const result = { turnId, status: 'aborted' }
   await writeMessage({ type: MESSAGE_TYPES.TURN_SETTLED, ...result })
   return result
 }
 
 export async function abortTurn(turnId) {
-  if (!runtime) return { turnId, status: 'not_found' }
-  return runtime.abortTurn(turnId)
+  const turn = activeTurns.get(turnId)
+  if (!turn) return { turnId, status: 'not_found' }
+  turn.aborted = true
+  turn.controller.abort()
+  if (turn.runtime) await turn.runtime.abortTurn(turnId)
+  return { turnId, status: 'accepted' }
 }
 
 async function selfTest() {
@@ -93,6 +122,68 @@ async function selfTest() {
   await writeMessage(makeHello({ tools: bootstrap.tools }))
 }
 
+async function handleMessage(message) {
+  if (message.type === MESSAGE_TYPES.START_TURN) {
+    if (activeTurns.has(message.turnId)) {
+      await writeMessage({ type: MESSAGE_TYPES.START_REJECTED, turnId: message.turnId, status: 'duplicate' })
+      return
+    }
+    const promise = startTurn({ turnId: message.turnId, messages: message.messages || [] })
+      .catch((error) => writeMessage({ type: MESSAGE_TYPES.TURN_SETTLED, turnId: message.turnId, status: 'error', error: publicErrorMessage(error) }))
+    const state = activeTurns.get(message.turnId)
+    if (state) state.promise = promise
+    return
+  }
+  if (message.type === MESSAGE_TYPES.ABORT_TURN) {
+    const result = await abortTurn(message.turnId)
+    const status = result.status === 'accepted' ? 'accepted' : 'not_found'
+    await writeMessage({ type: MESSAGE_TYPES.ABORT_ACK, turnId: message.turnId, status })
+  }
+}
+
+async function handleFrame(frame) {
+  let line
+  try {
+    line = new TextDecoder('utf-8', { fatal: true }).decode(frame)
+    const message = parseMessage(line)
+    await handleMessage(message)
+  } catch (error) {
+    await writeMessage({ type: MESSAGE_TYPES.PROTOCOL_ERROR, status: 'error', error: publicErrorMessage(error) })
+  }
+}
+
+async function readNdjson(stream) {
+  let pending = Buffer.alloc(0)
+  let discardingOversized = false
+  for await (const chunk of stream) {
+    let data = Buffer.from(chunk)
+    while (data.length > 0) {
+      const newlineIndex = data.indexOf(0x0a)
+      const segment = newlineIndex === -1 ? data : data.subarray(0, newlineIndex)
+      data = newlineIndex === -1 ? Buffer.alloc(0) : data.subarray(newlineIndex + 1)
+
+      if (discardingOversized) {
+        if (newlineIndex !== -1) discardingOversized = false
+        continue
+      }
+
+      if (pending.length + segment.length > MAX_MESSAGE_BYTES) {
+        pending = Buffer.alloc(0)
+        discardingOversized = newlineIndex === -1
+        await writeMessage({ type: MESSAGE_TYPES.PROTOCOL_ERROR, status: 'error', error: 'Protocol message too large' })
+        continue
+      }
+
+      pending = Buffer.concat([pending, segment])
+      if (newlineIndex !== -1) {
+        if (pending.length > 0) await handleFrame(pending)
+        pending = Buffer.alloc(0)
+      }
+    }
+  }
+  if (!discardingOversized && pending.length > 0) await handleFrame(pending)
+}
+
 async function main() {
   if (process.argv.includes('--self-test')) {
     await selfTest()
@@ -103,47 +194,9 @@ async function main() {
   const baseUrl = process.env.AGENT_WORKER_GATEWAY_URL
   const workerToken = process.env.AGENT_WORKER_TOKEN
   gateway = new GatewayClient({ baseUrl, workerToken })
-  const activeTurns = new Map()
-  const rl = createInterface({ input: process.stdin })
-
-  function runTurn(message) {
-    const turnId = message.turnId
-    if (!turnId) {
-      void writeMessage({ type: MESSAGE_TYPES.START_REJECTED, status: 'error', error: 'turnId is required' })
-      return
-    }
-    if (activeTurns.has(turnId)) {
-      void writeMessage({ type: MESSAGE_TYPES.START_REJECTED, turnId, status: 'duplicate' })
-      return
-    }
-    const promise = startTurn({ turnId, messages: message.messages || [] })
-      .catch((error) => writeMessage({ type: MESSAGE_TYPES.TURN_SETTLED, turnId, status: 'error', error: publicErrorMessage(error) }))
-      .finally(() => activeTurns.delete(turnId))
-    activeTurns.set(turnId, promise)
-  }
-
-  async function acknowledgeAbort(turnId) {
-    const result = await abortTurn(turnId)
-    const status = result.status === 'accepted' ? 'accepted' : 'not_found'
-    await writeMessage({ type: MESSAGE_TYPES.ABORT_ACK, turnId, status })
-  }
-
-  for await (const line of rl) {
-    if (!line.trim()) continue
-    try {
-      const message = parseMessage(line)
-      if (message.type === MESSAGE_TYPES.START_TURN) {
-        runTurn(message)
-      } else if (message.type === MESSAGE_TYPES.ABORT_TURN) {
-        void acknowledgeAbort(message.turnId).catch((error) => writeMessage({ type: MESSAGE_TYPES.ABORT_ACK, turnId: message.turnId, status: 'error', error: publicErrorMessage(error) }))
-      }
-    } catch (error) {
-      await writeMessage({ type: MESSAGE_TYPES.PROTOCOL_ERROR, status: 'error', error: publicErrorMessage(error) })
-    }
-  }
-
+  await readNdjson(process.stdin)
   await Promise.allSettled([...activeTurns.keys()].map((turnId) => abortTurn(turnId)))
-  await Promise.allSettled(activeTurns.values())
+  await Promise.allSettled([...activeTurns.values()].map((turn) => turn.promise))
   await writeQueue
 }
 

@@ -1,14 +1,39 @@
+const DEFAULT_TIMEOUT_MS = 30000
+
+function combineAbortSignals(signal, timeoutMs) {
+  const controller = new AbortController()
+  let timeout
+  const abort = () => controller.abort()
+  if (signal?.aborted) abort()
+  signal?.addEventListener('abort', abort, { once: true })
+  if (timeoutMs > 0) {
+    timeout = setTimeout(() => controller.abort(), timeoutMs)
+  }
+  return {
+    signal: controller.signal,
+    cleanup() {
+      if (timeout) clearTimeout(timeout)
+      signal?.removeEventListener('abort', abort)
+    },
+  }
+}
+
 export class GatewayClient {
-  constructor({ baseUrl, workerToken, fetchImpl = globalThis.fetch }) {
+  constructor({ baseUrl, workerToken, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS }) {
     if (!baseUrl) throw new Error('Gateway baseUrl is required')
     if (!workerToken) throw new Error('Worker token is required')
-    this.baseUrl = baseUrl.replace(/\/$/, '')
+    const parsed = new URL(baseUrl)
+    if (parsed.pathname !== '/' || parsed.search || parsed.hash) {
+      throw new Error('Gateway baseUrl must be an exact origin')
+    }
+    this.baseUrl = parsed.origin
     this.workerToken = workerToken
     this.fetchImpl = fetchImpl
+    this.timeoutMs = timeoutMs
   }
 
-  async bootstrap(turnId) {
-    return this.#request(`/agent-worker/turns/${encodeURIComponent(turnId)}/bootstrap`, { method: 'POST' })
+  async bootstrap(turnId, { signal } = {}) {
+    return this.#request(`/agent-worker/turns/${encodeURIComponent(turnId)}/bootstrap`, { method: 'POST', signal })
   }
 
   async callTool(toolCall, { signal } = {}) {
@@ -19,26 +44,40 @@ export class GatewayClient {
     })
   }
 
-  async emit(event) {
+  async emit(event, { signal } = {}) {
     return this.#request('/agent-worker/events', {
       method: 'POST',
       body: JSON.stringify({ event }),
+      signal,
     })
   }
 
   async #request(path, init = {}) {
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      ...init,
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${this.workerToken}`,
-        ...init.headers,
-      },
-    })
-    if (!response.ok) {
-      throw new Error(`Gateway request failed: ${response.status}`)
+    const timeout = combineAbortSignals(init.signal, this.timeoutMs)
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        ...init,
+        redirect: 'manual',
+        signal: timeout.signal,
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${this.workerToken}`,
+          ...init.headers,
+        },
+      })
+      if (response.status >= 300 && response.status < 400) {
+        throw new Error(`Gateway redirect rejected: ${response.status}`)
+      }
+      if (!response.ok) {
+        throw new Error(`Gateway request failed: ${response.status}`)
+      }
+      if (response.status === 204) return undefined
+      return response.json()
+    } catch (error) {
+      if (timeout.signal.aborted) throw new Error('Gateway request timed out or aborted')
+      throw error
+    } finally {
+      timeout.cleanup()
     }
-    if (response.status === 204) return undefined
-    return response.json()
   }
 }

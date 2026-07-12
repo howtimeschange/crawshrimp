@@ -21,7 +21,18 @@ const FORBIDDEN_TOOL_NAMES = new Set([
 const TOOL_ROUND_LIMIT = 12
 
 function normalizeToolName(name) {
-  return String(name || '').trim().toLowerCase()
+  return String(name || '').normalize('NFKC').trim().toLowerCase()
+}
+
+function validateToolName(name) {
+  const raw = String(name || '')
+  const canonical = normalizeToolName(raw)
+  if (canonical.split('_').some((segment) => FORBIDDEN_TOOL_NAMES.has(segment)) || FORBIDDEN_TOOL_NAMES.has(canonical)) {
+    throw new Error(`Forbidden tool name: ${name}`)
+  }
+  if (raw !== canonical || !/^[a-z][a-z0-9_]{0,127}$/.test(raw)) {
+    throw new Error(`Invalid tool name: ${name}`)
+  }
 }
 
 function isAbortError(error) {
@@ -73,9 +84,7 @@ export function validateBootstrap(input = {}) {
   if (tools.length > 15) throw new Error('Bootstrap has too many tools')
   for (const tool of tools) {
     if (!tool?.name) throw new Error('Bootstrap tool name is required')
-    if (FORBIDDEN_TOOL_NAMES.has(normalizeToolName(tool.name))) {
-      throw new Error(`Forbidden tool name: ${tool.name}`)
-    }
+    validateToolName(tool.name)
   }
   if (!input.provider?.id) throw new Error('Bootstrap provider is required')
   const { credentials, selectedCredential } = validateCredentialSelection(input)
@@ -123,7 +132,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           if (toolRounds >= TOOL_ROUND_LIMIT) {
             return { turnId, status: 'tool_round_limit', toolRounds }
           }
-          await gateway.emit?.({ type: 'tool_started', turnId, toolCall })
+          await gateway.emit?.({ type: 'tool_started', turnId, toolCall }, { signal: controller.signal })
           let result
           try {
             result = await gateway.callTool(toolCall, { signal: controller.signal })
@@ -134,7 +143,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           if (state.aborted) return { turnId, status: 'aborted', toolRounds }
           toolRounds += 1
           toolResults.push({ toolCallId: toolCall.id, name: toolCall.name, result })
-          await gateway.emit?.({ type: 'tool_finished', turnId, toolCall, result })
+          await gateway.emit?.({ type: 'tool_finished', turnId, toolCall, result }, { signal: controller.signal })
           if (toolRounds >= TOOL_ROUND_LIMIT) {
             return { turnId, status: 'tool_round_limit', toolRounds }
           }

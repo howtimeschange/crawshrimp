@@ -1,4 +1,5 @@
 export const PROTOCOL_VERSION = 'agent-worker.v1'
+export const MAX_MESSAGE_BYTES = 1024 * 1024
 
 export const MESSAGE_TYPES = Object.freeze({
   HELLO: 'hello',
@@ -9,6 +10,9 @@ export const MESSAGE_TYPES = Object.freeze({
   START_REJECTED: 'start_rejected',
   PROTOCOL_ERROR: 'protocol_error',
 })
+
+const INPUT_MESSAGE_TYPES = new Set([MESSAGE_TYPES.START_TURN, MESSAGE_TYPES.ABORT_TURN])
+const TURN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 
 export function makeHello({ tools = [] } = {}) {
   return {
@@ -22,10 +26,46 @@ export function encodeMessage(message) {
   return `${JSON.stringify(message)}\n`
 }
 
+function hasDangerousKeys(value) {
+  if (!value || typeof value !== 'object') return false
+  for (const key of Object.keys(value)) {
+    if (key === '__proto__' || key === 'prototype' || key === 'constructor') return true
+  }
+  return false
+}
+
+export function validateTurnId(turnId) {
+  if (typeof turnId !== 'string' || !TURN_ID_PATTERN.test(turnId)) {
+    throw new Error('Invalid turnId')
+  }
+  return turnId
+}
+
 export function parseMessage(line) {
-  const message = JSON.parse(line)
-  if (!message || typeof message.type !== 'string') {
+  if (Buffer.byteLength(line, 'utf8') > MAX_MESSAGE_BYTES) {
+    throw new Error('Protocol message too large')
+  }
+  let message
+  try {
+    message = JSON.parse(line)
+  } catch (error) {
+    throw new Error(`Invalid JSON: ${error.message}`)
+  }
+  if (!message || typeof message !== 'object' || Array.isArray(message)) {
+    throw new Error('Protocol message must be an object')
+  }
+  if (hasDangerousKeys(message)) {
+    throw new Error('Protocol message contains disallowed keys')
+  }
+  if (typeof message.type !== 'string') {
     throw new Error('Protocol message requires a type')
+  }
+  if (!INPUT_MESSAGE_TYPES.has(message.type)) {
+    throw new Error(`Unknown message type: ${message.type}`)
+  }
+  validateTurnId(message.turnId)
+  if (message.type === MESSAGE_TYPES.START_TURN && message.messages !== undefined && !Array.isArray(message.messages)) {
+    throw new Error('start_turn messages must be an array')
   }
   return message
 }
