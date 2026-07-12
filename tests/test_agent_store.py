@@ -1,6 +1,12 @@
+import asyncio
+import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.agent.models import AgentStateConflict, ModelRef
 from core.agent.store import AgentStore
@@ -82,6 +88,79 @@ class AgentApiTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
+    def _api_request(self, method: str, path: str, json_body: dict | None = None):
+        async def run_request():
+            from core import api_server
+
+            body = json.dumps(json_body or {}).encode("utf-8") if json_body is not None else b""
+            messages = []
+            request_sent = False
+
+            async def receive():
+                nonlocal request_sent
+                if not request_sent:
+                    request_sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                messages.append(message)
+
+            await api_server.app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": method,
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode("utf-8"),
+                    "query_string": b"",
+                    "headers": [
+                        (api_server.API_TOKEN_HEADER.encode("latin-1"), b"test-token"),
+                        (b"content-type", b"application/json"),
+                    ],
+                    "client": ("127.0.0.1", 12345),
+                    "server": ("127.0.0.1", 18765),
+                },
+                receive,
+                send,
+            )
+            status_code = next((item["status"] for item in messages if item["type"] == "http.response.start"), 500)
+            response_body = b"".join(item.get("body", b"") for item in messages if item["type"] == "http.response.body")
+            return status_code, json.loads(response_body.decode("utf-8") or "{}")
+
+        with patch.dict(os.environ, {"CRAWSHRIMP_API_TOKEN": "test-token"}, clear=False):
+            return asyncio.run(run_request())
+
+    def test_importing_api_server_does_not_create_agent_runtime_db(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            script = """
+from pathlib import Path
+from core import api_server
+root = Path(__import__("os").environ["CRAWSHRIMP_DATA"])
+print("db_exists", (root / "agent-runtime.db").exists())
+print("db_files", sorted(p.name for p in root.glob("*agent*")))
+"""
+            env = dict(os.environ)
+            env.update({
+                "CRAWSHRIMP_DATA": temp_dir,
+                "CRAWSHRIMP_API_TOKEN": "test-token",
+                "PYTHONPATH": ".",
+            })
+            result = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=Path(__file__).resolve().parents[1],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("db_exists False", result.stdout)
+        self.assertIn("db_files []", result.stdout)
+
     def test_agent_session_and_event_routes_use_store_backed_service(self):
         from core import api_server
         from core.agent.service import AgentService
@@ -110,6 +189,21 @@ class AgentApiTests(unittest.TestCase):
 
         self.assertEqual(session["model_ref"]["provider_id"], "codex")
         self.assertEqual(events["events"][0]["sequence"], 1)
+
+    def test_missing_turn_events_route_returns_404(self):
+        from core import api_server
+        from core.agent.service import AgentService
+
+        original_service = api_server.agent_service
+        api_server.agent_service = AgentService(AgentStore(self.db_path))
+        try:
+            status_code, body = self._api_request("GET", "/agent/turns/turn-does-not-exist/events")
+        finally:
+            api_server.agent_service.close()
+            api_server.agent_service = original_service
+
+        self.assertEqual(status_code, 404)
+        self.assertEqual(body["detail"], "agent turn not found")
 
 
 if __name__ == "__main__":

@@ -80,7 +80,17 @@ _run_logs: dict = {}   # job_id -> list[str]
 _run_status: dict = {} # job_id -> {'status', 'run_id', 'records'}
 _run_controls: dict = {}  # job_id -> {'task', 'pause_requested', 'stop_requested', 'resume_event', ...}
 _task_locks: dict[str, asyncio.Lock] = {}
-agent_service = AgentService(AgentStore(runtime_paths.data_root() / "agent-runtime.db"))
+agent_service: AgentService | None = None
+_agent_service_lock = threading.Lock()
+
+
+def _get_agent_service() -> AgentService:
+    global agent_service
+    if agent_service is None:
+        with _agent_service_lock:
+            if agent_service is None:
+                agent_service = AgentService(AgentStore(runtime_paths.data_root() / "agent-runtime.db"))
+    return agent_service
 
 ACTIVE_LIVE_STATUSES = {"running", "pausing", "paused", "stopping"}
 TMALL_OPS_ADAPTER_ID = "tmall-ops-assistant"
@@ -6129,13 +6139,13 @@ def get_tmall_ai_image_approval_board(batch_id: str, token: str = ""):
 
 @app.post("/agent/sessions")
 def create_agent_session(req: AgentSessionCreateRequest):
-    return agent_service.create_session(req.mode, req.model)
+    return _get_agent_service().create_session(req.mode, req.model)
 
 
 @app.post("/agent/turns")
 def create_agent_turn(req: AgentTurnCreateRequest):
     try:
-        return agent_service.create_turn(req.session_id, req.content, req.mode, req.model)
+        return _get_agent_service().create_turn(req.session_id, req.content, req.mode, req.model)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent session not found") from exc
 
@@ -6143,7 +6153,7 @@ def create_agent_turn(req: AgentTurnCreateRequest):
 @app.get("/agent/turns/{turn_id}")
 def get_agent_turn(turn_id: str):
     try:
-        return agent_service.get_turn(turn_id)
+        return _get_agent_service().get_turn(turn_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
 
@@ -6151,7 +6161,7 @@ def get_agent_turn(turn_id: str):
 @app.get("/agent/turns/{turn_id}/events")
 def list_agent_events(turn_id: str, after: int = 0):
     try:
-        return {"events": agent_service.list_events(turn_id, after)}
+        return {"events": _get_agent_service().list_events(turn_id, after)}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
     except AgentStateConflict as exc:

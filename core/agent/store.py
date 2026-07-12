@@ -249,6 +249,12 @@ class AgentStore:
 
     def list_events(self, turn_id: str, after_sequence: int = 0) -> list[dict]:
         with self._connect() as conn:
+            turn_exists = conn.execute(
+                "SELECT 1 FROM agent_turns WHERE turn_id=?",
+                (turn_id,),
+            ).fetchone()
+            if turn_exists is None:
+                raise KeyError(turn_id)
             rows = conn.execute(
                 """
                 SELECT * FROM agent_events
