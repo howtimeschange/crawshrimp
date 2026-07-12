@@ -11,6 +11,7 @@
     "build:mac:ci": "vite build && node scripts/run-electron-builder.js --mac --publish=never",
     "build:win": "vite build && node scripts/run-electron-builder.js --win --publish=never",
     "vite:build": "vite build",
+    "screencast:spike": "node scripts/screencast-spike.js --cdp http://127.0.0.1:9222 --duration 600000 --slow-consumer 120",
     "test": "node --test src/*.test.js src/renderer/utils/*.test.js scripts/*.test.js",
     "test:update-artifacts": "node --test scripts/validate-update-artifacts.test.js"
   },
