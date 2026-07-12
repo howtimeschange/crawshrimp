@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import asyncio
 import os
 import subprocess
 import sqlite3
@@ -208,6 +209,7 @@ class BrowserRuntimeService:
         close_target=None,
     ) -> BrowserBinding:
         target_id = ""
+        binding: BrowserBinding | None = None
         try:
             runtime = self.store.get_active_runtime()
             if not runtime:
@@ -235,10 +237,17 @@ class BrowserRuntimeService:
             ))
             data_sink.mark_run_dispatched(run_id, binding.binding_id)
             return binding
-        except Exception as exc:
+        except BaseException as exc:
             data_sink.fail_run(run_id, str(exc))
+            if binding is not None:
+                try:
+                    self.release_binding(binding.binding_id, run_uid)
+                except BrowserWorkspaceError:
+                    pass
             if target_id and close_target is not None:
                 await close_target(target_id)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise BindingAllocationError(str(exc)) from exc
 
     async def compensate_failed_allocation(self, run_uid: str, close_target=None) -> None:

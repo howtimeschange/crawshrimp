@@ -76,16 +76,30 @@ class BrowserLockLease:
         if self._released:
             return
         self._released = True
+        cleanup_task = asyncio.get_running_loop().create_task(self._release_all())
+        cancelled = False
+        while not cleanup_task.done():
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError()
+
+    async def _release_all(self) -> None:
         while self._releases:
             kind, lock = self._releases.pop()
-            if kind == "global":
-                await self._concurrency._release_global()
-            elif kind == "site_read":
-                await lock.release_read()
-            elif kind == "site_write":
-                await lock.release_write()
-            elif kind == "foreground":
-                lock.release()
+            try:
+                if kind == "global":
+                    await self._concurrency._release_global()
+                elif kind == "site_read":
+                    await lock.release_read()
+                elif kind == "site_write":
+                    await lock.release_write()
+                elif kind == "foreground":
+                    lock.release()
+            except BaseException:
+                continue
 
 
 class RunConcurrency:
@@ -128,7 +142,7 @@ class RunConcurrency:
                 acquire_order.append("foreground")
 
             return BrowserLockLease(self, run_uid, releases, acquire_order)
-        except Exception:
+        except BaseException:
             lease = BrowserLockLease(self, run_uid, releases, acquire_order)
             await lease.release()
             raise

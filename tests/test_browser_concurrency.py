@@ -93,6 +93,66 @@ class BrowserConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         )
         await next_lease.release()
 
+    async def test_cancelled_waiter_blocked_on_site_lock_releases_global_slot(self):
+        concurrency = RunConcurrency(global_limit=2)
+        first = await concurrency.acquire(
+            {"binding_id": "bb_1", "run_uid": "run_1", "site_scope": "temu-seller"},
+            BrowserConcurrencyPolicy(mode="exclusive", site_scope="temu-seller"),
+        )
+
+        waiter = asyncio.create_task(concurrency.acquire(
+            {"binding_id": "bb_2", "run_uid": "run_2", "site_scope": "temu-seller"},
+            BrowserConcurrencyPolicy(mode="exclusive", site_scope="temu-seller"),
+        ))
+        for _ in range(50):
+            if concurrency.active_count == 2:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(concurrency.active_count, 2)
+
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        self.assertEqual(concurrency.active_count, 1)
+
+        await first.release()
+        self.assertEqual(concurrency.active_count, 0)
+        next_lease = await concurrency.acquire(
+            {"binding_id": "bb_3", "run_uid": "run_3", "site_scope": "temu-seller"},
+            BrowserConcurrencyPolicy(mode="exclusive", site_scope="temu-seller"),
+        )
+        await next_lease.release()
+
+    async def test_cancelled_waiter_blocked_on_foreground_releases_global_and_site(self):
+        concurrency = RunConcurrency(global_limit=2)
+        first = await concurrency.acquire(
+            {"binding_id": "bb_1", "run_uid": "run_1", "site_scope": "temu-seller"},
+            BrowserConcurrencyPolicy(mode="read_safe", site_scope="temu-seller", requires_foreground=True),
+        )
+
+        waiter = asyncio.create_task(concurrency.acquire(
+            {"binding_id": "bb_2", "run_uid": "run_2", "site_scope": "temu-seller"},
+            BrowserConcurrencyPolicy(mode="read_safe", site_scope="temu-seller", requires_foreground=True),
+        ))
+        for _ in range(50):
+            if concurrency.active_count == 2:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(concurrency.active_count, 2)
+
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        self.assertEqual(concurrency.active_count, 1)
+
+        await first.release()
+        self.assertEqual(concurrency.active_count, 0)
+        next_lease = await concurrency.acquire(
+            {"binding_id": "bb_3", "run_uid": "run_3", "site_scope": "temu-seller"},
+            BrowserConcurrencyPolicy(mode="exclusive", site_scope="temu-seller", requires_foreground=True),
+        )
+        await next_lease.release()
+
     async def test_lock_acquire_order_is_global_site_foreground(self):
         concurrency = RunConcurrency(global_limit=2)
         lease = await concurrency.acquire(

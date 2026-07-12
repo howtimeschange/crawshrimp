@@ -142,3 +142,78 @@ Notes:
 - Task 12 still needs JSRunner owner/binding rewiring. Until then, background execution receives `__browser_binding_id` but JSRunner still uses the existing tab-selection logic.
 - Normal task completion releases the binding and lock but does not close the task tab. Task 11 only required precise target compensation for allocation/dispatch failure.
 - `RunConcurrency` uses in-process locks. SQLite remains authority for run/binding identity, but lock state is runtime-local by design for the current backend process.
+
+## Quality Review Fixes
+
+Quality review file: `.superpowers/sdd/task-11-quality-review.md`.
+
+RED command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_browser_concurrency tests.test_browser_run_binding -v
+```
+
+Initial result: FAILED as expected.
+
+- Cancelled waiter blocked on site lock leaked the global slot.
+- Cancelled waiter blocked on foreground leaked global/site state.
+- `allocate_for_run()` left an active binding when `mark_run_dispatched()` failed.
+- `_start_task_run()` cancellation during concurrency acquire did not close the owned target.
+- `_cleanup_browser_run_resources` did not exist yet.
+
+Fixes:
+
+- `RunConcurrency.acquire()` now catches `BaseException`, unwinds partial acquisitions, and re-raises.
+- `BrowserLockLease.release()` now runs release-unwind in a shielded cleanup task and re-raises cancellation after cleanup completes.
+- `allocate_for_run()` now tracks inserted binding and releases it with owner `run_uid` before closing the owned target on post-insert failure.
+- `_start_task_run()` pre-dispatch saga now catches cancellation/BaseException, marks the run failed, compensates the owned binding/target, releases any lease, ends the runtime operation, and re-raises.
+- `_run_task_background()` now uses `_cleanup_browser_run_resources()` so lease, binding, and operation cleanup are all attempted even if cleanup is interrupted by another cancellation.
+- Cleanup helpers use `asyncio.get_running_loop().create_task()` so tests or callers patching `asyncio.create_task` for dispatch failure do not disable cleanup.
+
+GREEN quality-focused:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_browser_concurrency tests.test_browser_run_binding -v
+```
+
+Result: OK, 14 tests.
+
+GREEN affected:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding tests.test_browser_concurrency tests.test_api_task_lifecycle tests.test_temu_manifest -v
+```
+
+Result: OK, 57 tests.
+
+Full revalidation after quality fixes:
+
+```bash
+PYTHONPATH=. python3 -m unittest discover -s tests -p 'test*.py' -v
+```
+
+Result: OK, 676 tests, 1 skipped.
+
+```bash
+cd app && npm test
+```
+
+Result: OK, 275 tests.
+
+```bash
+cd app && npx vite build
+```
+
+Result: OK.
+
+```bash
+git diff --check
+```
+
+Result: OK.
+
+Notes:
+
+- Root `npm test` / root `npm run build` still fail because the worktree root has no `package.json`.
+- `cd app && npm run build` still passes Vite and agent-worker build, then fails in electron-builder after-pack because `app/python-dist/mac-arm64` is not present.
+- Minor writer fairness remains intentionally unfixed per review guidance.

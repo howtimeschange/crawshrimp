@@ -7766,15 +7766,85 @@ async def _run_task_background(
         for control_jid in control_jids:
             if _run_controls.get(control_jid) is run_control:
                 _run_controls.pop(control_jid, None)
+        await _cleanup_browser_run_resources(
+            concurrency_lease=concurrency_lease,
+            binding_id=binding_id,
+            run_uid=run_uid,
+            runtime_operation_token=runtime_operation_token,
+        )
+
+
+async def _await_cleanup_to_completion(cleanup_coro) -> None:
+    cleanup_task = asyncio.get_running_loop().create_task(cleanup_coro)
+    cancelled = False
+    while not cleanup_task.done():
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError()
+
+
+async def _cleanup_browser_run_resources(
+    *,
+    concurrency_lease=None,
+    binding_id: str = "",
+    run_uid: str = "",
+    runtime_operation_token: str = "",
+) -> None:
+    async def cleanup() -> None:
         if concurrency_lease is not None:
-            await concurrency_lease.release()
+            try:
+                await concurrency_lease.release()
+            except BaseException:
+                logger.debug("browser concurrency lease release skipped for %s", run_uid, exc_info=True)
         if binding_id and run_uid:
             try:
                 browser_workspace.release_binding(binding_id, run_uid)
-            except BrowserWorkspaceError:
+            except BaseException:
                 logger.debug("browser binding release skipped for %s", binding_id, exc_info=True)
         if runtime_operation_token:
-            runtime_install_guard.end_operation(runtime_operation_token)
+            try:
+                runtime_install_guard.end_operation(runtime_operation_token)
+            except BaseException:
+                logger.debug("runtime operation cleanup skipped for %s", run_uid or binding_id, exc_info=True)
+
+    await _await_cleanup_to_completion(cleanup())
+
+
+async def _cleanup_pre_dispatch_browser_saga(
+    *,
+    concurrency_lease=None,
+    binding=None,
+    run_uid: str = "",
+    run_id: int | None = None,
+    runtime_operation_token: str = "",
+    error: str = "browser binding allocation failed",
+) -> None:
+    async def cleanup() -> None:
+        if concurrency_lease is not None:
+            try:
+                await concurrency_lease.release()
+            except BaseException:
+                logger.debug("browser concurrency lease release skipped for %s", run_uid, exc_info=True)
+        if binding is not None and run_uid:
+            try:
+                await browser_workspace.compensate_failed_allocation(run_uid, _close_browser_workspace_target)
+            except BaseException:
+                logger.debug("browser allocation compensation skipped for %s", run_uid, exc_info=True)
+        if run_id is not None:
+            try:
+                data_sink.fail_run(run_id, error)
+            except BaseException:
+                logger.debug("run failure persistence skipped for %s", run_uid, exc_info=True)
+        if runtime_operation_token:
+            try:
+                runtime_install_guard.end_operation(runtime_operation_token)
+            except BaseException:
+                logger.debug("runtime operation cleanup skipped for %s", run_uid, exc_info=True)
+
+    await _await_cleanup_to_completion(cleanup())
 
 
 async def _create_browser_workspace_target(url: str) -> dict:
@@ -7850,19 +7920,34 @@ async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] 
             )
             concurrency_lease = await run_concurrency.acquire(binding, policy)
     except BrowserConcurrencyBusy as exc:
-        if run_id is not None:
-            data_sink.fail_run(run_id, str(exc))
-        if binding is not None:
-            await browser_workspace.compensate_failed_allocation(run_uid, _close_browser_workspace_target)
-        runtime_install_guard.end_operation(runtime_operation_token)
+        await _cleanup_pre_dispatch_browser_saga(
+            concurrency_lease=concurrency_lease,
+            binding=binding,
+            run_uid=run_uid,
+            run_id=run_id,
+            runtime_operation_token=runtime_operation_token,
+            error=str(exc),
+        )
         raise HTTPException(409, str(exc)) from exc
     except BrowserWorkspaceError as exc:
-        runtime_install_guard.end_operation(runtime_operation_token)
+        await _cleanup_pre_dispatch_browser_saga(
+            concurrency_lease=concurrency_lease,
+            binding=binding,
+            run_uid=run_uid,
+            run_id=run_id,
+            runtime_operation_token=runtime_operation_token,
+            error=str(exc),
+        )
         raise _browser_workspace_http_error(exc) from exc
-    except Exception:
-        if run_id is not None:
-            data_sink.fail_run(run_id, "browser binding allocation failed")
-        runtime_install_guard.end_operation(runtime_operation_token)
+    except BaseException as exc:
+        await _cleanup_pre_dispatch_browser_saga(
+            concurrency_lease=concurrency_lease,
+            binding=binding,
+            run_uid=run_uid,
+            run_id=run_id,
+            runtime_operation_token=runtime_operation_token,
+            error="browser binding allocation cancelled" if isinstance(exc, asyncio.CancelledError) else "browser binding allocation failed",
+        )
         raise
     background_coro = _run_task_background(
         adapter_id,
@@ -7880,13 +7965,14 @@ async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] 
         task_handle = asyncio.create_task(background_coro)
     except BaseException:
         background_coro.close()
-        if concurrency_lease is not None:
-            await concurrency_lease.release()
-        if binding is not None:
-            await browser_workspace.compensate_failed_allocation(run_uid, _close_browser_workspace_target)
-        if run_id is not None:
-            data_sink.fail_run(run_id, "create task failed")
-        runtime_install_guard.end_operation(runtime_operation_token)
+        await _cleanup_pre_dispatch_browser_saga(
+            concurrency_lease=concurrency_lease,
+            binding=binding,
+            run_uid=run_uid,
+            run_id=run_id,
+            runtime_operation_token=runtime_operation_token,
+            error="create task failed",
+        )
         raise
     run_control['task'] = task_handle
     for control_jid in control_jids:
