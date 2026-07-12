@@ -3,7 +3,7 @@ from __future__ import annotations
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from core.agent.models import Risk, ToolInvocation
+from core.agent.models import ApprovalStateConflict, Risk, ToolInvocation
 from core.agent.policy import canonical_args_hash
 from core.agent.store import AgentStore
 
@@ -69,6 +69,8 @@ class ApprovalService:
         return self.store.update_approval_state(approval_id, state)
 
     def consume(self, approval_id: str, invocation: ToolInvocation) -> dict:
+        expired = False
+        consumed = None
         with self.store.transaction(immediate=True) as conn:
             ticket = self.store.get_approval(approval_id, conn=conn)
             self._assert_binding(ticket, invocation)
@@ -78,8 +80,12 @@ class ApprovalService:
                 raise ApprovalNotUsable(ticket["state"])
             if parse_iso(ticket["expires_at"]) <= utc_now():
                 self.store.expire_approval(approval_id, conn=conn)
-                raise ApprovalExpired(approval_id)
-            return self.store.mark_approval_consumed(approval_id, conn=conn)
+                expired = True
+            else:
+                consumed = self.store.mark_approval_consumed(approval_id, conn=conn)
+        if expired:
+            raise ApprovalExpired(approval_id)
+        return consumed
 
     def _assert_binding(self, ticket: dict, invocation: ToolInvocation) -> None:
         normalized = self._normalized_invocation(invocation)
@@ -93,6 +99,8 @@ class ApprovalService:
             "artifact_hash",
             "risk_effect_level",
             "risk_egress_level",
+            "scope",
+            "nonce",
             "browser_generation",
         ]
         for field in fields:
@@ -113,5 +121,7 @@ class ApprovalService:
             "artifact_hash": item.artifact_hash or "",
             "risk_effect_level": risk.effect_level,
             "risk_egress_level": risk.egress_level,
+            "scope": item.approval_scope,
+            "nonce": item.approval_nonce,
             "browser_generation": item.browser_generation,
         }

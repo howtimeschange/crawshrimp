@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from core.agent.models import AgentStateConflict, ModelRef
+from core.agent.models import AgentStateConflict, ApprovalStateConflict, ModelRef
 
 
 ACTIVE_TURN_STATUSES = {"queued", "running"}
@@ -540,7 +540,7 @@ class AgentStore:
                 ).fetchone()
                 if existing is None:
                     raise KeyError(approval_id)
-                raise ValueError(f"approval is not pending: {existing['state']}")
+                raise ApprovalStateConflict(approval_id, existing["state"], {"pending"})
         return self.get_approval(approval_id)
 
     def expire_approval(self, approval_id: str, conn: sqlite3.Connection | None = None) -> dict:

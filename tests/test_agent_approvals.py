@@ -14,6 +14,7 @@ from core.agent.approvals import (
     ApprovalExpired,
     ApprovalNotUsable,
     ApprovalService,
+    ApprovalStateConflict,
 )
 from core.agent.models import ModelRef, ToolInvocation
 from core.agent.service import AgentService
@@ -48,17 +49,76 @@ class AgentApprovalTests(unittest.TestCase):
         payload.update(overrides)
         return ToolInvocation(**payload)
 
+    def approved_invocation(self, ticket: dict, **overrides):
+        payload = {
+            "approval_scope": ticket["scope"],
+            "approval_nonce": ticket["nonce"],
+        }
+        payload.update(overrides)
+        return self.invocation(**payload)
+
+    def _api_request(self, method: str, path: str, json_body: dict | None = None):
+        async def run_request():
+            from core import api_server
+
+            body = json.dumps(json_body or {}).encode("utf-8") if json_body is not None else b""
+            messages = []
+            sent = False
+
+            async def receive():
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                messages.append(message)
+
+            original_service = api_server.agent_service
+            api_server.agent_service = AgentService(self.store)
+            try:
+                await api_server.app(
+                    {
+                        "type": "http",
+                        "asgi": {"version": "3.0"},
+                        "http_version": "1.1",
+                        "method": method,
+                        "scheme": "http",
+                        "path": path,
+                        "raw_path": path.encode("utf-8"),
+                        "query_string": b"",
+                        "headers": [
+                            (api_server.API_TOKEN_HEADER.encode("latin-1"), b"test-token"),
+                            (b"content-type", b"application/json"),
+                        ],
+                        "client": ("127.0.0.1", 12345),
+                        "server": ("127.0.0.1", 18765),
+                    },
+                    receive,
+                    send,
+                )
+            finally:
+                api_server.agent_service = original_service
+
+            status = next(item["status"] for item in messages if item["type"] == "http.response.start")
+            response_body = b"".join(item.get("body", b"") for item in messages if item["type"] == "http.response.body")
+            return status, json.loads(response_body.decode("utf-8") or "{}")
+
+        with patch.dict(os.environ, {"CRAWSHRIMP_API_TOKEN": "test-token"}, clear=False):
+            return asyncio.run(run_request())
+
     def test_ticket_is_single_use_and_rejects_changed_args(self):
         ticket = self.approvals.issue(self.invocation(args={"path": "a.xlsx"}), expires_in=60)
         self.approvals.decide(ticket["approval_id"], "allow_once")
 
-        consumed = self.approvals.consume(ticket["approval_id"], self.invocation(args={"path": "a.xlsx"}))
+        consumed = self.approvals.consume(ticket["approval_id"], self.approved_invocation(ticket, args={"path": "a.xlsx"}))
 
         self.assertEqual(consumed["state"], "consumed")
         with self.assertRaises(ApprovalAlreadyConsumed):
-            self.approvals.consume(ticket["approval_id"], self.invocation(args={"path": "a.xlsx"}))
+            self.approvals.consume(ticket["approval_id"], self.approved_invocation(ticket, args={"path": "a.xlsx"}))
         with self.assertRaises(ApprovalBindingMismatch):
-            self.approvals.consume(ticket["approval_id"], self.invocation(args={"path": "b.xlsx"}))
+            self.approvals.consume(ticket["approval_id"], self.approved_invocation(ticket, args={"path": "b.xlsx"}))
 
     def test_ticket_binds_artifact_scope_nonce_and_browser_generation(self):
         ticket = self.approvals.issue(self.invocation(), expires_in=60, scope="current_tab")
@@ -67,26 +127,40 @@ class AgentApprovalTests(unittest.TestCase):
         self.assertRegex(ticket["nonce"], r"^[A-Za-z0-9_-]{32,}$")
         self.assertEqual(ticket["browser_generation"], "browser-gen-1")
         with self.assertRaises(ApprovalBindingMismatch):
-            self.approvals.consume(ticket["approval_id"], self.invocation(artifact_hash="sha256:artifact-b"))
+            self.approvals.consume(ticket["approval_id"], self.approved_invocation(ticket, artifact_hash="sha256:artifact-b"))
         with self.assertRaises(ApprovalBindingMismatch):
-            self.approvals.consume(ticket["approval_id"], self.invocation(browser_generation="browser-gen-2"))
+            self.approvals.consume(ticket["approval_id"], self.approved_invocation(ticket, browser_generation="browser-gen-2"))
+        with self.assertRaises(ApprovalBindingMismatch):
+            self.approvals.consume(ticket["approval_id"], self.invocation(approval_scope=ticket["scope"]))
+        with self.assertRaises(ApprovalBindingMismatch):
+            self.approvals.consume(ticket["approval_id"], self.approved_invocation(ticket, approval_nonce="wrong-nonce"))
+        with self.assertRaises(ApprovalBindingMismatch):
+            self.approvals.consume(ticket["approval_id"], self.approved_invocation(ticket, approval_scope="other_scope"))
+
+        self.approvals.decide(ticket["approval_id"], "allow_once")
+        consumed = self.approvals.consume(ticket["approval_id"], self.approved_invocation(ticket))
+
+        self.assertEqual(consumed["state"], "consumed")
 
     def test_rejected_and_expired_tickets_are_not_usable(self):
         rejected = self.approvals.issue(self.invocation(tool_call_id="call-rejected"), expires_in=60)
         self.approvals.decide(rejected["approval_id"], "reject")
         with self.assertRaises(ApprovalNotUsable):
-            self.approvals.consume(rejected["approval_id"], self.invocation(tool_call_id="call-rejected"))
+            self.approvals.consume(rejected["approval_id"], self.approved_invocation(rejected, tool_call_id="call-rejected"))
 
         expired = self.approvals.issue(self.invocation(tool_call_id="call-expired"), expires_in=-1)
         self.approvals.decide(expired["approval_id"], "allow_once")
         with self.assertRaises(ApprovalExpired):
-            self.approvals.consume(expired["approval_id"], self.invocation(tool_call_id="call-expired"))
+            self.approvals.consume(expired["approval_id"], self.approved_invocation(expired, tool_call_id="call-expired"))
+        persisted = self.store.get_approval(expired["approval_id"])
+        self.assertEqual(persisted["state"], "expired")
+        self.assertIsNone(persisted["consumed_at"])
 
     def test_pending_ticket_pauses_until_allow_once_decision(self):
         ticket = self.approvals.issue(self.invocation(tool_call_id="call-pending"), expires_in=60)
 
         with self.assertRaises(ApprovalNotUsable) as raised:
-            self.approvals.consume(ticket["approval_id"], self.invocation(tool_call_id="call-pending"))
+            self.approvals.consume(ticket["approval_id"], self.approved_invocation(ticket, tool_call_id="call-pending"))
         persisted = self.store.get_approval(ticket["approval_id"])
 
         self.assertEqual(str(raised.exception), "pending")
@@ -94,19 +168,19 @@ class AgentApprovalTests(unittest.TestCase):
         self.assertIsNone(persisted["consumed_at"])
 
         self.approvals.decide(ticket["approval_id"], "allow_once")
-        consumed = self.approvals.consume(ticket["approval_id"], self.invocation(tool_call_id="call-pending"))
+        consumed = self.approvals.consume(ticket["approval_id"], self.approved_invocation(ticket, tool_call_id="call-pending"))
 
         self.assertEqual(consumed["state"], "consumed")
 
     def test_consumed_ticket_cannot_be_reapproved(self):
         ticket = self.approvals.issue(self.invocation(tool_call_id="call-resurrect"), expires_in=60)
         self.approvals.decide(ticket["approval_id"], "allow_once")
-        self.approvals.consume(ticket["approval_id"], self.invocation(tool_call_id="call-resurrect"))
+        self.approvals.consume(ticket["approval_id"], self.approved_invocation(ticket, tool_call_id="call-resurrect"))
 
-        with self.assertRaisesRegex(ValueError, "not pending"):
+        with self.assertRaisesRegex(ApprovalStateConflict, "consumed"):
             self.approvals.decide(ticket["approval_id"], "allow_once")
         with self.assertRaises(ApprovalAlreadyConsumed):
-            self.approvals.consume(ticket["approval_id"], self.invocation(tool_call_id="call-resurrect"))
+            self.approvals.consume(ticket["approval_id"], self.approved_invocation(ticket, tool_call_id="call-resurrect"))
 
     def test_concurrent_double_consume_succeeds_once(self):
         ticket = self.approvals.issue(self.invocation(tool_call_id="call-race"), expires_in=60)
@@ -120,7 +194,7 @@ class AgentApprovalTests(unittest.TestCase):
             try:
                 result = ApprovalService(AgentStore(self.store.db_path)).consume(
                     ticket["approval_id"],
-                    self.invocation(tool_call_id="call-race"),
+                    self.approved_invocation(ticket, tool_call_id="call-race"),
                 )
             except Exception as exc:
                 result = exc
@@ -156,7 +230,7 @@ class AgentApprovalTests(unittest.TestCase):
             )
             consumed = api_server.consume_agent_approval(
                 issued["approval_id"],
-                api_server.AgentApprovalConsumeRequest(invocation=self.invocation()),
+                api_server.AgentApprovalConsumeRequest(invocation=self.approved_invocation(issued)),
             )
         finally:
             api_server.agent_service = original_service
@@ -165,58 +239,50 @@ class AgentApprovalTests(unittest.TestCase):
         self.assertEqual(consumed["state"], "consumed")
 
     def test_http_missing_approval_returns_404(self):
-        async def run_request():
-            from core import api_server
-
-            body = json.dumps({"decision": "allow_once"}).encode("utf-8")
-            messages = []
-            sent = False
-
-            async def receive():
-                nonlocal sent
-                if not sent:
-                    sent = True
-                    return {"type": "http.request", "body": body, "more_body": False}
-                return {"type": "http.disconnect"}
-
-            async def send(message):
-                messages.append(message)
-
-            original_service = api_server.agent_service
-            api_server.agent_service = AgentService(self.store)
-            try:
-                await api_server.app(
-                    {
-                        "type": "http",
-                        "asgi": {"version": "3.0"},
-                        "http_version": "1.1",
-                        "method": "POST",
-                        "scheme": "http",
-                        "path": "/agent/approvals/missing/decision",
-                        "raw_path": b"/agent/approvals/missing/decision",
-                        "query_string": b"",
-                        "headers": [
-                            (api_server.API_TOKEN_HEADER.encode("latin-1"), b"test-token"),
-                            (b"content-type", b"application/json"),
-                        ],
-                        "client": ("127.0.0.1", 12345),
-                        "server": ("127.0.0.1", 18765),
-                    },
-                    receive,
-                    send,
-                )
-            finally:
-                api_server.agent_service = original_service
-
-            status = next(item["status"] for item in messages if item["type"] == "http.response.start")
-            response_body = b"".join(item.get("body", b"") for item in messages if item["type"] == "http.response.body")
-            return status, json.loads(response_body.decode("utf-8") or "{}")
-
-        with patch.dict(os.environ, {"CRAWSHRIMP_API_TOKEN": "test-token"}, clear=False):
-            status, body = asyncio.run(run_request())
+        status, body = self._api_request("POST", "/agent/approvals/missing/decision", {"decision": "allow_once"})
 
         self.assertEqual(status, 404)
         self.assertEqual(body["detail"], "agent approval not found")
+
+    def test_http_decision_reports_invalid_input_and_state_conflict_separately(self):
+        invalid = self.approvals.issue(self.invocation(tool_call_id="call-invalid-decision"), expires_in=60)
+
+        invalid_status, invalid_body = self._api_request(
+            "POST",
+            f"/agent/approvals/{invalid['approval_id']}/decision",
+            {"decision": "pause"},
+        )
+
+        self.assertEqual(invalid_status, 400)
+        self.assertIn("allow_once or reject", invalid_body["detail"])
+
+        consumed = self.approvals.issue(self.invocation(tool_call_id="call-conflict-consumed"), expires_in=60)
+        self.approvals.decide(consumed["approval_id"], "allow_once")
+        self.approvals.consume(
+            consumed["approval_id"],
+            self.approved_invocation(consumed, tool_call_id="call-conflict-consumed"),
+        )
+
+        consumed_status, consumed_body = self._api_request(
+            "POST",
+            f"/agent/approvals/{consumed['approval_id']}/decision",
+            {"decision": "allow_once"},
+        )
+
+        self.assertEqual(consumed_status, 409)
+        self.assertIn("state conflict", consumed_body["detail"])
+
+        rejected = self.approvals.issue(self.invocation(tool_call_id="call-conflict-rejected"), expires_in=60)
+        self.approvals.decide(rejected["approval_id"], "reject")
+
+        rejected_status, rejected_body = self._api_request(
+            "POST",
+            f"/agent/approvals/{rejected['approval_id']}/decision",
+            {"decision": "allow_once"},
+        )
+
+        self.assertEqual(rejected_status, 409)
+        self.assertIn("state conflict", rejected_body["detail"])
 
 
 if __name__ == "__main__":

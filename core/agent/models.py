@@ -24,6 +24,17 @@ class ToolInvocation(BaseModel):
     artifact_hash: str = ""
     risk: Risk | dict | None = None
     browser_generation: str | None = None
+    approval_scope: str | None = None
+    approval_nonce: str | None = None
+
+
+class ApprovalStateConflict(RuntimeError):
+    def __init__(self, approval_id: str, current: str, expected: set[str]):
+        self.approval_id = approval_id
+        self.current = current
+        self.expected = set(expected)
+        expected_label = ", ".join(sorted(expected))
+        super().__init__(f"approval {approval_id} is {current}; expected one of: {expected_label}")
 
 
 class AgentStateConflict(RuntimeError):

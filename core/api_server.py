@@ -41,6 +41,7 @@ from core.agent.approvals import (
     ApprovalBindingMismatch,
     ApprovalExpired,
     ApprovalNotUsable,
+    ApprovalStateConflict,
 )
 from core.agent.models import AgentStateConflict, ModelRef, ToolInvocation
 from core.agent.providers import ProviderNetworkError, UnknownProviderError
@@ -6208,6 +6209,8 @@ def decide_agent_approval(approval_id: str, req: AgentApprovalDecisionRequest):
         return ApprovalService(_get_agent_service().store).decide(approval_id, req.decision)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent approval not found") from exc
+    except ApprovalStateConflict as exc:
+        raise HTTPException(status_code=409, detail=f"agent approval state conflict: {exc}") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
