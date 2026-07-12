@@ -1,0 +1,111 @@
+const FORBIDDEN_TOOL_NAMES = new Set(['shell', 'bash', 'read', 'write', 'edit', 'read_file', 'write_file', 'edit_file'])
+const TOOL_ROUND_LIMIT = 12
+
+function normalizeToolCallEvent(event) {
+  if (event?.type === 'tool_call') {
+    return { id: event.id, name: event.name, arguments: event.arguments || {} }
+  }
+  if (event?.type === 'toolcall_end' && event.toolCall) {
+    return {
+      id: event.toolCall.id,
+      name: event.toolCall.name,
+      arguments: event.toolCall.arguments || {},
+    }
+  }
+  return undefined
+}
+
+export function adaptProviderPayload(providerId, payload) {
+  if (providerId !== '1xm') return payload
+  const choice = payload?.tool_choice
+  if (!choice || typeof choice !== 'object' || !choice.function?.name) return payload
+  return { ...payload, tool_choice: { type: choice.type, name: choice.function.name } }
+}
+
+export function validateBootstrap(input = {}) {
+  const tools = Array.isArray(input.tools) ? input.tools : []
+  if (tools.length > 15) throw new Error('Bootstrap has too many tools')
+  for (const tool of tools) {
+    if (!tool?.name) throw new Error('Bootstrap tool name is required')
+    if (FORBIDDEN_TOOL_NAMES.has(tool.name)) throw new Error(`Forbidden tool name: ${tool.name}`)
+  }
+  const credentials = Array.isArray(input.credentials) ? input.credentials : []
+  if (credentials.length > 1) throw new Error('Bootstrap must include a single credential')
+  if (!input.provider?.id) throw new Error('Bootstrap provider is required')
+  return {
+    ...input,
+    tools,
+    credentials,
+  }
+}
+
+export function createWorkerRuntime({ bootstrap, provider, gateway }) {
+  const safeBootstrap = validateBootstrap(bootstrap)
+  const suppliedToolNames = new Set(safeBootstrap.tools.map((tool) => tool.name))
+  const activeTurns = new Map()
+
+  async function startTurn({ turnId, messages = [] }) {
+    if (!turnId) throw new Error('turnId is required')
+    if (activeTurns.has(turnId)) throw new Error(`Turn already active: ${turnId}`)
+
+    const controller = new AbortController()
+    const state = { aborted: false, controller }
+    activeTurns.set(turnId, state)
+
+    const toolResults = []
+    let toolRounds = 0
+    try {
+      while (!state.aborted) {
+        const stream = provider.stream({
+          model: safeBootstrap.provider,
+          messages,
+          tools: safeBootstrap.tools,
+          toolResults: [...toolResults],
+          signal: controller.signal,
+        })
+        let sawToolCall = false
+        for await (const event of stream) {
+          if (state.aborted) return { turnId, status: 'aborted', toolRounds }
+          const toolCall = normalizeToolCallEvent(event)
+          if (!toolCall) continue
+          sawToolCall = true
+          if (!suppliedToolNames.has(toolCall.name)) {
+            throw new Error(`Tool was not supplied by Gateway: ${toolCall.name}`)
+          }
+          if (toolRounds >= TOOL_ROUND_LIMIT) {
+            return { turnId, status: 'tool_round_limit', toolRounds }
+          }
+          await gateway.emit?.({ type: 'tool_started', turnId, toolCall })
+          const result = await gateway.callTool(toolCall)
+          if (state.aborted) return { turnId, status: 'aborted', toolRounds }
+          toolRounds += 1
+          toolResults.push({ toolCallId: toolCall.id, name: toolCall.name, result })
+          await gateway.emit?.({ type: 'tool_finished', turnId, toolCall, result })
+          if (toolRounds >= TOOL_ROUND_LIMIT) {
+            return { turnId, status: 'tool_round_limit', toolRounds }
+          }
+        }
+        if (!sawToolCall) {
+          return { turnId, status: 'completed', toolRounds }
+        }
+      }
+      return { turnId, status: 'aborted', toolRounds }
+    } finally {
+      activeTurns.delete(turnId)
+    }
+  }
+
+  async function abortTurn(turnId) {
+    const turn = activeTurns.get(turnId)
+    if (!turn) return { turnId, status: 'not_found' }
+    turn.aborted = true
+    turn.controller.abort()
+    return { turnId, status: 'aborting' }
+  }
+
+  return { startTurn, abortTurn, tools: safeBootstrap.tools }
+}
+
+export function makeRuntime(options) {
+  return createWorkerRuntime(options)
+}

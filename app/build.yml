@@ -60,6 +60,7 @@ dmg:
 files:
   - "src/**/*"
   - "dist/renderer/**/*"
+  - "dist/agent-worker/**/*"
   - "package.json"
   - "node_modules/**/*"
 
