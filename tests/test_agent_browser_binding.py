@@ -130,6 +130,33 @@ class AgentBrowserBindingTests(unittest.TestCase):
         self.assertEqual(runner.observe.call_args.kwargs["browser_binding_id"], binding.binding_id)
         self.assertEqual(runner.observe.call_args.kwargs["target_id"], "target-observe")
 
+    def test_observe_strips_private_target_runtime_fields_from_runner_output(self):
+        binding = self.bind(run_uid="run-observe", target_id="target-observe")
+        runner = Mock()
+        browser = BrowserCapabilities(observe_runner=runner, browser_workspace=self.browser_workspace)
+        runner.observe.return_value = {
+            "ok": True,
+            "browser_binding_id": binding.binding_id,
+            "run_uid": "run-observe",
+            "target_id": "target-observe",
+            "webSocketDebuggerUrl": "ws://private",
+            "runtime_generation": "g1",
+            "target_generation": 1,
+            "profile_path": "/private/profile",
+            "page": {"title": "Seller", "url": "https://seller.example.test"},
+            "dom": {"title": "Seller"},
+        }
+
+        result = browser.observe(session_id=self.session["session_id"], browser_binding_id=binding.binding_id)
+
+        self.assertEqual(result, {
+            "ok": True,
+            "browser_binding_id": binding.binding_id,
+            "run_uid": "run-observe",
+            "page": {"title": "Seller", "url": "https://seller.example.test"},
+            "dom": {"title": "Seller"},
+        })
+
     def test_public_binding_dto_excludes_private_runtime_and_target_fields(self):
         binding = self.bind()
 

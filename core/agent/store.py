@@ -1439,6 +1439,20 @@ class AgentStore:
             raise KeyError(tool_call_id)
         return self._run_ref_from_row(row)
 
+    def list_run_refs_for_turn(self, turn_id: str) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM agent_run_refs
+                WHERE turn_id=?
+                  AND state='submitted'
+                ORDER BY created_at ASC
+                """,
+                (turn_id,),
+            ).fetchall()
+        return [self._run_ref_from_row(row) for row in rows]
+
     def resolve_run_ref(self, run_ref: str, session_id: str) -> dict:
         with self._connect() as conn:
             row = conn.execute(

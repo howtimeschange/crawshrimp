@@ -12,7 +12,7 @@ from openpyxl import Workbook
 from core import api_server, data_sink
 from core.api_server import _read_local_excel
 from core.agent.capabilities.data import DataCapabilities
-from core.agent.models import ModelRef
+from core.agent.models import AgentStateConflict, ModelRef
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire
@@ -108,6 +108,8 @@ class AgentC1ToolTests(unittest.TestCase):
         result = asyncio.run(scripts.run(self.session_a["session_id"], self.turn_a["turn_id"], "call-direct-run", ref, {"time_range": "近7日"}))
 
         self.assertEqual(result["status"], "submitted")
+        self.assertFalse(result["terminal"])
+        self.assertFalse(result["success"])
         self.assertIn("run_ref", result)
         self.assertNotIn("run", result)
         with self.assertRaises(CapabilityBindingError):
@@ -323,6 +325,7 @@ class FakeRuntimeBridge:
         self.started = []
         self.controls = []
         self.fail_start = False
+        self.status_by_run = {}
 
     async def start_run(self, adapter_id: str, task_id: str, params: dict) -> dict:
         self.started.append((adapter_id, task_id, dict(params or {})))
@@ -331,7 +334,8 @@ class FakeRuntimeBridge:
         return {"ok": True, "run_id": f"{adapter_id}::{task_id}", "adapter_id": adapter_id, "task_id": task_id}
 
     def get_run(self, run_id: str) -> dict:
-        return {"run_id": run_id, "live": {"status": "running"}, "logs": ["line 1"]}
+        status = self.status_by_run.get(run_id, "running")
+        return {"run_id": run_id, "status": status, "live": {"status": status}, "logs": ["line 1"]}
 
     def control(self, run_id: str, action: str) -> dict:
         self.controls.append((run_id, action))
@@ -411,6 +415,9 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(first, second)
         self.assertIn("run_ref", first["output"])
+        self.assertEqual(first["output"]["status"], "submitted")
+        self.assertFalse(first["output"]["terminal"])
+        self.assertFalse(first["output"]["success"])
         self.assertNotIn("run", first["output"])
         self.assertNotIn("run_id", first["output"])
         self.assertEqual(self.bridge.started, [("temu", "goods_data", {"time_range": "近7日", "limit": 20})])
@@ -441,6 +448,9 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "idem-pause",
         )
 
+        self.assertEqual(status["output"]["status"], "running")
+        self.assertFalse(status["output"]["terminal"])
+        self.assertFalse(status["output"]["success"])
         self.assertEqual(status["output"]["live"]["status"], "running")
         self.assertEqual(paused["output"]["status"], "pauseed")
         self.assertEqual(self.bridge.controls, [("temu::goods_data", "pause")])
@@ -452,6 +462,32 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 {"run_ref": run_ref, "action": "delete"},
                 "idem-invalid-control",
             )
+
+    async def test_completed_turn_is_rejected_until_script_run_ref_is_terminal_success(self):
+        ref = await self._capability_ref()
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            submitted = await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-terminal-gate",
+                "scripts_run",
+                {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                "idem-terminal-gate",
+            )
+
+        with self.assertRaises(AgentStateConflict):
+            self.service.settle_turn(self.turn["turn_id"], "completed", {})
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "queued")
+
+        self.bridge.status_by_run["temu::goods_data"] = "failed"
+        with self.assertRaises(AgentStateConflict):
+            self.service.settle_turn(self.turn["turn_id"], "completed", {})
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "queued")
+
+        self.bridge.status_by_run["temu::goods_data"] = "completed"
+        settled = self.service.settle_turn(self.turn["turn_id"], "completed", {})
+
+        self.assertEqual(submitted["output"]["status"], "submitted")
+        self.assertEqual(settled["status"], "completed")
 
     async def test_scripts_run_failure_marks_tool_call_failed_and_releases_capability_ref(self):
         ref = await self._capability_ref()

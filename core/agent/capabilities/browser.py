@@ -29,7 +29,7 @@ class BrowserCapabilities:
                 runtime_generation=binding.runtime_generation,
                 target_generation=binding.target_generation,
             )
-            return dict(result or {})
+            return self._public_observe_result(dict(result or {}), binding)
         return asyncio.run(self.observe_async(session_id, current_tab_id, run_uid=run_uid, browser_binding_id=browser_binding_id))
 
     async def observe_async(self, session_id: str, current_tab_id: str = "", run_uid: str = "", browser_binding_id: str = "") -> dict:
@@ -44,7 +44,7 @@ class BrowserCapabilities:
             )
             if inspect.isawaitable(result):
                 result = await result
-            return dict(result or {})
+            return self._public_observe_result(dict(result or {}), binding)
         binding = self._resolve_binding(run_uid=run_uid, browser_binding_id=browser_binding_id)
         tab_id = binding.target_id
         bridge = get_bridge()
@@ -73,13 +73,16 @@ class BrowserCapabilities:
         else:
             row = result.data[0] or {}
             dom = row if isinstance(row, dict) else {}
-        return {
+        return self._public_observe_result({
             "ok": True,
             "browser_binding_id": binding.binding_id,
             "run_uid": binding.run_uid,
-            "tab": tab,
+            "page": {
+                "title": str(tab.get("title") or ""),
+                "url": str(tab.get("url") or ""),
+            },
             "dom": dom,
-        }
+        }, binding)
 
     def _resolve_binding(self, *, run_uid: str = "", browser_binding_id: str = ""):
         if not self.browser_workspace:
@@ -92,3 +95,23 @@ class BrowserCapabilities:
         if run:
             return self.browser_workspace.get_current_for_run(run)
         raise BrowserBindingRequired("browser.observe requires run_uid or browser_binding_id")
+
+    def _public_observe_result(self, result: dict, binding) -> dict:
+        page = result.get("page") if isinstance(result.get("page"), dict) else {}
+        if not page and isinstance(result.get("tab"), dict):
+            tab = result.get("tab") or {}
+            page = {
+                "title": str(tab.get("title") or ""),
+                "url": str(tab.get("url") or ""),
+            }
+        public = {
+            "ok": bool(result.get("ok", True)),
+            "browser_binding_id": binding.binding_id,
+            "run_uid": binding.run_uid,
+            "page": {
+                "title": str(page.get("title") or result.get("title") or ""),
+                "url": str(page.get("url") or result.get("url") or ""),
+            },
+            "dom": result.get("dom") if isinstance(result.get("dom"), dict) else {},
+        }
+        return public

@@ -10,7 +10,7 @@ from core.agent.capabilities.data import DataCapabilities
 from core.agent.capabilities.author import AuthorCapabilities
 from core.agent.capabilities.browser import BrowserCapabilities
 from core.agent.capabilities.knowledge import KnowledgeCapabilities
-from core.agent.capabilities.scripts import CapabilityBindingError, ScriptCapabilities
+from core.agent.capabilities.scripts import CapabilityBindingError, ScriptCapabilities, normalize_run_status
 from core.agent.models import AgentStateConflict, ModelRef
 from core.agent.providers import ProviderService
 from core.agent.store import AgentStore
@@ -178,6 +178,8 @@ class AgentService:
         if turn["status"] in TERMINAL_TURN_STATUSES:
             self.store.revoke_worker_tokens_for_turn(turn_id)
             return turn
+        if target == "completed":
+            self._assert_turn_script_runs_terminal_success(turn_id)
         return self.store.transition_turn(
             turn_id,
             {"queued", "running", "awaiting_approval"},
@@ -185,6 +187,25 @@ class AgentService:
             {**turn.get("checkpoint", {}), **(checkpoint or {})},
             revoke_worker_tokens=True,
         )
+
+    def _assert_turn_script_runs_terminal_success(self, turn_id: str) -> None:
+        for run_ref in self.store.list_run_refs_for_turn(turn_id):
+            status = self._runtime_status_for_run_ref(run_ref)
+            if not status["terminal"] or not status["success"]:
+                current = f"script_run_{status['status']}"
+                raise AgentStateConflict(turn_id, current, {"script_runs_terminal_success"})
+
+    def _runtime_status_for_run_ref(self, run_ref: dict) -> dict:
+        if not self.runtime_bridge or not hasattr(self.runtime_bridge, "get_run"):
+            return {"status": "unknown", "terminal": False, "success": False}
+        handle = run_ref.get("runtime_handle") if isinstance(run_ref.get("runtime_handle"), dict) else {}
+        run_id = str(handle.get("run_id") or handle.get("jid") or "").strip()
+        if not run_id:
+            return {"status": "unknown", "terminal": False, "success": False}
+        result = self.runtime_bridge.get_run(run_id)
+        if hasattr(result, "__await__"):
+            return {"status": "unknown", "terminal": False, "success": False}
+        return normalize_run_status(dict(result or {}))
 
     def list_providers_public(self) -> list[dict]:
         return self.providers.list_public()

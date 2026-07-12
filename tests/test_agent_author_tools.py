@@ -220,7 +220,7 @@ class AgentAuthorToolTests(unittest.TestCase):
 
         result = browser.observe("session-1", browser_binding_id="bb-bound")
 
-        self.assertEqual(result["title"], "Demo")
+        self.assertEqual(result["page"]["title"], "Demo")
         runner.observe.assert_called_once_with(
             session_id="session-1",
             browser_binding_id="bb-bound",
@@ -251,7 +251,7 @@ class AgentAuthorToolTests(unittest.TestCase):
                     result = asyncio.run(BrowserCapabilities(browser_workspace=FakeBrowserWorkspace()).observe_async("session-1", browser_binding_id="bb-bound"))
 
         self.assertTrue(result["ok"])
-        self.assertEqual(result["tab"]["id"], "tab-1")
+        self.assertEqual(result["page"]["url"], "https://example.com/app")
         self.assertEqual(result["dom"]["title"], "Demo")
         runner.evaluate.assert_called_once_with(browser_module.DOM_SNAPSHOT_EXPR)
         runner.evaluate_with_reconnect.assert_not_called()

@@ -14,6 +14,22 @@ class CapabilityBindingError(RuntimeError):
     pass
 
 
+TERMINAL_SUCCESS_STATUSES = {"completed", "complete", "succeeded", "success"}
+TERMINAL_FAILURE_STATUSES = {"failed", "failure", "error", "cancelled", "canceled", "aborted", "interrupted"}
+
+
+def normalize_run_status(payload: dict | None) -> dict:
+    result = dict(payload or {})
+    live = result.get("live") if isinstance(result.get("live"), dict) else {}
+    raw_status = str(result.get("status") or live.get("status") or "unknown").strip().lower() or "unknown"
+    terminal = raw_status in TERMINAL_SUCCESS_STATUSES or raw_status in TERMINAL_FAILURE_STATUSES
+    success = raw_status in TERMINAL_SUCCESS_STATUSES
+    result["status"] = raw_status
+    result["terminal"] = terminal
+    result["success"] = success
+    return result
+
+
 def _catalog_revision(adapters: Iterable[object]) -> str:
     payload = []
     for adapter in adapters:
@@ -192,7 +208,7 @@ class ScriptCapabilities:
             self.store.release_capability_ref_claim(capability_ref, claim_owner)
             raise
         self.store.consume_claimed_capability_ref(capability_ref, claim_owner)
-        return {"status": "submitted", "run_ref": saved["run_ref"]}
+        return {"status": "submitted", "terminal": False, "success": False, "run_ref": saved["run_ref"]}
 
     async def get_run(self, session_id: str, run_ref: str) -> dict:
         if not self.runtime_bridge or not hasattr(self.runtime_bridge, "get_run"):
@@ -205,7 +221,7 @@ class ScriptCapabilities:
         result = self.runtime_bridge.get_run(run_id)
         if inspect.isawaitable(result):
             result = await result
-        return dict(result or {})
+        return normalize_run_status(dict(result or {}))
 
     async def control(self, session_id: str, run_ref: str, action: str) -> dict:
         normalized = str(action or "").strip().lower()
