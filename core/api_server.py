@@ -35,6 +35,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from core import runtime_paths
+from core.agent.models import AgentStateConflict, ModelRef
+from core.agent.service import AgentService
+from core.agent.store import AgentStore
 from core.config import load_config, patch_config, save_config
 from core.cloud_approval_client import CloudApprovalClient, CloudApprovalError
 from core.cloud_approval_url import (
@@ -77,6 +80,7 @@ _run_logs: dict = {}   # job_id -> list[str]
 _run_status: dict = {} # job_id -> {'status', 'run_id', 'records'}
 _run_controls: dict = {}  # job_id -> {'task', 'pause_requested', 'stop_requested', 'resume_event', ...}
 _task_locks: dict[str, asyncio.Lock] = {}
+agent_service = AgentService(AgentStore(runtime_paths.data_root() / "agent-runtime.db"))
 
 ACTIVE_LIVE_STATUSES = {"running", "pausing", "paused", "stopping"}
 TMALL_OPS_ADAPTER_ID = "tmall-ops-assistant"
@@ -5230,6 +5234,18 @@ app.add_middleware(
 )
 
 
+class AgentSessionCreateRequest(BaseModel):
+    mode: str
+    model: ModelRef
+
+
+class AgentTurnCreateRequest(BaseModel):
+    session_id: str
+    content: str
+    mode: str
+    model: ModelRef
+
+
 @app.middleware("http")
 async def require_local_api_token(request: Request, call_next):
     if request.method == "OPTIONS" or _is_public_api_path(request.url.path):
@@ -6109,6 +6125,37 @@ def get_tmall_ai_image_approval_board(batch_id: str, token: str = ""):
         board_path = Path(str(batch.get("json_path") or "")).with_name(f"tmall-ai-image-approval-board-{batch.get('batch_id', batch_id)}.html")
         board_path.write_text(module.render_approval_board_html(batch), encoding="utf-8")
     return FileResponse(board_path, media_type="text/html; charset=utf-8")
+
+
+@app.post("/agent/sessions")
+def create_agent_session(req: AgentSessionCreateRequest):
+    return agent_service.create_session(req.mode, req.model)
+
+
+@app.post("/agent/turns")
+def create_agent_turn(req: AgentTurnCreateRequest):
+    try:
+        return agent_service.create_turn(req.session_id, req.content, req.mode, req.model)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent session not found") from exc
+
+
+@app.get("/agent/turns/{turn_id}")
+def get_agent_turn(turn_id: str):
+    try:
+        return agent_service.get_turn(turn_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent turn not found") from exc
+
+
+@app.get("/agent/turns/{turn_id}/events")
+def list_agent_events(turn_id: str, after: int = 0):
+    try:
+        return {"events": agent_service.list_events(turn_id, after)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent turn not found") from exc
+    except AgentStateConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 # ─── Health ───
