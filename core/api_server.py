@@ -35,7 +35,13 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from core import runtime_paths
-from core.agent.models import AgentStateConflict, ModelRef
+from core.agent.approvals import (
+    ApprovalAlreadyConsumed,
+    ApprovalBindingMismatch,
+    ApprovalExpired,
+    ApprovalNotUsable,
+)
+from core.agent.models import AgentStateConflict, ModelRef, ToolInvocation
 from core.agent.providers import ProviderNetworkError, UnknownProviderError
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
@@ -5261,6 +5267,20 @@ class AgentCredentialRequest(BaseModel):
     api_key: str
 
 
+class AgentApprovalIssueRequest(BaseModel):
+    invocation: ToolInvocation
+    expires_in: int = 300
+    scope: str = "tool_call"
+
+
+class AgentApprovalDecisionRequest(BaseModel):
+    decision: str
+
+
+class AgentApprovalConsumeRequest(BaseModel):
+    invocation: ToolInvocation
+
+
 @app.middleware("http")
 async def require_local_api_token(request: Request, call_next):
     if request.method == "OPTIONS" or _is_public_api_path(request.url.path):
@@ -6171,6 +6191,40 @@ def list_agent_events(turn_id: str, after: int = 0):
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
     except AgentStateConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/agent/approvals")
+def issue_agent_approval(req: AgentApprovalIssueRequest):
+    try:
+        return _get_agent_service().issue_approval(req.invocation, req.expires_in, req.scope)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent turn not found") from exc
+
+
+@app.post("/agent/approvals/{approval_id}/decision")
+def decide_agent_approval(approval_id: str, req: AgentApprovalDecisionRequest):
+    try:
+        return _get_agent_service().decide_approval(approval_id, req.decision)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent approval not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/agent/approvals/{approval_id}/consume")
+def consume_agent_approval(approval_id: str, req: AgentApprovalConsumeRequest):
+    try:
+        return _get_agent_service().consume_approval(approval_id, req.invocation)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent approval not found") from exc
+    except ApprovalBindingMismatch as exc:
+        raise HTTPException(status_code=409, detail=f"agent approval binding mismatch: {exc}") from exc
+    except ApprovalAlreadyConsumed as exc:
+        raise HTTPException(status_code=409, detail="agent approval already consumed") from exc
+    except ApprovalExpired as exc:
+        raise HTTPException(status_code=410, detail="agent approval expired") from exc
+    except ApprovalNotUsable as exc:
+        raise HTTPException(status_code=409, detail=f"agent approval not usable: {exc}") from exc
 
 
 @app.get("/agent/providers")

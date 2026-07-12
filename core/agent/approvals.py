@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+import secrets
+from datetime import datetime, timedelta, timezone
+
+from core.agent.models import Risk, ToolInvocation
+from core.agent.policy import canonical_args_hash
+from core.agent.store import AgentStore
+
+
+class ApprovalError(RuntimeError):
+    pass
+
+
+class ApprovalNotUsable(ApprovalError):
+    pass
+
+
+class ApprovalAlreadyConsumed(ApprovalNotUsable):
+    pass
+
+
+class ApprovalExpired(ApprovalNotUsable):
+    pass
+
+
+class ApprovalBindingMismatch(ApprovalError):
+    pass
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_iso(value: str) -> datetime:
+    parsed = datetime.fromisoformat(str(value))
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+class ApprovalService:
+    def __init__(self, store: AgentStore):
+        self.store = store
+
+    def issue(self, invocation: ToolInvocation, expires_in: int, scope: str = "tool_call") -> dict:
+        normalized = self._normalized_invocation(invocation)
+        now = utc_now()
+        ticket = {
+            **normalized,
+            "state": "pending",
+            "scope": str(scope or "tool_call"),
+            "expires_at": (now + timedelta(seconds=int(expires_in))).isoformat(),
+            "nonce": secrets.token_urlsafe(32),
+            "created_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+            "consumed_at": None,
+        }
+        return self.store.create_approval(ticket)
+
+    def decide(self, approval_id: str, decision: str) -> dict:
+        normalized = str(decision or "").strip()
+        if normalized == "allow_once":
+            state = "approved"
+        elif normalized == "reject":
+            state = "rejected"
+        else:
+            raise ValueError("approval decision must be allow_once or reject")
+        return self.store.update_approval_state(approval_id, state)
+
+    def consume(self, approval_id: str, invocation: ToolInvocation) -> dict:
+        with self.store.transaction(immediate=True) as conn:
+            ticket = self.store.get_approval(approval_id, conn=conn)
+            self._assert_binding(ticket, invocation)
+            if ticket["state"] == "consumed":
+                raise ApprovalAlreadyConsumed(approval_id)
+            if ticket["state"] != "approved":
+                raise ApprovalNotUsable(ticket["state"])
+            if parse_iso(ticket["expires_at"]) <= utc_now():
+                self.store.expire_approval(approval_id, conn=conn)
+                raise ApprovalExpired(approval_id)
+            return self.store.mark_approval_consumed(approval_id, conn=conn)
+
+    def _assert_binding(self, ticket: dict, invocation: ToolInvocation) -> None:
+        normalized = self._normalized_invocation(invocation)
+        fields = [
+            "session_id",
+            "turn_id",
+            "tool_call_id",
+            "canonical_tool",
+            "schema_version",
+            "args_hash",
+            "artifact_hash",
+            "risk_effect_level",
+            "risk_egress_level",
+            "browser_generation",
+        ]
+        for field in fields:
+            if ticket.get(field) != normalized.get(field):
+                raise ApprovalBindingMismatch(field)
+
+    def _normalized_invocation(self, invocation: ToolInvocation) -> dict:
+        item = invocation if isinstance(invocation, ToolInvocation) else ToolInvocation.model_validate(invocation)
+        risk = Risk.model_validate(item.risk) if item.risk else Risk(effect_level="remote_mutate", egress_level="business_detail")
+        return {
+            "session_id": item.session_id,
+            "turn_id": item.turn_id,
+            "tool_call_id": item.tool_call_id,
+            "tool_name": item.tool_name,
+            "canonical_tool": item.canonical_tool,
+            "schema_version": int(item.schema_version),
+            "args_hash": canonical_args_hash(item.canonical_tool, int(item.schema_version), item.args),
+            "artifact_hash": item.artifact_hash or "",
+            "risk_effect_level": risk.effect_level,
+            "risk_egress_level": risk.egress_level,
+            "browser_generation": item.browser_generation,
+        }

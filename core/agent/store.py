@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -128,8 +129,53 @@ class AgentStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS agent_egress_providers (
+                    turn_id TEXT PRIMARY KEY,
+                    provider_id TEXT NOT NULL,
+                    egress_level TEXT NOT NULL,
+                    row_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS agent_approvals (
+                    approval_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    turn_id TEXT NOT NULL REFERENCES agent_turns(turn_id) ON DELETE CASCADE,
+                    tool_call_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    canonical_tool TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL,
+                    args_hash TEXT NOT NULL,
+                    artifact_hash TEXT NOT NULL,
+                    risk_effect_level TEXT NOT NULL,
+                    risk_egress_level TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    nonce TEXT NOT NULL,
+                    browser_generation TEXT,
+                    consumed_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_approvals_turn
+                    ON agent_approvals(turn_id, created_at);
                 """
             )
+
+    @contextmanager
+    def transaction(self, immediate: bool = False):
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def create_session(self, mode: str, model_ref: ModelRef | dict) -> dict:
         model = _model_ref_dict(model_ref)
@@ -393,6 +439,164 @@ class AgentStore:
             "updated_at": row["updated_at"],
         }
 
+    def record_egress_provider(self, turn_id: str, provider_id: str, egress_level: str, row_count: int) -> dict:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_egress_providers(turn_id, provider_id, egress_level, row_count, updated_at)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(turn_id) DO UPDATE SET
+                    provider_id=excluded.provider_id,
+                    egress_level=excluded.egress_level,
+                    row_count=excluded.row_count,
+                    updated_at=excluded.updated_at
+                """,
+                (turn_id, provider_id, egress_level, int(row_count or 0), now),
+            )
+        return {
+            "turn_id": turn_id,
+            "provider_id": provider_id,
+            "egress_level": egress_level,
+            "row_count": int(row_count or 0),
+            "updated_at": now,
+        }
+
+    def last_egress_provider(self, turn_id: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT provider_id FROM agent_egress_providers WHERE turn_id=?",
+                (turn_id,),
+            ).fetchone()
+        return None if row is None else str(row["provider_id"])
+
+    def create_approval(self, ticket: dict) -> dict:
+        approval_id = f"approval-{uuid4().hex}"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_approvals(
+                    approval_id, session_id, turn_id, tool_call_id, tool_name,
+                    canonical_tool, schema_version, args_hash, artifact_hash,
+                    risk_effect_level, risk_egress_level, scope, state,
+                    expires_at, nonce, browser_generation, consumed_at,
+                    created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    approval_id,
+                    ticket["session_id"],
+                    ticket["turn_id"],
+                    ticket["tool_call_id"],
+                    ticket["tool_name"],
+                    ticket["canonical_tool"],
+                    int(ticket["schema_version"]),
+                    ticket["args_hash"],
+                    ticket["artifact_hash"],
+                    ticket["risk_effect_level"],
+                    ticket["risk_egress_level"],
+                    ticket["scope"],
+                    ticket["state"],
+                    ticket["expires_at"],
+                    ticket["nonce"],
+                    ticket.get("browser_generation"),
+                    ticket.get("consumed_at"),
+                    ticket["created_at"],
+                    ticket["updated_at"],
+                ),
+            )
+        return self.get_approval(approval_id)
+
+    def get_approval(self, approval_id: str, conn: sqlite3.Connection | None = None) -> dict:
+        owned = conn is None
+        conn = conn or self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM agent_approvals WHERE approval_id=?",
+                (approval_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(approval_id)
+            return self._approval_from_row(row)
+        finally:
+            if owned:
+                conn.close()
+
+    def update_approval_state(self, approval_id: str, state: str) -> dict:
+        now = _now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE agent_approvals
+                SET state=?, updated_at=?
+                WHERE approval_id=? AND state='pending'
+                """,
+                (state, now, approval_id),
+            )
+            if cursor.rowcount == 0:
+                existing = conn.execute(
+                    "SELECT state FROM agent_approvals WHERE approval_id=?",
+                    (approval_id,),
+                ).fetchone()
+                if existing is None:
+                    raise KeyError(approval_id)
+                raise ValueError(f"approval is not pending: {existing['state']}")
+        return self.get_approval(approval_id)
+
+    def expire_approval(self, approval_id: str, conn: sqlite3.Connection | None = None) -> dict:
+        return self._set_approval_state(approval_id, "expired", conn=conn)
+
+    def mark_approval_consumed(self, approval_id: str, conn: sqlite3.Connection | None = None) -> dict:
+        owned = conn is None
+        conn = conn or self._connect()
+        now = _now_iso()
+        try:
+            cursor = conn.execute(
+                """
+                UPDATE agent_approvals
+                SET state='consumed', consumed_at=?, updated_at=?
+                WHERE approval_id=? AND state='approved'
+                """,
+                (now, now, approval_id),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(approval_id)
+            result = self.get_approval(approval_id, conn=conn)
+            if owned:
+                conn.commit()
+            return result
+        finally:
+            if owned:
+                conn.close()
+
+    def _set_approval_state(
+        self,
+        approval_id: str,
+        state: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict:
+        owned = conn is None
+        conn = conn or self._connect()
+        now = _now_iso()
+        try:
+            cursor = conn.execute(
+                """
+                UPDATE agent_approvals
+                SET state=?, updated_at=?
+                WHERE approval_id=?
+                """,
+                (state, now, approval_id),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(approval_id)
+            result = self.get_approval(approval_id, conn=conn)
+            if owned:
+                conn.commit()
+            return result
+        finally:
+            if owned:
+                conn.close()
+
     def _session_from_row(self, row: sqlite3.Row) -> dict:
         return {
             "session_id": row["session_id"],
@@ -424,4 +628,27 @@ class AgentStore:
             "type": row["event_type"],
             "payload": _json_loads(row["payload_json"]),
             "created_at": row["created_at"],
+        }
+
+    def _approval_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "approval_id": row["approval_id"],
+            "session_id": row["session_id"],
+            "turn_id": row["turn_id"],
+            "tool_call_id": row["tool_call_id"],
+            "tool_name": row["tool_name"],
+            "canonical_tool": row["canonical_tool"],
+            "schema_version": row["schema_version"],
+            "args_hash": row["args_hash"],
+            "artifact_hash": row["artifact_hash"],
+            "risk_effect_level": row["risk_effect_level"],
+            "risk_egress_level": row["risk_egress_level"],
+            "scope": row["scope"],
+            "state": row["state"],
+            "expires_at": row["expires_at"],
+            "nonce": row["nonce"],
+            "browser_generation": row["browser_generation"],
+            "consumed_at": row["consumed_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
         }

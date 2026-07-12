@@ -1,11 +1,29 @@
 from __future__ import annotations
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ModelRef(BaseModel):
     provider_id: str
     model_id: str
+
+
+class Risk(BaseModel):
+    effect_level: str
+    egress_level: str
+
+
+class ToolInvocation(BaseModel):
+    session_id: str
+    turn_id: str
+    tool_call_id: str
+    tool_name: str
+    canonical_tool: str
+    schema_version: int = 1
+    args: dict = Field(default_factory=dict)
+    artifact_hash: str = ""
+    risk: Risk | dict | None = None
+    browser_generation: str | None = None
 
 
 class AgentStateConflict(RuntimeError):
