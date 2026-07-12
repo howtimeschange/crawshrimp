@@ -18,11 +18,14 @@ class BrowserBindingStoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        self.profile = self.root / "chrome-profile"
+        self.profile.mkdir()
+        self.profile.chmod(0o700)
         self.runtime_patcher = patch("core.runtime_paths.data_root", return_value=self.root)
         self.runtime_patcher.start()
         data_sink.init_db()
         self.store = BrowserBindingStore()
-        self.service = BrowserRuntimeService(self.store)
+        self.service = BrowserRuntimeService(self.store, process_verifier=lambda identity: None)
         self.service.ensure_runtime(self.identity())
 
     def tearDown(self):
@@ -35,7 +38,7 @@ class BrowserBindingStoreTests(unittest.TestCase):
             profile_id="default",
             runtime_generation=runtime_generation,
             pid=pid,
-            profile_path=str(profile_path or (self.root / "chrome-profile")),
+            profile_path=str(profile_path or self.profile),
             port=9222,
             cdp_base_url=cdp_base_url,
             browser_ws_url="ws://127.0.0.1:9222/devtools/browser/browser-1",

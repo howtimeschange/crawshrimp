@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import subprocess
 import sqlite3
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlparse
 
+from core import runtime_paths
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
 from core.browser_workspace.store import BrowserBindingStore
 
@@ -76,12 +80,57 @@ class BrowserBinding:
         )
 
 
+class ProcessIdentityVerifier:
+    def verify(self, identity: ManagedRuntimeIdentity) -> None:
+        pid = int(identity.pid or 0)
+        try:
+            os.kill(pid, 0)
+        except OSError as exc:
+            raise InvalidRuntimeIdentity("managed browser PID is not alive") from exc
+
+        command_line = self._read_command_line(pid)
+        if not command_line:
+            raise InvalidRuntimeIdentity("managed browser command line cannot be verified")
+        normalized_command = command_line.replace("\\", "/")
+        normalized_profile = str(Path(identity.profile_path).resolve(strict=True)).replace("\\", "/")
+        if "--remote-debugging-port=9222" not in normalized_command:
+            raise InvalidRuntimeIdentity("managed browser command line does not match CDP port 9222")
+        if f"--user-data-dir={normalized_profile}" not in normalized_command:
+            raise InvalidRuntimeIdentity("managed browser command line does not match profile path")
+
+    @staticmethod
+    def _read_command_line(pid: int) -> str:
+        try:
+            if os.name == "nt":
+                output = subprocess.check_output(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-Command",
+                        f"(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\").CommandLine",
+                    ],
+                    text=True,
+                    timeout=2.5,
+                    stderr=subprocess.DEVNULL,
+                )
+                return str(output or "").strip()
+            return subprocess.check_output(
+                ["ps", "-p", str(pid), "-o", "command="],
+                text=True,
+                timeout=2.5,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        except Exception:
+            return ""
+
+
 class BrowserRuntimeService:
-    def __init__(self, store: BrowserBindingStore | None = None):
+    def __init__(self, store: BrowserBindingStore | None = None, process_verifier=None):
         self.store = store or BrowserBindingStore()
+        self.process_verifier = process_verifier or (lambda identity: ProcessIdentityVerifier().verify(identity))
 
     def ensure_runtime(self, identity: ManagedRuntimeIdentity) -> dict:
-        self._validate_identity(identity)
+        self._validate_identity(identity, self.process_verifier)
         return self.store.upsert_runtime(identity, self.identity_hash(identity))
 
     def allocate_binding(self, request: BrowserBindingRequest) -> BrowserBinding:
@@ -139,16 +188,45 @@ class BrowserRuntimeService:
         ])
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
-    @staticmethod
-    def _validate_identity(identity: ManagedRuntimeIdentity) -> None:
-        parsed = urlparse(identity.cdp_base_url)
+    @classmethod
+    def _validate_identity(cls, identity: ManagedRuntimeIdentity, process_verifier) -> None:
+        cdp = urlparse(identity.cdp_base_url)
+        browser_ws = urlparse(identity.browser_ws_url)
         if not identity.managed:
             raise InvalidRuntimeIdentity("9222 is not owned by the managed browser process")
         if int(identity.pid or 0) <= 0:
             raise InvalidRuntimeIdentity("managed browser PID is required")
-        if not str(identity.profile_path or "").strip():
-            raise InvalidRuntimeIdentity("managed browser profile path is required")
         if int(identity.port or 0) != 9222:
             raise InvalidRuntimeIdentity("managed browser CDP port must be 9222")
-        if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.port != 9222:
+        if cdp.scheme != "http" or cdp.hostname != "127.0.0.1" or cdp.port != 9222:
             raise InvalidRuntimeIdentity("managed browser CDP must be http://127.0.0.1:9222")
+        if browser_ws.scheme != "ws" or browser_ws.hostname != "127.0.0.1" or browser_ws.port != 9222:
+            raise InvalidRuntimeIdentity("managed browser WS URL must be ws://127.0.0.1:9222")
+        cls._validate_profile_path(identity.profile_path)
+        process_verifier(identity)
+
+    @staticmethod
+    def _validate_profile_path(profile_path: str) -> None:
+        if not str(profile_path or "").strip():
+            raise InvalidRuntimeIdentity("managed browser profile path is required")
+        supplied = Path(profile_path).expanduser()
+        expected = runtime_paths.data_root() / "chrome-profile"
+        try:
+            if supplied.is_symlink():
+                raise InvalidRuntimeIdentity("managed browser profile path must not be a symlink")
+            supplied_real = supplied.resolve(strict=True)
+            expected_real = expected.resolve(strict=True)
+        except InvalidRuntimeIdentity:
+            raise
+        except Exception as exc:
+            raise InvalidRuntimeIdentity("managed browser profile path must exist") from exc
+        if supplied_real != expected_real:
+            raise InvalidRuntimeIdentity("managed browser profile path must match the local data chrome-profile")
+        if not supplied_real.is_dir():
+            raise InvalidRuntimeIdentity("managed browser profile path must be a directory")
+        if os.name == "posix":
+            stat_result = supplied_real.stat()
+            if stat_result.st_uid != os.getuid():
+                raise InvalidRuntimeIdentity("managed browser profile path must be owned by the current user")
+            if stat_result.st_mode & 0o077:
+                raise InvalidRuntimeIdentity("managed browser profile path must not allow group/world access")

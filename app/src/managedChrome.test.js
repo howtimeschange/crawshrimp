@@ -134,3 +134,17 @@ test('buildManagedRuntimeIdentity fails closed for non-localhost CDP material', 
     cdpBaseUrl: 'http://127.0.0.1:9333',
   }), /9222/)
 })
+
+test('main token is backend-env only and not exposed through renderer surfaces', () => {
+  const main = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8')
+  const preload = fs.readFileSync(path.join(__dirname, 'preload.js'), 'utf8')
+  const devBridge = fs.readFileSync(path.join(__dirname, 'renderer', 'utils', 'devCsBridge.js'), 'utf8')
+
+  assert.match(main, /const MAIN_TOKEN_HEADER = 'X-Crawshrimp-Main-Token'/)
+  assert.match(main, /const mainToken = getMainToken\(\)[\s\S]*CRAWSHRIMP_MAIN_TOKEN: mainToken/)
+  assert.match(main, /function mainApiCall\(/)
+  assert.match(main, /mainApiCall\('POST', '\/browser\/runtime\/ensure'/)
+  assert.doesNotMatch(main, /mainToken:\s*getMainToken\(\)/)
+  assert.doesNotMatch(preload, /Crawshrimp-Main-Token|MAIN_TOKEN|mainToken/)
+  assert.doesNotMatch(devBridge, /Crawshrimp-Main-Token|MAIN_TOKEN|mainToken/)
+})

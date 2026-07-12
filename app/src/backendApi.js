@@ -32,6 +32,7 @@ function requestBackendApi({
   const retries = Math.max(0, Number(options.retries || 0))
   const retryDelayMs = Math.max(0, Number(options.retryDelayMs || 0))
   const timeoutMs = Math.max(0, Number(options.timeoutMs || 0))
+  const extraHeaders = options.headers && typeof options.headers === 'object' ? options.headers : {}
 
   const doRequest = () => new Promise((resolve, reject) => {
     const bodyStr = body ? JSON.stringify(body) : null
@@ -43,6 +44,7 @@ function requestBackendApi({
       headers: {
         'Content-Type': 'application/json',
         [tokenHeader]: token,
+        ...extraHeaders,
         ...(bodyStr ? { 'Content-Length': Buffer.byteLength(bodyStr) } : {}),
       },
     }

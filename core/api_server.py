@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import List, Optional
 from urllib.parse import urlencode, parse_qs, urlparse, unquote
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -94,6 +94,7 @@ logger = logging.getLogger(__name__)
 
 API_VERSION = "1.4.16"
 API_TOKEN_HEADER = "x-crawshrimp-token"
+MAIN_TOKEN_HEADER = "x-crawshrimp-main-token"
 PUBLIC_API_PATHS = {"/health", "/docs", "/openapi.json", "/redoc", "/docs/oauth2-redirect"}
 PUBLIC_API_PREFIXES = ("/adapter-assets/", "/tmall-ai-image-approval/")
 
@@ -5421,6 +5422,17 @@ class BrowserRuntimeInvalidateRequest(BaseModel):
 WORKER_TOKEN_HEADER = "x-crawshrimp-worker-token"
 
 
+def _get_main_token() -> str:
+    return str(os.environ.get("CRAWSHRIMP_MAIN_TOKEN") or "").strip()
+
+
+def require_main_token(request: Request) -> None:
+    expected = _get_main_token()
+    supplied = str(request.headers.get(MAIN_TOKEN_HEADER) or "").strip()
+    if not expected or not supplied or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
 def _browser_workspace_http_error(exc: BrowserWorkspaceError) -> HTTPException:
     status = 400
     if isinstance(exc, BindingNotFound):
@@ -5433,7 +5445,7 @@ def _browser_workspace_http_error(exc: BrowserWorkspaceError) -> HTTPException:
 
 
 @app.post("/browser/runtime/ensure")
-def ensure_browser_runtime(req: ManagedRuntimeIdentity):
+def ensure_browser_runtime(req: ManagedRuntimeIdentity, _: None = Depends(require_main_token)):
     try:
         runtime = browser_workspace.ensure_runtime(req)
         return {
@@ -5474,14 +5486,14 @@ def release_browser_binding(binding_id: str, req: BrowserBindingReleaseRequest):
 
 
 @app.post("/browser/runtime/invalidate-generation")
-def invalidate_browser_runtime_generation(req: BrowserRuntimeInvalidateRequest):
+def invalidate_browser_runtime_generation(req: BrowserRuntimeInvalidateRequest, _: None = Depends(require_main_token)):
     return {
         "invalidated": browser_workspace.invalidate_generation(req.runtime_id, req.old_generation),
     }
 
 
 @app.post("/browser/bindings/{binding_id}/media-bootstrap")
-def browser_binding_media_bootstrap(binding_id: str):
+def browser_binding_media_bootstrap(binding_id: str, _: None = Depends(require_main_token)):
     try:
         return browser_workspace.media_bootstrap(binding_id)
     except BrowserWorkspaceError as exc:

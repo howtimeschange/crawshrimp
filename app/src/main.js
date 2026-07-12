@@ -38,6 +38,7 @@ const DEFAULT_API_PORT = parseInt(process.env.CRAWSHRIMP_PORT || '18765')
 let apiPort = DEFAULT_API_PORT
 const DEV_RENDERER_URL = process.env.CRAWSHRIMP_RENDERER_URL || 'http://127.0.0.1:5173'
 const API_TOKEN_HEADER = 'X-Crawshrimp-Token'
+const MAIN_TOKEN_HEADER = 'X-Crawshrimp-Main-Token'
 const CDP_PORT = 9222
 const IS_DEV   = !app.isPackaged
 const CLOUD_APPROVAL_APP_ENV = IS_DEV ? 'development' : 'production'
@@ -59,6 +60,7 @@ let resolvedCrawshrimpDataDir = ''
 let preferredCrawshrimpDataDir = ''
 let desktopServicesStartupPromise = null
 let dataDirRecoveryInfo = { recovered: false, from: '', to: '', errors: [] }
+let mainToken = ''
 
 function normalizePathForIdentity(rawPath = '') {
   const resolved = path.resolve(String(rawPath || ''))
@@ -401,6 +403,11 @@ function getApiToken() {
     log(`[api] failed to prepare API token: ${error.message}`)
     throw error
   }
+}
+
+function getMainToken() {
+  if (!mainToken) mainToken = crypto.randomBytes(32).toString('hex')
+  return mainToken
 }
 
 function getDesktopLogPath() {
@@ -819,6 +826,7 @@ function spawnBackendProcess() {
   const launchArgs = getBackendLaunchArgs()
   resolvedCrawshrimpDataDir = getCrawshrimpDataDir()
   const apiToken = getApiToken()
+  const mainToken = getMainToken()
 
   if (!fs.existsSync(serverScript)) {
     throw new Error(`api_server.py not found: ${serverScript}`)
@@ -837,6 +845,7 @@ function spawnBackendProcess() {
       CRAWSHRIMP_DATA: resolvedCrawshrimpDataDir,
       CRAWSHRIMP_ALLOW_DATA_FALLBACK: '1',
       CRAWSHRIMP_API_TOKEN: apiToken,
+      CRAWSHRIMP_MAIN_TOKEN: mainToken,
       CRAWSHRIMP_BACKEND_INSTANCE_ID: BACKEND_INSTANCE_ID,
       CRAWSHRIMP_APP_ENV: CLOUD_APPROVAL_APP_ENV,
       ELECTRON_RUN_AS_NODE: '',
@@ -916,6 +925,23 @@ function getManagedChromeProfileDir() {
 
 function getManagedChromeStateFile() {
   return path.join(getCrawshrimpDataDir(), 'chrome-instance.json')
+}
+
+function ensureManagedChromeProfileDir() {
+  const profileDir = getManagedChromeProfileDir()
+  fs.mkdirSync(profileDir, { recursive: true })
+  const stat = fs.lstatSync(profileDir)
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error(`Managed Chrome profile path is not a private directory: ${profileDir}`)
+  }
+  if (process.platform !== 'win32') {
+    fs.chmodSync(profileDir, 0o700)
+    const mode = fs.statSync(profileDir).mode & 0o777
+    if ((mode & 0o077) !== 0) {
+      throw new Error(`Managed Chrome profile path is not private: ${profileDir}`)
+    }
+  }
+  return profileDir
 }
 
 function writeManagedChromeState(state) {
@@ -1037,7 +1063,7 @@ function managedRuntimeIdentityFromDiagnostic(diagnostic = {}) {
 
 async function ensureManagedBrowserRuntime(diagnostic = {}) {
   const identity = managedRuntimeIdentityFromDiagnostic(diagnostic)
-  return apiCall('POST', '/browser/runtime/ensure', identity)
+  return mainApiCall('POST', '/browser/runtime/ensure', identity)
 }
 
 async function performLaunchChrome(customPath = '') {
@@ -1091,8 +1117,7 @@ async function performLaunchChrome(customPath = '') {
     chromePath = res.filePaths[0]
   }
 
-  const profileDir = getManagedChromeProfileDir()
-  fs.mkdirSync(profileDir, { recursive: true })
+  const profileDir = ensureManagedChromeProfileDir()
 
   const args = [
     `--remote-debugging-port=${CDP_PORT}`,
@@ -1186,6 +1211,16 @@ function apiCall(method, urlPath, body = null, options = {}) {
     options,
     runWhenReady: (request, runOptions) => backendController.runWhenReady(request, runOptions),
     describeFailure: describeApiCallFailure,
+  })
+}
+
+function mainApiCall(method, urlPath, body = null, options = {}) {
+  return apiCall(method, urlPath, body, {
+    ...options,
+    headers: {
+      ...(options.headers || {}),
+      [MAIN_TOKEN_HEADER]: getMainToken(),
+    },
   })
 }
 
