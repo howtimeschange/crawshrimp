@@ -16,7 +16,12 @@ class PreparedRuntimeBridge:
         self.evidence = []
         self.dispatched = []
         self.cancelled = []
+        self.stopped = []
+        self.recovered = []
         self.dispatch_error = None
+        self.block_dispatch = False
+        self.dispatch_entered = asyncio.Event()
+        self.dispatch_release = asyncio.Event()
         self.terminal = asyncio.Event()
         self.terminal_payload = {"status": "completed", "success": True, "terminal": True}
 
@@ -46,6 +51,9 @@ class PreparedRuntimeBridge:
 
     async def dispatch_prepared_run(self, prepared_id):
         self.dispatched.append(prepared_id)
+        self.dispatch_entered.set()
+        if self.block_dispatch:
+            await self.dispatch_release.wait()
         if self.dispatch_error is not None:
             raise self.dispatch_error
         return {"run_id": "runtime-run-1", "prepared_id": prepared_id}
@@ -57,6 +65,16 @@ class PreparedRuntimeBridge:
     async def cancel_prepared_run(self, prepared_id, status="cancelled", error="cancelled"):
         self.cancelled.append((prepared_id, status, error))
         return {"ok": True}
+
+    async def stop_dispatched_run(self, runtime_handle, reason="cancelled"):
+        self.stopped.append((dict(runtime_handle or {}), reason))
+        self.terminal_payload = {"status": reason, "success": False, "terminal": True}
+        self.terminal.set()
+        return dict(self.terminal_payload)
+
+    async def recover_prepared_intent(self, intent, status="interrupted", reason="gateway_recovered"):
+        self.recovered.append((dict(intent or {}), status, reason))
+        return {"ok": True, "status": status}
 
 
 class LegacyRuntimeBridge:
@@ -255,3 +273,203 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Exception):
             await self.service.decide_approval(approval["approval_id"], "allow_once")
         self.assertEqual(self.bridge.dispatched, ["prepared-1"])
+
+    async def test_active_approval_expiry_cleans_prepared_resources_and_fails_worker_call(self):
+        self.service.prepared_approval_ttl_seconds = 0.05
+        ref = await self._capability_ref()
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-expire",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-expire",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        with self.assertRaisesRegex(RuntimeError, "approval_expired"):
+            await asyncio.wait_for(pending, timeout=1)
+
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "expired")
+        self.assertEqual(intent["state"], "expired")
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "expired")
+        self.assertEqual(self.store.get_run_ref_by_tool_call("call-run-expire")["state"], "failed")
+        self.assertEqual(self.store.get_tool_call("call-run-expire")["status"], "failed")
+        self.assertEqual(self.bridge.cancelled, [("prepared-1", "expired", "approval_expired")])
+        self.assertEqual(self.bridge.dispatched, [])
+
+    async def test_cancel_and_interrupt_awaiting_approval_share_one_cleanup_winner(self):
+        ref = await self._capability_ref()
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-cancel",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-cancel",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        cancelled, interrupted = await asyncio.gather(
+            self.service.cancel_turn(self.turn["turn_id"]),
+            self.service.interrupt_turn(self.turn["turn_id"], "worker_exit_23"),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "user_cancelled|worker_exit_23"):
+            await asyncio.wait_for(pending, timeout=1)
+        self.assertEqual(cancelled["status"], self.store.get_turn(self.turn["turn_id"])["status"])
+        self.assertEqual(interrupted["status"], self.store.get_turn(self.turn["turn_id"])["status"])
+        self.assertEqual(len(self.bridge.cancelled), 1)
+        self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], self.store.get_turn(self.turn["turn_id"])["status"])
+        terminal_events = [
+            e for e in self.store.list_events(self.turn["turn_id"], 0)
+            if e["type"] == "turn_status" and e["payload"].get("status") in {"cancelled", "interrupted"}
+        ]
+        self.assertEqual(len(terminal_events), 1)
+        self.assertEqual(self.store.get_tool_call("call-run-cancel")["status"], "failed")
+
+    async def test_decision_racing_cancel_does_not_dispatch_after_cancel_wins(self):
+        ref = await self._capability_ref()
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-decision-cancel",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-decision-cancel",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        cancelled = await self.service.cancel_turn(self.turn["turn_id"])
+        with self.assertRaises(Exception):
+            await self.service.decide_approval(approval["approval_id"], "allow_once")
+        with self.assertRaisesRegex(RuntimeError, "user_cancelled"):
+            await asyncio.wait_for(pending, timeout=1)
+
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(self.bridge.dispatched, [])
+        self.assertEqual(len(self.bridge.cancelled), 1)
+
+    async def test_cancel_while_dispatching_stops_runtime_if_dispatch_later_succeeds(self):
+        ref = await self._capability_ref()
+        self.bridge.block_dispatch = True
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-dispatching-cancel",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-dispatching-cancel",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        decision = asyncio.create_task(self.service.decide_approval(approval["approval_id"], "allow_once"))
+        await asyncio.wait_for(self.bridge.dispatch_entered.wait(), timeout=1)
+        cancelled = await self.service.cancel_turn(self.turn["turn_id"])
+        self.bridge.dispatch_release.set()
+
+        with self.assertRaisesRegex(RuntimeError, "user_cancelled|cancelled"):
+            await decision
+        with self.assertRaisesRegex(RuntimeError, "user_cancelled|cancelled"):
+            await asyncio.wait_for(pending, timeout=1)
+
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(self.bridge.dispatched, ["prepared-1"])
+        self.assertEqual(len(self.bridge.stopped), 1)
+        self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "cancelled")
+
+    async def test_http_worker_cancellation_releases_prepared_waiter_and_refs(self):
+        ref = await self._capability_ref()
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-http-cancel",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-http-cancel",
+                )
+            )
+            approval = await self._wait_for_approval()
+        pending.cancel()
+
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+
+        self.assertNotIn(approval["approval_id"], self.service._approval_waiters)
+        self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "cancelled")
+        self.assertEqual(self.store.get_run_ref_by_tool_call("call-run-http-cancel")["state"], "failed")
+        self.assertEqual(self.store.get_tool_call("call-run-http-cancel")["status"], "failed")
+        self.assertEqual(self.bridge.cancelled, [("prepared-1", "cancelled", "worker_request_cancelled")])
+
+    async def test_cancel_after_dispatch_stops_runtime_once_without_prepared_cancel(self):
+        ref = await self._capability_ref()
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-stop",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-stop",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        self.assertEqual(intent["state"], "dispatched")
+        self.assertEqual(intent["runtime_handle"], {"run_id": "runtime-run-1", "prepared_id": "prepared-1"})
+
+        await asyncio.gather(
+            self.service.cancel_turn(self.turn["turn_id"]),
+            self.service.cancel_turn(self.turn["turn_id"]),
+        )
+        with self.assertRaisesRegex(RuntimeError, "script run failed: cancelled"):
+            await asyncio.wait_for(pending, timeout=1)
+
+        self.assertEqual(len(self.bridge.stopped), 1)
+        self.assertEqual(self.bridge.cancelled, [])
+        self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "cancelled")
+
+    async def test_startup_recovery_interrupts_old_generation_intents_and_is_idempotent(self):
+        ref = await self._capability_ref()
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-recover",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-recover",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        replacement = AgentService(self.store, runtime_bridge=self.bridge)
+        try:
+            recovered = await replacement.recover_prepared_intents()
+            recovered_again = await replacement.recover_prepared_intents()
+        finally:
+            replacement.close()
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered_again, [])
+        self.assertEqual(len(self.bridge.recovered), 1)
+        self.assertEqual(self.bridge.recovered[0][0]["approval_id"], approval["approval_id"])
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "interrupted")
+        self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "interrupted")
+        self.assertEqual(self.store.get_tool_call("call-run-recover")["status"], "failed")

@@ -325,6 +325,7 @@ class AgentStore:
                     approval_id TEXT NOT NULL REFERENCES agent_approvals(approval_id) ON DELETE CASCADE,
                     evidence_hash TEXT NOT NULL DEFAULT '',
                     evidence_url TEXT NOT NULL DEFAULT '',
+                    runtime_handle_json TEXT NOT NULL DEFAULT '{}',
                     state TEXT NOT NULL,
                     terminal_reason TEXT NOT NULL DEFAULT '',
                     expires_at TEXT NOT NULL,
@@ -335,9 +336,6 @@ class AgentStore:
                     ON agent_prepared_intents(approval_id);
                 CREATE INDEX IF NOT EXISTS idx_agent_prepared_intents_turn
                     ON agent_prepared_intents(turn_id, state, created_at);
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tool_calls_idempotency
-                    ON agent_tool_calls(idempotency_key)
-                    WHERE idempotency_key IS NOT NULL;
                 """
             )
             self._ensure_column(conn, "agent_tool_calls", "error", "TEXT NOT NULL DEFAULT ''")
@@ -362,6 +360,7 @@ class AgentStore:
             self._ensure_column(conn, "agent_approvals", "runtime_generation", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approvals", "target_generation", "INTEGER")
             self._ensure_column(conn, "agent_approvals", "evidence_hash", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_prepared_intents", "runtime_handle_json", "TEXT NOT NULL DEFAULT '{}'")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tool_calls_idempotency
@@ -1562,8 +1561,8 @@ class AgentStore:
                     run_ref, capability_ref, adapter_id, task_id, canonical_args_json,
                     args_hash, prepared_id, run_uid, task_run_id, browser_binding_id,
                     runtime_generation, target_generation, approval_id, evidence_hash,
-                    evidence_url, state, terminal_reason, expires_at, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    evidence_url, runtime_handle_json, state, terminal_reason, expires_at, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     intent_id,
@@ -1586,6 +1585,7 @@ class AgentStore:
                     intent["approval_id"],
                     str(intent.get("evidence_hash") or ""),
                     str(intent.get("evidence_url") or ""),
+                    json.dumps(intent.get("runtime_handle") or {}, ensure_ascii=False, sort_keys=True),
                     str(intent.get("state") or "awaiting_approval"),
                     str(intent.get("terminal_reason") or ""),
                     intent["expires_at"],
@@ -1634,6 +1634,7 @@ class AgentStore:
         expected: set[str],
         target: str,
         terminal_reason: str = "",
+        runtime_handle: dict | None = None,
         conn: sqlite3.Connection | None = None,
     ) -> dict:
         owned = conn is None
@@ -1641,11 +1642,16 @@ class AgentStore:
         now = _now_iso()
         try:
             placeholders = ",".join("?" for _ in expected)
-            params = [target, str(terminal_reason or ""), now, intent_id, *sorted(expected)]
+            runtime_update = ""
+            params = [target, str(terminal_reason or ""), now]
+            if runtime_handle is not None:
+                runtime_update = ", runtime_handle_json=?"
+                params.append(json.dumps(runtime_handle or {}, ensure_ascii=False, sort_keys=True))
+            params.extend([intent_id, *sorted(expected)])
             cursor = conn.execute(
                 f"""
                 UPDATE agent_prepared_intents
-                SET state=?, terminal_reason=?, updated_at=?
+                SET state=?, terminal_reason=?, updated_at=?{runtime_update}
                 WHERE intent_id=? AND state IN ({placeholders})
                 """,
                 params,
@@ -1665,6 +1671,47 @@ class AgentStore:
         finally:
             if owned:
                 conn.close()
+
+    def list_prepared_intents_for_turn(self, turn_id: str, states: set[str] | None = None) -> list[dict]:
+        with self._connect() as conn:
+            if states:
+                placeholders = ",".join("?" for _ in states)
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM agent_prepared_intents
+                    WHERE turn_id=? AND state IN ({placeholders})
+                    ORDER BY created_at ASC
+                    """,
+                    (turn_id, *sorted(states)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM agent_prepared_intents WHERE turn_id=? ORDER BY created_at ASC",
+                    (turn_id,),
+                ).fetchall()
+        return [self._prepared_intent_from_row(row) for row in rows]
+
+    def list_nonterminal_prepared_intents(self, exclude_process_generation: str | None = None) -> list[dict]:
+        terminal = {"completed", "failed", "rejected", "cancelled", "interrupted", "expired"}
+        placeholders = ",".join("?" for _ in terminal)
+        with self._connect() as conn:
+            params: list[str] = sorted(terminal)
+            generation_clause = ""
+            if exclude_process_generation is not None:
+                generation_clause = " AND COALESCE(process_generation, '') != ?"
+                params.append(str(exclude_process_generation or ""))
+            rows = conn.execute(
+                f"""
+                SELECT * FROM agent_prepared_intents
+                WHERE state NOT IN ({placeholders}){generation_clause}
+                ORDER BY created_at ASC
+                """,
+                params,
+            ).fetchall()
+        return [self._prepared_intent_from_row(row) for row in rows]
+
+    def set_approval_terminal_state(self, approval_id: str, state: str, conn: sqlite3.Connection | None = None) -> dict:
+        return self._set_approval_state(approval_id, state, conn=conn)
 
     def list_approvals_for_turn(self, turn_id: str) -> list[dict]:
         with self._connect() as conn:
@@ -1957,6 +2004,7 @@ class AgentStore:
             "approval_id": row["approval_id"],
             "evidence_hash": row["evidence_hash"],
             "evidence_url": row["evidence_url"],
+            "runtime_handle": _json_loads(row["runtime_handle_json"] if "runtime_handle_json" in row.keys() else "{}"),
             "state": row["state"],
             "terminal_reason": row["terminal_reason"],
             "expires_at": row["expires_at"],

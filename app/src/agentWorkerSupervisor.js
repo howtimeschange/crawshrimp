@@ -143,6 +143,16 @@ function createAgentWorkerSupervisor({
     timers.add(timer)
   }
 
+  async function interruptThenRestart(reason) {
+    try {
+      await interruptActiveTurns(reason)
+    } catch (error) {
+      lastError = sanitizeDiagnostic(error?.message || error)
+      return
+    }
+    scheduleRestart()
+  }
+
   function handleHello(message) {
     if (String(message.protocolVersion || '') !== AGENT_WORKER_PROTOCOL_VERSION) {
       lastError = `Agent Worker protocol mismatch: ${sanitizeDiagnostic(message.protocolVersion)}`
@@ -208,14 +218,16 @@ function createAgentWorkerSupervisor({
     })
     worker.on?.('error', error => {
       lastError = sanitizeDiagnostic(error?.message || error)
-      interruptActiveTurns('worker_error').catch(() => {})
-      scheduleRestart()
+      interruptThenRestart('worker_error').catch(err => {
+        lastError = sanitizeDiagnostic(err?.message || err)
+      })
     })
     worker.on?.('exit', (code, signal) => {
       if (stopping || replacingWorker) return
       const reason = code === 23 ? 'worker_exit_23' : `worker_exit_${code ?? signal ?? 'unknown'}`
-      interruptActiveTurns(reason).catch(() => {})
-      scheduleRestart()
+      interruptThenRestart(reason).catch(error => {
+        lastError = sanitizeDiagnostic(error?.message || error)
+      })
     })
     return worker
   }

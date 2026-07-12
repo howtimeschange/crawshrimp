@@ -8,6 +8,15 @@ const { test } = require('node:test')
 const { AGENT_WORKER_PROTOCOL_VERSION, createAgentWorkerSupervisor } = require('./agentWorkerSupervisor')
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+function createDeferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
 
 class FakeWorker extends EventEmitter {
   constructor() {
@@ -107,6 +116,37 @@ test('worker crash interrupts running turn and restarts at most three times', as
 
   assert.equal(supervisor.diagnostics().restartCount, 3)
   assert.equal(fake.workers.length, 4)
+})
+
+test('worker crash waits for gateway interruption cleanup before restart', async () => {
+  let releaseCleanup
+  const cleanupStarted = createDeferred()
+  const cleanupReleased = new Promise(resolve => { releaseCleanup = resolve })
+  const fake = fakeOptions({
+    postGateway: async (path, body) => {
+      fake.gatewayCalls.push({ path, body })
+      cleanupStarted.resolve()
+      await cleanupReleased
+      return { ok: true }
+    },
+  })
+  const supervisor = createAgentWorkerSupervisor(fake.options)
+  const interrupted = once(supervisor, 'interrupted')
+  const start = supervisor.startTurn('turn-crash-await')
+  fake.workers[0].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
+  await start
+
+  fake.workers[0].emit('exit', 23, null)
+  await cleanupStarted.promise
+  await delay(5)
+
+  assert.equal(supervisor.diagnostics().restartCount, 0)
+  releaseCleanup()
+  const [event] = await interrupted
+  await delay(5)
+
+  assert.equal(event.turnId, 'turn-crash-await')
+  assert.equal(supervisor.diagnostics().restartCount, 1)
 })
 
 test('protocol mismatch kills worker and rejects start without leaking stderr', async () => {

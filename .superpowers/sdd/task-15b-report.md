@@ -235,3 +235,118 @@ Result: passed with no output.
 ## Concerns
 
 - Task 15B2 lifecycle items remain out of scope: active expiry, startup recovery, turn cleanup, and after-dispatch abort ownership.
+
+# Task 15B2 lifecycle recovery
+
+Status: DONE
+
+## RED Evidence
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_active_approval_expiry_cleans_prepared_resources_and_fails_worker_call tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_cancel_and_interrupt_awaiting_approval_share_one_cleanup_winner tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_cancel_after_dispatch_stops_runtime_once_without_prepared_cancel -v
+```
+
+Result before implementation:
+
+```text
+FAILED (errors=3)
+TimeoutError waiting for active expiry cleanup
+TypeError because cancel_turn/interrupt_turn were synchronous dict-returning methods
+KeyError: 'runtime_handle' for dispatched prepared intent
+```
+
+Command:
+
+```bash
+cd app && node --test src/agentWorkerSupervisor.test.js
+```
+
+Result before implementation:
+
+```text
+worker crash waits for gateway interruption cleanup before restart failed because restart scheduling did not await Gateway interruption cleanup
+```
+
+## GREEN Evidence
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approval_orchestration tests.test_agent_api tests.test_agent_approvals tests.test_agent_c1_tools tests.test_agent_store -v
+```
+
+Result:
+
+```text
+Ran 70 tests in 1.444s
+OK
+```
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding tests.test_api_task_lifecycle -v
+```
+
+Result:
+
+```text
+Ran 62 tests in 26.026s
+OK
+```
+
+Command:
+
+```bash
+cd app && node --test src/agentWorkerSupervisor.test.js agent-worker/test/runtimeAdapter.test.mjs agent-worker/test/qualityFixes.test.mjs
+```
+
+Result:
+
+```text
+1..33
+# tests 33
+# pass 33
+# fail 0
+```
+
+Command:
+
+```bash
+cd app && npm test
+```
+
+Result:
+
+```text
+1..314
+# tests 314
+# pass 314
+# fail 0
+```
+
+Command:
+
+```bash
+git diff --check
+```
+
+Result: passed with no output.
+
+## Implementation Notes
+
+- Added SQLite-backed prepared intent lifecycle transitions for active expiry, cancellation, interruption, old-generation recovery, shutdown, and private runtime-handle persistence.
+- Converted Agent turn cancel/interrupt and approval decision routes to async cleanup-aware paths.
+- Active approval expiry now claims terminal ownership, fails run refs/tool calls, rejects the Worker waiter, and cancels the exact prepared resource without adapter/background dispatch.
+- Awaiting, dispatching, and dispatched cancellation paths now converge on one owner; dispatched runs use `stop_dispatched_run()` and wait for background terminal cleanup instead of prepared binding release.
+- Worker HTTP cancellation handles `CancelledError` without stranding the waiter, capability claim, run ref, tool call, or prepared intent.
+- Gateway startup recovery claims old-generation prepared intents, fails stale run refs/tool calls, interrupts turns, revokes tokens, and uses the real bridge recovery seam to release only verified owned BrowserBindings.
+- Gateway shutdown stops local prepared intents, fails waiters, and closes the service idempotently.
+- Worker Supervisor crash/drain now awaits Gateway interruption cleanup before terminalizing/restart progression.
+- Persisted runtime handles and public approval/event payloads avoid raw target IDs, runtime IDs/PIDs/profile paths, CDP/socket data, nonce, secrets, and absolute paths.
+
+## Concerns
+
+- None known after the validation above.

@@ -420,6 +420,68 @@ class BrowserRunBindingTests(unittest.IsolatedAsyncioTestCase):
             api_server._run_controls.clear()
             api_server._run_controls.update(original_controls)
 
+    async def test_agent_runtime_bridge_stops_dispatched_run_through_run_control(self):
+        from core import api_server
+
+        class FakeTask:
+            id = "goods_data"
+            name = "商品数据"
+            entry_url = "https://agentseller.temu.com/newon/goods-data"
+            browser_workspace = True
+            browser_concurrency = {"mode": "read_safe", "site_scope": "temu-seller", "requires_foreground": False}
+
+        class FakeAdapter:
+            id = "temu"
+            name = "Temu"
+            entry_url = "https://agentseller.temu.com"
+            tasks = [FakeTask()]
+
+        original_workspace = api_server.browser_workspace
+        original_concurrency = api_server.run_concurrency
+        original_guard = api_server.runtime_install_guard
+        original_controls = dict(api_server._run_controls)
+        background_started = asyncio.Event()
+        release_background = asyncio.Event()
+
+        async def fake_background(*args, **kwargs):
+            background_started.set()
+            await release_background.wait()
+
+        try:
+            api_server.browser_workspace = self.service
+            api_server.run_concurrency = api_server.RunConcurrency(global_limit=2)
+            api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
+            api_server._run_controls.clear()
+            bridge = api_server.AgentRuntimeBridge()
+            with patch("core.api_server.adapter_loader.scan_all", return_value=None), \
+                    patch("core.api_server.adapter_loader.get_adapter", return_value=FakeAdapter()), \
+                    patch("core.api_server._run_task_background", new=fake_background), \
+                    patch("core.api_server._create_browser_workspace_target", new=AsyncMock(return_value={"id": "target-bridge-stop", "url": "https://agentseller.temu.com/newon/goods-data"})):
+                prepared = await bridge.prepare_run("temu", "goods_data", {"mode": "new"})
+                runtime_handle = await bridge.dispatch_prepared_run(prepared["prepared_id"])
+                await asyncio.wait_for(background_started.wait(), timeout=1)
+
+                terminal = await bridge.stop_dispatched_run(runtime_handle, reason="cancelled")
+
+            self.assertEqual(terminal["status"], "cancelled")
+            self.assertTrue(terminal["terminal"])
+            self.assertFalse(terminal["success"])
+            self.assertEqual(data_sink.get_run(prepared["task_run_id"])["status"], "cancelled")
+            self.assertEqual(self.store.get_binding(prepared["browser_binding_id"])["state"], "bound")
+        finally:
+            release_background.set()
+            for control in list(api_server._run_controls.values()):
+                task_handle = control.get("task") if isinstance(control, dict) else None
+                if task_handle and not task_handle.done():
+                    task_handle.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task_handle
+            api_server.browser_workspace = original_workspace
+            api_server.run_concurrency = original_concurrency
+            api_server.runtime_install_guard = original_guard
+            api_server._run_controls.clear()
+            api_server._run_controls.update(original_controls)
+
     async def test_agent_runtime_bridge_fails_closed_for_non_browser_prepared_run(self):
         from core import api_server
 

@@ -369,10 +369,10 @@ class AgentApprovalTests(unittest.TestCase):
                     scope="current_tab",
                 )
             )
-            decided = api_server.decide_agent_approval(
+            decided = asyncio.run(api_server.decide_agent_approval(
                 issued["approval_id"],
                 api_server.AgentApprovalDecisionRequest(decision="allow_once"),
-            )
+            ))
             consumed = api_server.consume_agent_approval(
                 issued["approval_id"],
                 api_server.AgentApprovalConsumeRequest(invocation=self.approved_invocation(issued)),

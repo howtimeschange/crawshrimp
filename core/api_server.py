@@ -263,6 +263,52 @@ class AgentRuntimeBridge:
             self._cancelled_prepared_ids.add(safe_id)
         return {"ok": True, "prepared_id": safe_id, "status": status}
 
+    async def stop_dispatched_run(self, runtime_handle: dict, reason: str = "cancelled") -> dict:
+        handle = dict(runtime_handle or {})
+        jid = str(handle.get("run_id") or handle.get("run_uid") or "").strip()
+        if jid:
+            try:
+                _stop_run_jid(jid)
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+        task_run_id = handle.get("task_run_id")
+        if task_run_id is not None:
+            try:
+                data_sink.mark_run_terminal(int(task_run_id), "cancelled", str(reason or "cancelled"))
+            except Exception:
+                logger.debug("failed to mark dispatched run terminal during stop", exc_info=True)
+        return await self.wait_run_terminal(handle)
+
+    async def recover_prepared_intent(self, intent: dict, status: str = "interrupted", reason: str = "gateway_recovered") -> dict:
+        safe_intent = dict(intent or {})
+        run_uid = str(safe_intent.get("run_uid") or "").strip()
+        binding_id = str(safe_intent.get("browser_binding_id") or "").strip()
+        runtime_generation = str(safe_intent.get("runtime_generation") or "").strip()
+        target_generation = safe_intent.get("target_generation")
+        task_run_id = str(safe_intent.get("task_run_id") or "").strip()
+
+        if task_run_id:
+            try:
+                data_sink.mark_run_terminal(int(task_run_id), "cancelled", str(reason or "gateway_recovered"))
+            except Exception:
+                logger.debug("failed to mark recovered prepared intent task run terminal", exc_info=True)
+
+        if binding_id and run_uid:
+            binding = browser_workspace.store.get_binding(binding_id)
+            if binding:
+                owns_binding = (
+                    str(binding.get("run_uid") or "") == run_uid
+                    and str(binding.get("runtime_generation") or "") == runtime_generation
+                    and int(binding.get("target_generation") or 0) == int(target_generation or 0)
+                )
+                if owns_binding:
+                    try:
+                        browser_workspace.release_binding(binding_id, run_uid)
+                    except Exception:
+                        logger.debug("recovered prepared intent binding release skipped", exc_info=True)
+        return {"ok": True, "status": status}
+
     async def wait_run_terminal(self, runtime_handle: dict, signal=None) -> dict:
         handle = dict(runtime_handle or {})
         task_run_id = handle.get("task_run_id")
@@ -5475,6 +5521,12 @@ async def lifespan(app: FastAPI):
         logger.warning("Another crawshrimp backend instance is already active; skip startup side effects in this process")
 
     if owns_backend_instance:
+        try:
+            await _get_agent_service().recover_prepared_intents()
+        except Exception:
+            logger.exception("agent prepared intent recovery failed; continuing startup")
+
+    if owns_backend_instance:
         orphaned_active_runs = data_sink.list_active_runs(ACTIVE_LIVE_STATUSES)
         orphaned_runs = data_sink.stop_orphaned_active_runs()
         if orphaned_active_runs:
@@ -5524,6 +5576,11 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        try:
+            if owns_backend_instance and agent_service is not None:
+                await agent_service.shutdown()
+        except Exception:
+            logger.exception("agent service shutdown failed")
         try:
             if owns_backend_instance:
                 sched_module.shutdown()
@@ -6651,9 +6708,9 @@ def list_agent_events(turn_id: str, after: int = 0):
 
 
 @app.post("/agent/turns/{turn_id}/cancel")
-def cancel_agent_turn(turn_id: str):
+async def cancel_agent_turn(turn_id: str):
     try:
-        return _get_agent_service().cancel_turn(turn_id)
+        return await _get_agent_service().cancel_turn(turn_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
     except AgentStateConflict as exc:
@@ -6661,9 +6718,9 @@ def cancel_agent_turn(turn_id: str):
 
 
 @app.post("/agent/turns/{turn_id}/interrupted")
-def interrupt_agent_turn(turn_id: str, req: AgentTurnInterruptedRequest):
+async def interrupt_agent_turn(turn_id: str, req: AgentTurnInterruptedRequest):
     try:
-        return _get_agent_service().interrupt_turn(turn_id, req.reason)
+        return await _get_agent_service().interrupt_turn(turn_id, req.reason)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
     except AgentStateConflict as exc:
@@ -6823,16 +6880,20 @@ def issue_agent_approval(req: AgentApprovalIssueRequest):
 
 
 @app.post("/agent/approvals/{approval_id}/decision")
-def decide_agent_approval(approval_id: str, req: AgentApprovalDecisionRequest):
+async def decide_agent_approval(approval_id: str, req: AgentApprovalDecisionRequest):
     try:
         service = _get_agent_service()
         if service.store.get_prepared_intent_by_approval(approval_id) is not None:
-            return asyncio.run(service.decide_approval(approval_id, req.decision))
+            return await service.decide_approval(approval_id, req.decision)
         return ApprovalService(service.store).decide(approval_id, req.decision)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent approval not found") from exc
     except ApprovalStateConflict as exc:
         raise HTTPException(status_code=409, detail=f"agent approval state conflict: {exc}") from exc
+    except RuntimeError as exc:
+        if "approval_expired" in str(exc):
+            raise HTTPException(status_code=410, detail="agent approval expired") from exc
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
