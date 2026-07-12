@@ -82,6 +82,21 @@ class FakeForegroundLock:
         self.events.append(("release", binding_id))
 
 
+class BlockingForegroundLock:
+    def __init__(self):
+        self._lock = asyncio.Lock()
+        self.events = []
+
+    async def acquire(self, owner_label):
+        self.events.append(("acquire-start", owner_label))
+        await self._lock.acquire()
+        self.events.append(("acquire-done", owner_label))
+
+    def release(self, owner_label):
+        self.events.append(("release", owner_label))
+        self._lock.release()
+
+
 class OwnedRunner(JSRunner):
     def __init__(self, *args, **kwargs):
         self.cdp_calls = []
@@ -102,6 +117,37 @@ class CancelledOwnedRunner(OwnedRunner):
     async def _cdp_send(self, method, params):
         self.cdp_calls.append((method, params))
         if method == "Input.dispatchMouseEvent" and params.get("type") == "mousePressed":
+            raise asyncio.CancelledError()
+        return {}
+
+
+class BlockingLegacyRunner(OwnedRunner):
+    def __init__(self, *args, first_bring_to_front_event=None, continue_event=None, fail_after_continue=False, **kwargs):
+        self.first_bring_to_front_event = first_bring_to_front_event
+        self.continue_event = continue_event
+        self.fail_after_continue = fail_after_continue
+        super().__init__(*args, **kwargs)
+
+    async def _cdp_send(self, method, params):
+        self.cdp_calls.append((method, params))
+        if method == "Page.bringToFront" and self.first_bring_to_front_event is not None:
+            self.first_bring_to_front_event.set()
+            if self.continue_event is not None:
+                await self.continue_event.wait()
+            return {}
+        if (
+            self.fail_after_continue
+            and method == "Input.dispatchMouseEvent"
+            and params.get("type") == "mousePressed"
+        ):
+            raise RuntimeError("legacy foreground op failed")
+        return {}
+
+
+class CancelledLegacyRunner(OwnedRunner):
+    async def _cdp_send(self, method, params):
+        self.cdp_calls.append((method, params))
+        if method == "Page.bringToFront":
             raise asyncio.CancelledError()
         return {}
 
@@ -375,6 +421,57 @@ class JSRunnerBindingOwnershipTests(unittest.IsolatedAsyncioTestCase):
             await runner.cdp_mouse_click(10, 20)
 
         self.assertEqual(lock.events, [("acquire", "bb-a"), ("release", "bb-a")])
+
+    async def test_unbound_legacy_foreground_ops_share_lock_and_block_until_release(self):
+        lock = BlockingForegroundLock()
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        runner_a = BlockingLegacyRunner(
+            "ws://legacy-a",
+            tab_id="legacy-a",
+            foreground_lock=lock,
+            first_bring_to_front_event=first_started,
+            continue_event=release_first,
+            fail_after_continue=True,
+        )
+        runner_b = BlockingLegacyRunner(
+            "ws://legacy-b",
+            tab_id="legacy-b",
+            foreground_lock=lock,
+        )
+
+        task_a = asyncio.create_task(runner_a.cdp_mouse_click(10, 20, delay_ms=0))
+        await asyncio.wait_for(first_started.wait(), timeout=1)
+        task_b = asyncio.create_task(runner_b.cdp_mouse_click(30, 40, delay_ms=0))
+        await asyncio.sleep(0.05)
+
+        self.assertEqual(runner_b.cdp_calls, [])
+
+        release_first.set()
+        with self.assertRaises(RuntimeError):
+            await task_a
+        await asyncio.wait_for(task_b, timeout=1)
+
+        self.assertIn(("release", "legacy-a"), lock.events)
+        self.assertEqual(lock.events[-1], ("release", "legacy-b"))
+        self.assertEqual(runner_b.cdp_calls[0], ("Page.bringToFront", {}))
+
+    async def test_unbound_legacy_foreground_lock_releases_on_cancelled_click(self):
+        lock = BlockingForegroundLock()
+        runner = CancelledLegacyRunner(
+            "ws://legacy-cancelled",
+            tab_id="legacy-cancelled",
+            foreground_lock=lock,
+        )
+
+        with self.assertRaises(asyncio.CancelledError):
+            await runner.cdp_mouse_click(10, 20, delay_ms=0)
+
+        self.assertEqual(lock.events, [
+            ("acquire-start", "legacy-cancelled"),
+            ("acquire-done", "legacy-cancelled"),
+            ("release", "legacy-cancelled"),
+        ])
 
     async def test_file_chooser_releases_foreground_lock_when_websocket_fails(self):
         lock = FakeForegroundLock()

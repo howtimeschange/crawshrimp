@@ -149,25 +149,27 @@ class JSRunner:
         return discovered
 
     async def _acquire_foreground_lock(self) -> bool:
-        if not self.binding_id or self.foreground_lock is None:
+        if self.foreground_lock is None:
             return False
         acquire = getattr(self.foreground_lock, "acquire", None)
         if acquire is None:
             return False
+        owner_label = self.binding_id or str(self.tab_id or "").strip() or "legacy-browser-session"
         try:
-            await self._maybe_await(acquire(self.binding_id))
+            await self._maybe_await(acquire(owner_label))
         except TypeError:
             await self._maybe_await(acquire())
         return True
 
     async def _release_foreground_lock(self) -> None:
-        if not self.binding_id or self.foreground_lock is None:
+        if self.foreground_lock is None:
             return
         release = getattr(self.foreground_lock, "release", None)
         if release is None:
             return
+        owner_label = self.binding_id or str(self.tab_id or "").strip() or "legacy-browser-session"
         try:
-            await self._maybe_await(release(self.binding_id))
+            await self._maybe_await(release(owner_label))
         except TypeError:
             await self._maybe_await(release())
 
