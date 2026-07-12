@@ -145,7 +145,7 @@ class AgentService:
             return self._data_capabilities().preview_table(
                 session_id,
                 turn_id,
-                args.get("path", ""),
+                args.get("output_ref", ""),
                 args.get("provider_id") or self.store.get_turn(turn_id)["model_ref"]["provider_id"],
                 args.get("max_rows", 20),
             )
@@ -153,7 +153,7 @@ class AgentService:
             return self._data_capabilities().summarize_output(
                 session_id,
                 turn_id,
-                args.get("path", ""),
+                args.get("output_ref", ""),
                 args.get("provider_id") or self.store.get_turn(turn_id)["model_ref"]["provider_id"],
             )
         raise CapabilityBindingError(f"unimplemented C1 tool: {canonical}")

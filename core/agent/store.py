@@ -182,6 +182,7 @@ class AgentStore:
                     provider_id TEXT NOT NULL,
                     egress_level TEXT NOT NULL,
                     row_count INTEGER NOT NULL DEFAULT 0,
+                    fields_json TEXT NOT NULL DEFAULT '[]',
                     updated_at TEXT NOT NULL
                 );
 
@@ -252,6 +253,7 @@ class AgentStore:
             self._ensure_column(conn, "agent_tool_calls", "request_hash", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_capability_refs", "claimed_at", "TEXT")
             self._ensure_column(conn, "agent_capability_refs", "claim_owner", "TEXT")
+            self._ensure_column(conn, "agent_egress_providers", "fields_json", "TEXT NOT NULL DEFAULT '[]'")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tool_calls_idempotency
@@ -676,6 +678,55 @@ class AgentStore:
                 "expires_at": row["expires_at"],
             }
 
+    def save_output_ref(
+        self,
+        session_id: str,
+        canonical_path: str,
+        artifact: dict,
+        expires_in: int = 3600,
+    ) -> dict:
+        output_ref = f"outref-{uuid4().hex}"
+        saved = self.save_capability_ref(
+            output_ref,
+            session_id=session_id,
+            kind="data_output",
+            catalog_revision="",
+            payload={
+                "canonical_path": str(canonical_path or ""),
+                "artifact": artifact or {},
+            },
+            expires_in=expires_in,
+        )
+        return {
+            "output_ref": saved["capability_ref"],
+            "session_id": saved["session_id"],
+            "canonical_path": str(canonical_path or ""),
+            "artifact": artifact or {},
+            "expires_at": saved["expires_at"],
+        }
+
+    def resolve_output_ref(self, output_ref: str, session_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_capability_refs WHERE capability_ref=?",
+                (output_ref,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(output_ref)
+        if row["session_id"] != session_id or row["kind"] != "data_output":
+            raise PermissionError("output ref binding mismatch")
+        if _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
+            raise TimeoutError("output ref expired")
+        payload = _json_loads(row["payload_json"])
+        artifact = payload.get("artifact") if isinstance(payload.get("artifact"), dict) else {}
+        return {
+            "output_ref": row["capability_ref"],
+            "session_id": row["session_id"],
+            "canonical_path": str(payload.get("canonical_path") or ""),
+            "artifact": artifact,
+            "expires_at": row["expires_at"],
+        }
+
     def begin_tool_call(
         self,
         turn_id: str,
@@ -853,26 +904,30 @@ class AgentStore:
             "updated_at": row["updated_at"],
         }
 
-    def record_egress_provider(self, turn_id: str, provider_id: str, egress_level: str, row_count: int) -> dict:
+    def record_egress_provider(self, turn_id: str, provider_id: str, egress_level: str, row_count: int, fields: list[str] | None = None) -> dict:
         now = _now_iso()
+        normalized_fields = sorted({str(field) for field in (fields or [])})
+        fields_json = json.dumps(normalized_fields, ensure_ascii=False)
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO agent_egress_providers(turn_id, provider_id, egress_level, row_count, updated_at)
-                VALUES(?,?,?,?,?)
+                INSERT INTO agent_egress_providers(turn_id, provider_id, egress_level, row_count, fields_json, updated_at)
+                VALUES(?,?,?,?,?,?)
                 ON CONFLICT(turn_id) DO UPDATE SET
                     provider_id=excluded.provider_id,
                     egress_level=excluded.egress_level,
                     row_count=excluded.row_count,
+                    fields_json=excluded.fields_json,
                     updated_at=excluded.updated_at
                 """,
-                (turn_id, provider_id, egress_level, int(row_count or 0), now),
+                (turn_id, provider_id, egress_level, int(row_count or 0), fields_json, now),
             )
         return {
             "turn_id": turn_id,
             "provider_id": provider_id,
             "egress_level": egress_level,
             "row_count": int(row_count or 0),
+            "fields": normalized_fields,
             "updated_at": now,
         }
 
@@ -883,6 +938,23 @@ class AgentStore:
                 (turn_id,),
             ).fetchone()
         return None if row is None else str(row["provider_id"])
+
+    def get_egress_provider(self, turn_id: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_egress_providers WHERE turn_id=?",
+                (turn_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "turn_id": row["turn_id"],
+            "provider_id": row["provider_id"],
+            "egress_level": row["egress_level"],
+            "row_count": int(row["row_count"] or 0),
+            "fields": list(_json_loads_any(row["fields_json"]) or []),
+            "updated_at": row["updated_at"],
+        }
 
     def save_run_ref(
         self,

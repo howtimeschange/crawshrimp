@@ -73,6 +73,8 @@ class AgentPolicyTests(unittest.TestCase):
 
         self.assertTrue(decision.allowed)
         self.assertEqual(decision.provider_id, "1xm")
+        record = self.store.get_egress_provider("turn-1")
+        self.assertEqual(record["fields"], ["sales", "sku"])
 
 
 if __name__ == "__main__":

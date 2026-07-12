@@ -301,6 +301,21 @@ class AgentC1ApiTests(unittest.TestCase):
         self.assertEqual(replay["status"], "failed")
         self.assertIn("runtime bridge", replay["error"])
 
+    def test_data_preview_tool_rejects_raw_path_argument(self):
+        raw_path = str(self.root / "output.csv")
+
+        async def run_tool():
+            await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-raw-path-preview",
+                "data_preview_table",
+                {"path": raw_path, "provider_id": "1xm"},
+                "idem-raw-path-preview",
+            )
+
+        with self.assertRaises(PermissionError):
+            asyncio.run(run_tool())
+
 
 class FakeRuntimeBridge:
     def __init__(self):
@@ -581,14 +596,19 @@ class AgentC1DataTests(unittest.TestCase):
         data = DataCapabilities(
             self.store,
             table_reader=_read_local_excel,
-            output_path_checker=lambda candidate: Path(candidate) == path,
+            output_path_checker=lambda candidate: Path(candidate) == path.resolve(),
             policy=policy,
         )
+        output_ref = self.store.save_output_ref(
+            self.session["session_id"],
+            str(path.resolve()),
+            {"kind": "excel", "label": "xlsx output"},
+        )["output_ref"]
 
         result = data.preview_table(
             self.session["session_id"],
             self.turn["turn_id"],
-            str(path),
+            output_ref,
             provider_id="1xm",
             max_rows=2,
         )
@@ -604,11 +624,16 @@ class AgentC1DataTests(unittest.TestCase):
         data = DataCapabilities(
             self.store,
             table_reader=_read_local_excel,
-            output_path_checker=lambda candidate: Path(candidate) == path,
+            output_path_checker=lambda candidate: Path(candidate) == path.resolve(),
             policy=policy,
         )
+        output_ref = self.store.save_output_ref(
+            self.session["session_id"],
+            str(path.resolve()),
+            {"kind": "excel", "label": "xlsx output"},
+        )["output_ref"]
 
-        summary = data.summarize_output(self.session["session_id"], self.turn["turn_id"], str(path), provider_id="1xm")
+        summary = data.summarize_output(self.session["session_id"], self.turn["turn_id"], output_ref, provider_id="1xm")
 
         self.assertEqual(summary["fields"], ["sales", "sku"])
         self.assertEqual(summary["row_count"], 3)
@@ -634,25 +659,34 @@ class AgentC1DataTests(unittest.TestCase):
             self.assertFalse(data_sink.is_output_file_path(str(csv_path)))
 
             policy = RecordingPolicy(allowed=True)
+            opened_paths = []
+
+            def recording_reader(path, sheet_name=None, header_row=1):
+                opened_paths.append(path)
+                return _read_local_excel(path, sheet_name, header_row)
+
             data = DataCapabilities(
                 self.store,
-                table_reader=_read_local_excel,
+                table_reader=recording_reader,
                 output_path_checker=api_server._is_agent_data_output_path,
                 policy=policy,
             )
 
-            listed_paths = {item["path"] for item in data.list_outputs(self.session["session_id"])["outputs"]}
+            listed_outputs = data.list_outputs(self.session["session_id"])["outputs"]
+            self.assertTrue(all("output_ref" in item for item in listed_outputs))
+            self.assertTrue(all("path" not in item for item in listed_outputs))
+            refs_by_label = {item["label"]: item["output_ref"] for item in listed_outputs}
             preview = data.preview_table(
                 self.session["session_id"],
                 self.turn["turn_id"],
-                str(xlsx_path),
+                refs_by_label["xlsx output"],
                 provider_id="1xm",
                 max_rows=1,
             )
             summary = data.summarize_output(
                 self.session["session_id"],
                 self.turn["turn_id"],
-                str(csv_path),
+                refs_by_label["csv output"],
                 provider_id="1xm",
             )
 
@@ -661,9 +695,89 @@ class AgentC1DataTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 data.summarize_output(self.session["session_id"], self.turn["turn_id"], str(unregistered), provider_id="1xm")
 
-        self.assertEqual(listed_paths, {str(xlsx_path), str(csv_path)})
+        self.assertEqual({item["label"] for item in listed_outputs}, {"xlsx output", "csv output"})
         self.assertEqual(preview["rows"], [{"sku": "A", "sales": "10"}])
         self.assertEqual(summary["fields"], ["sales", "sku"])
+        self.assertEqual(opened_paths, [str(xlsx_path.resolve()), str(csv_path.resolve())])
+
+    def test_output_refs_are_session_bound_expiring_and_revalidated_before_read(self):
+        xlsx_path = self._workbook_path()
+        runtime_root = self.root / "runtime"
+        with patch("core.runtime_paths.data_root", return_value=runtime_root):
+            data_sink.init_db()
+            instance = data_sink.create_task_instance("temu", "goods_data", "artifact-only", {})
+            data_sink.add_task_instance_artifact(instance["instance_uid"], "excel", "xlsx output", str(xlsx_path))
+            data = DataCapabilities(
+                self.store,
+                table_reader=_read_local_excel,
+                output_path_checker=api_server._is_agent_data_output_path,
+                policy=RecordingPolicy(allowed=True),
+            )
+            output_ref = data.list_outputs(self.session["session_id"])["outputs"][0]["output_ref"]
+            other_session = self.store.create_session("执行", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+            other_turn = self.store.create_turn(other_session["session_id"], "other", "执行", other_session["model_ref"])
+
+            with self.assertRaises(PermissionError):
+                data.summarize_output(other_session["session_id"], other_turn["turn_id"], output_ref, provider_id="1xm")
+
+            expired_ref = self.store.save_output_ref(
+                self.session["session_id"],
+                str(xlsx_path.resolve()),
+                {"kind": "excel", "label": "expired"},
+                expires_in=-1,
+            )["output_ref"]
+            with self.assertRaises(TimeoutError):
+                data.summarize_output(self.session["session_id"], self.turn["turn_id"], expired_ref, provider_id="1xm")
+
+            xlsx_path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                data.summarize_output(self.session["session_id"], self.turn["turn_id"], output_ref, provider_id="1xm")
+
+    def test_output_ref_read_rejects_replaced_or_unregistered_canonical_file(self):
+        csv_path = self._csv_path()
+        output_ref = self.store.save_output_ref(
+            self.session["session_id"],
+            str(csv_path.resolve()),
+            {"kind": "csv", "label": "csv output"},
+        )["output_ref"]
+        data = DataCapabilities(
+            self.store,
+            table_reader=_read_local_excel,
+            output_path_checker=lambda candidate: False,
+            policy=RecordingPolicy(allowed=True),
+        )
+
+        with self.assertRaises(PermissionError):
+            data.summarize_output(self.session["session_id"], self.turn["turn_id"], output_ref, provider_id="1xm")
+
+        data = DataCapabilities(
+            self.store,
+            table_reader=_read_local_excel,
+            output_path_checker=lambda candidate: Path(candidate) == csv_path.resolve(),
+            policy=RecordingPolicy(allowed=True),
+        )
+        csv_path.unlink()
+        csv_path.mkdir()
+        with self.assertRaises(PermissionError):
+            data.summarize_output(self.session["session_id"], self.turn["turn_id"], output_ref, provider_id="1xm")
+
+    def test_list_outputs_rejects_symlink_artifact_when_minting_ref(self):
+        real_path = self._csv_path()
+        symlink_path = self.root / "linked.csv"
+        symlink_path.symlink_to(real_path)
+        runtime_root = self.root / "runtime"
+        with patch("core.runtime_paths.data_root", return_value=runtime_root):
+            data_sink.init_db()
+            instance = data_sink.create_task_instance("temu", "goods_data", "artifact-only", {})
+            data_sink.add_task_instance_artifact(instance["instance_uid"], "csv", "csv output", str(symlink_path))
+            data = DataCapabilities(
+                self.store,
+                table_reader=_read_local_excel,
+                output_path_checker=api_server._is_agent_data_output_path,
+            )
+
+            with self.assertRaises(PermissionError):
+                data.list_outputs(self.session["session_id"])
 
 
 if __name__ == "__main__":

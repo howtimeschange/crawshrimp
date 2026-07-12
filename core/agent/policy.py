@@ -87,7 +87,13 @@ class AgentPolicy:
             )
 
         if normalized_level in {"none", "metadata", "business_summary"}:
-            self.store.record_egress_provider(turn_id, normalized_provider, normalized_level, int(row_count or 0))
+            self.store.record_egress_provider(
+                turn_id,
+                normalized_provider,
+                normalized_level,
+                int(row_count or 0),
+                fields=fields or [],
+            )
             return PolicyDecision(allowed=True, requires_approval=False, provider_id=normalized_provider)
 
         return PolicyDecision(

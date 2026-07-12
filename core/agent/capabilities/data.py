@@ -27,6 +27,19 @@ class DataCapabilities:
         for instance in data_sink.list_task_instances(status_group="", limit=limit):
             detail = data_sink.get_task_instance_detail(instance.get("instance_uid") or "")
             for artifact in detail.get("artifacts", []):
+                canonical_path = self._canonical_registered_file(str(artifact.get("path") or ""))
+                saved = self.store.save_output_ref(
+                    session_id,
+                    str(canonical_path),
+                    {
+                        "instance_uid": instance.get("instance_uid"),
+                        "adapter_id": instance.get("adapter_id"),
+                        "task_id": instance.get("task_id"),
+                        "artifact_id": artifact.get("id"),
+                        "kind": artifact.get("kind"),
+                        "label": artifact.get("label"),
+                    },
+                )
                 outputs.append(
                     {
                         "instance_uid": instance.get("instance_uid"),
@@ -35,7 +48,8 @@ class DataCapabilities:
                         "artifact_id": artifact.get("id"),
                         "kind": artifact.get("kind"),
                         "label": artifact.get("label"),
-                        "path": artifact.get("path"),
+                        "output_ref": saved["output_ref"],
+                        "expires_at": saved["expires_at"],
                     }
                 )
         return {"outputs": outputs[: max(1, min(int(limit or 50), 100))]}
@@ -44,11 +58,11 @@ class DataCapabilities:
         self,
         session_id: str,
         turn_id: str,
-        path: str,
+        output_ref: str,
         provider_id: str,
         max_rows: int = 20,
     ) -> dict:
-        rows = self._read_rows(path, max_rows=max_rows)
+        rows = self._read_rows_for_ref(session_id, output_ref, max_rows=max_rows)
         fields = sorted({str(key) for row in rows for key in row.keys()})
         decision = self.policy.authorize_egress(
             turn_id,
@@ -61,8 +75,8 @@ class DataCapabilities:
             return {"requires_approval": decision.requires_approval, "reason": decision.reason}
         return {"fields": fields, "rows": rows, "row_count": len(rows)}
 
-    def summarize_output(self, session_id: str, turn_id: str, path: str, provider_id: str) -> dict:
-        rows = self._read_rows(path, max_rows=100)
+    def summarize_output(self, session_id: str, turn_id: str, output_ref: str, provider_id: str) -> dict:
+        rows = self._read_rows_for_ref(session_id, output_ref, max_rows=100)
         fields = sorted({str(key) for row in rows for key in row.keys()})
         decision = self.policy.authorize_egress(
             turn_id,
@@ -74,6 +88,40 @@ class DataCapabilities:
         if not decision.allowed:
             return {"requires_approval": decision.requires_approval, "reason": decision.reason}
         return {"field_count": len(fields), "row_count": len(rows), "fields": fields}
+
+    def _read_rows_for_ref(self, session_id: str, output_ref: str, max_rows: int) -> list[dict[str, Any]]:
+        try:
+            ref = self.store.resolve_output_ref(str(output_ref or ""), session_id)
+        except KeyError as exc:
+            raise PermissionError("data output ref is not valid") from exc
+        target = self._revalidate_canonical_file(str(ref.get("canonical_path") or ""))
+        return self._read_rows(str(target), max_rows=max_rows)
+
+    def _canonical_registered_file(self, path: str) -> Path:
+        original = Path(str(path or "")).expanduser()
+        if original.is_symlink():
+            raise PermissionError("data output path cannot be a symlink")
+        try:
+            target = original.resolve(strict=True)
+        except FileNotFoundError:
+            raise
+        if not target.is_file():
+            raise PermissionError("data output path is not a regular file")
+        if not self.output_path_checker(str(target)):
+            raise PermissionError("data output path is not registered")
+        return target
+
+    def _revalidate_canonical_file(self, canonical_path: str) -> Path:
+        target = Path(str(canonical_path or ""))
+        if target.is_symlink():
+            raise PermissionError("data output path cannot be a symlink")
+        if not target.exists():
+            raise FileNotFoundError(canonical_path)
+        if not target.is_file():
+            raise PermissionError("data output path is not a regular file")
+        if not self.output_path_checker(str(target)):
+            raise PermissionError("data output path is not registered")
+        return target
 
     def _read_rows(self, path: str, max_rows: int) -> list[dict[str, Any]]:
         target = Path(path).expanduser()

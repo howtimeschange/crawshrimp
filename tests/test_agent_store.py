@@ -155,6 +155,44 @@ class AgentStoreTests(unittest.TestCase):
         self.assertEqual([item[0] for item in results].count("claimed"), 1)
         self.assertIn(("in_progress", True), results)
 
+    def test_egress_fields_migrate_and_round_trip_from_old_schema(self):
+        import sqlite3
+
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE agent_egress_providers (
+                    turn_id TEXT PRIMARY KEY,
+                    provider_id TEXT NOT NULL,
+                    egress_level TEXT NOT NULL,
+                    row_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO agent_egress_providers(
+                    turn_id, provider_id, egress_level, row_count, updated_at
+                ) VALUES(?,?,?,?,?)
+                """,
+                ("turn-old", "1xm", "business_summary", 3, "2026-07-12T00:00:00+00:00"),
+            )
+
+        store = AgentStore(self.db_path)
+        self.assertEqual(store.get_egress_provider("turn-old")["fields"], [])
+
+        store.record_egress_provider(
+            "turn-old",
+            "1xm",
+            "business_summary",
+            2,
+            fields=["sku", "sales", "sku"],
+        )
+
+        record = store.get_egress_provider("turn-old")
+        self.assertEqual(record["fields"], ["sales", "sku"])
+
 
 class AgentApiTests(unittest.TestCase):
     def setUp(self):
