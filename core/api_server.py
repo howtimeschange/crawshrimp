@@ -5358,9 +5358,35 @@ class AgentToolExecuteRequest(BaseModel):
     idempotency_key: str = ""
 
 
+class AgentWorkerEventRequest(BaseModel):
+    event_id: str = ""
+    idempotency_key: str = ""
+    type: str
+    payload: dict = {}
+
+
+class AgentTurnInterruptedRequest(BaseModel):
+    reason: str = "worker_interrupted"
+
+
+class AgentTurnSettleRequest(BaseModel):
+    status: str
+    checkpoint: dict = {}
+
+
+class AgentWorkerTokenIssueRequest(BaseModel):
+    process_id: str = ""
+    expires_in: int = 300
+
+
+WORKER_TOKEN_HEADER = "x-crawshrimp-worker-token"
+
+
 @app.middleware("http")
 async def require_local_api_token(request: Request, call_next):
     if request.method == "OPTIONS" or _is_public_api_path(request.url.path):
+        return await call_next(request)
+    if _is_worker_api_path(request.url.path):
         return await call_next(request)
 
     expected = _get_api_token()
@@ -5436,6 +5462,21 @@ async def track_runtime_operation(request: Request, call_next):
 def _is_public_api_path(path: str) -> bool:
     normalized = str(path or "")
     return normalized in PUBLIC_API_PATHS or any(normalized.startswith(prefix) for prefix in PUBLIC_API_PREFIXES)
+
+
+def _is_worker_api_path(path: str) -> bool:
+    normalized = str(path or "")
+    return normalized.startswith("/agent/worker/turns/") or normalized.startswith("/agent-worker/")
+
+
+def _worker_token_from_request(request: Request) -> str:
+    token = str(request.headers.get(WORKER_TOKEN_HEADER) or "").strip()
+    if token:
+        return token
+    auth = str(request.headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
 
 
 def _adapter_asset_headers() -> dict[str, str]:
@@ -6270,6 +6311,134 @@ def list_agent_events(turn_id: str, after: int = 0):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@app.post("/agent/turns/{turn_id}/cancel")
+def cancel_agent_turn(turn_id: str):
+    try:
+        return _get_agent_service().cancel_turn(turn_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent turn not found") from exc
+    except AgentStateConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/agent/turns/{turn_id}/interrupted")
+def interrupt_agent_turn(turn_id: str, req: AgentTurnInterruptedRequest):
+    try:
+        return _get_agent_service().interrupt_turn(turn_id, req.reason)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent turn not found") from exc
+    except AgentStateConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/agent/turns/{turn_id}/settle")
+def settle_agent_turn(turn_id: str, req: AgentTurnSettleRequest):
+    try:
+        return _get_agent_service().settle_turn(turn_id, req.status, req.checkpoint)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent turn not found") from exc
+    except AgentStateConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/agent/turns/{turn_id}/worker-token")
+def issue_agent_worker_token(turn_id: str, req: AgentWorkerTokenIssueRequest):
+    try:
+        return _get_agent_service().issue_worker_token(turn_id, req.process_id, req.expires_in)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent turn not found") from exc
+
+
+@app.post("/agent/worker/turns/{turn_id}/bootstrap")
+def bootstrap_agent_worker_turn(turn_id: str, request: Request):
+    try:
+        return _get_agent_service().worker_bootstrap(turn_id, _worker_token_from_request(request))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent turn not found") from exc
+    except (PermissionError, TimeoutError) as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except AgentStateConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/agent-worker/turns/{turn_id}/bootstrap")
+def bootstrap_agent_worker_turn_legacy(turn_id: str, request: Request):
+    return bootstrap_agent_worker_turn(turn_id, request)
+
+
+@app.post("/agent/worker/turns/{turn_id}/events")
+def append_agent_worker_event(turn_id: str, req: AgentWorkerEventRequest, request: Request):
+    try:
+        return _get_agent_service().append_worker_event(turn_id, _worker_token_from_request(request), req.model_dump())
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent turn not found") from exc
+    except (PermissionError, TimeoutError) as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+
+@app.post("/agent-worker/events")
+async def append_agent_worker_event_legacy(request: Request):
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="invalid worker event payload") from exc
+    event = body.get("event") if isinstance(body, dict) else None
+    if not isinstance(event, dict):
+        raise HTTPException(status_code=400, detail="worker event is required")
+    turn_id = str(event.get("turnId") or event.get("turn_id") or "").strip()
+    if not turn_id:
+        raise HTTPException(status_code=400, detail="worker event turnId is required")
+    payload = {
+        "event_id": str(event.get("eventId") or event.get("event_id") or event.get("id") or ""),
+        "idempotency_key": str(event.get("idempotencyKey") or event.get("idempotency_key") or ""),
+        "type": str(event.get("type") or ""),
+        "payload": event,
+    }
+    try:
+        return _get_agent_service().append_worker_event(turn_id, _worker_token_from_request(request), payload)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent turn not found") from exc
+    except (PermissionError, TimeoutError) as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+
+@app.post("/agent-worker/tools/call")
+async def execute_agent_worker_tool_legacy(request: Request):
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="invalid worker tool payload") from exc
+    tool_call = body.get("toolCall") if isinstance(body, dict) else None
+    if not isinstance(tool_call, dict):
+        raise HTTPException(status_code=400, detail="toolCall is required")
+    token = _worker_token_from_request(request)
+    try:
+        binding = _get_agent_service().store.resolve_worker_token(token)
+        turn_id = str(tool_call.get("turnId") or tool_call.get("turn_id") or binding["turn_id"]).strip()
+        _get_agent_service().store.validate_worker_token(token, turn_id)
+        return await _get_agent_service().execute_tool(
+            turn_id=turn_id,
+            tool_call_id=str(tool_call.get("id") or ""),
+            wire_name=str(tool_call.get("name") or ""),
+            args=tool_call.get("arguments") if isinstance(tool_call.get("arguments"), dict) else {},
+            idempotency_key=str(tool_call.get("idempotencyKey") or tool_call.get("id") or ""),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent turn or tool resource not found") from exc
+    except (PermissionError, TimeoutError) as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except (AgentIdempotencyConflict, AgentToolCallInProgress) as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": getattr(exc, "code", "agent_tool_conflict"),
+            "message": str(exc),
+            "retryable": bool(getattr(exc, "retryable", False)),
+        }) from exc
+    except (CapabilityBindingError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/agent/tools/execute")
 async def execute_agent_tool(req: AgentToolExecuteRequest):
     try:
@@ -6670,6 +6839,22 @@ def _collect_external_install_state() -> dict:
 
     if str(getattr(cloud_machine_controller, "last_health", "") or "") == "online_busy":
         blockers.append(_install_blocker("cloud_job", "cloud_machine", "云端任务机", "running"))
+
+    try:
+        agent_db_path = runtime_paths.data_root() / "agent-runtime.db"
+        should_probe_agent_turns = agent_service is not None or agent_db_path.exists()
+        if should_probe_agent_turns:
+            for turn in _get_agent_service().list_active_turns():
+                blockers.append(_install_blocker(
+                    "agent_turn",
+                    str(turn.get("turn_id") or ""),
+                    "智能体回合",
+                    str(turn.get("status") or "running"),
+                    session_id=turn.get("session_id") or "",
+                ))
+    except Exception:
+        logger.debug("failed to collect active agent turns for install readiness", exc_info=True)
+        failed_sources.append("agent_turns")
 
     seen = set()
     deduped = []

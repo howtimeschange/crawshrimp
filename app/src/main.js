@@ -26,6 +26,7 @@ const { configureSingleInstance } = require('./singleInstance')
 const { createUpdateService } = require('./updateService')
 const { createUpdateInstallCoordinator } = require('./updateInstallCoordinator')
 const { evaluateUpdatePlatform, resolveTestFeedUrl } = require('./updatePlatform')
+const { createAgentWorkerSupervisor } = require('./agentWorkerSupervisor')
 const APP_METADATA = require('../package.json')
 
 const DEFAULT_API_PORT = parseInt(process.env.CRAWSHRIMP_PORT || '18765')
@@ -779,6 +780,44 @@ function createWindow() {
 
 // ── FastAPI backend ────────────────────────────────────────────────────────────
 let backendProcess = null
+let pendingAgentWorkerToken = ''
+let activeAgentWorkerToken = ''
+let agentTurnStartQueue = Promise.resolve()
+
+function getAgentWorkerEntryPath() {
+  if (!IS_DEV) return path.join(process.resourcesPath, 'agent-worker', 'index.cjs')
+  return path.join(__dirname, '..', 'dist', 'agent-worker', 'index.cjs')
+}
+
+function spawnAgentWorkerProcess() {
+  const workerPath = getAgentWorkerEntryPath()
+  if (!fs.existsSync(workerPath)) {
+    throw new Error(`Agent Worker CJS bundle is missing: ${workerPath}`)
+  }
+  const workerToken = pendingAgentWorkerToken || activeAgentWorkerToken
+  if (!workerToken) throw new Error('Agent Worker token is missing')
+  return spawn(process.execPath, [workerPath], {
+    cwd: path.dirname(workerPath),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      AGENT_WORKER_GATEWAY_URL: `http://127.0.0.1:${apiPort}`,
+      AGENT_WORKER_TOKEN: workerToken,
+    },
+  })
+}
+
+const agentWorkerSupervisor = createAgentWorkerSupervisor({
+  spawnWorker: spawnAgentWorkerProcess,
+  postGateway: (urlPath, body) => apiCall('POST', urlPath, body || {}, { ensureReady: false }),
+  restartMax: 3,
+})
+for (const eventName of ['completed', 'failed', 'cancelled', 'interrupted']) {
+  agentWorkerSupervisor.on(eventName, () => {
+    if (eventName !== 'interrupted') activeAgentWorkerToken = ''
+  })
+}
 
 function spawnBackendProcess() {
   const pythonBin  = getPythonBin()
@@ -2044,6 +2083,77 @@ secureHandle('get-current-chrome-tab', async () => {
   } catch {
     return null
   }
+})
+
+function assertPlainObject(value, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label} must be an object`)
+  }
+  return value
+}
+
+function assertShortText(value, label, max = 4096) {
+  const text = String(value || '').trim()
+  if (!text || text.length > max) throw new Error(`${label} is invalid`)
+  return text
+}
+
+secureHandle('agent:create-session', async (_, payload = {}) => {
+  const body = assertPlainObject(payload, 'payload')
+  return apiCall('POST', '/agent/sessions', {
+    mode: String(body.mode || 'auto'),
+    model: assertPlainObject(body.model || { provider_id: '1xm', model_id: 'gpt-5.6-terra' }, 'model'),
+  })
+})
+
+secureHandle('agent:start-turn', async (_, sessionId, payload = {}) => {
+  const run = async () => {
+    const body = assertPlainObject(payload, 'payload')
+    const safeSessionId = assertShortText(sessionId, 'sessionId', 160)
+    const model = assertPlainObject(body.model || { provider_id: '1xm', model_id: 'gpt-5.6-terra' }, 'model')
+    const turn = await apiCall('POST', '/agent/turns', {
+      session_id: safeSessionId,
+      content: assertShortText(body.content || body.message || 'start', 'content', 20000),
+      mode: String(body.mode || 'auto'),
+      model,
+    })
+    const processId = crypto.randomUUID()
+    const issued = await apiCall('POST', `/agent/turns/${encodeURIComponent(turn.turn_id)}/worker-token`, {
+      process_id: processId,
+      expires_in: 300,
+    })
+    pendingAgentWorkerToken = issued.token
+    activeAgentWorkerToken = issued.token
+    try {
+      await agentWorkerSupervisor.startTurn(turn.turn_id, {
+        messages: Array.isArray(body.messages) ? body.messages : [{ role: 'user', content: turn.content }],
+      })
+    } finally {
+      pendingAgentWorkerToken = ''
+    }
+    return { ...turn, worker: agentWorkerSupervisor.diagnostics() }
+  }
+  const queued = agentTurnStartQueue.then(run, run)
+  agentTurnStartQueue = queued.catch(() => {})
+  return queued
+})
+
+secureHandle('agent:cancel-turn', async (_, turnId) => {
+  const safeTurnId = assertShortText(turnId, 'turnId', 160)
+  return agentWorkerSupervisor.abortTurn(safeTurnId)
+})
+
+secureHandle('agent:list-events', async (_, turnId, after = 0) => {
+  const safeTurnId = assertShortText(turnId, 'turnId', 160)
+  const safeAfter = Math.max(0, Number(after || 0) || 0)
+  return apiCall('GET', `/agent/turns/${encodeURIComponent(safeTurnId)}/events?after=${safeAfter}`)
+})
+
+secureHandle('agent:decide-approval', async (_, approvalId, decision) => {
+  const safeApprovalId = assertShortText(approvalId, 'approvalId', 200)
+  const safeDecision = String(decision || '').trim()
+  if (!['allow_once', 'reject'].includes(safeDecision)) throw new Error('decision must be allow_once or reject')
+  return apiCall('POST', `/agent/approvals/${encodeURIComponent(safeApprovalId)}/decision`, { decision: safeDecision })
 })
 
 secureHandle('get-adapters',     async () => apiCall('GET',    '/adapters'))

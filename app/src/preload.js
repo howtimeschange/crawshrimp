@@ -242,6 +242,13 @@ contextBridge.exposeInMainWorld('cs', {
   launchChrome:    (path) => ipcRenderer.invoke('launch-chrome', path),
   checkChrome:     () => ipcRenderer.invoke('check-chrome'),
   getCurrentChromeTab: () => ipcRenderer.invoke('get-current-chrome-tab'),
+  agent: Object.freeze({
+    createSession: payload => ipcRenderer.invoke('agent:create-session', payload || {}),
+    startTurn: (sessionId, payload) => ipcRenderer.invoke('agent:start-turn', sessionId, payload || {}),
+    cancelTurn: turnId => ipcRenderer.invoke('agent:cancel-turn', turnId),
+    listEvents: (turnId, after = 0) => ipcRenderer.invoke('agent:list-events', turnId, after),
+    decideApproval: (approvalId, decision) => ipcRenderer.invoke('agent:decide-approval', approvalId, decision),
+  }),
 
   getAdapters:     () => ipcRenderer.invoke('get-adapters'),
   installAdapter:  (payload) => ipcRenderer.invoke('install-adapter', payload),

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 from pathlib import Path
 from uuid import uuid4
 
@@ -59,6 +60,112 @@ class AgentService:
 
     def recover_interrupted_turns(self) -> list[dict]:
         return self.store.recover_interrupted_turns()
+
+    def list_active_turns(self) -> list[dict]:
+        return self.store.list_active_turns()
+
+    def issue_worker_token(self, turn_id: str, process_id: str, expires_in: int = 300) -> dict:
+        turn = self.store.get_turn(turn_id)
+        token = f"worker-{secrets.token_urlsafe(32)}"
+        return self.store.save_worker_token(
+            token,
+            session_id=turn["session_id"],
+            turn_id=turn_id,
+            process_id=process_id,
+            expires_in=expires_in,
+        )
+
+    def worker_bootstrap(self, turn_id: str, token: str) -> dict:
+        binding = self.store.consume_worker_bootstrap(token, turn_id)
+        turn = self.store.get_turn(turn_id)
+        if turn["status"] == "queued":
+            turn = self.store.transition_turn(turn_id, {"queued"}, "running", {
+                **turn.get("checkpoint", {}),
+                "worker_process_id": binding["process_id"],
+            })
+        tools = build_tool_specs(turn["mode"], development_zone=self.development_zone)
+        provider_id = turn["model_ref"]["provider_id"]
+        credential = self.store.get_agent_credential(provider_id)
+        selected_credential = None
+        credentials = []
+        provider = {
+            "id": provider_id,
+            "model": turn["model_ref"]["model_id"],
+        }
+        if credential is not None:
+            selected_credential = {
+                "id": f"credential-{provider_id}",
+                "provider_id": credential["provider_id"],
+                "origin": credential["origin"],
+                "mask": credential["mask"],
+            }
+            credentials = [selected_credential]
+            provider["credentialRef"] = selected_credential["id"]
+        return {
+            "turnId": turn["turn_id"],
+            "turn": {
+                "turn_id": turn["turn_id"],
+                "session_id": turn["session_id"],
+                "content": turn["content"],
+                "mode": turn["mode"],
+                "status": turn["status"],
+            },
+            "model": turn["model_ref"],
+            "provider": provider,
+            "credentials": credentials,
+            "tools": [
+                {
+                    "name": tool.wire_name,
+                    "description": tool.canonical_id,
+                    "parameters": {"type": "object"},
+                    "canonical_id": tool.canonical_id,
+                    "schema_version": tool.schema_version,
+                }
+                for tool in tools[:15]
+            ],
+            "selected_credential": selected_credential,
+            "expires_at": binding["expires_at"],
+        }
+
+    def append_worker_event(self, turn_id: str, token: str, event: dict) -> dict:
+        self.store.validate_worker_token(token, turn_id)
+        return self.store.append_worker_event(
+            turn_id=turn_id,
+            event_id=str(event.get("event_id") or ""),
+            event_type=str(event.get("type") or event.get("event_type") or ""),
+            payload=event.get("payload") if isinstance(event.get("payload"), dict) else {},
+            idempotency_key=str(event.get("idempotency_key") or ""),
+        )
+
+    def cancel_turn(self, turn_id: str) -> dict:
+        turn = self.store.get_turn(turn_id)
+        return self.store.transition_turn(
+            turn_id,
+            {"queued", "running", "awaiting_approval"},
+            "cancelled",
+            {**turn.get("checkpoint", {}), "cancel_reason": "user_cancelled"},
+        )
+
+    def interrupt_turn(self, turn_id: str, reason: str) -> dict:
+        turn = self.store.get_turn(turn_id)
+        return self.store.transition_turn(
+            turn_id,
+            {"queued", "running", "awaiting_approval"},
+            "interrupted",
+            {**turn.get("checkpoint", {}), "interrupt_reason": str(reason or "worker_interrupted")},
+        )
+
+    def settle_turn(self, turn_id: str, status: str, checkpoint: dict | None = None) -> dict:
+        target = str(status or "").strip()
+        if target not in {"completed", "failed", "cancelled", "interrupted"}:
+            raise ValueError("agent turn settle status must be completed, failed, cancelled, or interrupted")
+        turn = self.store.get_turn(turn_id)
+        return self.store.transition_turn(
+            turn_id,
+            {"queued", "running", "awaiting_approval"},
+            target,
+            {**turn.get("checkpoint", {}), **(checkpoint or {})},
+        )
 
     def list_providers_public(self) -> list[dict]:
         return self.providers.list_public()

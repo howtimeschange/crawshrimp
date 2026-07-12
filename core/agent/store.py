@@ -255,6 +255,15 @@ class AgentStore:
                     expires_at TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS agent_worker_tokens (
+                    token TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    turn_id TEXT NOT NULL REFERENCES agent_turns(turn_id) ON DELETE CASCADE,
+                    process_id TEXT NOT NULL,
+                    bootstrap_consumed_at TEXT,
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS agent_run_refs (
                     run_ref TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
@@ -450,6 +459,143 @@ class AgentStore:
             self.append_event(turn_id, "turn_status", {"status": target}, conn=conn)
         return self.get_turn(turn_id)
 
+    def save_worker_token(self, token: str, session_id: str, turn_id: str, process_id: str, expires_in: int = 300) -> dict:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        expires_at = (now_dt + timedelta(seconds=int(expires_in or 0))).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_worker_tokens(
+                    token, session_id, turn_id, process_id, bootstrap_consumed_at, expires_at, created_at
+                ) VALUES(?,?,?,?,?,?,?)
+                """,
+                (token, session_id, turn_id, str(process_id or ""), None, expires_at, now),
+            )
+        return {
+            "token": token,
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "process_id": str(process_id or ""),
+            "expires_at": expires_at,
+        }
+
+    def validate_worker_token(self, token: str, turn_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_worker_tokens WHERE token=?",
+                (str(token or ""),),
+            ).fetchone()
+        if row is None:
+            raise PermissionError("worker token not found")
+        if row["turn_id"] != turn_id:
+            raise PermissionError("worker token binding mismatch")
+        if _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
+            raise TimeoutError("worker token expired")
+        return {
+            "token": row["token"],
+            "session_id": row["session_id"],
+            "turn_id": row["turn_id"],
+            "process_id": row["process_id"],
+            "bootstrap_consumed_at": row["bootstrap_consumed_at"],
+            "expires_at": row["expires_at"],
+        }
+
+    def resolve_worker_token(self, token: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_worker_tokens WHERE token=?",
+                (str(token or ""),),
+            ).fetchone()
+        if row is None:
+            raise PermissionError("worker token not found")
+        if _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
+            raise TimeoutError("worker token expired")
+        return {
+            "token": row["token"],
+            "session_id": row["session_id"],
+            "turn_id": row["turn_id"],
+            "process_id": row["process_id"],
+            "bootstrap_consumed_at": row["bootstrap_consumed_at"],
+            "expires_at": row["expires_at"],
+        }
+
+    def consume_worker_bootstrap(self, token: str, turn_id: str) -> dict:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM agent_worker_tokens WHERE token=?",
+                (str(token or ""),),
+            ).fetchone()
+            if row is None:
+                raise PermissionError("worker token not found")
+            if row["turn_id"] != turn_id:
+                raise PermissionError("worker token binding mismatch")
+            if row["bootstrap_consumed_at"]:
+                raise PermissionError("worker bootstrap token already consumed")
+            if _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
+                raise TimeoutError("worker token expired")
+            now = _now_iso()
+            conn.execute(
+                "UPDATE agent_worker_tokens SET bootstrap_consumed_at=? WHERE token=? AND bootstrap_consumed_at IS NULL",
+                (now, token),
+            )
+            return {
+                "token": row["token"],
+                "session_id": row["session_id"],
+                "turn_id": row["turn_id"],
+                "process_id": row["process_id"],
+                "expires_at": row["expires_at"],
+            }
+
+    def append_worker_event(
+        self,
+        turn_id: str,
+        event_id: str,
+        event_type: str,
+        payload: dict,
+        idempotency_key: str = "",
+    ) -> dict:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = None
+            if event_id:
+                existing = conn.execute("SELECT * FROM agent_events WHERE event_id=?", (event_id,)).fetchone()
+            if existing is None and idempotency_key:
+                existing = conn.execute(
+                    "SELECT * FROM agent_events WHERE idempotency_key=?",
+                    (idempotency_key,),
+                ).fetchone()
+            if existing is not None:
+                return self._event_from_row(existing)
+            turn_exists = conn.execute("SELECT 1 FROM agent_turns WHERE turn_id=?", (turn_id,)).fetchone()
+            if turn_exists is None:
+                raise KeyError(turn_id)
+            sequence = conn.execute(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM agent_events WHERE turn_id=?",
+                (turn_id,),
+            ).fetchone()[0]
+            created_at = _now_iso()
+            final_event_id = str(event_id or f"event-{uuid4().hex}")
+            conn.execute(
+                """
+                INSERT INTO agent_events(
+                    event_id, turn_id, sequence, event_type, payload_json, idempotency_key, created_at
+                ) VALUES(?,?,?,?,?,?,?)
+                """,
+                (
+                    final_event_id,
+                    turn_id,
+                    sequence,
+                    event_type,
+                    json.dumps(payload or {}, ensure_ascii=False),
+                    str(idempotency_key or "") or None,
+                    created_at,
+                ),
+            )
+            row = conn.execute("SELECT * FROM agent_events WHERE event_id=?", (final_event_id,)).fetchone()
+        return self._event_from_row(row)
+
     def list_events(self, turn_id: str, after_sequence: int = 0) -> list[dict]:
         with self._connect() as conn:
             turn_exists = conn.execute(
@@ -501,6 +647,18 @@ class AgentStore:
                 )
                 recovered.append(self._turn_from_row({**dict(row), "status": "interrupted", "checkpoint_json": json.dumps(checkpoint)}))
         return recovered
+
+    def list_active_turns(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM agent_turns
+                WHERE status IN ('queued', 'running', 'awaiting_approval')
+                ORDER BY created_at ASC
+                """
+            ).fetchall()
+        return [self._turn_from_row(row) for row in rows]
 
     def save_capability_token(
         self,

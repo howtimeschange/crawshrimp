@@ -78,6 +78,28 @@ class RuntimeInstallGuard:
             self._drain_token = uuid.uuid4().hex
             return self._drain_token
 
+    def acquire_drain_for_agent_runtime(self, active_turns=(), worker_lifecycle=()) -> str:
+        blockers = []
+        for turn in active_turns or ():
+            if isinstance(turn, dict):
+                status = str(turn.get("status") or "running")
+                if status in {"queued", "running", "awaiting_approval"}:
+                    blockers.append({
+                        "kind": "agent_turn",
+                        "id": turn.get("turn_id") or turn.get("id"),
+                        "label": turn.get("label") or "智能体回合",
+                        "status": status,
+                    })
+        for worker in worker_lifecycle or ():
+            if isinstance(worker, dict) and worker.get("active"):
+                blockers.append({
+                    "kind": "agent_worker",
+                    "id": worker.get("id") or worker.get("process_id"),
+                    "label": worker.get("label") or "智能体 Worker",
+                    "status": worker.get("status") or "running",
+                })
+        return self.acquire_drain(extra_blockers=blockers)
+
     def release_drain(self, token) -> bool:
         with self._lock:
             if not self._drain_token or token != self._drain_token:
