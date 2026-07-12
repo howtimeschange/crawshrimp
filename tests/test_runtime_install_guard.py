@@ -117,38 +117,6 @@ class RuntimeInstallGuardTests(unittest.TestCase):
         with self.assertRaises(UpdateDrainActive):
             guard.assert_start_allowed()
 
-    def test_agent_runtime_drain_blocks_active_browser_bindings(self):
-        guard = RuntimeInstallGuard()
-
-        with self.assertRaises(InstallRuntimeBusy) as raised:
-            guard.acquire_drain_for_agent_runtime(
-                browser_bindings=[
-                    {
-                        "binding_id": "bb-1",
-                        "run_uid": "run-1",
-                        "state": "bound",
-                        "watchable": True,
-                    },
-                    {
-                        "binding_id": "bb-closed",
-                        "run_uid": "run-closed",
-                        "state": "released",
-                    },
-                ]
-            )
-
-        self.assertEqual(
-            raised.exception.blockers,
-            [
-                {
-                    "kind": "browser_binding",
-                    "id": "bb-1",
-                    "label": "浏览器绑定 run-1",
-                    "status": "bound",
-                }
-            ],
-        )
-
     def test_release_and_end_ignore_unknown_tokens(self):
         guard = RuntimeInstallGuard()
 

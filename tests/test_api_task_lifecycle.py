@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 from core import adapter_loader, api_server
 from core import data_sink
+from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
 from core.models import OutputType
 
 
@@ -61,6 +62,42 @@ class ApiTaskLifecycleTests(unittest.IsolatedAsyncioTestCase):
         status_code = next((item["status"] for item in messages if item["type"] == "http.response.start"), 500)
         response_body = b"".join(item.get("body", b"") for item in messages if item["type"] == "http.response.body")
         return AsgiResponse(status_code, response_body)
+
+    def _insert_browser_binding(self, *, state: str = "bound") -> dict:
+        store = api_server.browser_workspace.store
+        identity = ManagedRuntimeIdentity(
+            runtime_id="runtime-install-test",
+            profile_id="default",
+            runtime_generation="generation-1",
+            pid=12345,
+            profile_path="/tmp/crawshrimp-browser-profile",
+            cdp_base_url="http://127.0.0.1:9222",
+            browser_ws_url="ws://127.0.0.1:9222/devtools/browser/private",
+            managed=True,
+        )
+        store.upsert_runtime(identity, "identity-hash")
+        binding = store.insert_binding(BrowserBindingRequest(
+            runtime_id=identity.runtime_id,
+            runtime_generation=identity.runtime_generation,
+            target_id="target-private-id",
+            run_uid="run-browser-install",
+            instance_uid="instance-browser-install",
+            adapter_id="demo",
+            task_id="browser-task",
+            site_scope="example.test",
+            url="https://example.test/private",
+            title="Private Page Title",
+            main=True,
+            owner="run-browser-install",
+        ))
+        if state != "bound":
+            with data_sink._get_conn() as conn:
+                conn.execute(
+                    "UPDATE browser_bindings SET state = ? WHERE binding_id = ?",
+                    (state, binding["binding_id"]),
+                )
+            binding = store.get_binding(binding["binding_id"])
+        return binding
 
     async def test_backend_instance_lock_windows_locks_first_byte(self):
         positions = []
@@ -956,6 +993,141 @@ class ApiTaskLifecycleTests(unittest.IsolatedAsyncioTestCase):
             api_server._run_controls.clear()
             api_server._run_controls.update(original_controls)
             api_server.cloud_machine_controller.last_health = original_health
+
+    async def test_runtime_install_readiness_blocks_active_browser_binding_with_safe_fields(self):
+        original_status = dict(api_server._run_status)
+        original_controls = dict(api_server._run_controls)
+        original_health = api_server.cloud_machine_controller.last_health
+        original_guard = api_server.runtime_install_guard
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with patch("core.runtime_paths.data_root", return_value=Path(tmpdir)):
+                    data_sink.init_db()
+                    api_server._run_status.clear()
+                    api_server._run_controls.clear()
+                    api_server.cloud_machine_controller.last_health = "stopped"
+                    api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
+                    binding = self._insert_browser_binding()
+
+                    with patch.dict("os.environ", {"CRAWSHRIMP_API_TOKEN": "test-token"}, clear=False):
+                        response = await self._api_request("GET", "/runtime/install-readiness")
+
+                    self.assertEqual(response.status_code, 200)
+                    readiness = response.json()
+                    self.assertFalse(readiness["ready"])
+                    blocker = next(
+                        item for item in readiness["blockers"]
+                        if item["kind"] == "browser_binding" and item["id"] == binding["binding_id"]
+                    )
+                    self.assertEqual(blocker["status"], "bound")
+                    self.assertEqual(blocker["run_uid"], "run-browser-install")
+                    self.assertEqual(blocker["instance_uid"], "instance-browser-install")
+                    self.assertEqual(blocker["adapter_id"], "demo")
+                    self.assertEqual(blocker["task_id"], "browser-task")
+                    self.assertEqual(blocker["site_scope"], "example.test")
+                    unsafe_fields = {"runtime_id", "runtime_generation", "target_id", "target_generation", "cdp_base_url", "browser_ws_url", "url", "title", "owner"}
+                    self.assertFalse(unsafe_fields.intersection(blocker.keys()))
+        finally:
+            api_server.runtime_install_guard = original_guard
+            api_server._run_status.clear()
+            api_server._run_status.update(original_status)
+            api_server._run_controls.clear()
+            api_server._run_controls.update(original_controls)
+            api_server.cloud_machine_controller.last_health = original_health
+
+    async def test_runtime_update_drain_blocks_active_browser_binding_without_token(self):
+        original_status = dict(api_server._run_status)
+        original_controls = dict(api_server._run_controls)
+        original_health = api_server.cloud_machine_controller.last_health
+        original_guard = api_server.runtime_install_guard
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with patch("core.runtime_paths.data_root", return_value=Path(tmpdir)):
+                    data_sink.init_db()
+                    api_server._run_status.clear()
+                    api_server._run_controls.clear()
+                    api_server.cloud_machine_controller.last_health = "stopped"
+                    api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
+                    binding = self._insert_browser_binding()
+
+                    with patch.dict("os.environ", {"CRAWSHRIMP_API_TOKEN": "test-token"}, clear=False):
+                        response = await self._api_request("POST", "/runtime/update-drain")
+
+                    self.assertEqual(response.status_code, 409)
+                    detail = response.json()["detail"]
+                    self.assertEqual(detail["code"], "runtime_busy")
+                    self.assertNotIn("drain_token", detail)
+                    self.assertFalse(api_server.runtime_install_guard.is_draining())
+                    blocker_keys = {(item["kind"], item["id"]) for item in detail["blockers"]}
+                    self.assertIn(("browser_binding", binding["binding_id"]), blocker_keys)
+        finally:
+            api_server.runtime_install_guard = original_guard
+            api_server._run_status.clear()
+            api_server._run_status.update(original_status)
+            api_server._run_controls.clear()
+            api_server._run_controls.update(original_controls)
+            api_server.cloud_machine_controller.last_health = original_health
+
+    async def test_runtime_update_drain_allows_inactive_browser_binding_states(self):
+        original_status = dict(api_server._run_status)
+        original_controls = dict(api_server._run_controls)
+        original_health = api_server.cloud_machine_controller.last_health
+        original_guard = api_server.runtime_install_guard
+
+        try:
+            for state in ("released", "invalid", "closed"):
+                with self.subTest(state=state):
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        with patch("core.runtime_paths.data_root", return_value=Path(tmpdir)):
+                            data_sink.init_db()
+                            api_server._run_status.clear()
+                            api_server._run_controls.clear()
+                            api_server.cloud_machine_controller.last_health = "stopped"
+                            api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
+                            self._insert_browser_binding(state=state)
+
+                            with patch.dict("os.environ", {"CRAWSHRIMP_API_TOKEN": "test-token"}, clear=False):
+                                response = await self._api_request("POST", "/runtime/update-drain")
+
+                            self.assertEqual(response.status_code, 200)
+                            body = response.json()
+                            self.assertIn("drain_token", body)
+                            self.assertTrue(body["readiness"]["ready"])
+                            self.assertEqual(body["readiness"]["blockers"], [])
+                            await self._api_request("DELETE", "/runtime/update-drain", {"drain_token": body["drain_token"]})
+        finally:
+            api_server.runtime_install_guard = original_guard
+            api_server._run_status.clear()
+            api_server._run_status.update(original_status)
+            api_server._run_controls.clear()
+            api_server._run_controls.update(original_controls)
+            api_server.cloud_machine_controller.last_health = original_health
+
+    async def test_runtime_install_readiness_fails_closed_when_browser_binding_collection_fails(self):
+        original_guard = api_server.runtime_install_guard
+
+        try:
+            api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
+            with patch.dict("os.environ", {"CRAWSHRIMP_API_TOKEN": "test-token"}, clear=False):
+                with patch.object(api_server.browser_workspace, "list_active_install_blockers", side_effect=RuntimeError("binding db unavailable")):
+                    readiness = await self._api_request("GET", "/runtime/install-readiness")
+                    self.assertEqual(readiness.status_code, 200)
+                    body = readiness.json()
+                    self.assertFalse(body["ready"])
+                    self.assertEqual(body["error"], "install_readiness_unavailable")
+                    self.assertIn("browser_bindings", body["failed_sources"])
+
+                    drain = await self._api_request("POST", "/runtime/update-drain")
+                    self.assertEqual(drain.status_code, 409)
+                    detail = drain.json()["detail"]
+                    self.assertEqual(detail["code"], "install_readiness_unavailable")
+                    self.assertIn("browser_bindings", detail["failed_sources"])
+                    self.assertNotIn("drain_token", detail)
+                    self.assertFalse(api_server.runtime_install_guard.is_draining())
+        finally:
+            api_server.runtime_install_guard = original_guard
 
     async def test_runtime_install_readiness_fails_closed_when_task_instance_collection_fails(self):
         with patch.dict("os.environ", {"CRAWSHRIMP_API_TOKEN": "test-token"}, clear=False):

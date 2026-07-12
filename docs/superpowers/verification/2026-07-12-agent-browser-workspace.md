@@ -92,5 +92,24 @@ Machine: macOS local runner, Asia/Shanghai.
 - `app/build.yml` explicitly enables ASAR and includes notices.
 - `app/scripts/after-pack.js` now fails packaging if `app.asar` is missing or Python scripts are incorrectly placed under `app.asar.unpacked`.
 - `.github/workflows/build-desktop.yml` runs the new release gate after fresh renderer/worker builds and again after desktop artifacts are built.
-- `app/src/lifecycleController.js` can acquire/release an install drain around update cleanup.
-- `core/runtime_install_guard.py` includes active browser bindings in agent runtime drain blockers.
+- `core/api_server.py` includes active Browser Workspace bindings in the real install-readiness/update-drain collector.
+- The unused lifecycle install-drain hooks and unused `RuntimeInstallGuard.acquire_drain_for_agent_runtime()` helper were removed so the updater has one coherent API drain path.
+
+## Task 16 Spec Review Fixes
+
+- RED: `PYTHONPATH=. python3 -m unittest tests.test_api_task_lifecycle.ApiTaskLifecycleTests.test_runtime_install_readiness_blocks_active_browser_binding_with_safe_fields tests.test_api_task_lifecycle.ApiTaskLifecycleTests.test_runtime_update_drain_blocks_active_browser_binding_without_token tests.test_api_task_lifecycle.ApiTaskLifecycleTests.test_runtime_update_drain_allows_released_browser_binding tests.test_api_task_lifecycle.ApiTaskLifecycleTests.test_runtime_install_readiness_fails_closed_when_browser_binding_collection_fails -v`
+  - Result before implementation: active browser binding readiness stayed `ready:true`, update drain returned `200` instead of `409`, and the failure-source patch errored because `list_active_install_blockers` did not exist.
+- GREEN: `PYTHONPATH=. python3 -m unittest tests.test_api_task_lifecycle.ApiTaskLifecycleTests.test_runtime_install_readiness_blocks_active_browser_binding_with_safe_fields tests.test_api_task_lifecycle.ApiTaskLifecycleTests.test_runtime_update_drain_blocks_active_browser_binding_without_token tests.test_api_task_lifecycle.ApiTaskLifecycleTests.test_runtime_update_drain_allows_inactive_browser_binding_states tests.test_api_task_lifecycle.ApiTaskLifecycleTests.test_runtime_install_readiness_fails_closed_when_browser_binding_collection_fails -v`
+  - Result: `Ran 4 tests in 0.086s`, `OK`.
+- Implementation: `BrowserBindingStore.list_active_bindings()` returns active states only (`allocating`, `bound`, `paused`, `human_controlled`) through an active runtime join; `BrowserRuntimeService.list_active_install_blockers()` maps only safe blocker fields; `_collect_external_install_state()` includes these blockers and fails closed with failed source `browser_bindings`.
+- Inactive bindings: `released`, `invalid`, and `closed` states were covered and do not block update drain.
+- Cleanup: removed unused `RuntimeInstallGuard.acquire_drain_for_agent_runtime()` and the unpassed lifecycle `prepareInstallRuntime`/`releaseInstallRuntime` hooks/tests.
+- Focused verification:
+  - `PYTHONPATH=. python3 -m unittest tests.test_api_task_lifecycle tests.test_runtime_install_guard tests.test_browser_binding_store tests.test_browser_runtime_service -v`: PASS, `Ran 73 tests in 25.804s`, `OK`.
+  - `node --test app/src/lifecycleController.test.js`: PASS, `# tests 18`, `# pass 18`.
+  - `cd app && npm test`: PASS, `# tests 324`, `# pass 324`.
+  - `PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding tests.test_browser_concurrency tests.test_js_runner_binding_ownership tests.test_agent_browser_binding tests.test_agent_approval_screenshot tests.test_agent_providers tests.test_agent_credentials tests.test_agent_api tests.test_agent_c1_tools tests.test_agent_approvals -v`: PASS, `Ran 132 tests in 2.664s`, `OK`.
+  - `cd app && npm audit --omit=dev && node scripts/build-agent-worker.mjs && node dist/agent-worker/index.cjs --self-test && node --test scripts/download-python.test.js scripts/agent-build-gates.test.js && node scripts/agent-build-gates.js`: PASS, `found 0 vulnerabilities`, worker self-test protocol `agent-worker.v1`, script tests `# pass 11`, build gates PASS.
+  - `node --test tests/browser-screencast-ipc.test.js tests/browser-workspace-ui.test.js tests/agent-browser-security.test.js`: PASS, `# tests 16`, `# pass 16`.
+
+External blockers remain unchanged: real Windows x64 acceptance NOT RUN/BLOCKED, 30-minute CPU/RSS/frames/drops and installer/update/SQLite acceptance NOT RUN/BLOCKED, and macOS notarization NOT RUN/BLOCKED.

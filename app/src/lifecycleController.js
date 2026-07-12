@@ -8,8 +8,6 @@ function createLifecycleController(options = {}) {
   const waitForNoActiveTasks = options.waitForNoActiveTasks || (async () => {})
   const stopBackend = options.stopBackend || (() => {})
   const stopManagedChrome = options.stopManagedChrome || (() => {})
-  const prepareInstallRuntime = options.prepareInstallRuntime || (async () => null)
-  const releaseInstallRuntime = options.releaseInstallRuntime || (async () => {})
   const quitApp = options.quitApp || (() => {})
   const onQuitCanceled = options.onQuitCanceled || (async () => {})
   const log = options.log || (() => {})
@@ -95,18 +93,13 @@ function createLifecycleController(options = {}) {
     if (shutdownInProgress) return false
 
     shutdownInProgress = true
-    let drainToken = null
     try {
-      drainToken = await prepareInstallRuntime()
       validateManagedChromeStopped(await stopManagedChrome())
       await stopBackend()
       confirmedQuit = true
       updateInstallShutdownPrepared = true
       return true
     } catch (error) {
-      if (drainToken) {
-        try { await releaseInstallRuntime(drainToken) } catch (_) {}
-      }
       shutdownInProgress = false
       throw error
     }

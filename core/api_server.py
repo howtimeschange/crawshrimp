@@ -7319,6 +7319,12 @@ def _collect_external_install_state() -> dict:
         logger.debug("failed to collect active agent turns for install readiness", exc_info=True)
         failed_sources.append("agent_turns")
 
+    try:
+        blockers.extend(browser_workspace.list_active_install_blockers())
+    except Exception:
+        logger.debug("failed to collect browser bindings for install readiness", exc_info=True)
+        failed_sources.append("browser_bindings")
+
     seen = set()
     deduped = []
     for blocker in blockers:

@@ -293,6 +293,27 @@ class BrowserRuntimeService:
             raise BindingNotFound("browser binding not found for run")
         return self.get_current(row["binding_id"])
 
+    def list_active_install_blockers(self) -> list[dict]:
+        blockers = []
+        for row in self.store.list_active_bindings():
+            binding_id = str(row.get("binding_id") or "").strip()
+            if not binding_id:
+                continue
+            run_uid = str(row.get("run_uid") or "").strip()
+            blocker = {
+                "kind": "browser_binding",
+                "id": binding_id,
+                "label": f"浏览器绑定 {run_uid or binding_id}",
+                "status": str(row.get("state") or "bound"),
+                "run_uid": run_uid,
+                "instance_uid": str(row.get("instance_uid") or "").strip(),
+                "adapter_id": str(row.get("adapter_id") or "").strip(),
+                "task_id": str(row.get("task_id") or "").strip(),
+                "site_scope": str(row.get("site_scope") or "").strip(),
+            }
+            blockers.append(blocker)
+        return blockers
+
     def get_public_binding(self, binding_id: str) -> dict:
         row = self.store.get_binding(binding_id)
         if not row:

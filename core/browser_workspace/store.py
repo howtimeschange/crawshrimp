@@ -162,6 +162,30 @@ class BrowserBindingStore:
             ).fetchone()
             return dict(row) if row else None
 
+    def list_active_bindings(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    b.binding_id,
+                    b.run_uid,
+                    b.instance_uid,
+                    b.adapter_id,
+                    b.task_id,
+                    b.site_scope,
+                    b.state,
+                    b.created_at
+                FROM browser_bindings b
+                JOIN browser_runtimes r
+                  ON r.runtime_id = b.runtime_id
+                 AND r.runtime_generation = b.runtime_generation
+                 AND r.status = 'active'
+                WHERE b.state IN ('allocating','bound','paused','human_controlled')
+                ORDER BY b.created_at ASC, b.binding_id ASC
+                """
+            ).fetchall()
+            return [dict(row) for row in rows]
+
     def release_binding(self, binding_id: str, owner: str) -> dict[str, Any] | None:
         now = utc_now()
         with self._connect() as conn:
