@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from uuid import uuid4
 
 from core.agent.capabilities.chrome import ChromeCapabilities
 from core.agent.capabilities.data import DataCapabilities
@@ -26,6 +28,9 @@ class AgentService:
         self.runtime_bridge = runtime_bridge
         self.table_reader = table_reader
         self.output_path_checker = output_path_checker
+        self.process_generation = f"gateway-{uuid4().hex}"
+        self.owner = f"pid:{os.getpid()}"
+        self.store.recover_stale_tool_calls(self.process_generation)
         if resolver is None:
             self.providers = ProviderService(store, data_root or runtime_paths.data_root())
         else:
@@ -83,6 +88,8 @@ class AgentService:
             args=args or {},
             idempotency_key=idempotency_key,
             schema_version=1,
+            process_generation=self.process_generation,
+            owner=self.owner,
         )
         if not should_dispatch:
             replay = {

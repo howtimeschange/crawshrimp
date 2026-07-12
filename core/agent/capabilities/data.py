@@ -6,7 +6,7 @@ from typing import Any
 
 from core import data_sink
 from core.agent.policy import AgentPolicy
-from core.agent.store import AgentStore
+from core.agent.store import AgentStore, file_object_fingerprint
 
 
 class DataCapabilities:
@@ -95,6 +95,9 @@ class DataCapabilities:
         except KeyError as exc:
             raise PermissionError("data output ref is not valid") from exc
         target = self._revalidate_canonical_file(str(ref.get("canonical_path") or ""))
+        expected_fingerprint = ref.get("fingerprint") if isinstance(ref.get("fingerprint"), dict) else {}
+        if expected_fingerprint and file_object_fingerprint(target) != expected_fingerprint:
+            raise PermissionError("data output file object changed")
         return self._read_rows(str(target), max_rows=max_rows)
 
     def _canonical_registered_file(self, path: str) -> Path:

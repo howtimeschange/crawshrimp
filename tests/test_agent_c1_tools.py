@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -481,6 +482,40 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(retried["status"], "completed")
 
+    async def test_scripts_run_compensates_started_runtime_when_run_ref_attach_fails(self):
+        ref = await self._capability_ref()
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            with patch.object(
+                self.store,
+                "attach_reserved_run_ref",
+                side_effect=sqlite3.OperationalError("disk full after start"),
+                create=True,
+            ):
+                with self.assertRaises(sqlite3.OperationalError):
+                    await self.service.execute_tool(
+                        self.turn["turn_id"],
+                        "call-run-attach-fail",
+                        "scripts_run",
+                        {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                        "idem-run-attach-fail",
+                    )
+
+        self.assertEqual(self.bridge.started, [("temu", "goods_data", {"time_range": "近7日", "limit": 20})])
+        self.assertEqual(self.bridge.controls, [("temu::goods_data", "stop")])
+        intent = self.store.get_run_ref_by_tool_call("call-run-attach-fail")
+        self.assertEqual(intent["state"], "failed")
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            retried = await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-run-after-attach-fail",
+                "scripts_run",
+                {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                "idem-run-after-attach-fail",
+            )
+        self.assertEqual(retried["status"], "completed")
+
     async def test_scripts_run_rejects_unknown_internal_params_before_dispatch(self):
         ref = await self._capability_ref()
 
@@ -498,6 +533,32 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
 
         self.assertEqual(self.bridge.started, [])
+
+    async def test_reopened_service_marks_previous_generation_pending_tool_call_failed(self):
+        self.store.begin_tool_call(
+            turn_id=self.turn["turn_id"],
+            tool_call_id="call-stale-pending",
+            tool_name="chrome.health",
+            args={},
+            idempotency_key="idem-stale-pending",
+        )
+        self.service.close()
+
+        reopened_store = AgentStore(self.root / "agent-runtime.db")
+        reopened_service = AgentService(reopened_store, runtime_bridge=self.bridge)
+        try:
+            replay = await reopened_service.execute_tool(
+                self.turn["turn_id"],
+                "call-stale-pending",
+                "chrome_health",
+                {},
+                "idem-stale-pending",
+            )
+        finally:
+            reopened_service.close()
+
+        self.assertEqual(replay["status"], "failed")
+        self.assertEqual(replay["error"], "gateway_restarted_before_tool_completion")
 
     async def test_run_ref_is_session_bound_and_raw_runtime_id_is_rejected(self):
         ref = await self._capability_ref()
@@ -758,6 +819,26 @@ class AgentC1DataTests(unittest.TestCase):
         )
         csv_path.unlink()
         csv_path.mkdir()
+        with self.assertRaises(PermissionError):
+            data.summarize_output(self.session["session_id"], self.turn["turn_id"], output_ref, provider_id="1xm")
+
+    def test_output_ref_read_rejects_unlink_recreate_same_path_regular_file(self):
+        csv_path = self._csv_path()
+        data = DataCapabilities(
+            self.store,
+            table_reader=_read_local_excel,
+            output_path_checker=lambda candidate: Path(candidate) == csv_path.resolve(),
+            policy=RecordingPolicy(allowed=True),
+        )
+        output_ref = data.store.save_output_ref(
+            self.session["session_id"],
+            str(csv_path.resolve()),
+            {"kind": "csv", "label": "csv output"},
+        )["output_ref"]
+
+        csv_path.unlink()
+        csv_path.write_text("secret,value\nleaked,99\n", encoding="utf-8")
+
         with self.assertRaises(PermissionError):
             data.summarize_output(self.session["session_id"], self.turn["turn_id"], output_ref, provider_id="1xm")
 

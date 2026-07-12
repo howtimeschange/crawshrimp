@@ -76,6 +76,25 @@ def _canonical_request_hash(tool_name: str, schema_version: int, args: dict) -> 
     return hashlib.sha256(body).hexdigest()
 
 
+def file_object_fingerprint(path: str | Path, block_size: int = 65536) -> dict:
+    target = Path(path)
+    stat = target.stat()
+    digest = hashlib.sha256()
+    digest.update(str(stat.st_size).encode("ascii"))
+    with target.open("rb") as handle:
+        digest.update(handle.read(block_size))
+        if stat.st_size > block_size:
+            handle.seek(max(0, stat.st_size - block_size))
+            digest.update(handle.read(block_size))
+    return {
+        "st_dev": int(stat.st_dev),
+        "st_ino": int(stat.st_ino),
+        "st_size": int(stat.st_size),
+        "st_mtime_ns": int(stat.st_mtime_ns),
+        "content_sha256": digest.hexdigest(),
+    }
+
+
 class AgentStore:
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
@@ -147,6 +166,9 @@ class AgentStore:
                     output_json TEXT NOT NULL DEFAULT '{}',
                     error TEXT NOT NULL DEFAULT '',
                     idempotency_key TEXT UNIQUE,
+                    process_generation TEXT NOT NULL DEFAULT '',
+                    owner TEXT NOT NULL DEFAULT '',
+                    started_at TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(turn_id, sequence)
@@ -238,9 +260,14 @@ class AgentStore:
                     session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
                     turn_id TEXT NOT NULL REFERENCES agent_turns(turn_id) ON DELETE CASCADE,
                     tool_call_id TEXT NOT NULL,
+                    capability_ref TEXT NOT NULL DEFAULT '',
+                    idempotency_key TEXT,
+                    request_hash TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'submitted',
                     runtime_handle_json TEXT NOT NULL DEFAULT '{}',
                     expires_at TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT ''
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tool_calls_idempotency
                     ON agent_tool_calls(idempotency_key)
@@ -251,9 +278,17 @@ class AgentStore:
             self._ensure_column(conn, "agent_tool_calls", "idempotency_key", "TEXT")
             self._ensure_column(conn, "agent_tool_calls", "schema_version", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(conn, "agent_tool_calls", "request_hash", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_tool_calls", "process_generation", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_tool_calls", "owner", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_tool_calls", "started_at", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_capability_refs", "claimed_at", "TEXT")
             self._ensure_column(conn, "agent_capability_refs", "claim_owner", "TEXT")
             self._ensure_column(conn, "agent_egress_providers", "fields_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "agent_run_refs", "capability_ref", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_run_refs", "idempotency_key", "TEXT")
+            self._ensure_column(conn, "agent_run_refs", "request_hash", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_run_refs", "state", "TEXT NOT NULL DEFAULT 'submitted'")
+            self._ensure_column(conn, "agent_run_refs", "updated_at", "TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tool_calls_idempotency
@@ -686,6 +721,7 @@ class AgentStore:
         expires_in: int = 3600,
     ) -> dict:
         output_ref = f"outref-{uuid4().hex}"
+        fingerprint = file_object_fingerprint(canonical_path)
         saved = self.save_capability_ref(
             output_ref,
             session_id=session_id,
@@ -694,6 +730,7 @@ class AgentStore:
             payload={
                 "canonical_path": str(canonical_path or ""),
                 "artifact": artifact or {},
+                "fingerprint": fingerprint,
             },
             expires_in=expires_in,
         )
@@ -702,6 +739,7 @@ class AgentStore:
             "session_id": saved["session_id"],
             "canonical_path": str(canonical_path or ""),
             "artifact": artifact or {},
+            "fingerprint": fingerprint,
             "expires_at": saved["expires_at"],
         }
 
@@ -724,6 +762,7 @@ class AgentStore:
             "session_id": row["session_id"],
             "canonical_path": str(payload.get("canonical_path") or ""),
             "artifact": artifact,
+            "fingerprint": payload.get("fingerprint") if isinstance(payload.get("fingerprint"), dict) else {},
             "expires_at": row["expires_at"],
         }
 
@@ -735,6 +774,8 @@ class AgentStore:
         args: dict,
         idempotency_key: str,
         schema_version: int = 1,
+        process_generation: str = "",
+        owner: str = "",
     ) -> tuple[dict, bool]:
         now = _now_iso()
         request_hash = _canonical_request_hash(tool_name, schema_version, args or {})
@@ -765,8 +806,9 @@ class AgentStore:
                 """
                 INSERT INTO agent_tool_calls(
                     tool_call_id, turn_id, sequence, tool_name, schema_version, request_hash, status,
-                    input_json, output_json, error, idempotency_key, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    input_json, output_json, error, idempotency_key, process_generation, owner, started_at,
+                    created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     tool_call_id,
@@ -780,6 +822,9 @@ class AgentStore:
                     "{}",
                     "",
                     idempotency_key or None,
+                    str(process_generation or ""),
+                    str(owner or ""),
+                    now,
                     now,
                     now,
                 ),
@@ -789,6 +834,28 @@ class AgentStore:
                 (tool_call_id,),
             ).fetchone()
         return self._tool_call_from_row(row), True
+
+    def recover_stale_tool_calls(self, current_generation: str) -> list[dict]:
+        now = _now_iso()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM agent_tool_calls
+                WHERE status IN ('pending', 'running')
+                  AND COALESCE(process_generation, '') != ?
+                """,
+                (str(current_generation or ""),),
+            ).fetchall()
+            for row in rows:
+                conn.execute(
+                    """
+                    UPDATE agent_tool_calls
+                    SET status='failed', error=?, output_json='{}', updated_at=?
+                    WHERE tool_call_id=?
+                    """,
+                    ("gateway_restarted_before_tool_completion", now, row["tool_call_id"]),
+                )
+        return [self.get_tool_call(row["tool_call_id"]) for row in rows]
 
     def complete_tool_call(self, tool_call_id: str, output: dict) -> dict:
         now = _now_iso()
@@ -964,25 +1031,55 @@ class AgentStore:
         runtime_handle: dict,
         expires_in: int = 86400,
     ) -> dict:
+        reserved = self.reserve_run_ref(
+            session_id=session_id,
+            turn_id=turn_id,
+            tool_call_id=tool_call_id,
+            capability_ref="",
+            expires_in=expires_in,
+        )
+        return self.attach_reserved_run_ref(reserved["run_ref"], runtime_handle)
+
+    def reserve_run_ref(
+        self,
+        session_id: str,
+        turn_id: str,
+        tool_call_id: str,
+        capability_ref: str,
+        expires_in: int = 86400,
+    ) -> dict:
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
         expires_at = (now_dt + timedelta(seconds=int(expires_in or 0))).isoformat()
         run_ref = f"runref-{uuid4().hex}"
+        try:
+            call = self.get_tool_call(tool_call_id)
+            idempotency_key = call.get("idempotency_key")
+            request_hash = call.get("request_hash", "")
+        except KeyError:
+            idempotency_key = None
+            request_hash = ""
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO agent_run_refs(
-                    run_ref, session_id, turn_id, tool_call_id, runtime_handle_json,
-                    expires_at, created_at
-                ) VALUES(?,?,?,?,?,?,?)
+                    run_ref, session_id, turn_id, tool_call_id, capability_ref,
+                    idempotency_key, request_hash, state, runtime_handle_json,
+                    expires_at, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     run_ref,
                     session_id,
                     turn_id,
                     tool_call_id,
-                    json.dumps(runtime_handle or {}, ensure_ascii=False),
+                    str(capability_ref or ""),
+                    idempotency_key,
+                    request_hash,
+                    "allocating",
+                    "{}",
                     expires_at,
+                    now,
                     now,
                 ),
             )
@@ -991,10 +1088,67 @@ class AgentStore:
             "session_id": session_id,
             "turn_id": turn_id,
             "tool_call_id": tool_call_id,
-            "runtime_handle": runtime_handle or {},
+            "capability_ref": str(capability_ref or ""),
+            "idempotency_key": idempotency_key,
+            "request_hash": request_hash,
+            "state": "allocating",
+            "runtime_handle": {},
             "expires_at": expires_at,
             "created_at": now,
+            "updated_at": now,
         }
+
+    def attach_reserved_run_ref(self, run_ref: str, runtime_handle: dict) -> dict:
+        now = _now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE agent_run_refs
+                SET runtime_handle_json=?, state='submitted', updated_at=?
+                WHERE run_ref=? AND state='allocating'
+                """,
+                (json.dumps(runtime_handle or {}, ensure_ascii=False), now, run_ref),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(run_ref)
+        return self.get_run_ref(run_ref)
+
+    def mark_run_ref_failed(self, run_ref: str, state: str = "failed") -> dict:
+        now = _now_iso()
+        if state not in {"failed", "orphaned"}:
+            raise ValueError("run ref failure state must be failed or orphaned")
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE agent_run_refs
+                SET state=?, updated_at=?
+                WHERE run_ref=?
+                """,
+                (state, now, run_ref),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(run_ref)
+        return self.get_run_ref(run_ref)
+
+    def get_run_ref(self, run_ref: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_run_refs WHERE run_ref=?",
+                (run_ref,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(run_ref)
+        return self._run_ref_from_row(row)
+
+    def get_run_ref_by_tool_call(self, tool_call_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_run_refs WHERE tool_call_id=? ORDER BY created_at DESC LIMIT 1",
+                (tool_call_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(tool_call_id)
+        return self._run_ref_from_row(row)
 
     def resolve_run_ref(self, run_ref: str, session_id: str) -> dict:
         with self._connect() as conn:
@@ -1006,17 +1160,11 @@ class AgentStore:
             raise KeyError(run_ref)
         if row["session_id"] != session_id:
             raise PermissionError("run ref binding mismatch")
+        if row["state"] != "submitted":
+            raise PermissionError("run ref is not submitted")
         if _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
             raise TimeoutError("run ref expired")
-        return {
-            "run_ref": row["run_ref"],
-            "session_id": row["session_id"],
-            "turn_id": row["turn_id"],
-            "tool_call_id": row["tool_call_id"],
-            "runtime_handle": _json_loads(row["runtime_handle_json"]),
-            "expires_at": row["expires_at"],
-            "created_at": row["created_at"],
-        }
+        return self._run_ref_from_row(row)
 
     def create_approval(self, ticket: dict) -> dict:
         approval_id = f"approval-{uuid4().hex}"
@@ -1191,8 +1339,27 @@ class AgentStore:
             "output": _json_loads_any(row["output_json"]),
             "error": row["error"] if "error" in row.keys() else "",
             "idempotency_key": row["idempotency_key"] if "idempotency_key" in row.keys() else None,
+            "process_generation": row["process_generation"] if "process_generation" in row.keys() else "",
+            "owner": row["owner"] if "owner" in row.keys() else "",
+            "started_at": row["started_at"] if "started_at" in row.keys() else "",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+        }
+
+    def _run_ref_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "run_ref": row["run_ref"],
+            "session_id": row["session_id"],
+            "turn_id": row["turn_id"],
+            "tool_call_id": row["tool_call_id"],
+            "capability_ref": row["capability_ref"] if "capability_ref" in row.keys() else "",
+            "idempotency_key": row["idempotency_key"] if "idempotency_key" in row.keys() else None,
+            "request_hash": row["request_hash"] if "request_hash" in row.keys() else "",
+            "state": row["state"] if "state" in row.keys() else "submitted",
+            "runtime_handle": _json_loads(row["runtime_handle_json"]),
+            "expires_at": row["expires_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"] if "updated_at" in row.keys() else row["created_at"],
         }
 
     def _approval_from_row(self, row: sqlite3.Row) -> dict:

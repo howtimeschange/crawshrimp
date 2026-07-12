@@ -150,6 +150,8 @@ class ScriptCapabilities:
 
     async def run(self, session_id: str, turn_id: str, tool_call_id: str, capability_ref: str, params: dict) -> dict:
         claim_owner = str(tool_call_id or "")
+        reserved_run_ref = ""
+        started_run: dict | None = None
         try:
             ref = self.store.claim_capability_ref(
                 capability_ref,
@@ -165,18 +167,31 @@ class ScriptCapabilities:
             if _catalog_revision(adapters) != ref["catalog_revision"]:
                 raise CapabilityBindingError("script catalog changed before run")
             validated = self._validate_params(payload.get("params_schema") or [], params or {})
+            reserved = self.store.reserve_run_ref(
+                session_id=session_id,
+                turn_id=turn_id,
+                tool_call_id=tool_call_id,
+                capability_ref=capability_ref,
+            )
+            reserved_run_ref = reserved["run_ref"]
             run = await self._start_runtime_run(payload["adapter_id"], payload["task_id"], validated)
             self._runtime_run_id(run)
-        except Exception:
+            started_run = run
+            saved = self.store.attach_reserved_run_ref(reserved_run_ref, run)
+        except Exception as exc:
+            if reserved_run_ref:
+                if started_run is not None:
+                    try:
+                        await self._stop_runtime_run(started_run)
+                    except Exception as stop_exc:
+                        try:
+                            self.store.mark_run_ref_failed(reserved_run_ref, "orphaned")
+                        finally:
+                            raise RuntimeError(f"{exc} (run_ref={reserved_run_ref})") from stop_exc
+                self.store.mark_run_ref_failed(reserved_run_ref, "failed")
             self.store.release_capability_ref_claim(capability_ref, claim_owner)
             raise
         self.store.consume_claimed_capability_ref(capability_ref, claim_owner)
-        saved = self.store.save_run_ref(
-            session_id=session_id,
-            turn_id=turn_id,
-            tool_call_id=tool_call_id,
-            runtime_handle=run,
-        )
         return {"status": "submitted", "run_ref": saved["run_ref"]}
 
     async def get_run(self, session_id: str, run_ref: str) -> dict:
@@ -273,6 +288,18 @@ class ScriptCapabilities:
             if not self.runtime_bridge or not hasattr(self.runtime_bridge, "start_run"):
                 raise RuntimeError("agent runtime bridge is not configured")
             result = self.runtime_bridge.start_run(adapter_id, task_id, params)
+        if inspect.isawaitable(result):
+            result = await result
+        return dict(result or {})
+
+    async def _stop_runtime_run(self, handle: dict) -> dict:
+        run_id = self._runtime_run_id(handle)
+        if self.runtime_bridge and hasattr(self.runtime_bridge, "stop_run"):
+            result = self.runtime_bridge.stop_run(run_id)
+        elif self.runtime_bridge and hasattr(self.runtime_bridge, "control"):
+            result = self.runtime_bridge.control(run_id, "stop")
+        else:
+            raise RuntimeError("agent runtime bridge cannot stop run")
         if inspect.isawaitable(result):
             result = await result
         return dict(result or {})

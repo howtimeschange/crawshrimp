@@ -193,6 +193,64 @@ class AgentStoreTests(unittest.TestCase):
         record = store.get_egress_provider("turn-old")
         self.assertEqual(record["fields"], ["sales", "sku"])
 
+    def test_run_ref_reserve_and_attach_preserves_request_identity(self):
+        store = AgentStore(self.db_path)
+        session = store.create_session("auto", ModelRef(provider_id="codex", model_id="gpt-5"))
+        turn = store.create_turn(session["session_id"], "run", "auto", session["model_ref"])
+        store.begin_tool_call(
+            turn_id=turn["turn_id"],
+            tool_call_id="call-run",
+            tool_name="scripts.run",
+            args={"capability_ref": "cap-1", "params": {"time_range": "近7日"}},
+            idempotency_key="idem-run",
+            process_generation="gen-1",
+            owner="pid:1",
+        )
+
+        reserved = store.reserve_run_ref(
+            session_id=session["session_id"],
+            turn_id=turn["turn_id"],
+            tool_call_id="call-run",
+            capability_ref="cap-1",
+        )
+        attached = store.attach_reserved_run_ref(reserved["run_ref"], {"run_id": "runtime-1"})
+
+        self.assertEqual(reserved["state"], "allocating")
+        self.assertEqual(attached["state"], "submitted")
+        self.assertEqual(attached["capability_ref"], "cap-1")
+        self.assertEqual(attached["idempotency_key"], "idem-run")
+        self.assertEqual(attached["runtime_handle"], {"run_id": "runtime-1"})
+        self.assertEqual(store.resolve_run_ref(attached["run_ref"], session["session_id"])["runtime_handle"]["run_id"], "runtime-1")
+
+    def test_recover_stale_tool_calls_only_fails_previous_generation_pending(self):
+        store = AgentStore(self.db_path)
+        session = store.create_session("auto", ModelRef(provider_id="codex", model_id="gpt-5"))
+        turn = store.create_turn(session["session_id"], "pending", "auto", session["model_ref"])
+        store.begin_tool_call(
+            turn_id=turn["turn_id"],
+            tool_call_id="call-current",
+            tool_name="chrome.health",
+            args={},
+            idempotency_key="idem-current",
+            process_generation="gen-current",
+            owner="pid:1",
+        )
+        store.begin_tool_call(
+            turn_id=turn["turn_id"],
+            tool_call_id="call-old",
+            tool_name="chrome.list_tabs",
+            args={},
+            idempotency_key="idem-old",
+            process_generation="gen-old",
+            owner="pid:1",
+        )
+
+        recovered = store.recover_stale_tool_calls("gen-current")
+
+        self.assertEqual([item["tool_call_id"] for item in recovered], ["call-old"])
+        self.assertEqual(store.get_tool_call("call-old")["error"], "gateway_restarted_before_tool_completion")
+        self.assertEqual(store.get_tool_call("call-current")["status"], "pending")
+
 
 class AgentApiTests(unittest.TestCase):
     def setUp(self):
