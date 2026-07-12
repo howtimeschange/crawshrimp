@@ -143,17 +143,55 @@ test('worker settled message writes exactly one gateway terminal state', async (
   assert.equal(fake.gatewayCalls.filter(item => item.path === '/agent/turns/turn-done/settle').length, 1)
 })
 
-test('broken pipe interrupts active turn without replaying completed tool calls', async () => {
+test('drain interrupts active turns exactly once before killing worker', async () => {
+  const fake = fakeOptions()
+  const supervisor = createAgentWorkerSupervisor(fake.options)
+  const start = supervisor.startTurn('turn-drain')
+  fake.workers[0].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
+  await start
+
+  const drained = await supervisor.drain()
+  fake.workers[0].sendMessage({ type: 'turn_settled', turnId: 'turn-drain', status: 'completed' })
+  await delay(1)
+
+  assert.deepEqual(drained, { ok: true, interrupted: 1 })
+  assert.equal(fake.workers[0].killed, true)
+  assert.deepEqual(fake.gatewayCalls, [{
+    path: '/agent/turns/turn-drain/interrupted',
+    body: { reason: 'worker_drained' },
+  }])
+  assert.deepEqual(supervisor.diagnostics().activeTurnIds, [])
+})
+
+test('drain fails closed when gateway interruption cannot be persisted', async () => {
+  const fake = fakeOptions({
+    postGateway: async () => {
+      throw new Error('gateway unavailable secret-token-should-redact')
+    },
+  })
+  const supervisor = createAgentWorkerSupervisor(fake.options)
+  const start = supervisor.startTurn('turn-drain-fail')
+  fake.workers[0].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
+  await start
+
+  const drained = await supervisor.drain()
+
+  assert.equal(drained.ok, false)
+  assert.equal(fake.workers[0].killed, false)
+  assert.deepEqual(supervisor.diagnostics().activeTurnIds, ['turn-drain-fail'])
+  assert.match(supervisor.diagnostics().lastError, /gateway unavailable/)
+  assert.doesNotMatch(JSON.stringify(supervisor.diagnostics()), /secret-token-should-redact/)
+})
+
+test('broken pipe interrupts active turn through the gateway', async () => {
   const fake = fakeOptions()
   const supervisor = createAgentWorkerSupervisor(fake.options)
   const start = supervisor.startTurn('turn-pipe')
   fake.workers[0].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
   await start
-  supervisor.markToolCallCompleted('tool-done')
   fake.workers[0].failWriteOnce()
 
   await supervisor.sendToWorker({ type: 'tool_result', turnId: 'turn-pipe', toolCallId: 'tool-done' })
 
-  assert.equal(supervisor.diagnostics().completedToolCallIds.includes('tool-done'), true)
   assert.equal(fake.gatewayCalls.at(-1).path, '/agent/turns/turn-pipe/interrupted')
 })

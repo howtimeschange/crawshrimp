@@ -148,6 +148,8 @@ class AgentService:
 
     def interrupt_turn(self, turn_id: str, reason: str) -> dict:
         turn = self.store.get_turn(turn_id)
+        if turn["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+            return turn
         return self.store.transition_turn(
             turn_id,
             {"queued", "running", "awaiting_approval"},
@@ -160,6 +162,8 @@ class AgentService:
         if target not in {"completed", "failed", "cancelled", "interrupted"}:
             raise ValueError("agent turn settle status must be completed, failed, cancelled, or interrupted")
         turn = self.store.get_turn(turn_id)
+        if turn["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+            return turn
         return self.store.transition_turn(
             turn_id,
             {"queued", "running", "awaiting_approval"},

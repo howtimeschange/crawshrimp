@@ -41,8 +41,8 @@ function createAgentWorkerSupervisor({
 
   const events = new EventEmitter()
   const turns = new Map()
-  const completedToolCallIds = new Set()
   const pendingAborts = new Set()
+  const pendingTerminals = new Set()
   const timers = new Set()
   let worker = null
   let ready = null
@@ -85,10 +85,18 @@ function createAgentWorkerSupervisor({
 
   async function interruptActiveTurns(reason) {
     const active = [...turns.values()].filter(turn => ['queued', 'running', 'awaiting_approval'].includes(turn.status))
+    let interrupted = 0
     for (const turn of active) {
-      if (!terminalizeTurn(turn.turnId, 'interrupted', reason)) continue
-      await postGateway(`/agent/turns/${turn.turnId}/interrupted`, { reason })
+      if (pendingTerminals.has(turn.turnId)) continue
+      pendingTerminals.add(turn.turnId)
+      try {
+        await postGateway(`/agent/turns/${turn.turnId}/interrupted`, { reason })
+        if (terminalizeTurn(turn.turnId, 'interrupted', reason)) interrupted += 1
+      } finally {
+        pendingTerminals.delete(turn.turnId)
+      }
     }
+    return interrupted
   }
 
   function terminalStatusFromWorker(status) {
@@ -103,14 +111,24 @@ function createAgentWorkerSupervisor({
     const turnId = String(message?.turnId || '')
     const status = terminalStatusFromWorker(message?.status)
     if (!turnId || !status) return
-    if (!terminalizeTurn(turnId, status, 'worker_settled')) return
-    await postGateway(`/agent/turns/${turnId}/settle`, {
-      status,
-      checkpoint: {
-        ...(message.toolRounds !== undefined ? { toolRounds: message.toolRounds } : {}),
-        ...(message.error ? { error: sanitizeDiagnostic(message.error) } : {}),
-      },
-    })
+    if (pendingTerminals.has(turnId)) return
+    pendingTerminals.add(turnId)
+    try {
+      if (TERMINAL_STATUSES.has(turns.get(turnId)?.status)) return
+      await postGateway(`/agent/turns/${turnId}/settle`, {
+        status,
+        checkpoint: {
+          ...(message.toolRounds !== undefined ? { toolRounds: message.toolRounds } : {}),
+          ...(message.error ? { error: sanitizeDiagnostic(message.error) } : {}),
+        },
+      })
+      terminalizeTurn(turnId, status, 'worker_settled')
+    } catch (error) {
+      lastError = sanitizeDiagnostic(error?.message || error)
+      return
+    } finally {
+      pendingTerminals.delete(turnId)
+    }
   }
 
   function scheduleRestart() {
@@ -245,22 +263,25 @@ function createAgentWorkerSupervisor({
     }
   }
 
-  async function drain() {
-    stopping = true
-    for (const timer of timers) clearTimeout(timer)
-    timers.clear()
-    clearWorkerListeners(worker)
-    if (worker?.kill) worker.kill()
-    worker = null
-    return { ok: true }
+  async function drain(reason = 'worker_drained') {
+    try {
+      const interrupted = await interruptActiveTurns(reason)
+      stopping = true
+      for (const timer of timers) clearTimeout(timer)
+      timers.clear()
+      clearWorkerListeners(worker)
+      if (worker?.kill) worker.kill()
+      worker = null
+      ready = null
+      return { ok: true, interrupted }
+    } catch (error) {
+      lastError = sanitizeDiagnostic(error?.message || error)
+      return { ok: false, error: lastError }
+    }
   }
 
   async function stop() {
-    return drain()
-  }
-
-  function markToolCallCompleted(toolCallId) {
-    if (toolCallId) completedToolCallIds.add(String(toolCallId))
+    return drain('worker_stopped')
   }
 
   function diagnostics() {
@@ -269,7 +290,6 @@ function createAgentWorkerSupervisor({
       restartCount,
       lastError,
       activeTurnIds: [...turns.values()].filter(turn => !TERMINAL_STATUSES.has(turn.status)).map(turn => turn.turnId),
-      completedToolCallIds: [...completedToolCallIds],
     }
   }
 
@@ -280,7 +300,6 @@ function createAgentWorkerSupervisor({
     stop,
     diagnostics,
     sendToWorker,
-    markToolCallCompleted,
   })
 }
 

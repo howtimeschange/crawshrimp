@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import hashlib
+import hmac
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,6 +32,10 @@ class CapabilityRefInProgress(RuntimeError):
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _worker_token_digest(token: str) -> str:
+    return hashlib.sha256(f"agent-worker-token:{str(token or '')}".encode("utf-8")).hexdigest()
 
 
 def _model_ref_dict(model_ref: ModelRef | dict) -> dict:
@@ -256,11 +261,13 @@ class AgentStore:
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS agent_worker_tokens (
-                    token TEXT PRIMARY KEY,
+                    token_digest TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
                     turn_id TEXT NOT NULL REFERENCES agent_turns(turn_id) ON DELETE CASCADE,
                     process_id TEXT NOT NULL,
+                    scope TEXT NOT NULL DEFAULT 'agent_worker',
                     bootstrap_consumed_at TEXT,
+                    revoked_at TEXT,
                     expires_at TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
@@ -290,6 +297,9 @@ class AgentStore:
             self._ensure_column(conn, "agent_tool_calls", "process_generation", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_tool_calls", "owner", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_tool_calls", "started_at", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_worker_tokens", "token_digest", "TEXT")
+            self._ensure_column(conn, "agent_worker_tokens", "scope", "TEXT NOT NULL DEFAULT 'agent_worker'")
+            self._ensure_column(conn, "agent_worker_tokens", "revoked_at", "TEXT")
             self._ensure_column(conn, "agent_capability_refs", "claimed_at", "TEXT")
             self._ensure_column(conn, "agent_capability_refs", "claim_owner", "TEXT")
             self._ensure_column(conn, "agent_egress_providers", "fields_json", "TEXT NOT NULL DEFAULT '[]'")
@@ -463,14 +473,22 @@ class AgentStore:
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
         expires_at = (now_dt + timedelta(seconds=int(expires_in or 0))).isoformat()
+        digest = _worker_token_digest(token)
         with self._connect() as conn:
+            self._cleanup_expired_worker_tokens(conn)
+            columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(agent_worker_tokens)").fetchall()}
+            insert_columns = ["session_id", "turn_id", "process_id", "scope", "bootstrap_consumed_at", "revoked_at", "expires_at", "created_at"]
+            values = [session_id, turn_id, str(process_id or ""), "agent_worker", None, None, expires_at, now]
+            if "token_digest" in columns:
+                insert_columns.insert(0, "token_digest")
+                values.insert(0, digest)
+            if "token" in columns:
+                insert_columns.insert(0, "token")
+                values.insert(0, digest)
+            placeholders = ",".join("?" for _ in insert_columns)
             conn.execute(
-                """
-                INSERT INTO agent_worker_tokens(
-                    token, session_id, turn_id, process_id, bootstrap_consumed_at, expires_at, created_at
-                ) VALUES(?,?,?,?,?,?,?)
-                """,
-                (token, session_id, turn_id, str(process_id or ""), None, expires_at, now),
+                f"INSERT INTO agent_worker_tokens({','.join(insert_columns)}) VALUES({placeholders})",
+                values,
             )
         return {
             "token": token,
@@ -480,73 +498,81 @@ class AgentStore:
             "expires_at": expires_at,
         }
 
-    def validate_worker_token(self, token: str, turn_id: str) -> dict:
-        with self._connect() as conn:
+    def _cleanup_expired_worker_tokens(self, conn: sqlite3.Connection) -> None:
+        conn.execute("DELETE FROM agent_worker_tokens WHERE expires_at < ?", (_now_iso(),))
+
+    def _worker_token_row(self, conn: sqlite3.Connection, token: str) -> tuple[sqlite3.Row, str]:
+        digest = _worker_token_digest(token)
+        self._cleanup_expired_worker_tokens(conn)
+        columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(agent_worker_tokens)").fetchall()}
+        row = None
+        if "token_digest" in columns:
+            row = conn.execute(
+                "SELECT * FROM agent_worker_tokens WHERE token_digest=?",
+                (digest,),
+            ).fetchone()
+        if row is None and "token" in columns:
             row = conn.execute(
                 "SELECT * FROM agent_worker_tokens WHERE token=?",
-                (str(token or ""),),
+                (digest,),
             ).fetchone()
         if row is None:
             raise PermissionError("worker token not found")
-        if row["turn_id"] != turn_id:
-            raise PermissionError("worker token binding mismatch")
+        stored_digest = row["token_digest"] if "token_digest" in row.keys() and row["token_digest"] else row["token"]
+        if not hmac.compare_digest(str(stored_digest or ""), digest):
+            raise PermissionError("worker token not found")
+        return row, digest
+
+    def _worker_binding_from_row(self, row: sqlite3.Row) -> dict:
+        if row["scope"] != "agent_worker":
+            raise PermissionError("worker token scope mismatch")
+        if row["revoked_at"]:
+            raise PermissionError("worker token revoked")
         if _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
             raise TimeoutError("worker token expired")
         return {
-            "token": row["token"],
             "session_id": row["session_id"],
             "turn_id": row["turn_id"],
             "process_id": row["process_id"],
             "bootstrap_consumed_at": row["bootstrap_consumed_at"],
             "expires_at": row["expires_at"],
+            "scope": row["scope"],
         }
+
+    def validate_worker_token(self, token: str, turn_id: str) -> dict:
+        with self._connect() as conn:
+            row, _digest = self._worker_token_row(conn, token)
+        if row["turn_id"] != turn_id:
+            raise PermissionError("worker token binding mismatch")
+        return self._worker_binding_from_row(row)
 
     def resolve_worker_token(self, token: str) -> dict:
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM agent_worker_tokens WHERE token=?",
-                (str(token or ""),),
-            ).fetchone()
-        if row is None:
-            raise PermissionError("worker token not found")
-        if _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
-            raise TimeoutError("worker token expired")
-        return {
-            "token": row["token"],
-            "session_id": row["session_id"],
-            "turn_id": row["turn_id"],
-            "process_id": row["process_id"],
-            "bootstrap_consumed_at": row["bootstrap_consumed_at"],
-            "expires_at": row["expires_at"],
-        }
+            row, _digest = self._worker_token_row(conn, token)
+        return self._worker_binding_from_row(row)
 
     def consume_worker_bootstrap(self, token: str, turn_id: str) -> dict:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT * FROM agent_worker_tokens WHERE token=?",
-                (str(token or ""),),
-            ).fetchone()
-            if row is None:
-                raise PermissionError("worker token not found")
+            row, digest = self._worker_token_row(conn, token)
             if row["turn_id"] != turn_id:
                 raise PermissionError("worker token binding mismatch")
             if row["bootstrap_consumed_at"]:
                 raise PermissionError("worker bootstrap token already consumed")
-            if _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
-                raise TimeoutError("worker token expired")
+            binding = self._worker_binding_from_row(row)
             now = _now_iso()
-            conn.execute(
-                "UPDATE agent_worker_tokens SET bootstrap_consumed_at=? WHERE token=? AND bootstrap_consumed_at IS NULL",
-                (now, token),
-            )
-            return {
-                "token": row["token"],
-                "session_id": row["session_id"],
-                "turn_id": row["turn_id"],
-                "process_id": row["process_id"],
-                "expires_at": row["expires_at"],
-            }
+            columns = {str(info["name"]) for info in conn.execute("PRAGMA table_info(agent_worker_tokens)").fetchall()}
+            if "token_digest" in columns:
+                conn.execute(
+                    "UPDATE agent_worker_tokens SET bootstrap_consumed_at=? WHERE token_digest=? AND bootstrap_consumed_at IS NULL",
+                    (now, digest),
+                )
+            else:
+                conn.execute(
+                    "UPDATE agent_worker_tokens SET bootstrap_consumed_at=? WHERE token=? AND bootstrap_consumed_at IS NULL",
+                    (now, digest),
+                )
+            return binding
 
     def append_worker_event(
         self,
