@@ -328,6 +328,9 @@ class AgentStore:
                     runtime_handle_json TEXT NOT NULL DEFAULT '{}',
                     state TEXT NOT NULL,
                     terminal_reason TEXT NOT NULL DEFAULT '',
+                    cleanup_target TEXT NOT NULL DEFAULT '',
+                    cleanup_reason TEXT NOT NULL DEFAULT '',
+                    cleanup_previous_state TEXT NOT NULL DEFAULT '',
                     expires_at TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -361,6 +364,9 @@ class AgentStore:
             self._ensure_column(conn, "agent_approvals", "target_generation", "INTEGER")
             self._ensure_column(conn, "agent_approvals", "evidence_hash", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_prepared_intents", "runtime_handle_json", "TEXT NOT NULL DEFAULT '{}'")
+            self._ensure_column(conn, "agent_prepared_intents", "cleanup_target", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_prepared_intents", "cleanup_reason", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_prepared_intents", "cleanup_previous_state", "TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tool_calls_idempotency
@@ -1635,6 +1641,10 @@ class AgentStore:
         target: str,
         terminal_reason: str = "",
         runtime_handle: dict | None = None,
+        cleanup_target: str | None = None,
+        cleanup_reason: str | None = None,
+        cleanup_previous_state: str | None = None,
+        clear_cleanup: bool = False,
         conn: sqlite3.Connection | None = None,
     ) -> dict:
         owned = conn is None
@@ -1647,11 +1657,26 @@ class AgentStore:
             if runtime_handle is not None:
                 runtime_update = ", runtime_handle_json=?"
                 params.append(json.dumps(runtime_handle or {}, ensure_ascii=False, sort_keys=True))
+            cleanup_update = ""
+            if clear_cleanup:
+                cleanup_update = ", cleanup_target='', cleanup_reason='', cleanup_previous_state=''"
+            elif cleanup_target is not None or cleanup_reason is not None or cleanup_previous_state is not None:
+                cleanup_update_parts = []
+                if cleanup_target is not None:
+                    cleanup_update_parts.append("cleanup_target=?")
+                    params.append(str(cleanup_target or ""))
+                if cleanup_reason is not None:
+                    cleanup_update_parts.append("cleanup_reason=?")
+                    params.append(str(cleanup_reason or ""))
+                if cleanup_previous_state is not None:
+                    cleanup_update_parts.append("cleanup_previous_state=?")
+                    params.append(str(cleanup_previous_state or ""))
+                cleanup_update = ", " + ", ".join(cleanup_update_parts)
             params.extend([intent_id, *sorted(expected)])
             cursor = conn.execute(
                 f"""
                 UPDATE agent_prepared_intents
-                SET state=?, terminal_reason=?, updated_at=?{runtime_update}
+                SET state=?, terminal_reason=?, updated_at=?{runtime_update}{cleanup_update}
                 WHERE intent_id=? AND state IN ({placeholders})
                 """,
                 params,
@@ -2007,6 +2032,9 @@ class AgentStore:
             "runtime_handle": _json_loads(row["runtime_handle_json"] if "runtime_handle_json" in row.keys() else "{}"),
             "state": row["state"],
             "terminal_reason": row["terminal_reason"],
+            "cleanup_target": row["cleanup_target"] if "cleanup_target" in row.keys() else "",
+            "cleanup_reason": row["cleanup_reason"] if "cleanup_reason" in row.keys() else "",
+            "cleanup_previous_state": row["cleanup_previous_state"] if "cleanup_previous_state" in row.keys() else "",
             "expires_at": row["expires_at"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],

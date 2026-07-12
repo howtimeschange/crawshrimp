@@ -417,6 +417,31 @@ class ApiTaskLifecycleTests(unittest.IsolatedAsyncioTestCase):
         scan_all.assert_called_once()
         scheduler_start.assert_called_once()
 
+    async def test_lifespan_fails_closed_when_prepared_intent_recovery_fails(self):
+        calls = []
+
+        class FakeLock:
+            acquired = True
+
+            def close(self):
+                calls.append("lock.close")
+
+        class FailingAgentService:
+            async def recover_prepared_intents(self):
+                calls.append("recover")
+                raise RuntimeError("prepared recovery failed")
+
+        with patch("core.api_server.data_sink.init_db", side_effect=lambda: calls.append("init_db")):
+            with patch("core.api_server._acquire_backend_instance_lock", return_value=FakeLock(), create=True):
+                with patch("core.api_server._get_agent_service", return_value=FailingAgentService()):
+                    with patch("core.api_server.data_sink.list_active_runs", side_effect=AssertionError("startup must fail before orphan cleanup")):
+                        with patch("core.api_server.adapter_loader.scan_all", side_effect=AssertionError("startup must fail before adapter scan")):
+                            with self.assertRaisesRegex(RuntimeError, "prepared recovery failed"):
+                                async with api_server.lifespan(api_server.app):
+                                    calls.append("yielded")
+
+        self.assertEqual(calls, ["init_db", "recover", "lock.close"])
+
     async def test_lifespan_skips_inaccessible_builtin_adapter_entry(self):
         calls = []
 

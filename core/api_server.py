@@ -5536,7 +5536,9 @@ async def lifespan(app: FastAPI):
         try:
             await _get_agent_service().recover_prepared_intents()
         except Exception:
-            logger.exception("agent prepared intent recovery failed; continuing startup")
+            app.state.owns_backend_instance = False
+            instance_lock.close()
+            raise
 
     if owns_backend_instance:
         orphaned_active_runs = data_sink.list_active_runs(ACTIVE_LIVE_STATUSES)

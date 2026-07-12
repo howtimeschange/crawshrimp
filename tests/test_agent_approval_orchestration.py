@@ -1,10 +1,11 @@
 import asyncio
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from core.agent.models import ModelRef
+from core.agent.models import ApprovalStateConflict, ModelRef
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
 from core.models import AdapterManifest, TaskDefinition
@@ -24,6 +25,7 @@ class PreparedRuntimeBridge:
         self.dispatch_release = asyncio.Event()
         self.terminal = asyncio.Event()
         self.terminal_payload = {"status": "completed", "success": True, "terminal": True}
+        self.recover_error = None
 
     async def prepare_run(self, adapter_id, task_id, params):
         descriptor = {
@@ -74,6 +76,8 @@ class PreparedRuntimeBridge:
 
     async def recover_prepared_intent(self, intent, status="interrupted", reason="gateway_recovered"):
         self.recovered.append((dict(intent or {}), status, reason))
+        if self.recover_error is not None:
+            raise self.recover_error
         return {"ok": True, "status": status}
 
 
@@ -479,6 +483,62 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(terminal_events), 1)
 
+    async def test_terminalize_sqlite_claim_error_propagates_without_false_terminal_transition(self):
+        ref = await self._capability_ref()
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-claim-error",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-claim-error",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        with patch.object(self.store, "update_prepared_intent_state", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                await self.service._terminalize_prepared_intent(intent, "cancelled", "user_cancelled")
+
+        self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "awaiting_approval")
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "awaiting_approval")
+        self.assertEqual(self.bridge.cancelled, [])
+
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+
+    async def test_terminalize_expected_state_conflict_is_idempotent_noop(self):
+        ref = await self._capability_ref()
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-claim-race",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-claim-race",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        with patch.object(
+            self.store,
+            "update_prepared_intent_state",
+            side_effect=ApprovalStateConflict(intent["intent_id"], "cancelled", {"awaiting_approval"}),
+        ):
+            result = await self.service._terminalize_prepared_intent(intent, "cancelled", "user_cancelled")
+
+        self.assertEqual(result["intent_id"], intent["intent_id"])
+        self.assertEqual(self.bridge.cancelled, [])
+
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+
     async def test_startup_recovery_interrupts_old_generation_intents_and_is_idempotent(self):
         ref = await self._capability_ref()
         with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
@@ -510,3 +570,72 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "interrupted")
         self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "interrupted")
         self.assertEqual(self.store.get_tool_call("call-run-recover")["status"], "failed")
+
+    async def test_recovery_bridge_failure_leaves_retryable_cleanup_claim_then_retries_once(self):
+        ref = await self._capability_ref()
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-recover-fail-then-retry",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-recover-fail-then-retry",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        replacement = AgentService(self.store, runtime_bridge=self.bridge)
+        self.bridge.recover_error = RuntimeError("bridge cleanup failed")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "bridge cleanup failed"):
+                await replacement.recover_prepared_intents()
+
+            retryable = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+            self.assertEqual(retryable["state"], "terminal_cleanup")
+            self.assertEqual(retryable["cleanup_target"], "interrupted")
+            self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "awaiting_approval")
+            self.assertEqual(self.bridge.cancelled, [])
+
+            self.bridge.recover_error = None
+            recovered = await replacement.recover_prepared_intents()
+            recovered_again = await replacement.recover_prepared_intents()
+        finally:
+            replacement.close()
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered_again, [])
+        self.assertEqual(len(self.bridge.recovered), 2)
+        self.assertEqual(self.bridge.cancelled, [("prepared-1", "interrupted", "gateway_recovered")])
+        self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "interrupted")
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "interrupted")
+
+    async def test_recovery_operational_claim_error_propagates(self):
+        ref = await self._capability_ref()
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-recover-claim-error",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-recover-claim-error",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        replacement = AgentService(self.store, runtime_bridge=self.bridge)
+        try:
+            with patch.object(self.store, "update_prepared_intent_state", side_effect=sqlite3.OperationalError("disk I/O error")):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O error"):
+                    await replacement.recover_prepared_intents()
+            self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "awaiting_approval")
+            self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "awaiting_approval")
+        finally:
+            replacement.close()
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending

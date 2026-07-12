@@ -351,6 +351,159 @@ Result: passed with no output.
 
 - None known after the validation above.
 
+# Task 15 final recovery quality fix
+
+Status: DONE
+
+## RED Evidence
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_terminalize_sqlite_claim_error_propagates_without_false_terminal_transition tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_terminalize_expected_state_conflict_is_idempotent_noop tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_recovery_bridge_failure_leaves_retryable_cleanup_claim_then_retries_once tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_recovery_operational_claim_error_propagates -v
+```
+
+Result before fix:
+
+```text
+Ran 4 tests in 0.119s
+FAILED (failures=3)
+AssertionError: OperationalError not raised
+AssertionError: 'interrupted' != 'terminal_cleanup'
+AssertionError: OperationalError not raised
+```
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_api_task_lifecycle.ApiTaskLifecycleTests.test_lifespan_fails_closed_when_prepared_intent_recovery_fails -v
+```
+
+Result before fix:
+
+```text
+agent prepared intent recovery failed; continuing startup
+FAILED (failures=1)
+AssertionError: startup must fail before orphan cleanup
+```
+
+## GREEN Evidence
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_terminalize_sqlite_claim_error_propagates_without_false_terminal_transition tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_terminalize_expected_state_conflict_is_idempotent_noop tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_recovery_bridge_failure_leaves_retryable_cleanup_claim_then_retries_once tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_recovery_operational_claim_error_propagates -v
+```
+
+Result:
+
+```text
+Ran 4 tests in 0.128s
+OK
+```
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_api_task_lifecycle.ApiTaskLifecycleTests.test_lifespan_fails_closed_when_prepared_intent_recovery_fails -v
+```
+
+Result:
+
+```text
+Ran 1 test in 0.002s
+OK
+```
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approval_orchestration -v
+```
+
+Result:
+
+```text
+Ran 16 tests in 0.514s
+OK
+```
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approval_orchestration tests.test_agent_api tests.test_agent_approvals tests.test_agent_c1_tools tests.test_agent_store -v
+```
+
+Result:
+
+```text
+Ran 75 tests in 1.653s
+OK
+```
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding tests.test_api_task_lifecycle -v
+```
+
+Result:
+
+```text
+Ran 65 tests in 26.081s
+OK
+```
+
+Command:
+
+```bash
+cd app && node --test src/agentWorkerSupervisor.test.js src/renderer/utils/agentWorkbenchState.test.js agent-worker/test/runtimeAdapter.test.mjs agent-worker/test/qualityFixes.test.mjs
+```
+
+Result:
+
+```text
+1..40
+# tests 40
+# pass 40
+# fail 0
+```
+
+Command:
+
+```bash
+cd app && npm test
+```
+
+Result:
+
+```text
+1..315
+# tests 315
+# pass 315
+# fail 0
+```
+
+Command:
+
+```bash
+git diff --check
+```
+
+Result: passed with no output.
+
+## Implementation Notes
+
+- Prepared intent terminalization now claims `terminal_cleanup` with durable cleanup target, reason, and previous state before touching bridge/run-ref/tool-call resources.
+- The final terminal prepared-intent state is written only after bridge cleanup and local cleanup succeed; failures leave the intent visibly retryable for later recovery.
+- Terminal and recovery claim paths now catch only `ApprovalStateConflict` as an expected race/no-op. SQLite and other operational failures propagate.
+- `_finish_claimed_terminal_cleanup()` continues independent cleanup steps but aggregates failures and re-raises instead of hiding stranded resource risk.
+- FastAPI lifespan now fails closed when prepared-intent recovery fails and releases the backend instance lock before raising.
+
+## Concerns
+
+- None known after the validation above.
+
 # Task 15 quality review fixes
 
 ## RED Evidence
