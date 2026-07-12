@@ -7,7 +7,7 @@ from typing import Callable
 from core.browser_session import open_browser_session
 from core.cdp_bridge import get_bridge
 from core.js_runner import JSRunner
-from core.probe_service import DOM_SNAPSHOT_EXPR, _evaluate_row
+from core.probe_service import DOM_SNAPSHOT_EXPR
 
 
 class BrowserCapabilities:
@@ -47,5 +47,12 @@ class BrowserCapabilities:
         if not ws_url:
             raise RuntimeError("browser.observe tab does not expose a CDP websocket")
         runner = JSRunner(ws_url, tab_id=tab_id, tab_url=str(tab.get("url") or ""))
-        dom = await _evaluate_row(runner, DOM_SNAPSHOT_EXPR)
+        result = await runner.evaluate(DOM_SNAPSHOT_EXPR)
+        if not result.success:
+            raise RuntimeError(result.error or "browser.observe snapshot failed")
+        if not result.data or not isinstance(result.data, list):
+            dom = {}
+        else:
+            row = result.data[0] or {}
+            dom = row if isinstance(row, dict) else {}
         return {"ok": True, "tab": tab, "dom": dom}

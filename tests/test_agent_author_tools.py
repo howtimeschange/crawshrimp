@@ -214,7 +214,9 @@ class AgentAuthorToolTests(unittest.TestCase):
         ]
         bridge.get_tab_ws_url.return_value = "ws://tab-1"
         runner = Mock()
-        runner.evaluate_with_reconnect = AsyncMock(return_value=JSResult(success=True, data=[{"title": "Demo", "url": "https://example.com/app"}]))
+        runner.evaluate = AsyncMock(return_value=JSResult(success=True, data=[{"title": "Demo", "url": "https://example.com/app"}]))
+        runner.evaluate_with_reconnect = AsyncMock(side_effect=AssertionError("observe must not reconnect"))
+        runner._refresh_ws_url = AsyncMock(side_effect=AssertionError("observe must not refresh websocket"))
         with patch.object(browser_module, "open_browser_session", side_effect=AssertionError("observe must not open browser sessions")):
             with patch.object(browser_module, "get_bridge", return_value=bridge):
                 with patch.object(browser_module, "JSRunner", return_value=runner):
@@ -222,11 +224,39 @@ class AgentAuthorToolTests(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["tab"]["id"], "tab-1")
-        runner.evaluate_with_reconnect.assert_called_once_with(browser_module.DOM_SNAPSHOT_EXPR, allow_navigation_retry=True)
+        self.assertEqual(result["dom"]["title"], "Demo")
+        runner.evaluate.assert_called_once_with(browser_module.DOM_SNAPSHOT_EXPR)
+        runner.evaluate_with_reconnect.assert_not_called()
+        runner._refresh_ws_url.assert_not_called()
         bridge.new_tab.assert_not_called()
 
         with self.assertRaises(TypeError):
             BrowserCapabilities().observe_async("session-1", current_tab_id="tab-1", entry_url="https://evil.test")
+
+    def test_browser_observe_one_shot_error_fails_without_retry_or_reconnect(self):
+        bridge = Mock()
+        bridge.get_tabs.return_value = [
+            {
+                "id": "tab-1",
+                "type": "page",
+                "url": "https://example.com/app",
+                "webSocketDebuggerUrl": "ws://tab-1",
+            }
+        ]
+        bridge.get_tab_ws_url.return_value = "ws://tab-1"
+        runner = Mock()
+        runner.evaluate = AsyncMock(return_value=JSResult(success=False, error="target closed"))
+        runner.evaluate_with_reconnect = AsyncMock(side_effect=AssertionError("observe must not reconnect"))
+        runner._refresh_ws_url = AsyncMock(side_effect=AssertionError("observe must not refresh websocket"))
+        with patch.object(browser_module, "get_bridge", return_value=bridge):
+            with patch.object(browser_module, "JSRunner", return_value=runner):
+                with self.assertRaises(RuntimeError):
+                    asyncio.run(BrowserCapabilities().observe_async("session-1", current_tab_id="tab-1"))
+
+        runner.evaluate.assert_called_once_with(browser_module.DOM_SNAPSHOT_EXPR)
+        runner.evaluate_with_reconnect.assert_not_called()
+        runner._refresh_ws_url.assert_not_called()
+        bridge.new_tab.assert_not_called()
 
     def test_browser_observe_fails_without_explicit_current_tab_id(self):
         with self.assertRaises(ValueError):
