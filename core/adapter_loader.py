@@ -319,7 +319,12 @@ def set_enabled(adapter_id: str, enabled: bool) -> None:
     _enabled[adapter_id] = enabled
 
 
-def install_from_dir(source_dir: str, install_mode: str = "copy", preserve_existing_link: bool = False) -> AdapterManifest:
+def install_from_dir(
+    source_dir: str,
+    install_mode: str = "copy",
+    preserve_existing_link: bool = False,
+    replace_existing: bool = True,
+) -> AdapterManifest:
     src = Path(source_dir).expanduser()
     if not (src / "manifest.yaml").exists():
         raise FileNotFoundError(f"缺少 manifest.yaml: {source_dir}")
@@ -359,13 +364,20 @@ def install_from_dir(source_dir: str, install_mode: str = "copy", preserve_exist
             )
             return existing_manifest
 
+    if (dest.exists() or dest.is_symlink()) and not replace_existing:
+        raise FileExistsError(f"adapter already exists: {m.id}")
     if dest.exists() or dest.is_symlink():
         _remove_installed_path(dest)
     if install_mode == "link":
         dest.symlink_to(src, target_is_directory=True)
     else:
         _assert_copy_source_has_no_links(src)
-        shutil.copytree(src, dest)
+        try:
+            shutil.copytree(src, dest, dirs_exist_ok=False)
+        except FileExistsError:
+            if not replace_existing:
+                raise
+            raise
     metadata = {
         "adapter_id": m.id,
         "install_mode": install_mode,

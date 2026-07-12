@@ -358,6 +358,26 @@ class AdapterLoaderTests(unittest.TestCase):
 
             self.assertFalse((Path(self.tmpdir.name) / "adapters" / "symlink-adapter").exists())
 
+    def test_install_from_dir_replace_existing_false_does_not_clobber_existing_copy(self):
+        with unittest.mock.patch.dict(os.environ, self.env, clear=False):
+            src_root = Path(self.tmpdir.name) / "src"
+            old_dir = _write_adapter(src_root, adapter_id="no-clobber-adapter", version="1.0.0")
+            adapter_loader.install_from_dir(str(old_dir), install_mode="copy")
+            runtime_dir = Path(self.tmpdir.name) / "adapters" / "no-clobber-adapter"
+            (runtime_dir / "demo.js").write_text("old", encoding="utf-8")
+            new_dir = _write_adapter(src_root, adapter_id="new-no-clobber-adapter", version="2.0.0")
+            manifest_path = new_dir / "manifest.yaml"
+            manifest_path.write_text(
+                manifest_path.read_text(encoding="utf-8").replace("id: new-no-clobber-adapter", "id: no-clobber-adapter"),
+                encoding="utf-8",
+            )
+            (new_dir / "demo.js").write_text("new", encoding="utf-8")
+
+            with self.assertRaisesRegex(FileExistsError, "already exists"):
+                adapter_loader.install_from_dir(str(new_dir), install_mode="copy", replace_existing=False)
+
+            self.assertEqual((runtime_dir / "demo.js").read_text(encoding="utf-8"), "old")
+
     def test_resolve_adapter_relative_file_rejects_escape(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             adapter_dir = Path(tmpdir) / "adapter"

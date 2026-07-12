@@ -4,8 +4,10 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+from core import adapter_loader, runtime_paths
+from core.agent.capabilities import browser as browser_module
 from core.agent.capabilities.browser import BrowserCapabilities
 from core.agent.capabilities.author import (
     AgentInstallPolicyError,
@@ -13,6 +15,7 @@ from core.agent.capabilities.author import (
     ArtifactPathError,
     AuthorCapabilities,
 )
+from core.models import JSResult
 from core.agent.capabilities.knowledge import KnowledgeCapabilities
 from core.agent.models import ModelRef
 from core.agent.service import AgentService
@@ -47,8 +50,17 @@ class AgentAuthorToolTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.store = AgentStore(self.root / "agent-runtime.db")
         self.addCleanup(self.store.close)
+        self.addCleanup(self._clear_loader_state)
+        self._clear_loader_state()
         self.session = self.store.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         self.author = AuthorCapabilities(self.store, data_root=self.root)
+
+    def _clear_loader_state(self):
+        adapter_loader._adapters.clear()
+        adapter_loader._adapter_dirs.clear()
+        adapter_loader._enabled.clear()
+        adapter_loader._install_meta.clear()
+        runtime_paths.reset_runtime_data_root_cache()
 
     def _draft_valid_adapter(self, adapter_id: str = "agent-demo") -> dict:
         return self.author.draft_adapter(
@@ -103,6 +115,32 @@ class AgentAuthorToolTests(unittest.TestCase):
         self.assertEqual(report["files"], sorted(report["files"]))
         self.assertRegex(report["content_hash"], r"^[0-9a-f]{64}$")
 
+    def test_validate_adapter_rejects_obfuscated_node_and_dynamic_execution_tokens(self):
+        samples = {
+            "require_bracket_fs": "const fs = require['fs'];",
+            "computed_fs": "const fs = require('f'+'s');",
+            "dynamic_import_child": "const cp = await import('child_process');",
+            "process_bracket_env": "const x = process['env'].HOME;",
+            "node_prefix_fs": "const fs = require('node:fs');",
+            "static_import_fs": "import { readFileSync } from 'fs';",
+            "dynamic_eval": "const value = eval('1 + 1');",
+            "function_constructor": "const f = new Function('return 1');",
+        }
+        for name, source in samples.items():
+            with self.subTest(name=name):
+                draft = self.author.draft_adapter(
+                    self.session["session_id"],
+                    files={
+                        "manifest.yaml": _manifest(f"bad-{name.replace('_', '-')}"),
+                        "scripts/export.js": source,
+                    },
+                )
+
+                report = self.author.validate_adapter(self.session["session_id"], draft["artifact_ref"])
+
+                self.assertFalse(report["valid"])
+                self.assertTrue(any("scripts/export.js" in error for error in report["errors"]))
+
     def test_validate_adapter_hash_is_deterministic_and_file_order_is_canonical(self):
         first = self._draft_valid_adapter("stable-agent")
         first_report = self.author.validate_adapter(self.session["session_id"], first["artifact_ref"])
@@ -132,6 +170,27 @@ class AgentAuthorToolTests(unittest.TestCase):
         (artifact_dir / "scripts" / "export.js").write_text("mutated", encoding="utf-8")
         self.assertNotEqual((runtime_dir / "scripts" / "export.js").read_text(encoding="utf-8"), "mutated")
 
+    def test_agent_install_rejects_existing_runtime_adapter_id_without_clobbering(self):
+        src_root = self.root / "src"
+        old_dir = src_root / "existing-agent"
+        old_dir.mkdir(parents=True)
+        (old_dir / "manifest.yaml").write_text(_manifest("existing-agent"), encoding="utf-8")
+        (old_dir / "scripts").mkdir()
+        (old_dir / "scripts" / "export.js").write_text("old", encoding="utf-8")
+        adapter_loader.install_from_dir(str(old_dir), install_mode="copy")
+        runtime_script = self.root / "adapters" / "existing-agent" / "scripts" / "export.js"
+        self.assertEqual(runtime_script.read_text(encoding="utf-8"), "old")
+        draft = self.author.draft_adapter(
+            self.session["session_id"],
+            files={"manifest.yaml": _manifest("existing-agent"), "scripts/export.js": "new"},
+        )
+        report = self.author.validate_adapter(self.session["session_id"], draft["artifact_ref"])
+
+        with self.assertRaises(AgentInstallPolicyError):
+            self.author.install_adapter(self.session["session_id"], draft["artifact_ref"], approved_hash=report["content_hash"])
+
+        self.assertEqual(runtime_script.read_text(encoding="utf-8"), "old")
+
     def test_browser_observe_uses_restricted_snapshot_runner_without_eval_args(self):
         runner = Mock()
         runner.observe.return_value = {"ok": True, "title": "Demo", "url": "https://example.com"}
@@ -141,6 +200,44 @@ class AgentAuthorToolTests(unittest.TestCase):
 
         self.assertEqual(result["title"], "Demo")
         runner.observe.assert_called_once_with(session_id="session-1", current_tab_id="tab-1")
+
+    def test_browser_observe_requires_existing_tab_and_uses_only_fixed_snapshot_expression(self):
+        bridge = Mock()
+        bridge.get_tabs.return_value = [
+            {
+                "id": "tab-1",
+                "type": "page",
+                "title": "Demo",
+                "url": "https://example.com/app",
+                "webSocketDebuggerUrl": "ws://tab-1",
+            }
+        ]
+        bridge.get_tab_ws_url.return_value = "ws://tab-1"
+        runner = Mock()
+        runner.evaluate_with_reconnect = AsyncMock(return_value=JSResult(success=True, data=[{"title": "Demo", "url": "https://example.com/app"}]))
+        with patch.object(browser_module, "open_browser_session", side_effect=AssertionError("observe must not open browser sessions")):
+            with patch.object(browser_module, "get_bridge", return_value=bridge):
+                with patch.object(browser_module, "JSRunner", return_value=runner):
+                    result = asyncio.run(BrowserCapabilities().observe_async("session-1", current_tab_id="tab-1"))
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["tab"]["id"], "tab-1")
+        runner.evaluate_with_reconnect.assert_called_once_with(browser_module.DOM_SNAPSHOT_EXPR, allow_navigation_retry=True)
+        bridge.new_tab.assert_not_called()
+
+        with self.assertRaises(TypeError):
+            BrowserCapabilities().observe_async("session-1", current_tab_id="tab-1", entry_url="https://evil.test")
+
+    def test_browser_observe_fails_without_explicit_current_tab_id(self):
+        with self.assertRaises(ValueError):
+            asyncio.run(BrowserCapabilities().observe_async("session-1"))
+
+    def test_browser_observe_fails_when_current_tab_id_is_not_found(self):
+        bridge = Mock()
+        bridge.get_tabs.return_value = [{"id": "other", "type": "page", "webSocketDebuggerUrl": "ws://other"}]
+        with patch.object(browser_module, "get_bridge", return_value=bridge):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(BrowserCapabilities().observe_async("session-1", current_tab_id="missing"))
 
     def test_knowledge_search_reuses_existing_search_without_rebuild_arg(self):
         searcher = Mock(return_value={"ok": True, "cards": [{"title": "Known"}]})
@@ -179,6 +276,30 @@ class AgentAuthorToolServiceTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "completed")
         self.assertIn("artifact_ref", result["output"])
+
+    def test_service_passes_explicit_data_root_to_author_capabilities(self):
+        global_root = self.root / "global-root"
+        explicit_root = self.root / "explicit-root"
+        store = AgentStore(explicit_root / "agent-runtime.db")
+        self.addCleanup(store.close)
+        service = AgentService(store, data_root=explicit_root, development_zone=True)
+        self.addCleanup(service.close)
+        session = service.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        turn = service.create_turn(session["session_id"], "draft", "编写", session["model_ref"])
+        with patch.dict(os.environ, {"CRAWSHRIMP_DATA": str(global_root)}, clear=False):
+            result = asyncio.run(
+                service.execute_tool(
+                    turn["turn_id"],
+                    "call-explicit-root-draft",
+                    "author_draft_adapter",
+                    {"files": {"manifest.yaml": _manifest("explicit-root-agent"), "scripts/export.js": "ok"}},
+                    "idem-explicit-root-draft",
+                )
+            )
+
+        artifact_id = result["output"]["artifact_id"]
+        self.assertTrue((explicit_root / "agent-artifacts" / session["session_id"] / artifact_id / "manifest.yaml").exists())
+        self.assertFalse((global_root / "agent-artifacts" / session["session_id"] / artifact_id / "manifest.yaml").exists())
 
     def test_service_rejects_author_tool_without_development_zone(self):
         locked_service = AgentService(self.store, data_root=self.root)

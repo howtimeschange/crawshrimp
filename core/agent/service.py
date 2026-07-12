@@ -32,14 +32,15 @@ class AgentService:
         self.runtime_bridge = runtime_bridge
         self.table_reader = table_reader
         self.output_path_checker = output_path_checker
+        self.data_root = Path(data_root) if data_root is not None else runtime_paths.data_root()
         self.development_zone = bool(development_zone)
         self.process_generation = f"gateway-{uuid4().hex}"
         self.owner = f"pid:{os.getpid()}"
         self.store.recover_stale_tool_calls(self.process_generation)
         if resolver is None:
-            self.providers = ProviderService(store, data_root or runtime_paths.data_root())
+            self.providers = ProviderService(store, self.data_root)
         else:
-            self.providers = ProviderService(store, data_root or runtime_paths.data_root(), resolver=resolver)
+            self.providers = ProviderService(store, self.data_root, resolver=resolver)
 
     def close(self) -> None:
         self.store.close()
@@ -173,9 +174,6 @@ class AgentService:
             return await BrowserCapabilities().observe_async(
                 session_id,
                 current_tab_id=args.get("current_tab_id", ""),
-                adapter_id=args.get("adapter_id", ""),
-                task_id=args.get("task_id", ""),
-                entry_url=args.get("entry_url", ""),
             )
         if canonical == "knowledge.search":
             return KnowledgeCapabilities().search(
@@ -206,4 +204,4 @@ class AgentService:
         )
 
     def _author_capabilities(self) -> AuthorCapabilities:
-        return AuthorCapabilities(self.store, runtime_paths.data_root())
+        return AuthorCapabilities(self.store, self.data_root)

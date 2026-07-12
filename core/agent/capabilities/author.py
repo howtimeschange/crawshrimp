@@ -95,7 +95,10 @@ class AuthorCapabilities:
             raise AgentInstallPolicyError("; ".join(report.errors))
         if report.content_hash != str(approved_hash or ""):
             raise ArtifactHashMismatch(f"approved hash does not match artifact hash: {approved_hash} != {report.content_hash}")
-        manifest = adapter_loader.install_from_dir(str(root), install_mode="copy")
+        try:
+            manifest = adapter_loader.install_from_dir(str(root), install_mode="copy", replace_existing=False)
+        except FileExistsError as exc:
+            raise AgentInstallPolicyError(str(exc)) from exc
         return {"adapter_id": manifest.id, "version": manifest.version, "content_hash": report.content_hash}
 
     def _artifact_root(self, session_id: str, artifact_id: str) -> Path:

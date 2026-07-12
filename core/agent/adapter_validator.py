@@ -9,13 +9,16 @@ from core import adapter_loader
 
 
 FORBIDDEN_JS_PATTERNS = (
-    re.compile(r"\brequire\s*\(\s*['\"]child_process['\"]\s*\)"),
-    re.compile(r"\bfrom\s+['\"]child_process['\"]"),
-    re.compile(r"\bimport\s+.*['\"]child_process['\"]"),
-    re.compile(r"\brequire\s*\(\s*['\"]fs['\"]\s*\)"),
-    re.compile(r"\bprocess\s*\.\s*env\b"),
-    re.compile(r"\bexecSync\s*\("),
-    re.compile(r"\bspawn\s*\("),
+    ("require", re.compile(r"\brequire\b")),
+    ("process", re.compile(r"\bprocess\b")),
+    ("import", re.compile(r"\bimport\b")),
+    ("node-module", re.compile(r"node\s*:")),
+    ("child_process", re.compile(r"child_process")),
+    ("node-fs", re.compile(r"(^|[^a-zA-Z0-9_$])fs([^a-zA-Z0-9_$]|$)")),
+    ("eval", re.compile(r"\beval\s*\(")),
+    ("Function", re.compile(r"\bFunction\s*\(")),
+    ("exec", re.compile(r"\bexec(?:Sync)?\s*\(")),
+    ("spawn", re.compile(r"\bspawn(?:Sync)?\s*\(")),
 )
 
 
@@ -89,8 +92,7 @@ def validate_adapter(artifact_dir: Path) -> ValidationReport:
         if Path(relative).suffix.lower() != ".js":
             continue
         source = (root / relative).read_text(encoding="utf-8", errors="replace")
-        for pattern in FORBIDDEN_JS_PATTERNS:
+        for rule, pattern in FORBIDDEN_JS_PATTERNS:
             if pattern.search(source):
-                errors.append(f"{relative}: forbidden JavaScript API matched {pattern.pattern}")
-                break
+                errors.append(f"{relative}: forbidden JavaScript rule {rule}")
     return ValidationReport(root=root, valid=not errors, errors=errors, content_hash=content_hash, files=files)
