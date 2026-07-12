@@ -114,6 +114,10 @@ class RunConcurrency:
     def active_count(self) -> int:
         return self._active_count
 
+    @property
+    def foreground_lock(self) -> asyncio.Lock:
+        return self._foreground_lock
+
     async def acquire(self, binding: dict[str, Any] | Any, manifest_policy: BrowserConcurrencyPolicy | dict | None) -> BrowserLockLease:
         run_uid = self._field(binding, "run_uid")
         fallback_site = self._field(binding, "site_scope")

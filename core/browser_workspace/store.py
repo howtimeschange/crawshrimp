@@ -192,6 +192,90 @@ class BrowserBindingStore:
             )
             return int(cursor.rowcount or 0)
 
+    def validate_binding_target(self, binding_id: str, target_id: str, target_generation: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1
+                FROM browser_bindings b
+                JOIN browser_runtimes r
+                  ON r.runtime_id = b.runtime_id
+                 AND r.runtime_generation = b.runtime_generation
+                 AND r.status = 'active'
+                WHERE b.binding_id = ?
+                  AND b.target_id = ?
+                  AND b.target_generation = ?
+                  AND b.state IN ('allocating','bound','paused','human_controlled')
+                LIMIT 1
+                """,
+                (binding_id, target_id, int(target_generation or 0)),
+            ).fetchone()
+            return bool(row)
+
+    def register_child_target(self, binding_id: str, target_id: str, kind: str) -> dict[str, Any]:
+        now = utc_now()
+        safe_kind = str(kind or "page").strip() or "page"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO browser_child_targets (
+                    binding_id, target_id, kind, state, created_at, claimed_at, closed_at
+                )
+                VALUES (?, ?, ?, 'open', ?, NULL, NULL)
+                ON CONFLICT(binding_id, target_id) DO UPDATE SET
+                    kind = excluded.kind,
+                    state = CASE
+                        WHEN browser_child_targets.state = 'closed' THEN browser_child_targets.state
+                        ELSE 'open'
+                    END
+                """,
+                (binding_id, target_id, safe_kind, now),
+            )
+            return dict(conn.execute(
+                "SELECT * FROM browser_child_targets WHERE binding_id = ? AND target_id = ?",
+                (binding_id, target_id),
+            ).fetchone())
+
+    def list_children(self, binding_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM browser_child_targets
+                WHERE binding_id = ? AND state IN ('open','closing')
+                ORDER BY created_at, target_id
+                """,
+                (binding_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def claim_for_close(self, binding_id: str, target_id: str) -> bool:
+        now = utc_now()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE browser_child_targets
+                SET state = 'closing', claimed_at = COALESCE(claimed_at, ?)
+                WHERE binding_id = ?
+                  AND target_id = ?
+                  AND state = 'open'
+                """,
+                (now, binding_id, target_id),
+            )
+            return int(cursor.rowcount or 0) == 1
+
+    def mark_closed(self, binding_id: str, target_id: str) -> None:
+        now = utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE browser_child_targets
+                SET state = 'closed', closed_at = COALESCE(closed_at, ?)
+                WHERE binding_id = ? AND target_id = ?
+                """,
+                (now, binding_id, target_id),
+            )
+
     @staticmethod
     def row_to_public(row: dict[str, Any]) -> dict[str, Any]:
         return {

@@ -278,6 +278,23 @@ def init_db():
             WHERE is_main = 1 AND state IN ('allocating','bound','paused','human_controlled')
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS browser_child_targets (
+                binding_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL,
+                claimed_at TEXT,
+                closed_at TEXT,
+                PRIMARY KEY (binding_id, target_id)
+            )
+        """)
+        _ensure_column(conn, "browser_child_targets", "kind", "TEXT NOT NULL DEFAULT 'page'")
+        _ensure_column(conn, "browser_child_targets", "state", "TEXT NOT NULL DEFAULT 'open'")
+        _ensure_column(conn, "browser_child_targets", "created_at", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "browser_child_targets", "claimed_at", "TEXT")
+        _ensure_column(conn, "browser_child_targets", "closed_at", "TEXT")
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS ai_image_jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_uid TEXT NOT NULL UNIQUE,

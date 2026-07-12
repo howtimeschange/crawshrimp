@@ -300,6 +300,28 @@ class BrowserRuntimeService:
     def invalidate_generation(self, runtime_id: str, old_generation: str) -> int:
         return self.store.invalidate_generation(runtime_id, old_generation)
 
+    def validate_binding_target(self, binding_id: str, target_id: str, target_generation: int) -> bool:
+        return self.store.validate_binding_target(binding_id, target_id, target_generation)
+
+    def register_child_target(self, binding_id: str, target_id: str, kind: str) -> dict:
+        if not binding_id:
+            raise BindingNotFound("browser binding not found")
+        return self.store.register_child_target(binding_id, target_id, kind)
+
+    def list_children(self, binding_id: str) -> list[dict]:
+        if not binding_id:
+            return []
+        return self.store.list_children(binding_id)
+
+    def claim_for_close(self, binding_id: str, target_id: str) -> bool:
+        if not binding_id:
+            return False
+        return self.store.claim_for_close(binding_id, target_id)
+
+    def mark_closed(self, binding_id: str, target_id: str) -> None:
+        if binding_id and target_id:
+            self.store.mark_closed(binding_id, target_id)
+
     @staticmethod
     def identity_hash(identity: ManagedRuntimeIdentity) -> str:
         material = "|".join([

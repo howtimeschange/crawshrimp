@@ -4424,6 +4424,19 @@ async def _execute_task(
         target_entry_url = _resolve_task_target_entry_url(adapter_id, task_id, run_params, configured_entry_url)
         configured_match_prefixes = list(task.tab_match_prefixes or m.tab_match_prefixes or [])
         platform_name = m.name or adapter_id
+        binding_context = None
+        binding_tab = None
+        if binding_id:
+            binding_context = browser_workspace.get(binding_id)
+            if not browser_workspace.validate_binding_target(
+                binding_context.binding_id,
+                binding_context.target_id,
+                binding_context.target_generation,
+            ):
+                raise RuntimeError("browser binding is inactive or generation changed")
+            binding_tab = await _bridge_get_tab(binding_context.target_id)
+            if not binding_tab:
+                raise RuntimeError(f"browser binding target not found: {binding_context.target_id}")
 
         def matches_task_entry_url(url: str) -> bool:
             prefixes = configured_match_prefixes or [target_entry_url]
@@ -4493,7 +4506,10 @@ async def _execute_task(
         tab = None
         current_mode_preferred_prefixes: list[str] = []
         new_mode_baseline_tab_ids: set[str] = set()
-        if mode == 'current':
+        if binding_context:
+            tab = binding_tab
+            log(f"browser workspace binding target: {binding_context.target_id}")
+        elif mode == 'current':
             all_tabs = [t for t in await _bridge_get_tabs() if t.get('type') == 'page']
             preferred_prefixes = configured_match_prefixes or [
                 'https://seller.shopee.cn/portal/marketing',
@@ -4629,7 +4645,8 @@ async def _execute_task(
             if not tab:
                 raise RuntimeError(f"无法打开或找到目标页面：{target_entry_url}")
 
-        tab = await settle_new_mode_target_tab(tab, new_mode_baseline_tab_ids)
+        if not binding_context:
+            tab = await settle_new_mode_target_tab(tab, new_mode_baseline_tab_ids)
         if not tab:
             raise RuntimeError(f"无法打开或找到目标页面：{target_entry_url}")
 
@@ -4639,6 +4656,10 @@ async def _execute_task(
             tab_id=str(tab.get('id') or ''),
             tab_url=str(tab.get('url') or ''),
             artifact_dir=runtime_artifact_dir,
+            binding_id=binding_context.binding_id if binding_context else "",
+            target_generation=binding_context.target_generation if binding_context else None,
+            child_target_registry=browser_workspace if binding_context else None,
+            foreground_lock=run_concurrency.foreground_lock if binding_context else None,
         )
 
         async def navigate_runner_to(url: str, wait_seconds: float = 2.0, via_page: bool = False):

@@ -53,11 +53,19 @@ class JSRunner:
         tab_id: Optional[str] = None,
         tab_url: Optional[str] = None,
         artifact_dir: Optional[str] = None,
+        binding_id: str = "",
+        target_generation: Optional[int] = None,
+        child_target_registry: Optional[Any] = None,
+        foreground_lock: Optional[Any] = None,
     ):
         self.ws_url = ws_url
         self.timeout = min(timeout, MAX_TIMEOUT)
         self.tab_id = tab_id
         self.tab_url = tab_url
+        self.binding_id = str(binding_id or "").strip()
+        self.target_generation = int(target_generation or 0)
+        self.child_target_registry = child_target_registry
+        self.foreground_lock = foreground_lock
         self._msg_id = 0
         self._file_payload_cache: dict[str, dict] = {}
         self._page_file_cache_keys: set[str] = set()
@@ -85,10 +93,91 @@ class JSRunner:
         return await self._bridge_call_async("get_tab_async", "get_tab", tab_id)
 
     async def _bridge_new_tab(self, url: str) -> dict:
-        return await self._bridge_call_async("new_tab_async", "new_tab", url)
+        tab = await self._bridge_call_async("new_tab_async", "new_tab", url)
+        await self._register_child_target(tab, "page")
+        return tab
 
     async def _bridge_close_tab(self, tab_id: str) -> None:
         return await self._bridge_call_async("close_tab_async", "close_tab", tab_id)
+
+    def _owner_scoped(self) -> bool:
+        return bool(self.binding_id and self.child_target_registry)
+
+    async def _maybe_await(self, value):
+        if inspect.isawaitable(value):
+            return await value
+        return value
+
+    async def _register_child_target(self, tab: Optional[dict], kind: str) -> None:
+        if not self._owner_scoped() or not tab:
+            return
+        target_id = str(tab.get("id") or "").strip()
+        if not target_id or target_id == str(self.tab_id or ""):
+            return
+        register = getattr(self.child_target_registry, "register_child_target", None)
+        if not register:
+            return
+        await self._maybe_await(register(self.binding_id, target_id, kind))
+
+    async def _acquire_foreground_lock(self) -> bool:
+        if not self.binding_id or self.foreground_lock is None:
+            return False
+        acquire = getattr(self.foreground_lock, "acquire", None)
+        if acquire is None:
+            return False
+        try:
+            await self._maybe_await(acquire(self.binding_id))
+        except TypeError:
+            await self._maybe_await(acquire())
+        return True
+
+    async def _release_foreground_lock(self) -> None:
+        if not self.binding_id or self.foreground_lock is None:
+            return
+        release = getattr(self.foreground_lock, "release", None)
+        if release is None:
+            return
+        try:
+            await self._maybe_await(release(self.binding_id))
+        except TypeError:
+            await self._maybe_await(release())
+
+    async def _validate_bound_target(self, tab: dict) -> None:
+        if not self._owner_scoped():
+            return
+        target_id = str((tab or {}).get("id") or "").strip()
+        if not target_id or target_id != str(self.tab_id or ""):
+            raise RuntimeError("browser binding target mismatch")
+        validate = getattr(self.child_target_registry, "validate_binding_target", None)
+        if validate is None:
+            return
+        valid = await self._maybe_await(validate(self.binding_id, target_id, self.target_generation))
+        if not valid:
+            raise RuntimeError("browser binding is inactive or generation changed")
+
+    async def close_owned_child_targets(self, allowed_kinds: Optional[set[str]] = None) -> None:
+        if not self._owner_scoped():
+            return
+        allowed = allowed_kinds or {"popup", "download", "transient", "page"}
+        list_children = getattr(self.child_target_registry, "list_children", None)
+        claim_for_close = getattr(self.child_target_registry, "claim_for_close", None)
+        mark_closed = getattr(self.child_target_registry, "mark_closed", None)
+        if not list_children or not claim_for_close:
+            return
+        for child in await self._maybe_await(list_children(self.binding_id)) or []:
+            target_id = str((child or {}).get("target_id") or "").strip()
+            kind = str((child or {}).get("kind") or "").strip()
+            if not target_id or kind not in allowed:
+                continue
+            claimed = await self._maybe_await(claim_for_close(self.binding_id, target_id))
+            if not claimed:
+                continue
+            try:
+                await self._bridge_close_tab(target_id)
+                if mark_closed:
+                    await self._maybe_await(mark_closed(self.binding_id, target_id))
+            except Exception:
+                logger.debug("Failed to close owned child target %s", target_id, exc_info=True)
 
     async def _evaluate_raw(self, expression: str, user_gesture: bool = False) -> dict:
         msg_id = self._next_id()
@@ -154,7 +243,16 @@ class JSRunner:
             except re.error as e:
                 return {"ok": False, "error": f"cdp_target_eval target_url_regex 无效: {e}"}
 
-        tabs = await self._bridge_get_tabs()
+        if self._owner_scoped():
+            tabs = []
+            for child in await self._maybe_await(self.child_target_registry.list_children(self.binding_id)) or []:
+                target_id = str((child or {}).get("target_id") or "").strip()
+                if target_id:
+                    tab = await self._bridge_get_tab(target_id)
+                    if tab:
+                        tabs.append(tab)
+        else:
+            tabs = await self._bridge_get_tabs()
         matches = []
         for tab in tabs or []:
             tab_url = str(tab.get("url") or "")
@@ -271,36 +369,46 @@ class JSRunner:
         """用 CDP Input.dispatchMouseEvent 在真实坐标上执行鼠标点击。
         这能触发 React 合成事件，而 JS dispatchEvent 无法做到。
         """
+        locked = await self._acquire_foreground_lock()
         try:
-            await self._cdp_send("Page.bringToFront", {})
-        except Exception:
-            logger.debug("Page.bringToFront failed before cdp_mouse_click", exc_info=True)
-        for evt_type in ("mouseMoved", "mousePressed", "mouseReleased"):
-            params: dict = {"type": evt_type, "x": x, "y": y, "modifiers": 0}
-            if evt_type == "mouseMoved":
-                params.update({"button": "none", "clickCount": 0})
-            elif evt_type == "mousePressed":
-                params.update({"button": "left", "clickCount": 1, "buttons": 1})
-            else:
-                params.update({"button": "left", "clickCount": 1, "buttons": 0})
-            await self._cdp_send("Input.dispatchMouseEvent", params)
-        await asyncio.sleep(delay_ms / 1000.0)
+            try:
+                await self._cdp_send("Page.bringToFront", {})
+            except Exception:
+                logger.debug("Page.bringToFront failed before cdp_mouse_click", exc_info=True)
+            for evt_type in ("mouseMoved", "mousePressed", "mouseReleased"):
+                params: dict = {"type": evt_type, "x": x, "y": y, "modifiers": 0}
+                if evt_type == "mouseMoved":
+                    params.update({"button": "none", "clickCount": 0})
+                elif evt_type == "mousePressed":
+                    params.update({"button": "left", "clickCount": 1, "buttons": 1})
+                else:
+                    params.update({"button": "left", "clickCount": 1, "buttons": 0})
+                await self._cdp_send("Input.dispatchMouseEvent", params)
+            await asyncio.sleep(delay_ms / 1000.0)
+        finally:
+            if locked:
+                await self._release_foreground_lock()
 
     async def cdp_mouse_move(self, x: float, y: float, delay_ms: int = 50) -> None:
         """用 CDP 移动鼠标但不点击，用于 hover 级联菜单。"""
+        locked = await self._acquire_foreground_lock()
         try:
-            await self._cdp_send("Page.bringToFront", {})
-        except Exception:
-            logger.debug("Page.bringToFront failed before cdp_mouse_move", exc_info=True)
-        await self._cdp_send("Input.dispatchMouseEvent", {
-            "type": "mouseMoved",
-            "x": x,
-            "y": y,
-            "button": "none",
-            "clickCount": 0,
-            "modifiers": 0,
-        })
-        await asyncio.sleep(delay_ms / 1000.0)
+            try:
+                await self._cdp_send("Page.bringToFront", {})
+            except Exception:
+                logger.debug("Page.bringToFront failed before cdp_mouse_move", exc_info=True)
+            await self._cdp_send("Input.dispatchMouseEvent", {
+                "type": "mouseMoved",
+                "x": x,
+                "y": y,
+                "button": "none",
+                "clickCount": 0,
+                "modifiers": 0,
+            })
+            await asyncio.sleep(delay_ms / 1000.0)
+        finally:
+            if locked:
+                await self._release_foreground_lock()
 
     def _resolve_local_file(self, raw_path: str) -> Path:
         path = Path(str(raw_path or "")).expanduser()
@@ -492,97 +600,102 @@ class JSRunner:
             if message.get("method") == "Page.fileChooserOpened" and not chooser_event:
                 chooser_event = dict(message.get("params") or {})
 
-        async with websockets.connect(self.ws_url, max_size=50 * 1024 * 1024, proxy=None) as ws:
-            await self._cdp_send_on_ws("Page.enable", {}, timeout=10, ws=ws, event_handler=capture_event)
-            await self._cdp_send_on_ws("DOM.enable", {}, timeout=10, ws=ws, event_handler=capture_event)
-            await self._cdp_send_on_ws("Runtime.enable", {}, timeout=10, ws=ws, event_handler=capture_event)
-            await self._cdp_send_on_ws("Page.bringToFront", {}, timeout=10, ws=ws, event_handler=capture_event)
-            await self._cdp_send_on_ws(
-                "Page.setInterceptFileChooserDialog",
-                {"enabled": True},
-                timeout=10,
-                ws=ws,
-                event_handler=capture_event,
-            )
-
-            try:
-                for click in clicks:
-                    x = float(click["x"])
-                    y = float(click["y"])
-                    delay_ms = int(click.get("delay_ms", 120))
-                    for evt_type in ("mouseMoved", "mousePressed", "mouseReleased"):
-                        params: dict[str, Any] = {"type": evt_type, "x": x, "y": y, "modifiers": 0}
-                        if evt_type == "mouseMoved":
-                            params.update({"button": "none", "clickCount": 0})
-                        elif evt_type == "mousePressed":
-                            params.update({"button": "left", "clickCount": 1, "buttons": 1})
-                        else:
-                            params.update({"button": "left", "clickCount": 1, "buttons": 0})
-                        await self._cdp_send_on_ws(
-                            "Input.dispatchMouseEvent",
-                            params,
-                            timeout=10,
-                            ws=ws,
-                            event_handler=capture_event,
-                        )
-                    if delay_ms > 0:
-                        await asyncio.sleep(delay_ms / 1000.0)
-
-                deadline = time.monotonic() + (timeout_ms / 1000.0)
-                while not chooser_event and time.monotonic() < deadline:
-                    try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=0.25)
-                    except asyncio.TimeoutError:
-                        continue
-                    capture_event(json.loads(raw))
-
-                backend_node_id = int(chooser_event.get("backendNodeId") or 0)
-                if backend_node_id <= 0:
-                    return {
-                        "success": False,
-                        "label": label,
-                        "error": "未捕获到原生文件选择器",
-                    }
-
-                response = await self._cdp_send_on_ws(
-                    "DOM.setFileInputFiles",
-                    {
-                        "files": files,
-                        "backendNodeId": backend_node_id,
-                    },
+        locked = await self._acquire_foreground_lock()
+        try:
+            async with websockets.connect(self.ws_url, max_size=50 * 1024 * 1024, proxy=None) as ws:
+                await self._cdp_send_on_ws("Page.enable", {}, timeout=10, ws=ws, event_handler=capture_event)
+                await self._cdp_send_on_ws("DOM.enable", {}, timeout=10, ws=ws, event_handler=capture_event)
+                await self._cdp_send_on_ws("Runtime.enable", {}, timeout=10, ws=ws, event_handler=capture_event)
+                await self._cdp_send_on_ws("Page.bringToFront", {}, timeout=10, ws=ws, event_handler=capture_event)
+                await self._cdp_send_on_ws(
+                    "Page.setInterceptFileChooserDialog",
+                    {"enabled": True},
                     timeout=10,
                     ws=ws,
                     event_handler=capture_event,
                 )
-                if "error" in response:
-                    return {
-                        "success": False,
-                        "label": label,
-                        "error": str(response.get("error") or "DOM.setFileInputFiles 失败"),
-                    }
 
-                if settle_ms > 0:
-                    await asyncio.sleep(settle_ms / 1000.0)
-
-                return {
-                    "success": True,
-                    "label": label,
-                    "files": files,
-                    "fileCount": len(files),
-                    "mode": str(chooser_event.get("mode") or "").strip(),
-                    "backendNodeId": backend_node_id,
-                }
-            finally:
                 try:
-                    await self._cdp_send_on_ws(
-                        "Page.setInterceptFileChooserDialog",
-                        {"enabled": False},
-                        timeout=5,
+                    for click in clicks:
+                        x = float(click["x"])
+                        y = float(click["y"])
+                        delay_ms = int(click.get("delay_ms", 120))
+                        for evt_type in ("mouseMoved", "mousePressed", "mouseReleased"):
+                            params: dict[str, Any] = {"type": evt_type, "x": x, "y": y, "modifiers": 0}
+                            if evt_type == "mouseMoved":
+                                params.update({"button": "none", "clickCount": 0})
+                            elif evt_type == "mousePressed":
+                                params.update({"button": "left", "clickCount": 1, "buttons": 1})
+                            else:
+                                params.update({"button": "left", "clickCount": 1, "buttons": 0})
+                            await self._cdp_send_on_ws(
+                                "Input.dispatchMouseEvent",
+                                params,
+                                timeout=10,
+                                ws=ws,
+                                event_handler=capture_event,
+                            )
+                        if delay_ms > 0:
+                            await asyncio.sleep(delay_ms / 1000.0)
+
+                    deadline = time.monotonic() + (timeout_ms / 1000.0)
+                    while not chooser_event and time.monotonic() < deadline:
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=0.25)
+                        except asyncio.TimeoutError:
+                            continue
+                        capture_event(json.loads(raw))
+
+                    backend_node_id = int(chooser_event.get("backendNodeId") or 0)
+                    if backend_node_id <= 0:
+                        return {
+                            "success": False,
+                            "label": label,
+                            "error": "未捕获到原生文件选择器",
+                        }
+
+                    response = await self._cdp_send_on_ws(
+                        "DOM.setFileInputFiles",
+                        {
+                            "files": files,
+                            "backendNodeId": backend_node_id,
+                        },
+                        timeout=10,
                         ws=ws,
                         event_handler=capture_event,
                     )
-                except Exception:
-                    logger.debug("failed to disable file chooser interception", exc_info=True)
+                    if "error" in response:
+                        return {
+                            "success": False,
+                            "label": label,
+                            "error": str(response.get("error") or "DOM.setFileInputFiles 失败"),
+                        }
+
+                    if settle_ms > 0:
+                        await asyncio.sleep(settle_ms / 1000.0)
+
+                    return {
+                        "success": True,
+                        "label": label,
+                        "files": files,
+                        "fileCount": len(files),
+                        "mode": str(chooser_event.get("mode") or "").strip(),
+                        "backendNodeId": backend_node_id,
+                    }
+                finally:
+                    try:
+                        await self._cdp_send_on_ws(
+                            "Page.setInterceptFileChooserDialog",
+                            {"enabled": False},
+                            timeout=5,
+                            ws=ws,
+                            event_handler=capture_event,
+                        )
+                    except Exception:
+                        logger.debug("failed to disable file chooser interception", exc_info=True)
+        finally:
+            if locked:
+                await self._release_foreground_lock()
 
     async def upload_via_file_chooser(self, items: list[dict], strict: bool = False) -> dict:
         results: list[dict] = []
@@ -949,54 +1062,59 @@ class JSRunner:
                 logger.debug("Page.enable failed during request capture", exc_info=True)
             await send("Network.enable", {"maxPostDataSize": 1024 * 1024})
 
+            locked = await self._acquire_foreground_lock()
             try:
-                await send("Page.bringToFront")
-            except Exception:
-                logger.debug("Page.bringToFront failed during request capture", exc_info=True)
+                try:
+                    await send("Page.bringToFront")
+                except Exception:
+                    logger.debug("Page.bringToFront failed during request capture", exc_info=True)
 
-            if url:
-                await send("Page.navigate", {"url": str(url)})
-            elif clicks:
-                await asyncio.sleep(0.3)
-                for click in clicks:
-                    x = float(click["x"])
-                    y = float(click["y"])
-                    delay_ms = int(click.get("delay_ms", 80))
-                    for evt_type in ("mouseMoved", "mousePressed", "mouseReleased"):
-                        params = {"type": evt_type, "x": x, "y": y, "modifiers": 0}
-                        if evt_type == "mouseMoved":
-                            params.update({"button": "none", "clickCount": 0})
-                        elif evt_type == "mousePressed":
-                            params.update({"button": "left", "clickCount": 1, "buttons": 1})
-                        else:
-                            params.update({"button": "left", "clickCount": 1, "buttons": 0})
-                        await send("Input.dispatchMouseEvent", params)
-                    await asyncio.sleep(delay_ms / 1000.0)
-            elif wheels:
-                await asyncio.sleep(0.3)
-                for wheel in wheels:
-                    x = float(wheel["x"])
-                    y = float(wheel["y"])
-                    delta_x = float(wheel.get("delta_x", wheel.get("deltaX", 0)) or 0)
-                    delta_y = float(wheel.get("delta_y", wheel.get("deltaY", 0)) or 0)
-                    delay_ms = int(wheel.get("delay_ms", 80))
-                    await send("Input.dispatchMouseEvent", {
-                        "type": "mouseMoved",
-                        "x": x,
-                        "y": y,
-                        "button": "none",
-                        "clickCount": 0,
-                        "modifiers": 0,
-                    })
-                    await send("Input.dispatchMouseEvent", {
-                        "type": "mouseWheel",
-                        "x": x,
-                        "y": y,
-                        "deltaX": delta_x,
-                        "deltaY": delta_y,
-                        "modifiers": 0,
-                    })
-                    await asyncio.sleep(delay_ms / 1000.0)
+                if url:
+                    await send("Page.navigate", {"url": str(url)})
+                elif clicks:
+                    await asyncio.sleep(0.3)
+                    for click in clicks:
+                        x = float(click["x"])
+                        y = float(click["y"])
+                        delay_ms = int(click.get("delay_ms", 80))
+                        for evt_type in ("mouseMoved", "mousePressed", "mouseReleased"):
+                            params = {"type": evt_type, "x": x, "y": y, "modifiers": 0}
+                            if evt_type == "mouseMoved":
+                                params.update({"button": "none", "clickCount": 0})
+                            elif evt_type == "mousePressed":
+                                params.update({"button": "left", "clickCount": 1, "buttons": 1})
+                            else:
+                                params.update({"button": "left", "clickCount": 1, "buttons": 0})
+                            await send("Input.dispatchMouseEvent", params)
+                        await asyncio.sleep(delay_ms / 1000.0)
+                elif wheels:
+                    await asyncio.sleep(0.3)
+                    for wheel in wheels:
+                        x = float(wheel["x"])
+                        y = float(wheel["y"])
+                        delta_x = float(wheel.get("delta_x", wheel.get("deltaX", 0)) or 0)
+                        delta_y = float(wheel.get("delta_y", wheel.get("deltaY", 0)) or 0)
+                        delay_ms = int(wheel.get("delay_ms", 80))
+                        await send("Input.dispatchMouseEvent", {
+                            "type": "mouseMoved",
+                            "x": x,
+                            "y": y,
+                            "button": "none",
+                            "clickCount": 0,
+                            "modifiers": 0,
+                        })
+                        await send("Input.dispatchMouseEvent", {
+                            "type": "mouseWheel",
+                            "x": x,
+                            "y": y,
+                            "deltaX": delta_x,
+                            "deltaY": delta_y,
+                            "modifiers": 0,
+                        })
+                        await asyncio.sleep(delay_ms / 1000.0)
+            finally:
+                if locked:
+                    await self._release_foreground_lock()
 
             deadline = time.monotonic() + max(timeout_ms, 1000) / 1000.0
             settle_seconds = max(settle_ms, 0) / 1000.0
@@ -1285,21 +1403,25 @@ class JSRunner:
         from core.cdp_bridge import get_bridge
 
         bridge = get_bridge()
-        temp_tab = await self._bridge_new_tab("about:blank")
-        temp_tab_id = str(temp_tab.get("id") or "")
-        temp_ws_url = bridge.get_tab_ws_url(temp_tab)
-        if not temp_ws_url:
-            raise RuntimeError("browser session download 打开的标签页缺少 webSocketDebuggerUrl")
-
-        temp_download_dir = Path(tempfile.mkdtemp(prefix="browser-download-", dir=str(self.artifact_dir)))
-        watch_dirs = [temp_download_dir]
-        default_download_dir = Path.home() / "Downloads"
-        if default_download_dir != temp_download_dir:
-            watch_dirs.append(default_download_dir)
-        name_pattern = self._build_download_candidate_regex(url)
-        baseline = self._snapshot_download_state(watch_dirs, name_pattern)
-
+        locked = await self._acquire_foreground_lock()
+        temp_tab_id = ""
+        temp_download_dir: Optional[Path] = None
         try:
+            temp_tab = await self._bridge_new_tab("about:blank")
+            await self._register_child_target(temp_tab, "download")
+            temp_tab_id = str(temp_tab.get("id") or "")
+            temp_ws_url = bridge.get_tab_ws_url(temp_tab)
+            if not temp_ws_url:
+                raise RuntimeError("browser session download 打开的标签页缺少 webSocketDebuggerUrl")
+
+            temp_download_dir = Path(tempfile.mkdtemp(prefix="browser-download-", dir=str(self.artifact_dir)))
+            watch_dirs = [temp_download_dir]
+            default_download_dir = Path.home() / "Downloads"
+            if default_download_dir != temp_download_dir:
+                watch_dirs.append(default_download_dir)
+            name_pattern = self._build_download_candidate_regex(url)
+            baseline = self._snapshot_download_state(watch_dirs, name_pattern)
+
             async with websockets.connect(temp_ws_url, max_size=50 * 1024 * 1024, proxy=None) as ws:
                 message_id = 0
 
@@ -1360,9 +1482,16 @@ class JSRunner:
             if temp_tab_id:
                 try:
                     await self._bridge_close_tab(temp_tab_id)
+                    if self._owner_scoped():
+                        mark_closed = getattr(self.child_target_registry, "mark_closed", None)
+                        if mark_closed:
+                            await self._maybe_await(mark_closed(self.binding_id, temp_tab_id))
                 except Exception:
                     logger.debug("Failed to close temporary browser download tab %s", temp_tab_id, exc_info=True)
-            shutil.rmtree(temp_download_dir, ignore_errors=True)
+            if temp_download_dir is not None:
+                shutil.rmtree(temp_download_dir, ignore_errors=True)
+            if locked:
+                await self._release_foreground_lock()
 
     async def _list_page_tab_ids(self) -> set[str]:
         return {
@@ -1372,6 +1501,9 @@ class JSRunner:
         }
 
     async def _close_new_page_tabs(self, baseline_tab_ids: set[str]) -> None:
+        if self._owner_scoped():
+            await self.close_owned_child_targets({"popup", "download", "transient", "page"})
+            return
         for tab in await self._bridge_get_tabs():
             if tab.get("type") != "page":
                 continue
@@ -1387,6 +1519,9 @@ class JSRunner:
                 logger.debug("Failed to close click-opened tab %s", tab_id, exc_info=True)
 
     async def _close_transient_download_tabs(self) -> None:
+        if self._owner_scoped():
+            await self.close_owned_child_targets({"download", "transient", "page"})
+            return
         for tab in await self._bridge_get_tabs():
             if tab.get("type") != "page":
                 continue
@@ -1519,7 +1654,22 @@ class JSRunner:
         actions: list[dict] = []
         expression = self._build_region_switch_confirm_expression()
 
-        for tab in await self._bridge_get_tabs():
+        if self._owner_scoped():
+            child_targets = [
+                child for child in await self._maybe_await(self.child_target_registry.list_children(self.binding_id)) or []
+                if str((child or {}).get("kind") or "") in {"download", "transient", "page"}
+            ]
+            tabs = []
+            for child in child_targets:
+                target_id = str((child or {}).get("target_id") or "").strip()
+                if target_id:
+                    tab = await self._bridge_get_tab(target_id)
+                    if tab:
+                        tabs.append(tab)
+        else:
+            tabs = await self._bridge_get_tabs()
+
+        for tab in tabs:
             if tab.get("type") != "page":
                 continue
             tab_id = str(tab.get("id") or "")
@@ -1544,6 +1694,8 @@ class JSRunner:
                 tab_id=tab_id,
                 tab_url=url,
                 artifact_dir=str(self.artifact_dir),
+                child_target_registry=self.child_target_registry,
+                foreground_lock=self.foreground_lock,
             )
             try:
                 result = await tab_runner.evaluate_with_reconnect(expression, allow_navigation_retry=True)
@@ -2107,6 +2259,15 @@ class JSRunner:
         tab = None
         if self.tab_id:
             tab = await self._bridge_get_tab(self.tab_id)
+        if self._owner_scoped():
+            if not tab:
+                raise RuntimeError(f"browser binding target not found: {self.tab_id}")
+            await self._validate_bound_target(tab)
+            ws_url = tab.get("webSocketDebuggerUrl", "")
+            if not ws_url:
+                raise RuntimeError(f"标签页缺少 webSocketDebuggerUrl: {self.tab_id}")
+            self.ws_url = ws_url
+            return
         if not tab and self.tab_url:
             prefix = str(self.tab_url).strip()
             if prefix:
