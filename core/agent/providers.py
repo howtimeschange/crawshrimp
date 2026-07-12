@@ -10,6 +10,7 @@ from urllib.parse import urljoin, urlparse
 
 from core.agent.credential_store import AgentCredentialStore, CredentialOriginMismatch, normalize_origin
 from core.agent.store import AgentStore
+from core.config import DEFAULT_CONFIG, _deep_merge, _expand_dotted_keys, load_config
 
 
 DEFAULT_1XM_BASE_URL = "https://api.1xm.ai/v1"
@@ -180,6 +181,33 @@ class ProviderService:
         self._validate_provider_config(merged)
         self.store.upsert_agent_provider_config(provider_id, merged)
         return self._public_provider(merged)
+
+    def copy_image_key_to_credential(self, provider_id: str, source_key: str) -> dict:
+        key_path = str(source_key or "").strip()
+        if key_path not in {
+            "ai.1xm.gpt_image_2k_key",
+            "ai.1xm.gpt_image_4k_key",
+            "ai.1xm.gemini_3_1_flash_image_preview_key",
+            "ai.1xm.gemini_3_pro_image_preview_key",
+        }:
+            raise ValueError("unsupported image key source")
+        value = self._load_config_for_copy()
+        for part in key_path.split("."):
+            value = value.get(part) if isinstance(value, dict) else None
+        api_key = str(value or "").strip()
+        if not api_key:
+            raise ValueError("image key source is empty")
+        credential = self.store_credential(provider_id, api_key)
+        return {"provider_id": provider_id, **credential}
+
+    def _load_config_for_copy(self) -> dict:
+        config_path = self.data_root / "config.json"
+        if config_path.exists():
+            try:
+                return _deep_merge(DEFAULT_CONFIG, _expand_dotted_keys(json.loads(config_path.read_text(encoding="utf-8"))))
+            except (OSError, json.JSONDecodeError):
+                pass
+        return load_config()
 
     def store_credential(self, provider_id: str, api_key: str) -> dict:
         provider = self._provider_config(provider_id)

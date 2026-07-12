@@ -32,7 +32,7 @@ from urllib.parse import urlencode, parse_qs, urlparse, unquote
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from core import runtime_paths
 from core.agent.approvals import (
@@ -5336,6 +5336,23 @@ class AgentCredentialRequest(BaseModel):
     api_key: str
 
 
+class AgentProviderConfigRequest(BaseModel):
+    id: str
+    type: str = "openai_compatible"
+    display_name: str = ""
+    enabled: bool = True
+    base_url: str
+    api_protocol: str = "openai-completions"
+    network_profile: str = "internet"
+    compat: dict = Field(default_factory=dict)
+    models_source: str = "list_endpoint"
+    models: list[dict] = Field(default_factory=list)
+
+
+class AgentImageKeyCopyRequest(BaseModel):
+    source_key: str = "ai.1xm.gpt_image_2k_key"
+
+
 class AgentApprovalIssueRequest(BaseModel):
     invocation: ToolInvocation
     expires_in: int = 300
@@ -6517,12 +6534,34 @@ def list_agent_providers():
     return {"providers": service.list_providers_public(), "default_model": service.default_model_ref()}
 
 
+@app.post("/agent/providers")
+def save_agent_provider_config(req: AgentProviderConfigRequest):
+    try:
+        return _get_agent_service().upsert_provider(_model_payload(req))
+    except ProviderNetworkError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/agent/providers/{provider_id}/credentials")
 def save_agent_provider_credential(provider_id: str, req: AgentCredentialRequest):
     try:
         return _get_agent_service().store_credential(provider_id, req.api_key)
     except UnknownProviderError as exc:
         raise HTTPException(status_code=404, detail="agent provider not found") from exc
+    except ProviderNetworkError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/agent/providers/{provider_id}/copy-image-key")
+def copy_image_key_to_agent_provider_credential(provider_id: str, req: AgentImageKeyCopyRequest):
+    try:
+        return _get_agent_service().copy_image_key_to_credential(provider_id, req.source_key)
+    except UnknownProviderError as exc:
+        raise HTTPException(status_code=404, detail="agent provider not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/agent/providers/{provider_id}/refresh-models")

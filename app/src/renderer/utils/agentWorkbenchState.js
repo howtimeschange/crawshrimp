@@ -1,0 +1,169 @@
+export const DEFAULT_AGENT_MODEL = Object.freeze({ provider_id: '1xm', model_id: 'gpt-5.6-terra' })
+
+export function emptyAgentWorkbenchState() {
+  const session = createSessionState('local-agent-session')
+  return {
+    mode: 'auto',
+    model: { ...DEFAULT_AGENT_MODEL },
+    providers: [],
+    selectedSessionId: session.sessionId,
+    sessions: { [session.sessionId]: session },
+    lastSequence: 0,
+    messages: session.messages,
+    steps: session.steps,
+    pendingApproval: null,
+    runStatus: 'idle',
+    composer: { draft: '', submitting: false, error: '' },
+    connection: { loading: false, empty: false, error: '', reconnecting: false },
+  }
+}
+
+export function createSessionState(sessionId, patch = {}) {
+  return {
+    sessionId: String(sessionId || 'local-agent-session'),
+    title: patch.title || '新会话',
+    turnId: patch.turnId || '',
+    lastSequence: Number(patch.lastSequence || 0) || 0,
+    runStatus: patch.runStatus || 'idle',
+    approvalStatus: patch.approvalStatus || 'idle',
+    messages: Array.isArray(patch.messages) ? patch.messages : [],
+    steps: Array.isArray(patch.steps) ? patch.steps : [],
+    pendingApproval: patch.pendingApproval || null,
+    seenSequences: new Set(Array.isArray(patch.seenSequences) ? patch.seenSequences : []),
+  }
+}
+
+export function selectAgentSession(state, sessionId) {
+  const safeSessionId = String(sessionId || '').trim() || 'local-agent-session'
+  const sessions = { ...(state.sessions || {}) }
+  const session = sessions[safeSessionId] || createSessionState(safeSessionId)
+  sessions[safeSessionId] = session
+  return projectSelectedState({
+    ...state,
+    selectedSessionId: safeSessionId,
+    sessions,
+  })
+}
+
+export function reduceAgentEvents(state, events = []) {
+  const base = projectSelectedState(state || emptyAgentWorkbenchState())
+  let next = base
+  for (const rawEvent of Array.isArray(events) ? events : []) {
+    next = reduceAgentEvent(next, rawEvent || {})
+  }
+  return projectSelectedState(next)
+}
+
+export function updateAgentModel(state, model = {}) {
+  return {
+    ...state,
+    model: {
+      provider_id: String(model.provider_id || state.model?.provider_id || DEFAULT_AGENT_MODEL.provider_id),
+      model_id: String(model.model_id || state.model?.model_id || DEFAULT_AGENT_MODEL.model_id),
+    },
+  }
+}
+
+function reduceAgentEvent(state, event) {
+  const sequence = Number(event.sequence || 0) || 0
+  const sessionId = String(event.session_id || event.sessionId || state.selectedSessionId || 'local-agent-session')
+  const sessions = { ...(state.sessions || {}) }
+  const current = cloneSession(sessions[sessionId] || createSessionState(sessionId))
+  if (sequence > 0 && current.seenSequences.has(sequence)) {
+    sessions[sessionId] = current
+    return { ...state, sessions }
+  }
+  if (sequence > 0) current.seenSequences.add(sequence)
+  current.lastSequence = Math.max(current.lastSequence || 0, sequence)
+  current.turnId = String(event.turn_id || event.turnId || current.turnId || '')
+
+  const type = String(event.type || event.event_type || '').trim()
+  const payload = event.payload && typeof event.payload === 'object' ? event.payload : {}
+  if (type === 'message_delta' || type === 'message' || type === 'assistant_message') {
+    appendMessage(current, event, payload)
+  } else if (type === 'step_started' || type === 'step_completed' || type === 'tool_call' || type === 'tool_result') {
+    appendStep(current, event, payload, type)
+  } else if (type === 'approval_required') {
+    current.pendingApproval = {
+      approval_id: String(payload.approval_id || payload.id || ''),
+      title: payload.title || payload.name || '需要确认后继续',
+      description: payload.description || payload.summary || '',
+      risk: payload.risk || payload.risk_level || 'L2',
+      ...payload,
+    }
+    current.approvalStatus = 'pending'
+  } else if (type === 'approval_decided' || type === 'approval_resolved') {
+    const approvalId = String(payload.approval_id || payload.id || '')
+    if (!approvalId || current.pendingApproval?.approval_id === approvalId) current.pendingApproval = null
+    current.approvalStatus = payload.decision || payload.status || 'decided'
+  } else if (type === 'run_status' || type === 'turn_status') {
+    current.runStatus = String(payload.status || payload.state || current.runStatus || 'idle')
+  } else if (type === 'error') {
+    current.runStatus = 'failed'
+    appendMessage(current, event, { text: payload.message || payload.error || '智能体运行失败', role: 'system' })
+  }
+
+  sessions[sessionId] = current
+  return {
+    ...state,
+    sessions,
+    lastSequence: Math.max(state.lastSequence || 0, current.lastSequence || 0),
+  }
+}
+
+function cloneSession(session) {
+  return {
+    ...session,
+    messages: [...(session.messages || [])],
+    steps: [...(session.steps || [])],
+    seenSequences: new Set(session.seenSequences || []),
+  }
+}
+
+function appendMessage(session, event, payload) {
+  const text = String(payload.text || payload.content || payload.delta || '').trim()
+  if (!text) return
+  const id = String(payload.message_id || event.event_id || `msg-${event.sequence || session.messages.length + 1}`)
+  const role = String(payload.role || 'assistant')
+  const existing = session.messages.find(item => item.id === id)
+  if (existing && String(event.type) === 'message_delta') {
+    existing.text = `${existing.text || ''}${text}`
+    return
+  }
+  session.messages.push({ id, role, text, sequence: Number(event.sequence || 0) || 0 })
+}
+
+function appendStep(session, event, payload, type) {
+  const id = String(payload.step_id || payload.tool_call_id || event.event_id || `step-${event.sequence || session.steps.length + 1}`)
+  const label = String(payload.label || payload.name || payload.tool || type)
+  const existing = session.steps.find(item => item.id === id)
+  if (existing) {
+    existing.status = payload.status || type
+    existing.detail = payload.detail || payload.summary || existing.detail || ''
+    return
+  }
+  session.steps.push({
+    id,
+    label,
+    status: payload.status || type,
+    detail: payload.detail || payload.summary || '',
+    code: payload.code || payload.capability || '',
+  })
+}
+
+function projectSelectedState(state) {
+  const sessionId = state.selectedSessionId || Object.keys(state.sessions || {})[0] || 'local-agent-session'
+  const sessions = { ...(state.sessions || {}) }
+  const session = sessions[sessionId] || createSessionState(sessionId)
+  sessions[sessionId] = session
+  return {
+    ...state,
+    selectedSessionId: sessionId,
+    sessions,
+    lastSequence: session.lastSequence || state.lastSequence || 0,
+    messages: session.messages || [],
+    steps: session.steps || [],
+    pendingApproval: session.pendingApproval || null,
+    runStatus: session.runStatus || 'idle',
+  }
+}

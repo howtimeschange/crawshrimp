@@ -2141,6 +2141,37 @@ secureHandle('agent:decide-approval', async (_, approvalId, decision) => {
   return apiCall('POST', `/agent/approvals/${encodeURIComponent(safeApprovalId)}/decision`, { decision: safeDecision })
 })
 
+secureHandle('agent:list-providers', async () => {
+  return apiCall('GET', '/agent/providers')
+})
+
+secureHandle('agent:save-provider-config', async (_, payload = {}) => {
+  const body = assertPlainObject(payload, 'payload')
+  return apiCall('POST', '/agent/providers', body)
+})
+
+secureHandle('agent:save-provider-credential', async (_, providerId, apiKey) => {
+  const safeProviderId = assertShortText(providerId, 'providerId', 160)
+  const safeApiKey = assertShortText(apiKey, 'apiKey', 20000)
+  return apiCall('POST', `/agent/providers/${encodeURIComponent(safeProviderId)}/credentials`, { api_key: safeApiKey })
+})
+
+secureHandle('agent:copy-image-key-to-provider-credential', async (_, providerId, sourceKey) => {
+  const safeProviderId = assertShortText(providerId, 'providerId', 160)
+  const safeSourceKey = assertShortText(sourceKey || 'ai.1xm.gpt_image_2k_key', 'sourceKey', 160)
+  return apiCall('POST', `/agent/providers/${encodeURIComponent(safeProviderId)}/copy-image-key`, { source_key: safeSourceKey })
+})
+
+secureHandle('agent:refresh-provider-models', async (_, providerId) => {
+  const safeProviderId = assertShortText(providerId, 'providerId', 160)
+  return apiCall('POST', `/agent/providers/${encodeURIComponent(safeProviderId)}/refresh-models`, {})
+})
+
+secureHandle('agent:test-provider', async (_, providerId) => {
+  const safeProviderId = assertShortText(providerId, 'providerId', 160)
+  return apiCall('POST', `/agent/providers/${encodeURIComponent(safeProviderId)}/test`, {})
+})
+
 secureHandle('get-adapters',     async () => apiCall('GET',    '/adapters'))
 secureHandle('uninstall-adapter',async (_, id) => apiCall('DELETE', `/adapters/${id}`))
 secureHandle('enable-adapter',   async (_, id, enabled) =>

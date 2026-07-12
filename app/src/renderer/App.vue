@@ -108,6 +108,9 @@
     <!-- 主内容区 -->
     <main class="content">
       <!-- 我的脚本：脚本列表 -->
+      <AgentWorkbench
+        v-if="currentView === 'agent'"
+      />
       <ScriptList
         v-if="currentView === 'scripts' && !activeScript"
         @open-script="openScript"
@@ -162,6 +165,7 @@
 
 <script setup>
 import { computed, ref, onMounted, onUnmounted } from 'vue'
+import AgentWorkbench from './views/AgentWorkbench.vue'
 import ScriptList  from './views/ScriptList.vue'
 import TaskRunner  from './views/TaskRunner.vue'
 import TaskCenter  from './views/TaskCenter.vue'
@@ -177,7 +181,7 @@ import { buildTaskOverviewProgress, isTaskLiveActive, resolveTaskProgressConfig 
 import { readSidebarCollapsed, writeSidebarCollapsed } from './utils/sidebarState.js'
 import { createUpdateActionRunner } from './utils/updateActions.js'
 
-const currentView = ref('scripts')
+const currentView = ref('agent')
 const status = ref({
   api: false,
   apiState: 'starting',
@@ -227,6 +231,7 @@ const updateActionRunner = createUpdateActionRunner({
 })
 
 const navItems = [
+  { id: 'agent', icon: '≡', label: '智能体' },
   { id: 'scripts',  icon: '📄', label: '我的脚本' },
   { id: 'task_center', icon: '📋', label: '任务中心' },
   { id: 'ai_image', icon: '🎨', label: 'AI 生图' },

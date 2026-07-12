@@ -189,11 +189,17 @@ class AgentService:
     def list_providers_public(self) -> list[dict]:
         return self.providers.list_public()
 
+    def upsert_provider(self, config: dict) -> dict:
+        return self.providers.upsert(config)
+
     def default_model_ref(self) -> dict:
         return self.providers.default_model_ref()
 
     def store_credential(self, provider_id: str, api_key: str) -> dict:
         return self.providers.store_credential(provider_id, api_key)
+
+    def copy_image_key_to_credential(self, provider_id: str, source_key: str) -> dict:
+        return self.providers.copy_image_key_to_credential(provider_id, source_key)
 
     def refresh_models(self, provider_id: str) -> dict:
         return self.providers.refresh_models(provider_id)

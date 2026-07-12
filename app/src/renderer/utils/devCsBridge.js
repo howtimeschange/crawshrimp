@@ -309,6 +309,24 @@ export function createDevCsBridge() {
       const tabs = await apiCall('GET', '/settings/chrome-tabs')
       return Array.isArray(tabs) ? (tabs[0] || null) : null
     },
+    agent: Object.freeze({
+      createSession: (payload = {}) => apiCall('POST', '/agent/sessions', payload || {}),
+      startTurn: (sessionId, payload = {}) => apiCall('POST', '/agent/turns', {
+        session_id: sessionId,
+        content: payload.content || payload.message || '',
+        mode: payload.mode || 'auto',
+        model: payload.model || { provider_id: '1xm', model_id: 'gpt-5.6-terra' },
+      }),
+      cancelTurn: (turnId) => apiCall('POST', `/agent/turns/${encodePathPart(turnId)}/interrupt`, { reason: 'user_cancelled' }),
+      listEvents: (turnId, after = 0) => apiCall('GET', `/agent/turns/${encodePathPart(turnId)}/events?after=${Math.max(0, Number(after || 0) || 0)}`),
+      decideApproval: (approvalId, decision) => apiCall('POST', `/agent/approvals/${encodePathPart(approvalId)}/decision`, { decision }),
+      listProviders: () => apiCall('GET', '/agent/providers'),
+      saveProviderConfig: (payload = {}) => apiCall('POST', '/agent/providers', payload || {}),
+      saveProviderCredential: (providerId, apiKey) => apiCall('POST', `/agent/providers/${encodePathPart(providerId)}/credentials`, { api_key: apiKey }),
+      copyImageKeyToProviderCredential: (providerId, sourceKey) => apiCall('POST', `/agent/providers/${encodePathPart(providerId)}/copy-image-key`, { source_key: sourceKey }),
+      refreshProviderModels: (providerId) => apiCall('POST', `/agent/providers/${encodePathPart(providerId)}/refresh-models`, {}),
+      testProvider: (providerId) => apiCall('POST', `/agent/providers/${encodePathPart(providerId)}/test`, {}),
+    }),
 
     getAdapters: () => apiCall('GET', '/adapters'),
     installAdapter: (payload) => apiCall('POST', '/adapters/install', payload || {}),

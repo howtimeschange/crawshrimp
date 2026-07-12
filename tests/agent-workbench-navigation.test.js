@@ -1,0 +1,57 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+
+function read(path) {
+  return fs.readFileSync(path, 'utf8')
+}
+
+test('App registers intelligent agent as the first top-level route and renders the workbench', () => {
+  const app = read('app/src/renderer/App.vue')
+  const navStart = app.indexOf('const navItems = [')
+  const firstAgent = app.indexOf("id: 'agent'")
+  const scripts = app.indexOf("id: 'scripts'")
+
+  assert.notEqual(navStart, -1, 'navItems should exist')
+  assert.ok(firstAgent > navStart, 'agent route should exist')
+  assert.ok(firstAgent < scripts, 'agent route must be the first top-level route')
+  assert.match(app, /label: '智能体'/)
+  assert.match(app, /import AgentWorkbench from '\.\/views\/AgentWorkbench\.vue'/)
+  assert.match(app, /<AgentWorkbench\s+v-if="currentView === 'agent'"/)
+  assert.match(app, /const currentView = ref\('agent'\)/)
+})
+
+test('Agent workbench source declares auto mode and two-level provider model controls', () => {
+  const source = read('app/src/renderer/views/AgentWorkbench.vue')
+
+  assert.match(source, /mode:\s*'auto'/)
+  assert.match(source, /provider_id/)
+  assert.match(source, /model_id/)
+  assert.match(source, /selectProvider/)
+  assert.match(source, /selectModel/)
+  assert.match(source, /浏览器预览/)
+  assert.match(source, /disabled/)
+  assert.doesNotMatch(source, /screencast|Screencast|canvas/i)
+})
+
+test('Provider settings expose agent provider panel without raw image-key fallback', () => {
+  const settings = read('app/src/renderer/views/SettingsPage.vue')
+  const preload = read('app/src/preload.js')
+  const devBridge = read('app/src/renderer/utils/devCsBridge.js')
+  const main = read('app/src/main.js')
+
+  assert.match(settings, /id: 'agent-providers'/)
+  assert.match(settings, /模型供应商/)
+  assert.match(settings, /agent_api_key/)
+  assert.match(settings, /saveAgentCredential/)
+  assert.match(settings, /copyImageKeyToAgentCredential/)
+  assert.match(settings, /confirm\(/)
+  assert.doesNotMatch(settings, /cfg\.value\['ai\.1xm\.gpt_image_2k_key'\][\s\S]{0,200}saveAgentCredential/)
+
+  assert.match(preload, /listProviders:/)
+  assert.match(preload, /saveProviderCredential:/)
+  assert.match(preload, /copyImageKeyToProviderCredential:/)
+  assert.match(devBridge, /listProviders:/)
+  assert.match(devBridge, /copyImageKeyToProviderCredential:/)
+  assert.match(main, /agent:copy-image-key-to-provider-credential/)
+})

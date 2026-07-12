@@ -452,6 +452,101 @@
           </div>
         </section>
 
+        <section v-else-if="activePanelId === 'agent-providers'" key="agent-providers" class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="panel-kicker">智能体</p>
+              <h3>模型供应商</h3>
+            </div>
+            <span :class="['badge', selectedAgentProvider?.credential?.configured ? 'on' : 'off']">
+              {{ selectedAgentProvider?.credential?.configured ? '已配置' : '未配置' }}
+            </span>
+          </div>
+
+          <div class="panel-layout">
+            <div class="form-stack">
+              <div class="split-fields">
+                <div class="field">
+                  <label>供应商</label>
+                  <select v-model="agentProviderForm.provider_id" class="input" @change="selectAgentProvider(agentProviderForm.provider_id)">
+                    <option v-for="provider in agentProviders" :key="provider.id" :value="provider.id">
+                      {{ provider.display_name || provider.id }}
+                    </option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>模型</label>
+                  <select v-model="agentProviderForm.model_id" class="input">
+                    <option v-for="model in selectedAgentProviderModels" :key="model.id" :value="model.id">
+                      {{ model.id }}
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field">
+                <label>Base URL</label>
+                <input v-model="agentProviderForm.base_url" class="input" placeholder="https://api.example.com/v1" />
+              </div>
+
+              <div class="split-fields">
+                <div class="field">
+                  <label>自定义 Provider ID</label>
+                  <input v-model="agentProviderForm.custom_id" class="input" placeholder="custom_openai" />
+                </div>
+                <div class="field">
+                  <label>网络</label>
+                  <select v-model="agentProviderForm.network_profile" class="input">
+                    <option value="internet">internet</option>
+                    <option value="local">local</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field">
+                <label>API Key</label>
+                <input
+                  v-model="cfg.agent_api_key"
+                  class="input"
+                  type="password"
+                  autocomplete="off"
+                  placeholder="保存后不会在界面回显"
+                />
+              </div>
+
+              <div class="action-strip">
+                <button class="btn-orange" :disabled="agentProviderBusy.save" @click="saveAgentProviderConfig">
+                  {{ agentProviderBusy.save ? '保存中...' : '保存 Provider' }}
+                </button>
+                <button class="btn-orange" :disabled="agentProviderBusy.credential || !cfg.agent_api_key" @click="saveAgentCredential(agentProviderForm.provider_id, cfg.agent_api_key)">
+                  {{ agentProviderBusy.credential ? '保存中...' : '保存 Key' }}
+                </button>
+                <button class="btn-ghost" :disabled="agentProviderBusy.test" @click="testAgentProvider(agentProviderForm.provider_id)">
+                  {{ agentProviderBusy.test ? '测试中...' : '测试连接' }}
+                </button>
+                <button class="btn-ghost" :disabled="agentProviderBusy.refresh" @click="refreshAgentProviderModels(agentProviderForm.provider_id)">
+                  {{ agentProviderBusy.refresh ? '刷新中...' : '刷新模型' }}
+                </button>
+              </div>
+              <p v-if="agentProviderMsg" :class="['inline-msg', agentProviderMsgOk ? 'ok' : 'err']">{{ agentProviderMsg }}</p>
+            </div>
+
+            <div class="side-note">
+              <strong>密钥边界</strong>
+              <p>Agent Key 独立保存，绝不自动回落图片模型 Key。保存后密码框会清空，界面只显示服务端返回的 mask。</p>
+              <p>当前 mask：{{ selectedAgentProvider?.credential?.mask || '未保存' }}</p>
+              <div class="key-states">
+                <span v-for="provider in agentProviders" :key="provider.id" :class="['key-pill', provider.credential?.configured ? 'on' : 'off']">
+                  {{ provider.display_name || provider.id }}
+                </span>
+              </div>
+              <button class="btn-ghost" :disabled="agentProviderBusy.copy" @click="copyImageKeyToAgentCredential">
+                {{ agentProviderBusy.copy ? '复制中...' : '从图片 Key 复制' }}
+              </button>
+            </div>
+          </div>
+        </section>
+
         <section v-else-if="activePanelId === 'cloud-approval'" key="cloud-approval" class="panel">
           <div class="panel-head">
             <div>
@@ -579,6 +674,17 @@ const cloudStatus = ref(null)
 const cloudBusy = reactive({ config: false, enroll: false, start: false, stop: false })
 const cloudMsg = ref('')
 const cloudMsgOk = ref(true)
+const agentProvidersPayload = ref({ providers: [], default_model: { provider_id: '1xm', model_id: 'gpt-5.6-terra' } })
+const agentProviderForm = reactive({
+  provider_id: '1xm',
+  model_id: 'gpt-5.6-terra',
+  custom_id: '',
+  base_url: 'https://api.1xm.ai/v1',
+  network_profile: 'internet',
+})
+const agentProviderBusy = reactive({ save: false, credential: false, test: false, refresh: false, copy: false })
+const agentProviderMsg = ref('')
+const agentProviderMsgOk = ref(true)
 const cloudServiceErrorMessages = {
   invalid_environment_override: '开发环境变量中的云端审批地址无效',
   unreachable: '云端审批服务暂时无法访问',
@@ -646,8 +752,11 @@ const menuGroups = [
     id: 'ai',
     icon: '●',
     label: 'AI 能力',
-    desc: '1XM 生图密钥',
-    children: [{ id: 'ai-1xm', label: '1XM 图片模型', statusKey: 'ai.1xm.gpt_image_2k_key' }],
+    desc: '图片 / 智能体模型',
+    children: [
+      { id: 'ai-1xm', label: '1XM 图片模型', statusKey: 'ai.1xm.gpt_image_2k_key' },
+      { id: 'agent-providers', label: '模型供应商', statusKey: 'agent_api_key' },
+    ],
   },
   {
     id: 'cloud',
@@ -665,6 +774,7 @@ const panelFields = {
   'storage-data': ['data_dir'],
   'sync-odps': ['odps.app_code'],
   'ai-1xm': ['ai.1xm.base_url', 'ai.1xm.gpt_image_2k_key', 'ai.1xm.gpt_image_4k_key', 'ai.1xm.gemini_3_1_flash_image_preview_key', 'ai.1xm.gemini_3_pro_image_preview_key'],
+  'agent-providers': ['agent_api_key'],
   'cloud-approval': ['cloud_approval.registration_token', 'cloud_approval.machine_name', 'cloud_approval.machine_enabled', 'cloud_approval.capabilities'],
 }
 
@@ -718,6 +828,23 @@ const cloudAddressHint = computed(() => {
   return errorMessage
 })
 const cloudAddressHintOk = computed(() => Boolean(cloudStatus.value?.service_reachable))
+const agentProviders = computed(() => {
+  const providers = agentProvidersPayload.value.providers || []
+  return providers.length ? providers : [{
+    id: '1xm',
+    display_name: '1XM',
+    base_url: 'https://api.1xm.ai/v1',
+    network_profile: 'internet',
+    credential: { configured: false, mask: '' },
+    models: [{ id: 'gpt-5.6-terra' }],
+  }]
+})
+const selectedAgentProvider = computed(() =>
+  agentProviders.value.find(provider => provider.id === agentProviderForm.provider_id) || agentProviders.value[0])
+const selectedAgentProviderModels = computed(() => {
+  const models = selectedAgentProvider.value?.models || []
+  return models.length ? models : [{ id: agentProviderForm.model_id || 'gpt-5.6-terra' }]
+})
 
 function ensureSaveState(panelId) {
   if (!saveState[panelId]) {
@@ -778,6 +905,7 @@ function flattenSettings(source, prefix = '', target = {}) {
 function normalizedSettings(raw) {
   const flat = flattenSettings(raw || {})
   if (!flat['ai.1xm.base_url']) flat['ai.1xm.base_url'] = 'https://api.1xm.ai/v1'
+  flat.agent_api_key = ''
   flat['cloud_approval.machine_enabled'] = Boolean(flat['cloud_approval.machine_enabled'])
   flat['cloud_approval.capabilities'] = normalizeCloudCapabilities(flat['cloud_approval.capabilities'])
   return flat
@@ -787,6 +915,7 @@ async function load() {
   const flat = normalizedSettings(await window.cs.getSettings() || {})
   cfg.value = { ...flat }
   savedCfg.value = { ...flat }
+  await loadAgentProviders()
   await loadCloudStatus()
 }
 
@@ -810,6 +939,7 @@ function focusPanel(panelId) {
 }
 
 function isFieldConfigured(key) {
+  if (key === 'agent_api_key') return Boolean(selectedAgentProvider.value?.credential?.configured)
   return String(cfg.value[key] || '').trim().length > 0
 }
 
@@ -848,6 +978,9 @@ function selectedCloudCapabilities() {
 }
 
 async function savePanel(panelId, options = {}) {
+  if (panelId === 'agent-providers') {
+    return saveAgentCredential(agentProviderForm.provider_id, cfg.value.agent_api_key)
+  }
   const keys = panelFields[panelId] || []
   if (!keys.length) return { ok: true }
 
@@ -874,6 +1007,137 @@ async function savePanel(panelId, options = {}) {
     throw e
   } finally {
     state.saving = false
+  }
+}
+
+function applyAgentProviderSelection(provider) {
+  if (!provider) return
+  agentProviderForm.provider_id = provider.id || '1xm'
+  agentProviderForm.model_id = provider.models?.[0]?.id || agentProvidersPayload.value.default_model?.model_id || 'gpt-5.6-terra'
+  agentProviderForm.base_url = provider.base_url || ''
+  agentProviderForm.network_profile = provider.network_profile || 'internet'
+  if (provider.id !== '1xm') agentProviderForm.custom_id = provider.id
+}
+
+async function loadAgentProviders() {
+  if (typeof window.cs?.agent?.listProviders !== 'function') return
+  agentProvidersPayload.value = await window.cs.agent.listProviders()
+  const defaultProviderId = agentProvidersPayload.value.default_model?.provider_id || agentProviderForm.provider_id
+  const provider = agentProviders.value.find(item => item.id === defaultProviderId) || agentProviders.value[0]
+  applyAgentProviderSelection(provider)
+}
+
+function selectAgentProvider(providerId) {
+  const provider = agentProviders.value.find(item => item.id === providerId) || agentProviders.value[0]
+  applyAgentProviderSelection(provider)
+}
+
+function agentProviderConfigPayload() {
+  const existing = selectedAgentProvider.value || {}
+  const providerId = agentProviderForm.provider_id === '1xm'
+    ? String(agentProviderForm.custom_id || '').trim()
+    : String(agentProviderForm.provider_id || agentProviderForm.custom_id || '').trim()
+  return {
+    id: providerId,
+    type: existing.type || 'openai_compatible',
+    display_name: existing.display_name || providerId,
+    enabled: true,
+    base_url: agentProviderForm.base_url || '',
+    api_protocol: existing.api_protocol || 'openai-completions',
+    network_profile: agentProviderForm.network_profile || 'internet',
+    models_source: existing.models_source || 'list_endpoint',
+    models: selectedAgentProviderModels.value,
+  }
+}
+
+async function saveAgentProviderConfig() {
+  agentProviderBusy.save = true
+  agentProviderMsg.value = ''
+  try {
+    const payload = agentProviderConfigPayload()
+    if (!payload.id) throw new Error('自定义 Provider ID 不能为空')
+    if (typeof window.cs?.agent?.saveProviderConfig !== 'function') throw new Error('当前客户端不支持保存模型供应商')
+    await window.cs.agent.saveProviderConfig(payload)
+    agentProviderMsg.value = 'Provider 已保存'
+    agentProviderMsgOk.value = true
+    await loadAgentProviders()
+    selectAgentProvider(payload.id)
+  } catch (error) {
+    agentProviderMsg.value = error?.message || '保存 Provider 失败'
+    agentProviderMsgOk.value = false
+  } finally {
+    agentProviderBusy.save = false
+  }
+}
+
+async function saveAgentCredential(providerId, apiKey) {
+  const key = String(apiKey || '').trim()
+  if (!key) return { ok: false }
+  agentProviderBusy.credential = true
+  agentProviderMsg.value = ''
+  try {
+    await window.cs.agent.saveProviderCredential(providerId, key)
+    cfg.value.agent_api_key = ''
+    agentProviderMsg.value = 'Agent Key 已保存'
+    agentProviderMsgOk.value = true
+    await loadAgentProviders()
+    return { ok: true }
+  } catch (error) {
+    agentProviderMsg.value = error?.message || '保存 Agent Key 失败'
+    agentProviderMsgOk.value = false
+    throw error
+  } finally {
+    agentProviderBusy.credential = false
+  }
+}
+
+async function copyImageKeyToAgentCredential() {
+  const providerId = agentProviderForm.provider_id || '1xm'
+  if (!window.confirm('确认将 1XM 图片 Key 复制为当前 Agent Key？该操作只在服务端执行一次，原始 Key 不会返回到界面。')) return
+  agentProviderBusy.copy = true
+  agentProviderMsg.value = ''
+  try {
+    await window.cs.agent.copyImageKeyToProviderCredential(providerId, 'ai.1xm.gpt_image_2k_key')
+    cfg.value.agent_api_key = ''
+    agentProviderMsg.value = '已从图片 Key 复制到 Agent Key'
+    agentProviderMsgOk.value = true
+    await loadAgentProviders()
+  } catch (error) {
+    agentProviderMsg.value = error?.message || '复制失败'
+    agentProviderMsgOk.value = false
+  } finally {
+    agentProviderBusy.copy = false
+  }
+}
+
+async function refreshAgentProviderModels(providerId) {
+  agentProviderBusy.refresh = true
+  agentProviderMsg.value = ''
+  try {
+    await window.cs.agent.refreshProviderModels(providerId)
+    agentProviderMsg.value = '模型列表已刷新'
+    agentProviderMsgOk.value = true
+    await loadAgentProviders()
+  } catch (error) {
+    agentProviderMsg.value = error?.message || '刷新模型失败'
+    agentProviderMsgOk.value = false
+  } finally {
+    agentProviderBusy.refresh = false
+  }
+}
+
+async function testAgentProvider(providerId) {
+  agentProviderBusy.test = true
+  agentProviderMsg.value = ''
+  try {
+    await window.cs.agent.testProvider(providerId)
+    agentProviderMsg.value = '连接测试通过'
+    agentProviderMsgOk.value = true
+  } catch (error) {
+    agentProviderMsg.value = error?.message || '连接测试失败'
+    agentProviderMsgOk.value = false
+  } finally {
+    agentProviderBusy.test = false
   }
 }
 

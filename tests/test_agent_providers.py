@@ -180,6 +180,27 @@ class AgentProviderTests(unittest.TestCase):
         self.assertNotIn("sk-image-secret", serialized)
         self.assertEqual(public["credential"], {"configured": True, "mask": "sk-…cret"})
 
+    def test_copy_image_key_to_agent_credential_is_explicit_server_side_once(self):
+        with patch.dict(
+            os.environ,
+            {
+                "CRAWSHRIMP_DATA": str(self.root),
+            },
+            clear=False,
+        ):
+            from core.config import patch_config
+
+            patch_config({"ai": {"1xm": {"gpt_image_2k_key": "sk-image-secret"}}})
+
+        copied = self.service.copy_image_key_to_credential("1xm", "ai.1xm.gpt_image_2k_key")
+
+        self.assertEqual(copied["provider_id"], "1xm")
+        self.assertEqual(copied["mask"], "sk-…cret")
+        public = self.service.list_public()[0]
+        serialized = json.dumps(public, ensure_ascii=False)
+        self.assertNotIn("sk-image-secret", serialized)
+        self.assertEqual(public["credential"], {"configured": True, "mask": "sk-…cret"})
+
     def test_internet_profile_rejects_private_resolution(self):
         with self.assertRaises(ProviderNetworkError):
             validate_provider_base_url(
