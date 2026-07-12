@@ -86,12 +86,12 @@ class AgentCredentialStore:
         path = self.data_root / "agent-master.key"
         self.data_root.mkdir(parents=True, exist_ok=True)
         if path.exists():
-            mode = path.stat().st_mode
+            mode = path.lstat().st_mode
             if not stat.S_ISREG(mode):
                 raise AgentCredentialStoreError("agent-master.key must be a regular file")
             if os.name == "posix":
                 os.chmod(path, 0o600)
-                mode = path.stat().st_mode
+                mode = path.lstat().st_mode
                 if stat.S_IMODE(mode) != 0o600:
                     raise AgentCredentialStoreError("agent-master.key must have POSIX mode 0600")
             key = path.read_bytes()

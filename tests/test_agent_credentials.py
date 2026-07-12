@@ -85,6 +85,21 @@ class AgentCredentialStoreTests(unittest.TestCase):
 
         self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
 
+    def test_existing_master_key_symlink_fails_closed(self):
+        key_path = self.root / "agent-master.key"
+        external_key = self.root / "external-agent-master.key"
+        external_key.write_bytes(b"k" * 32)
+        try:
+            key_path.symlink_to(external_key)
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f"symlink creation is unavailable: {exc}")
+
+        with self.assertRaisesRegex(AgentCredentialStoreError, "agent-master.key must be a regular file"):
+            self.credentials.put("1xm", "sk-unit-secret", "https://api.1xm.ai/v1")
+
+        self.assertTrue(key_path.is_symlink())
+        self.assertEqual(external_key.read_bytes(), b"k" * 32)
+
     def test_normalize_origin_rejects_userinfo_and_handles_default_ports_and_ipv6(self):
         self.assertEqual(normalize_origin("https://api.1xm.ai:443/v1"), "https://api.1xm.ai")
         self.assertEqual(normalize_origin("http://127.0.0.1:80/v1"), "http://127.0.0.1")
