@@ -13,8 +13,19 @@ from core import runtime_paths
 
 
 class AgentService:
-    def __init__(self, store: AgentStore, data_root: str | Path | None = None, resolver=None):
+    def __init__(
+        self,
+        store: AgentStore,
+        data_root: str | Path | None = None,
+        resolver=None,
+        runtime_bridge=None,
+        table_reader=None,
+        output_path_checker=None,
+    ):
         self.store = store
+        self.runtime_bridge = runtime_bridge
+        self.table_reader = table_reader
+        self.output_path_checker = output_path_checker
         if resolver is None:
             self.providers = ProviderService(store, data_root or runtime_paths.data_root())
         else:
@@ -53,7 +64,7 @@ class AgentService:
     def test_provider(self, provider_id: str) -> dict:
         return self.providers.test_provider(provider_id)
 
-    def execute_tool(
+    async def execute_tool(
         self,
         turn_id: str,
         tool_call_id: str,
@@ -82,7 +93,7 @@ class AgentService:
         try:
             turn = self.store.get_turn(turn_id)
             session_id = turn["session_id"]
-            output = self._dispatch_c1_tool(canonical, session_id, turn_id, args or {})
+            output = await self._dispatch_c1_tool(canonical, session_id, turn_id, args or {})
             stored = self.store.complete_tool_call(tool_call_id, output)
         except Exception as exc:
             self.store.fail_tool_call(tool_call_id, str(exc))
@@ -93,26 +104,27 @@ class AgentService:
             "output": stored["output"],
         }
 
-    def _dispatch_c1_tool(self, canonical: str, session_id: str, turn_id: str, args: dict) -> dict:
+    async def _dispatch_c1_tool(self, canonical: str, session_id: str, turn_id: str, args: dict) -> dict:
+        scripts = ScriptCapabilities(self.store, runtime_bridge=self.runtime_bridge)
         if canonical == "scripts.search":
-            return ScriptCapabilities(self.store).search(session_id, args.get("query", ""))
+            return scripts.search(session_id, args.get("query", ""))
         if canonical == "scripts.inspect":
-            return ScriptCapabilities(self.store).inspect(
+            return scripts.inspect(
                 session_id,
                 args.get("search_token", ""),
                 args.get("adapter_id", ""),
                 args.get("task_id", ""),
             )
         if canonical == "scripts.run":
-            return ScriptCapabilities(self.store).run(
+            return await scripts.run(
                 session_id,
                 args.get("capability_ref", ""),
                 args.get("params") or {},
             )
         if canonical == "scripts.get_run":
-            return ScriptCapabilities(self.store).get_run(session_id, args.get("run_id", ""))
+            return await scripts.get_run(session_id, args.get("run_id", ""))
         if canonical == "scripts.control":
-            return ScriptCapabilities(self.store).control(
+            return await scripts.control(
                 session_id,
                 args.get("run_id", ""),
                 args.get("action", ""),
@@ -122,9 +134,9 @@ class AgentService:
         if canonical == "chrome.list_tabs":
             return ChromeCapabilities().list_tabs(session_id)
         if canonical == "data.list_outputs":
-            return DataCapabilities(self.store).list_outputs(session_id, args.get("limit", 50))
+            return self._data_capabilities().list_outputs(session_id, args.get("limit", 50))
         if canonical == "data.preview_table":
-            return DataCapabilities(self.store).preview_table(
+            return self._data_capabilities().preview_table(
                 session_id,
                 turn_id,
                 args.get("path", ""),
@@ -132,10 +144,17 @@ class AgentService:
                 args.get("max_rows", 20),
             )
         if canonical == "data.summarize_output":
-            return DataCapabilities(self.store).summarize_output(
+            return self._data_capabilities().summarize_output(
                 session_id,
                 turn_id,
                 args.get("path", ""),
                 args.get("provider_id") or self.store.get_turn(turn_id)["model_ref"]["provider_id"],
             )
         raise CapabilityBindingError(f"unimplemented C1 tool: {canonical}")
+
+    def _data_capabilities(self) -> DataCapabilities:
+        return DataCapabilities(
+            self.store,
+            table_reader=self.table_reader,
+            output_path_checker=self.output_path_checker,
+        )

@@ -62,6 +62,18 @@ class AgentPolicyTests(unittest.TestCase):
         self.assertFalse(oversized.allowed)
         self.assertIn("row limit", oversized.reason)
 
+    def test_authorize_egress_accepts_selected_fields_for_data_capabilities(self):
+        decision = self.policy.authorize_egress(
+            "turn-1",
+            "1xm",
+            "business_summary",
+            row_count=2,
+            fields=["sku", "sales"],
+        )
+
+        self.assertTrue(decision.allowed)
+        self.assertEqual(decision.provider_id, "1xm")
+
 
 if __name__ == "__main__":
     unittest.main()

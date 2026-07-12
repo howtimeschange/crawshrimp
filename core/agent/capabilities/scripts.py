@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import secrets
 from typing import Callable, Iterable
@@ -58,10 +59,12 @@ class ScriptCapabilities:
         store: AgentStore,
         catalog_provider: Callable[[], list] | None = None,
         run_dispatcher: Callable[[str, str, dict], dict] | None = None,
+        runtime_bridge=None,
     ):
         self.store = store
-        self.catalog_provider = catalog_provider or adapter_loader.load_all
-        self.run_dispatcher = run_dispatcher or self._default_run_dispatcher
+        self.catalog_provider = catalog_provider or adapter_loader.scan_all
+        self.run_dispatcher = run_dispatcher
+        self.runtime_bridge = runtime_bridge
 
     def search(self, session_id: str, query: str = "") -> dict:
         adapters = list(self.catalog_provider() or [])
@@ -131,7 +134,7 @@ class ScriptCapabilities:
             "params": json.loads(json.dumps(params_schema, ensure_ascii=False, default=str)),
         }
 
-    def run(self, session_id: str, capability_ref: str, params: dict) -> dict:
+    async def run(self, session_id: str, capability_ref: str, params: dict) -> dict:
         try:
             ref = self.store.consume_capability_ref(capability_ref, session_id=session_id, kind="script_run")
         except (KeyError, PermissionError, TimeoutError) as exc:
@@ -140,14 +143,27 @@ class ScriptCapabilities:
         adapters = list(self.catalog_provider() or [])
         if _catalog_revision(adapters) != ref["catalog_revision"]:
             raise CapabilityBindingError("script catalog changed before run")
-        run = self.run_dispatcher(payload["adapter_id"], payload["task_id"], dict(params or {}))
+        run = await self._start_runtime_run(payload["adapter_id"], payload["task_id"], dict(params or {}))
         return {"status": "submitted", "run": run}
 
-    def get_run(self, session_id: str, run_id: str) -> dict:
-        return {"run_id": run_id, "status": "unknown"}
+    async def get_run(self, session_id: str, run_id: str) -> dict:
+        if not self.runtime_bridge or not hasattr(self.runtime_bridge, "get_run"):
+            raise RuntimeError("agent runtime bridge is not configured")
+        result = self.runtime_bridge.get_run(run_id)
+        if inspect.isawaitable(result):
+            result = await result
+        return dict(result or {})
 
-    def control(self, session_id: str, run_id: str, action: str) -> dict:
-        return {"run_id": run_id, "action": str(action or "").strip(), "status": "accepted"}
+    async def control(self, session_id: str, run_id: str, action: str) -> dict:
+        normalized = str(action or "").strip().lower()
+        if normalized not in {"pause", "resume", "stop"}:
+            raise ValueError("scripts.control action must be pause, resume, or stop")
+        if not self.runtime_bridge or not hasattr(self.runtime_bridge, "control"):
+            raise RuntimeError("agent runtime bridge is not configured")
+        result = self.runtime_bridge.control(run_id, normalized)
+        if inspect.isawaitable(result):
+            result = await result
+        return dict(result or {})
 
     def _find_task(self, adapters: list, adapter_id: str, task_id: str):
         for adapter in adapters:
@@ -162,5 +178,13 @@ class ScriptCapabilities:
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         return hashlib.sha256(body).hexdigest()
 
-    def _default_run_dispatcher(self, adapter_id: str, task_id: str, params: dict) -> dict:
-        return {"adapter_id": adapter_id, "task_id": task_id, "params": dict(params or {})}
+    async def _start_runtime_run(self, adapter_id: str, task_id: str, params: dict) -> dict:
+        if self.run_dispatcher is not None:
+            result = self.run_dispatcher(adapter_id, task_id, params)
+        else:
+            if not self.runtime_bridge or not hasattr(self.runtime_bridge, "start_run"):
+                raise RuntimeError("agent runtime bridge is not configured")
+            result = self.runtime_bridge.start_run(adapter_id, task_id, params)
+        if inspect.isawaitable(result):
+            result = await result
+        return dict(result or {})

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import csv
 import json
 from pathlib import Path
 from typing import Any
@@ -11,9 +10,17 @@ from core.agent.store import AgentStore
 
 
 class DataCapabilities:
-    def __init__(self, store: AgentStore):
+    def __init__(
+        self,
+        store: AgentStore,
+        table_reader=None,
+        output_path_checker=None,
+        policy=None,
+    ):
         self.store = store
-        self.policy = AgentPolicy(store)
+        self.table_reader = table_reader
+        self.output_path_checker = output_path_checker or data_sink.is_output_file_path
+        self.policy = policy or AgentPolicy(store)
 
     def list_outputs(self, session_id: str, limit: int = 50) -> dict:
         outputs = []
@@ -46,7 +53,7 @@ class DataCapabilities:
         decision = self.policy.authorize_egress(
             turn_id,
             provider_id,
-            "business_summary",
+            "business_detail",
             row_count=len(rows),
             fields=fields,
         )
@@ -70,9 +77,19 @@ class DataCapabilities:
 
     def _read_rows(self, path: str, max_rows: int) -> list[dict[str, Any]]:
         target = Path(path).expanduser()
+        if not self.output_path_checker(str(target)):
+            raise PermissionError("data output path is not registered")
         if not target.exists() or not target.is_file():
             raise FileNotFoundError(path)
         safe_limit = max(1, min(int(max_rows or 20), 100))
+        if target.suffix.lower() in {".xlsx", ".xls", ".xlsm", ".csv"}:
+            if self.table_reader is None:
+                raise RuntimeError("data table reader is not configured")
+            table = self.table_reader(str(target), None, 1)
+            if "error" in table:
+                raise ValueError(str(table["error"]))
+            rows = table.get("rows") or []
+            return [dict(item) for item in rows[:safe_limit] if isinstance(item, dict)]
         if target.suffix.lower() == ".json":
             data = json.loads(target.read_text(encoding="utf-8"))
             if isinstance(data, list):
@@ -83,6 +100,4 @@ class DataCapabilities:
                     return [dict(item) for item in rows[:safe_limit] if isinstance(item, dict)]
                 return [data]
             return []
-        with target.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            return [dict(row) for _, row in zip(range(safe_limit), reader)]
+        raise ValueError(f"unsupported data output format: {target.suffix.lower()}")

@@ -94,12 +94,47 @@ agent_service: AgentService | None = None
 _agent_service_lock = threading.Lock()
 
 
+class AgentRuntimeBridge:
+    async def start_run(self, adapter_id: str, task_id: str, params: dict) -> dict:
+        result = await _start_task_run(adapter_id, task_id, params or {}, {})
+        run_id = _run_jid(adapter_id, task_id, str((params or {}).get("__task_instance_uid") or "").strip())
+        return {
+            **dict(result or {}),
+            "run_id": run_id,
+            "adapter_id": adapter_id,
+            "task_id": task_id,
+        }
+
+    def get_run(self, run_id: str) -> dict:
+        jid = str(run_id or "").strip()
+        return {
+            "run_id": jid,
+            "live": _run_status.get(jid),
+            "logs": _run_logs.get(jid, []),
+        }
+
+    def control(self, run_id: str, action: str) -> dict:
+        jid = str(run_id or "").strip()
+        if action == "pause":
+            return {**_pause_run_jid(jid), "run_id": jid}
+        if action == "resume":
+            return {**_resume_run_jid(jid), "run_id": jid}
+        if action == "stop":
+            return {**_stop_run_jid(jid), "run_id": jid}
+        raise ValueError("scripts.control action must be pause, resume, or stop")
+
+
 def _get_agent_service() -> AgentService:
     global agent_service
     if agent_service is None:
         with _agent_service_lock:
             if agent_service is None:
-                agent_service = AgentService(AgentStore(runtime_paths.data_root() / "agent-runtime.db"))
+                agent_service = AgentService(
+                    AgentStore(runtime_paths.data_root() / "agent-runtime.db"),
+                    runtime_bridge=AgentRuntimeBridge(),
+                    table_reader=_read_local_excel,
+                    output_path_checker=data_sink.is_output_file_path,
+                )
     return agent_service
 
 ACTIVE_LIVE_STATUSES = {"running", "pausing", "paused", "stopping"}
@@ -6207,7 +6242,7 @@ def list_agent_events(turn_id: str, after: int = 0):
 @app.post("/agent/tools/execute")
 async def execute_agent_tool(req: AgentToolExecuteRequest):
     try:
-        return _get_agent_service().execute_tool(
+        return await _get_agent_service().execute_tool(
             turn_id=req.turn_id,
             tool_call_id=req.tool_call_id,
             wire_name=req.name,

@@ -6,6 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from openpyxl import Workbook
+
+from core.api_server import _read_local_excel
+from core.agent.capabilities.data import DataCapabilities
 from core.agent.models import ModelRef
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
@@ -79,7 +83,7 @@ class AgentC1ToolTests(unittest.TestCase):
         ref = scripts.inspect(self.session_a["session_id"], token, "temu", "goods_data")["capability_ref"]
 
         with self.assertRaises(CapabilityBindingError):
-            scripts.run(self.session_b["session_id"], ref, {"time_range": "近7日"})
+            asyncio.run(scripts.run(self.session_b["session_id"], ref, {"time_range": "近7日"}))
 
     def test_search_token_and_capability_ref_bind_catalog_and_arguments(self):
         scripts = ScriptCapabilities(
@@ -90,7 +94,7 @@ class AgentC1ToolTests(unittest.TestCase):
 
         token = scripts.search(self.session_a["session_id"], "temu")["search_token"]
         ref = scripts.inspect(self.session_a["session_id"], token, "temu", "goods_data")["capability_ref"]
-        result = scripts.run(self.session_a["session_id"], ref, {"time_range": "近7日"})
+        result = asyncio.run(scripts.run(self.session_a["session_id"], ref, {"time_range": "近7日"}))
 
         self.assertEqual(result["status"], "submitted")
         self.assertEqual(result["run"]["adapter_id"], "temu")
@@ -98,7 +102,7 @@ class AgentC1ToolTests(unittest.TestCase):
         with self.assertRaises(CapabilityBindingError):
             scripts.inspect(self.session_a["session_id"], token, "temu", "goods_data")
         with self.assertRaises(CapabilityBindingError):
-            scripts.run(self.session_a["session_id"], ref, {"time_range": "近30日"})
+            asyncio.run(scripts.run(self.session_a["session_id"], ref, {"time_range": "近30日"}))
 
 
 class AgentC1ApiTests(unittest.TestCase):
@@ -202,6 +206,237 @@ class AgentC1ApiTests(unittest.TestCase):
         self.assertEqual(first_body, second_body)
         self.assertTrue(first_body["output"]["available"])
         self.assertEqual(self.store.get_tool_call("call-chrome-health")["status"], "completed")
+
+
+class FakeRuntimeBridge:
+    def __init__(self):
+        self.started = []
+        self.controls = []
+        self.fail_start = False
+
+    async def start_run(self, adapter_id: str, task_id: str, params: dict) -> dict:
+        self.started.append((adapter_id, task_id, dict(params or {})))
+        if self.fail_start:
+            raise RuntimeError("runner exploded")
+        return {"ok": True, "run_id": f"{adapter_id}::{task_id}", "adapter_id": adapter_id, "task_id": task_id}
+
+    def get_run(self, run_id: str) -> dict:
+        return {"run_id": run_id, "live": {"status": "running"}, "logs": ["line 1"]}
+
+    def control(self, run_id: str, action: str) -> dict:
+        self.controls.append((run_id, action))
+        return {"ok": True, "run_id": run_id, "status": f"{action}ed"}
+
+
+class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.store = AgentStore(self.root / "agent-runtime.db")
+        self.bridge = FakeRuntimeBridge()
+        self.service = AgentService(self.store, runtime_bridge=self.bridge)
+        self.session = self.service.create_session("执行", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        self.turn = self.service.create_turn(self.session["session_id"], "run temu", "执行", self.session["model_ref"])
+        self.adapter = AdapterManifest(
+            id="temu",
+            name="Temu",
+            entry_url="https://agentseller.temu.com",
+            tasks=[TaskDefinition(id="goods_data", name="商品数据", script="goods.js", params=[])],
+        )
+
+    def tearDown(self):
+        self.service.close()
+        self.temp_dir.cleanup()
+
+    async def _capability_ref(self) -> str:
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            search = await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-search",
+                "scripts_search",
+                {"query": "temu"},
+                "idem-search",
+            )
+            inspect = await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-inspect",
+                "scripts_inspect",
+                {
+                    "search_token": search["output"]["search_token"],
+                    "adapter_id": "temu",
+                    "task_id": "goods_data",
+                },
+                "idem-inspect",
+            )
+        return inspect["output"]["capability_ref"]
+
+    async def test_scripts_run_uses_runtime_bridge_once_and_idempotent_replay_reuses_result(self):
+        ref = await self._capability_ref()
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            first = await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-run",
+                "scripts_run",
+                {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                "idem-run",
+            )
+            second = await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-run-replay",
+                "scripts_run",
+                {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                "idem-run",
+            )
+
+        self.assertEqual(first, second)
+        self.assertEqual(first["output"]["run"]["run_id"], "temu::goods_data")
+        self.assertEqual(self.bridge.started, [("temu", "goods_data", {"time_range": "近7日"})])
+
+    async def test_scripts_get_run_and_control_use_runtime_bridge_and_validate_action(self):
+        status = await self.service.execute_tool(
+            self.turn["turn_id"],
+            "call-status",
+            "scripts_get_run",
+            {"run_id": "temu::goods_data"},
+            "idem-status",
+        )
+        paused = await self.service.execute_tool(
+            self.turn["turn_id"],
+            "call-pause",
+            "scripts_control",
+            {"run_id": "temu::goods_data", "action": "pause"},
+            "idem-pause",
+        )
+
+        self.assertEqual(status["output"]["live"]["status"], "running")
+        self.assertEqual(paused["output"]["status"], "pauseed")
+        self.assertEqual(self.bridge.controls, [("temu::goods_data", "pause")])
+        with self.assertRaises(ValueError):
+            await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-invalid-control",
+                "scripts_control",
+                {"run_id": "temu::goods_data", "action": "delete"},
+                "idem-invalid-control",
+            )
+
+    async def test_scripts_run_failure_marks_tool_call_failed(self):
+        ref = await self._capability_ref()
+        self.bridge.fail_start = True
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            with self.assertRaises(RuntimeError):
+                await self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-fail",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {}},
+                    "idem-run-fail",
+                )
+
+        persisted = self.store.get_tool_call("call-run-fail")
+        self.assertEqual(persisted["status"], "failed")
+        self.assertIn("runner exploded", persisted["error"])
+
+
+class RecordingPolicy:
+    def __init__(self, allowed: bool):
+        self.allowed = allowed
+        self.calls = []
+
+    def authorize_egress(self, turn_id, provider_id, level, row_count=0, fields=None):
+        self.calls.append(
+            {
+                "turn_id": turn_id,
+                "provider_id": provider_id,
+                "level": level,
+                "row_count": row_count,
+                "fields": list(fields or []),
+            }
+        )
+        return type("Decision", (), {"allowed": self.allowed, "requires_approval": not self.allowed, "reason": "approval required"})()
+
+
+class AgentC1DataTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.store = AgentStore(self.root / "agent-runtime.db")
+        self.session = self.store.create_session("执行", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        self.turn = self.store.create_turn(self.session["session_id"], "preview", "执行", self.session["model_ref"])
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _workbook_path(self) -> Path:
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Rows"
+        ws.append(["sku", "sales"])
+        ws.append(["A", 10])
+        ws.append(["B", 20])
+        ws.append(["C", 30])
+        path = self.root / "output.xlsx"
+        wb.save(path)
+        return path
+
+    def test_excel_reader_helper_supports_headers_rows_and_limit_for_registered_output(self):
+        path = self._workbook_path()
+        data = DataCapabilities(
+            self.store,
+            table_reader=_read_local_excel,
+            output_path_checker=lambda candidate: Path(candidate) == path,
+        )
+
+        rows = data._read_rows(str(path), max_rows=2)
+
+        self.assertEqual(rows, [{"sku": "A", "sales": "10"}, {"sku": "B", "sales": "20"}])
+
+    def test_preview_table_uses_business_detail_and_does_not_return_rows_before_approval(self):
+        path = self._workbook_path()
+        policy = RecordingPolicy(allowed=False)
+        data = DataCapabilities(
+            self.store,
+            table_reader=_read_local_excel,
+            output_path_checker=lambda candidate: Path(candidate) == path,
+            policy=policy,
+        )
+
+        result = data.preview_table(
+            self.session["session_id"],
+            self.turn["turn_id"],
+            str(path),
+            provider_id="1xm",
+            max_rows=2,
+        )
+
+        self.assertEqual(result, {"requires_approval": True, "reason": "approval required"})
+        self.assertEqual(policy.calls[0]["level"], "business_detail")
+        self.assertEqual(policy.calls[0]["fields"], ["sales", "sku"])
+        self.assertEqual(policy.calls[0]["row_count"], 2)
+
+    def test_summarize_output_uses_business_summary_and_rejects_unregistered_path(self):
+        path = self._workbook_path()
+        policy = RecordingPolicy(allowed=True)
+        data = DataCapabilities(
+            self.store,
+            table_reader=_read_local_excel,
+            output_path_checker=lambda candidate: Path(candidate) == path,
+            policy=policy,
+        )
+
+        summary = data.summarize_output(self.session["session_id"], self.turn["turn_id"], str(path), provider_id="1xm")
+
+        self.assertEqual(summary["fields"], ["sales", "sku"])
+        self.assertEqual(summary["row_count"], 3)
+        self.assertEqual(policy.calls[0]["level"], "business_summary")
+        self.assertEqual(policy.calls[0]["row_count"], 3)
+
+        unregistered = self.root / "unregistered.xlsx"
+        unregistered.write_bytes(path.read_bytes())
+        with self.assertRaises(PermissionError):
+            data.summarize_output(self.session["session_id"], self.turn["turn_id"], str(unregistered), provider_id="1xm")
 
 
 if __name__ == "__main__":
