@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  applyTurnQueued,
   currentTurnCursor,
   emptyAgentWorkbenchState,
   reduceAgentEvents,
@@ -84,4 +85,15 @@ test('event reducer keeps the polling cursor scoped to the selected turn', () =>
   assert.equal(state.sessions['session-a'].turnCursors['turn-a'], 4)
   assert.equal(state.sessions['session-a'].turnCursors['turn-b'], 3)
   assert.equal(currentTurnCursor(state), 3)
+})
+
+test('queued turn update projects selected session busy state before polling events', () => {
+  const state = selectAgentSession(emptyAgentWorkbenchState(), 'session-a')
+
+  const next = applyTurnQueued(state, 'session-a', { turn_id: 'turn-a', status: 'queued' })
+
+  assert.equal(next.selectedSessionId, 'session-a')
+  assert.equal(next.sessions['session-a'].turnId, 'turn-a')
+  assert.equal(next.sessions['session-a'].runStatus, 'queued')
+  assert.equal(next.runStatus, 'queued')
 })

@@ -193,7 +193,8 @@ class AgentApprovalTests(unittest.TestCase):
         )
         reused = self.approvals.consume(
             next_ticket["approval_id"],
-            self.invocation(
+            self.approved_invocation(
+                next_ticket,
                 tool_call_id="call-session-2",
                 turn_id=self.turn["turn_id"],
                 args={"path": "different.xlsx"},
@@ -205,6 +206,44 @@ class AgentApprovalTests(unittest.TestCase):
         self.assertEqual(current["state"], "consumed")
         self.assertEqual(reused["state"], "consumed")
 
+    def test_allow_session_grant_still_requires_full_pending_ticket_binding(self):
+        grant_source = self.approvals.issue(self.invocation(tool_call_id="call-grant-source"), expires_in=60)
+        self.approvals.decide(grant_source["approval_id"], "allow_session")
+
+        cases = [
+            ("wrong-ticket", lambda ticket: self.approved_invocation(
+                self.approvals.issue(self.invocation(tool_call_id="call-other-ticket"), expires_in=60),
+                tool_call_id="call-other-ticket",
+            )),
+            ("turn_id", lambda ticket: self.approved_invocation(ticket, turn_id="turn-other")),
+            ("tool_call_id", lambda ticket: self.approved_invocation(ticket, tool_call_id="call-other")),
+            ("schema_version", lambda ticket: self.approved_invocation(ticket, schema_version=2)),
+            ("args", lambda ticket: self.approved_invocation(ticket, args={"path": "changed.xlsx"})),
+            ("artifact_hash", lambda ticket: self.approved_invocation(ticket, artifact_hash="sha256:changed")),
+            ("scope", lambda ticket: self.approved_invocation(ticket, approval_scope="other_scope")),
+            ("nonce", lambda ticket: self.approved_invocation(ticket, approval_nonce="wrong-nonce")),
+            ("browser_generation", lambda ticket: self.approved_invocation(ticket, browser_generation="browser-gen-2")),
+        ]
+
+        for label, invocation_factory in cases:
+            with self.subTest(label=label):
+                pending = self.approvals.issue(self.invocation(tool_call_id=f"call-pending-{label}"), expires_in=60)
+
+                with self.assertRaises(ApprovalBindingMismatch):
+                    self.approvals.consume(pending["approval_id"], invocation_factory(pending))
+
+                persisted = self.store.get_approval(pending["approval_id"])
+                self.assertEqual(persisted["state"], "pending")
+                self.assertIsNone(persisted["consumed_at"])
+
+        matching = self.approvals.issue(self.invocation(tool_call_id="call-matching"), expires_in=60)
+        consumed = self.approvals.consume(
+            matching["approval_id"],
+            self.approved_invocation(matching, tool_call_id="call-matching"),
+        )
+
+        self.assertEqual(consumed["state"], "consumed")
+
     def test_allow_session_grant_persists_and_does_not_cross_binding_boundaries(self):
         ticket = self.approvals.issue(self.invocation(tool_call_id="call-grant-source"), expires_in=60)
         self.approvals.decide(ticket["approval_id"], "allow_session")
@@ -213,7 +252,7 @@ class AgentApprovalTests(unittest.TestCase):
         same_risk = persisted_service.issue(self.invocation(tool_call_id="call-grant-reuse"), expires_in=60)
         reused = persisted_service.consume(
             same_risk["approval_id"],
-            self.invocation(tool_call_id="call-grant-reuse"),
+            self.approved_invocation(same_risk, tool_call_id="call-grant-reuse"),
         )
         different_tool = persisted_service.issue(
             self.invocation(tool_call_id="call-other-tool", canonical_tool="scripts.run", tool_name="scripts.run"),

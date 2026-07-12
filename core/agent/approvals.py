@@ -84,11 +84,10 @@ class ApprovalService:
                 self._assert_binding(ticket, invocation)
                 raise ApprovalAlreadyConsumed(approval_id)
             if ticket["state"] == "pending":
+                self._assert_binding(ticket, invocation)
                 grant = self.store.find_active_approval_grant(ticket, conn=conn)
                 if grant is None:
-                    self._assert_binding(ticket, invocation)
                     raise ApprovalNotUsable(ticket["state"])
-                self._assert_session_grant_binding(ticket, invocation)
                 self.store.update_approval_state(approval_id, "approved", conn=conn)
                 ticket = self.store.get_approval(approval_id, conn=conn)
             else:
@@ -119,18 +118,6 @@ class ApprovalService:
             "scope",
             "nonce",
             "browser_generation",
-        ]
-        for field in fields:
-            if ticket.get(field) != normalized.get(field):
-                raise ApprovalBindingMismatch(field)
-
-    def _assert_session_grant_binding(self, ticket: dict, invocation: ToolInvocation) -> None:
-        normalized = self._normalized_invocation(invocation)
-        fields = [
-            "session_id",
-            "canonical_tool",
-            "risk_effect_level",
-            "risk_egress_level",
         ]
         for field in fields:
             if ticket.get(field) != normalized.get(field):

@@ -98,6 +98,7 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import AgentTaskStrip from '../components/AgentTaskStrip.vue'
 import AgentApprovalCard from '../components/AgentApprovalCard.vue'
 import {
+  applyTurnQueued,
   emptyAgentWorkbenchState,
   reduceAgentEvents,
   selectAgentSession,
@@ -123,7 +124,7 @@ const selectedProviderModels = computed(() => {
 })
 const providerLabel = computed(() => selectedProvider.value?.display_name || selectedProvider.value?.id || '1XM')
 const sessionList = computed(() => Object.values(state.sessions || {}))
-const turnBusy = computed(() => ['queued', 'running', 'awaiting_approval'].includes(state.runStatus))
+const turnBusy = computed(() => Boolean(state.composer?.submitting) || ['queued', 'running', 'awaiting_approval'].includes(state.runStatus))
 const displaySteps = computed(() => state.steps)
 
 function ObjectAssign(target, source) {
@@ -183,6 +184,7 @@ async function submitTurn() {
   const content = draft.value.trim()
   if (!content || turnBusy.value) return
   connection.error = ''
+  state.composer.submitting = true
   try {
     const sessionId = await ensureSession()
     const turn = await window.cs.agent.startTurn(sessionId, {
@@ -191,11 +193,12 @@ async function submitTurn() {
       model: state.model,
       messages: [{ role: 'user', content }],
     })
-    state.sessions[sessionId].turnId = turn.turn_id || turn.turnId || ''
-    state.sessions[sessionId].runStatus = turn.status || 'queued'
+    ObjectAssign(state, applyTurnQueued(state, sessionId, turn))
     draft.value = ''
+    state.composer.submitting = false
     await pollEvents()
   } catch (error) {
+    state.composer.submitting = false
     connection.error = error?.message || '启动智能体失败'
   }
 }
@@ -220,7 +223,7 @@ async function decideApproval(decision) {
   if (!approval?.approval_id) return
   const safeDecision = ['allow_once', 'allow_session', 'reject'].includes(decision) ? decision : 'reject'
   try {
-    await window.cs.agent.decideApproval(approval.approval_id, decision)
+    await window.cs.agent.decideApproval(approval.approval_id, safeDecision)
     ObjectAssign(state, reduceAgentEvents(state, [{
       sequence: (state.lastSequence || 0) + 1,
       type: 'approval_decided',
