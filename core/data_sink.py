@@ -1397,13 +1397,20 @@ def finish_run(run_id: int, records_count: int, output_files: List[str]):
 
 
 def fail_run(run_id: int, error: str):
+    mark_run_terminal(run_id, "error", error)
+
+
+def mark_run_terminal(run_id: int, status: str, error: str = ""):
+    safe_status = str(status or "error").strip() or "error"
+    if safe_status not in {"error", "rejected", "expired", "cancelled"}:
+        safe_status = "error"
     now = datetime.now().isoformat()
     with _get_conn() as conn:
         conn.execute("""
             UPDATE task_runs
-            SET status='error', finished_at=?, last_seen_at=?, error=?
+            SET status=?, finished_at=?, last_seen_at=?, error=?
             WHERE id=?
-        """, (now, now, error, run_id))
+        """, (safe_status, now, now, str(error or ""), run_id))
         conn.commit()
 
 

@@ -15,7 +15,17 @@ class CapabilityBindingError(RuntimeError):
 
 
 TERMINAL_SUCCESS_STATUSES = {"completed", "complete", "succeeded", "success"}
-TERMINAL_FAILURE_STATUSES = {"failed", "failure", "error", "cancelled", "canceled", "aborted", "interrupted"}
+TERMINAL_FAILURE_STATUSES = {
+    "failed",
+    "failure",
+    "error",
+    "cancelled",
+    "canceled",
+    "aborted",
+    "interrupted",
+    "rejected",
+    "expired",
+}
 
 
 def normalize_run_status(payload: dict | None) -> dict:

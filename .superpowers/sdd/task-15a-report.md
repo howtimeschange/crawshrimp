@@ -71,3 +71,35 @@ status: DONE
 ### Concerns
 
 - None.
+
+## Quality Review Fixes
+
+status: DONE
+
+### RED Evidence
+
+- `PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding.BrowserRunBindingTests.test_dispatch_rejects_while_cancel_cleanup_is_in_progress tests.test_browser_run_binding.BrowserRunBindingTests.test_simultaneous_cancel_calls_join_single_cleanup tests.test_browser_run_binding.BrowserRunBindingTests.test_task_schedule_skips_browser_task_awaiting_approval_without_adapter_execution tests.test_browser_run_binding.BrowserRunBindingTests.test_cancel_prepared_task_run_persists_distinct_terminal_statuses -v`: RED before fix, 3 failures and 1 error.
+  - Dispatch while cancel cleanup was blocked failed because dispatch did not reject promptly.
+  - Simultaneous cancel failed because `data_sink.mark_run_terminal` did not exist and cleanup was not joinable.
+  - Browser scheduled execution failed because `_execute_task` ran despite an `awaiting_approval` Browser Workspace run.
+  - Distinct terminal status failed because `rejected` persisted as `error`.
+
+### Fix Summary
+
+- Made `_dispatch_prepared_task_run` accept exactly `state == "prepared"` and reject `cancelling`, `cancelled`, `dispatching`, and `dispatched`.
+- Added joinable cancellation cleanup on the prepared handle so concurrent cancel callers await one cleanup task, with one target close and one durable terminal update.
+- Added `data_sink.mark_run_terminal(...)` for supported terminal states: `error`, `rejected`, `expired`, and `cancelled`; `fail_run(...)` now delegates to it.
+- Updated Agent C1 run-status normalization so `rejected` and `expired` are terminal failures alongside `cancelled`.
+- Added durable Browser Workspace conflict checks to scheduled task paths so schedules skip while a same browser task is awaiting approval, preserving existing failed-instance/skipped-schedule recording.
+
+### Test Results
+
+- `PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding.BrowserRunBindingTests.test_dispatch_rejects_while_cancel_cleanup_is_in_progress tests.test_browser_run_binding.BrowserRunBindingTests.test_simultaneous_cancel_calls_join_single_cleanup tests.test_browser_run_binding.BrowserRunBindingTests.test_task_schedule_skips_browser_task_awaiting_approval_without_adapter_execution tests.test_browser_run_binding.BrowserRunBindingTests.test_cancel_prepared_task_run_persists_distinct_terminal_statuses -v`: PASS, 4 tests.
+- `PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding -v`: PASS, 19 tests.
+- `PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding tests.test_api_task_lifecycle -v`: PASS, 58 tests.
+- `PYTHONPATH=. python3 -m unittest tests.test_browser_concurrency tests.test_browser_session_binding tests.test_agent_browser_binding tests.test_agent_approval_screenshot tests.test_agent_c1_tools -v`: PASS, 44 tests.
+- `git diff --check`: PASS.
+
+### Concerns
+
+- None.

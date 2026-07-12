@@ -7689,13 +7689,13 @@ async def probe_task_params(adapter_id: str, task_id: str, req: ProbeTaskParamsR
 
 async def _run_scheduled_task(adapter_id: str, task_id: str):
     jid = f"{adapter_id}::{task_id}"
-    if _task_is_active(jid):
+    if _task_is_active(jid) or _browser_task_has_durable_run_conflict(adapter_id, task_id):
         logger.warning("Skip scheduled task %s because a run is already active", jid)
         return
 
     lock = _task_lock(jid)
     async with lock:
-        if _task_has_live_control(jid):
+        if _task_has_live_control(jid) or _browser_task_has_durable_run_conflict(adapter_id, task_id):
             logger.warning("Skip scheduled task %s because a manual run is already active", jid)
             return
         await _execute_task(adapter_id, task_id, {}, {}, run_control=None)
@@ -7710,8 +7710,9 @@ async def _run_task_schedule(schedule_uid: str):
 
     adapter_id = str(schedule_run.get("adapter_id") or "")
     task_id = str(schedule_run.get("task_id") or "")
+    instance_uid = str(schedule_run.get("instance_uid") or "")
     jid = f"{adapter_id}::{task_id}"
-    if _task_is_active(jid):
+    if _task_is_active(jid) or _browser_task_has_durable_run_conflict(adapter_id, task_id, instance_uid):
         logger.warning("Skip task schedule %s because %s is already active", schedule_uid, jid)
         data_sink.update_task_instance(
             schedule_run["instance_uid"],
@@ -7728,7 +7729,7 @@ async def _run_task_schedule(schedule_uid: str):
 
     lock = _task_lock(jid)
     async with lock:
-        if _task_has_live_control(jid):
+        if _task_has_live_control(jid) or _browser_task_has_durable_run_conflict(adapter_id, task_id, instance_uid):
             logger.warning("Skip task schedule %s because a manual run is active", schedule_uid)
             data_sink.update_task_instance(
                 schedule_run["instance_uid"],
@@ -7922,6 +7923,7 @@ class _PreparedTaskRun:
     runtime_operation_token: str = ""
     concurrency_lease: Any = None
     run_control: dict | None = None
+    cancel_cleanup_task: asyncio.Task | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
 
@@ -7994,6 +7996,24 @@ def _raise_if_durable_task_run_conflict(adapter_id: str, task_id: str, instance_
         raise HTTPException(409, "任务正在运行中，请先暂停/继续/停止当前任务")
 
 
+def _browser_task_has_durable_run_conflict(adapter_id: str, task_id: str, instance_uid: str = "") -> bool:
+    try:
+        adapter_loader.scan_all()
+        adapter = adapter_loader.get_adapter(adapter_id)
+    except BaseException:
+        logger.debug("browser conflict adapter scan failed for %s/%s", adapter_id, task_id, exc_info=True)
+        return False
+    task = next((item for item in getattr(adapter, "tasks", []) if getattr(item, "id", "") == task_id), None) if adapter else None
+    if not task or not _task_browser_workspace_enabled(task):
+        return False
+    return bool(data_sink.find_active_task_run_conflict(
+        adapter_id,
+        task_id,
+        instance_uid,
+        PREPARED_TASK_RUN_ACTIVE_STATUSES,
+    ))
+
+
 async def _prepare_task_run(adapter_id: str, task_id: str, params: Optional[dict] = None, runtime_options: Optional[dict] = None):
     adapter_loader.scan_all()
     m = adapter_loader.get_adapter(adapter_id)
@@ -8050,10 +8070,8 @@ async def _prepare_task_run(adapter_id: str, task_id: str, params: Optional[dict
 
 async def _dispatch_prepared_task_run(prepared: _PreparedTaskRun):
     async with prepared._lock:
-        if prepared.state == "dispatched":
-            raise RuntimeError("prepared task run already dispatched")
-        if prepared.state == "cancelled":
-            raise RuntimeError("prepared task run already cancelled")
+        if prepared.state != "prepared":
+            raise RuntimeError(f"prepared task run already {prepared.state}")
         prepared.state = "dispatching"
 
         binding = None
@@ -8113,13 +8131,17 @@ async def _dispatch_prepared_task_run(prepared: _PreparedTaskRun):
                 return {"ok": True, "run_uid": prepared.run_uid, "run_id": prepared.run_id, "browser_binding_id": prepared.binding_id}
             return {"ok": True, "message": "Task started in background"}
         except BrowserConcurrencyBusy as exc:
-            await _cleanup_cancelled_prepared_task_run(prepared, error=str(exc))
+            await _cleanup_cancelled_prepared_task_run(prepared, status="error", error=str(exc))
             raise HTTPException(409, str(exc)) from exc
         except BrowserWorkspaceError:
-            await _cleanup_cancelled_prepared_task_run(prepared, error="prepared browser binding is stale")
+            await _cleanup_cancelled_prepared_task_run(prepared, status="error", error="prepared browser binding is stale")
             raise
         except BaseException:
-            await _cleanup_cancelled_prepared_task_run(prepared, error="create task failed" if prepared.runtime_operation_token else "task dispatch failed")
+            await _cleanup_cancelled_prepared_task_run(
+                prepared,
+                status="error",
+                error="create task failed" if prepared.runtime_operation_token else "task dispatch failed",
+            )
             raise
 
 
@@ -8147,7 +8169,7 @@ async def _cleanup_cancelled_prepared_task_run(
                     logger.debug("browser target close skipped for %s", prepared.target_id, exc_info=True)
         if prepared.run_id is not None:
             try:
-                data_sink.fail_run(prepared.run_id, error or status)
+                data_sink.mark_run_terminal(prepared.run_id, status, error or status)
             except BaseException:
                 logger.debug("run failure persistence skipped for %s", prepared.run_uid, exc_info=True)
         if prepared.runtime_operation_token:
@@ -8162,6 +8184,20 @@ async def _cleanup_cancelled_prepared_task_run(
         prepared.concurrency_lease = None
         prepared.runtime_operation_token = ""
         prepared.state = "cancelled"
+        prepared.cancel_cleanup_task = None
+
+
+async def _await_existing_task_to_completion(task: asyncio.Task) -> Any:
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    result = task.result()
+    if cancelled:
+        raise asyncio.CancelledError()
+    return result
 
 
 async def _cancel_prepared_task_run(
@@ -8175,8 +8211,21 @@ async def _cancel_prepared_task_run(
             return
         if prepared.state == "dispatched":
             return
-        prepared.state = "cancelling"
-    await _cleanup_cancelled_prepared_task_run(prepared, status=status, error=error)
+        if prepared.state == "cancelling":
+            cleanup_task = prepared.cancel_cleanup_task
+            if cleanup_task is None:
+                raise RuntimeError("prepared task run cancellation is missing cleanup task")
+        elif prepared.state == "prepared":
+            prepared.state = "cancelling"
+            cleanup_task = asyncio.create_task(_cleanup_cancelled_prepared_task_run(
+                prepared,
+                status=status,
+                error=error,
+            ))
+            prepared.cancel_cleanup_task = cleanup_task
+        else:
+            raise RuntimeError(f"prepared task run already {prepared.state}")
+    await _await_existing_task_to_completion(cleanup_task)
 
 
 async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] = None, runtime_options: Optional[dict] = None):
