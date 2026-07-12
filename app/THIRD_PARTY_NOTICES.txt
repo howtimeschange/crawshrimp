@@ -1,0 +1,13 @@
+THIRD PARTY NOTICES
+
+This desktop package includes runtime components from the following projects.
+The exact license texts remain available in the installed npm packages and
+upstream project distributions.
+
+- @earendil-works/pi-agent-core 0.80.6
+- @earendil-works/pi-ai 0.80.6
+- Electron 43.1.0
+- Vue 3
+- Vite 8
+- React 19
+- tldraw 5

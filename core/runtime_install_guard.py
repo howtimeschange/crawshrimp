@@ -78,7 +78,7 @@ class RuntimeInstallGuard:
             self._drain_token = uuid.uuid4().hex
             return self._drain_token
 
-    def acquire_drain_for_agent_runtime(self, active_turns=(), worker_lifecycle=()) -> str:
+    def acquire_drain_for_agent_runtime(self, active_turns=(), worker_lifecycle=(), browser_bindings=()) -> str:
         blockers = []
         for turn in active_turns or ():
             if isinstance(turn, dict):
@@ -98,6 +98,18 @@ class RuntimeInstallGuard:
                     "label": worker.get("label") or "智能体 Worker",
                     "status": worker.get("status") or "running",
                 })
+        for binding in browser_bindings or ():
+            if isinstance(binding, dict):
+                state = str(binding.get("state") or binding.get("status") or "bound")
+                if state not in {"released", "closed", "invalid", "error"}:
+                    binding_id = binding.get("binding_id") or binding.get("browser_binding_id") or binding.get("id")
+                    run_uid = binding.get("run_uid") or binding.get("runUid") or binding_id
+                    blockers.append({
+                        "kind": "browser_binding",
+                        "id": binding_id,
+                        "label": f"浏览器绑定 {run_uid}",
+                        "status": state,
+                    })
         return self.acquire_drain(extra_blockers=blockers)
 
     def release_drain(self, token) -> bool:

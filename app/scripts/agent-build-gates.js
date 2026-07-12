@@ -1,0 +1,204 @@
+#!/usr/bin/env node
+'use strict'
+
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+
+const PI_VERSION = '0.80.6'
+const REQUIRED_NOTICE_TERMS = [
+  '@earendil-works/pi-agent-core',
+  '@earendil-works/pi-ai',
+  'Electron',
+  'Vue',
+]
+const FORBIDDEN_RENDERER_TERMS = [
+  'webSocketDebuggerUrl',
+  'agent-master.key',
+  'encrypted_blob',
+]
+const FORBIDDEN_CODING_AGENT_RE = /@earendil-works\/pi-coding-agent|from\s+['"]pi-coding-agent['"]|require\(['"]pi-coding-agent['"]\)/i
+const REQUIRED_FORBIDDEN_TOOL_TERMS = [
+  'bash',
+  'read_file',
+  'write_file',
+  'edit_file',
+  'pi-coding-agent',
+]
+
+const BUDGETS = Object.freeze({
+  agentWorkerBundleBytes: 3 * 1024 * 1024,
+  maxActiveScreencasts: 1,
+  maxQueuedFramesPerPump: 1,
+  maxParallelRuns: 2,
+})
+
+function readText(filePath) {
+  return fs.readFileSync(filePath, 'utf8')
+}
+
+function walkFiles(root, predicate = () => true) {
+  if (!fs.existsSync(root)) return []
+  const files = []
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    const fullPath = path.join(root, entry.name)
+    if (entry.isDirectory()) files.push(...walkFiles(fullPath, predicate))
+    else if (entry.isFile() && predicate(fullPath)) files.push(fullPath)
+  }
+  return files
+}
+
+function assertPiDependencies(appRoot = process.cwd()) {
+  const pkg = JSON.parse(readText(path.join(appRoot, 'package.json')))
+  const dependencies = pkg.dependencies || {}
+  const failures = []
+  if (dependencies['@earendil-works/pi-agent-core'] !== PI_VERSION) {
+    failures.push(`@earendil-works/pi-agent-core must be ${PI_VERSION}`)
+  }
+  if (dependencies['@earendil-works/pi-ai'] !== PI_VERSION) {
+    failures.push(`@earendil-works/pi-ai must be ${PI_VERSION}`)
+  }
+  if (dependencies['@earendil-works/pi-coding-agent'] !== undefined) {
+    failures.push('@earendil-works/pi-coding-agent must not be a production dependency')
+  }
+  if (failures.length) throw new Error(`Pi dependency gate failed: ${failures.join('; ')}`)
+  return true
+}
+
+function scanRendererBundle(appRoot = process.cwd(), forbidden) {
+  const rendererRoot = path.join(appRoot, 'dist', 'renderer')
+  return walkFiles(rendererRoot, isTextLikeBundleFile).some(file => readText(file).includes(forbidden))
+}
+
+function scanSecrets(appRoot = process.cwd()) {
+  const leaked = FORBIDDEN_RENDERER_TERMS.filter(term => scanRendererBundle(appRoot, term))
+  if (leaked.length) {
+    throw new Error(`renderer bundle leaks forbidden private material: ${leaked.join(', ')}`)
+  }
+  return true
+}
+
+function isTextLikeBundleFile(file) {
+  return /\.(?:js|css|html|json|map|txt)$/i.test(file)
+}
+
+function assertLicenseNotices(appRoot = process.cwd()) {
+  const noticesPath = path.join(appRoot, 'THIRD_PARTY_NOTICES.txt')
+  if (!fs.existsSync(noticesPath)) throw new Error('missing THIRD_PARTY_NOTICES.txt')
+  const notices = readText(noticesPath)
+  const missing = REQUIRED_NOTICE_TERMS.filter(term => !notices.includes(term))
+  if (missing.length) throw new Error(`missing third-party notices: ${missing.join(', ')}`)
+  return true
+}
+
+function assertAsarConfig(appRoot = process.cwd()) {
+  const buildYml = readText(path.join(appRoot, 'build.yml'))
+  if (!/^asar:\s*true\s*$/m.test(buildYml)) {
+    throw new Error('asar must be explicitly enabled for desktop packaging')
+  }
+  if (/asarUnpack:\s*\n\s*-\s*["']?\*\*\/\*["']?\s*$/m.test(buildYml)) {
+    throw new Error('asarUnpack must not unpack the entire app')
+  }
+  if (!/extraResources:[\s\S]*to:\s*python-scripts/m.test(buildYml)) {
+    throw new Error('python scripts must remain extraResources outside app.asar')
+  }
+  return true
+}
+
+function assertForbiddenToolSurface(appRoot = process.cwd()) {
+  const files = [
+    path.join(appRoot, 'agent-worker', 'src', 'runtimeAdapter.mjs'),
+    path.join(appRoot, 'dist', 'agent-worker', 'index.cjs'),
+  ].filter(file => fs.existsSync(file))
+  const combined = files.map(file => readText(file)).join('\n')
+  if (FORBIDDEN_CODING_AGENT_RE.test(combined)) {
+    throw new Error('forbidden coding-agent package reference in agent worker surface')
+  }
+  const missingTerms = REQUIRED_FORBIDDEN_TOOL_TERMS.filter(term => !combined.includes(term))
+  if (missingTerms.length) {
+    throw new Error(`agent worker denylist is missing forbidden tool coverage: ${missingTerms.join(', ')}`)
+  }
+  return true
+}
+
+function assertBudgets(appRoot = process.cwd()) {
+  const workerBundle = path.join(appRoot, 'dist', 'agent-worker', 'index.cjs')
+  if (!fs.existsSync(workerBundle)) throw new Error(`agent worker bundle missing: ${workerBundle}`)
+  const workerBytes = fs.statSync(workerBundle).size
+  if (workerBytes > BUDGETS.agentWorkerBundleBytes) {
+    throw new Error(`agent worker bundle exceeds budget: ${workerBytes} > ${BUDGETS.agentWorkerBundleBytes}`)
+  }
+
+  const mediaManager = readText(path.join(appRoot, 'src', 'browserMediaManager.js'))
+  if (!/if\s*\(\s*this\.active\s*\)\s*await\s+this\.stopSubscription/.test(mediaManager)) {
+    throw new Error(`maxActiveScreencasts budget drifted from ${BUDGETS.maxActiveScreencasts}`)
+  }
+
+  const pump = readText(path.join(appRoot, 'src', 'screencastPump.js'))
+  if (!/maxQueuedFrames\s*=\s*Math\.max\([^)]*1\s*:\s*0/.test(pump)) {
+    throw new Error(`maxQueuedFramesPerPump budget drifted from ${BUDGETS.maxQueuedFramesPerPump}`)
+  }
+
+  const taskStrip = readText(path.join(appRoot, 'src', 'renderer', 'components', 'AgentTaskStrip.vue'))
+  if (!/sessions\.slice\(0,\s*2\)/.test(taskStrip)) {
+    throw new Error(`maxParallelRuns budget drifted from ${BUDGETS.maxParallelRuns}`)
+  }
+  return true
+}
+
+function assertCjsSelfTest(appRoot = process.cwd()) {
+  const workerBundle = path.join(appRoot, 'dist', 'agent-worker', 'index.cjs')
+  if (!fs.existsSync(workerBundle)) throw new Error(`agent worker bundle missing: ${workerBundle}`)
+  const result = spawnSync(process.execPath, [workerBundle, '--self-test'], {
+    cwd: appRoot,
+    encoding: 'utf8',
+    timeout: 30_000,
+  })
+  if (result.status !== 0) {
+    throw new Error(`agent worker CJS self-test failed: ${(result.stderr || result.stdout || '').trim()}`)
+  }
+  return true
+}
+
+function runAll(appRoot = process.cwd(), options = {}) {
+  const checks = [
+    ['pi-dependencies', () => assertPiDependencies(appRoot)],
+    ['license-notices', () => assertLicenseNotices(appRoot)],
+    ['secret-scan', () => scanSecrets(appRoot)],
+    ['forbidden-tool-scan', () => assertForbiddenToolSurface(appRoot)],
+    ['asar-config', () => assertAsarConfig(appRoot)],
+    ['size-budgets', () => assertBudgets(appRoot)],
+  ]
+  if (options.selfTest !== false) checks.push(['cjs-self-test', () => assertCjsSelfTest(appRoot)])
+  const passed = []
+  for (const [name, check] of checks) {
+    check()
+    passed.push(name)
+  }
+  return passed
+}
+
+if (require.main === module) {
+  try {
+    const appRoot = path.resolve(__dirname, '..')
+    const skipSelfTest = process.argv.includes('--skip-self-test')
+    const passed = runAll(appRoot, { selfTest: !skipSelfTest })
+    for (const name of passed) console.log(`[agent-build-gates] PASS ${name}`)
+  } catch (error) {
+    console.error(`[agent-build-gates] FAIL ${error.message}`)
+    process.exit(1)
+  }
+}
+
+module.exports = {
+  BUDGETS,
+  assertAsarConfig,
+  assertBudgets,
+  assertCjsSelfTest,
+  assertForbiddenToolSurface,
+  assertLicenseNotices,
+  assertPiDependencies,
+  runAll,
+  scanRendererBundle,
+  scanSecrets,
+}

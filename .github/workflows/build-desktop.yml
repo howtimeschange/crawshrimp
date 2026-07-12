@@ -50,6 +50,14 @@ jobs:
         working-directory: app
         run: npm test
 
+      - name: Run agent browser release gates
+        working-directory: app
+        shell: bash
+        run: |
+          npm run vite:build
+          node scripts/build-agent-worker.mjs
+          node scripts/agent-build-gates.js
+
       - name: Run adapter JavaScript tests
         run: node --test tests/*.test.js
 
@@ -322,6 +330,11 @@ jobs:
         working-directory: app
         shell: bash
         run: node scripts/validate-update-artifacts.js dist
+
+      - name: Validate agent browser release gates
+        working-directory: app
+        shell: bash
+        run: node scripts/agent-build-gates.js
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

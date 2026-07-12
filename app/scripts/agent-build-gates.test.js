@@ -1,0 +1,101 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+
+const {
+  BUDGETS,
+  assertAsarConfig,
+  assertBudgets,
+  assertForbiddenToolSurface,
+  assertLicenseNotices,
+  assertPiDependencies,
+  scanRendererBundle,
+  scanSecrets,
+} = require('./agent-build-gates')
+
+function withFixture(callback) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-build-gates-'))
+  try {
+    fs.mkdirSync(path.join(root, 'dist', 'renderer', 'assets'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'dist', 'agent-worker'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'agent-worker', 'src'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'src', 'renderer', 'components'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'dist', 'renderer', 'assets', 'index.js'), 'console.log("safe renderer")')
+    fs.writeFileSync(path.join(root, 'dist', 'agent-worker', 'index.cjs'), 'console.log("safe worker")')
+    fs.writeFileSync(path.join(root, 'agent-worker', 'src', 'runtimeAdapter.mjs'), 'const FORBIDDEN_TOOL_NAMES = new Set(["bash", "read_file", "write_file", "edit_file", "pi-coding-agent"])')
+    fs.writeFileSync(path.join(root, 'src', 'browserMediaManager.js'), 'if (this.active) await this.stopSubscription(this.active, { allowAnySender: true })')
+    fs.writeFileSync(path.join(root, 'src', 'screencastPump.js'), 'this.maxQueuedFrames = Math.max(this.maxQueuedFrames, this.latestFrame ? 1 : 0)')
+    fs.writeFileSync(path.join(root, 'src', 'renderer', 'components', 'AgentTaskStrip.vue'), 'const visibleSessions = computed(() => props.sessions.slice(0, 2))')
+    fs.writeFileSync(path.join(root, 'THIRD_PARTY_NOTICES.txt'), [
+      'THIRD PARTY NOTICES',
+      '@earendil-works/pi-agent-core 0.80.6',
+      '@earendil-works/pi-ai 0.80.6',
+      'Electron 43.1.0',
+      'Vue 3',
+    ].join('\n'))
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+      dependencies: {
+        '@earendil-works/pi-agent-core': '0.80.6',
+        '@earendil-works/pi-ai': '0.80.6',
+      },
+    }))
+    fs.writeFileSync(path.join(root, 'build.yml'), [
+      'asar: true',
+      'extraResources:',
+      '  - from: "../core"',
+      '    to: python-scripts/core',
+      'asarUnpack:',
+      '  - "**/*.node"',
+    ].join('\n'))
+    return callback(root)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+}
+
+test('production dependencies pin Pi and exclude coding-agent', () => withFixture(root => {
+  assert.doesNotThrow(() => assertPiDependencies(root))
+
+  const pkgPath = path.join(root, 'package.json')
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+  pkg.dependencies['@earendil-works/pi-ai'] = '^0.80.6'
+  pkg.dependencies['@earendil-works/pi-coding-agent'] = '0.80.6'
+  fs.writeFileSync(pkgPath, JSON.stringify(pkg))
+
+  assert.throws(() => assertPiDependencies(root), /Pi dependency gate failed/)
+}))
+
+test('renderer bundle contains no CDP websocket or provider secret fields', () => withFixture(root => {
+  assert.equal(scanRendererBundle(root, 'webSocketDebuggerUrl'), false)
+  fs.writeFileSync(path.join(root, 'dist', 'renderer', 'assets', 'leak.js'), 'const x = "webSocketDebuggerUrl"')
+  assert.equal(scanRendererBundle(root, 'webSocketDebuggerUrl'), true)
+  assert.throws(() => scanSecrets(root), /renderer bundle leaks forbidden private material/)
+}))
+
+test('license notices must cover release-critical runtime packages', () => withFixture(root => {
+  assert.doesNotThrow(() => assertLicenseNotices(root))
+  fs.writeFileSync(path.join(root, 'THIRD_PARTY_NOTICES.txt'), '@earendil-works/pi-agent-core 0.80.6\n')
+  assert.throws(() => assertLicenseNotices(root), /missing third-party notices/)
+}))
+
+test('ASAR config is explicit and keeps Python resources unpacked outside app.asar', () => withFixture(root => {
+  assert.doesNotThrow(() => assertAsarConfig(root))
+  fs.writeFileSync(path.join(root, 'build.yml'), 'asarUnpack:\n  - "**/*"\n')
+  assert.throws(() => assertAsarConfig(root), /asar must be explicitly enabled/)
+}))
+
+test('forbidden tool scan requires denylist coverage without importing pi-coding-agent', () => withFixture(root => {
+  assert.doesNotThrow(() => assertForbiddenToolSurface(root))
+  fs.writeFileSync(path.join(root, 'agent-worker', 'src', 'runtimeAdapter.mjs'), 'import "@earendil-works/pi-coding-agent"\n')
+  assert.throws(() => assertForbiddenToolSurface(root), /forbidden coding-agent package reference/)
+}))
+
+test('build budgets enforce worker bundle size and browser workspace limits', () => withFixture(root => {
+  assert.equal(BUDGETS.agentWorkerBundleBytes, 3 * 1024 * 1024)
+  assert.doesNotThrow(() => assertBudgets(root))
+
+  fs.writeFileSync(path.join(root, 'dist', 'agent-worker', 'index.cjs'), Buffer.alloc(BUDGETS.agentWorkerBundleBytes + 1))
+  assert.throws(() => assertBudgets(root), /agent worker bundle exceeds budget/)
+}))

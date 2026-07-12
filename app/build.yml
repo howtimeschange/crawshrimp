@@ -2,6 +2,7 @@ appId: com.crawshrimp.app
 productName: 抓虾
 copyright: "Copyright © 2025"
 electronVersion: "43.1.0"
+asar: true
 
 directories:
   output: dist
@@ -62,6 +63,7 @@ files:
   - "dist/renderer/**/*"
   - "dist/agent-worker/**/*"
   - "package.json"
+  - "THIRD_PARTY_NOTICES.txt"
   - "node_modules/**/*"
 
 extraResources:

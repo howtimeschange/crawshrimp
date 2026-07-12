@@ -4,7 +4,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
-const { requirePythonBundle, requirePythonScriptsBundle } = require('./after-pack')
+const { requirePackagedAppAsar, requirePythonBundle, requirePythonScriptsBundle } = require('./after-pack')
 
 test('requirePythonBundle rejects missing bundled Python source', () => {
   const missing = path.join(__dirname, '..', '.missing-python-dist', 'win-x64')
@@ -86,6 +86,34 @@ test('requirePythonScriptsBundle rejects adapter directories without manifest', 
     assert.throws(
       () => requirePythonScriptsBundle(tmp),
       /missing manifest\.yaml/
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('requirePackagedAppAsar rejects resources without app.asar', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-resources-'))
+
+  try {
+    assert.throws(
+      () => requirePackagedAppAsar(tmp),
+      /app\.asar/
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('requirePackagedAppAsar rejects Python scripts packed inside app.asar', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-resources-'))
+
+  try {
+    fs.writeFileSync(path.join(tmp, 'app.asar'), 'asar')
+    fs.mkdirSync(path.join(tmp, 'app.asar.unpacked', 'python-scripts'), { recursive: true })
+    assert.throws(
+      () => requirePackagedAppAsar(tmp),
+      /python-scripts must remain in Resources/
     )
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

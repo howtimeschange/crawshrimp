@@ -257,6 +257,46 @@ test('updater cleanup never asks to stop active tasks', async () => {
   assert.deepEqual(events, ['stop-chrome', 'stop-backend'])
 })
 
+test('updater cleanup acquires install drain before stopping managed runtimes', async () => {
+  const events = []
+  const controller = createLifecycleController({
+    prepareInstallRuntime: async () => {
+      events.push('prepare-drain')
+      return 'drain-token'
+    },
+    stopBackend: async () => events.push('stop-backend'),
+    stopManagedChrome: async () => events.push('stop-chrome'),
+  })
+
+  const prepared = await controller.prepareForUpdateInstall()
+
+  assert.equal(prepared, true)
+  assert.deepEqual(events, ['prepare-drain', 'stop-chrome', 'stop-backend'])
+})
+
+test('updater cleanup releases install drain when managed runtime stop fails', async () => {
+  const events = []
+  const controller = createLifecycleController({
+    prepareInstallRuntime: async () => {
+      events.push('prepare-drain')
+      return 'drain-token'
+    },
+    releaseInstallRuntime: async token => events.push(`release-drain:${token}`),
+    stopManagedChrome: async () => {
+      events.push('stop-chrome')
+      return { stopped: false, reason: 'kill-failed' }
+    },
+    stopBackend: async () => events.push('stop-backend'),
+  })
+
+  await assert.rejects(
+    () => controller.prepareForUpdateInstall(),
+    /kill-failed/
+  )
+
+  assert.deepEqual(events, ['prepare-drain', 'stop-chrome', 'release-drain:drain-token'])
+})
+
 test('updater cleanup lets the next before-quit pass without duplicate cleanup', async () => {
   const events = []
   const prevented = []

@@ -109,6 +109,17 @@ function requirePythonScriptsBundle(resourcesPath) {
   requireAdapterManifests(adaptersDir)
 }
 
+function requirePackagedAppAsar(resourcesPath) {
+  const asarPath = path.join(resourcesPath, 'app.asar')
+  if (!fs.existsSync(asarPath) || !fs.statSync(asarPath).isFile()) {
+    throw new Error(`[after-pack] packaged app.asar not found: ${asarPath}`)
+  }
+  const unpackedPythonScripts = path.join(resourcesPath, 'app.asar.unpacked', 'python-scripts')
+  if (fs.existsSync(unpackedPythonScripts)) {
+    throw new Error('[after-pack] python-scripts must remain in Resources/python-scripts, not app.asar.unpacked')
+  }
+}
+
 async function afterPack(context) {
   const { electronPlatformName, arch, appOutDir } = context
   // arch: 0=ia32, 1=x64, 2=armv7l, 3=arm64
@@ -140,6 +151,7 @@ async function afterPack(context) {
   }
 
   requirePythonScriptsBundle(resourcesPath)
+  requirePackagedAppAsar(resourcesPath)
 
   const destPython = path.join(resourcesPath, 'python')
   console.log(`[after-pack] Copying Python ${srcKey} → ${destPython}`)
@@ -174,6 +186,7 @@ function copyDirSync(src, dest) {
 }
 
 exports.default = afterPack
+exports.requirePackagedAppAsar = requirePackagedAppAsar
 exports.requirePythonBundle = requirePythonBundle
 exports.requirePythonScriptsBundle = requirePythonScriptsBundle
 exports.REQUIRED_BACKEND_IMPORTS = REQUIRED_BACKEND_IMPORTS
