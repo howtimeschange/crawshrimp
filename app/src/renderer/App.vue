@@ -3,7 +3,8 @@
     class="layout"
     :class="{
       'layout-ai-image': currentView === 'ai_image',
-      'sidebar-collapsed': effectiveSidebarCollapsed,
+      'sidebar-collapsed': navVisuallyCollapsed,
+      'layout-browser-narrow': narrowBrowserWorkspace,
     }"
   >
     <!-- 标题栏 -->
@@ -26,9 +27,14 @@
           <i></i>核心
         </span>
         <span class="dot" :class="status.chrome ? 'on' : 'off'">
-          <i></i>Chrome
+          <i></i>Chrome {{ status.cdpPort || 9222 }}
         </span>
       </div>
+      <BrowserPanelToggle
+        v-if="isBrowserWorkspaceView"
+        :expanded="browserPanelExpanded"
+        @toggle-browser-panel="toggleBrowserPanel"
+      />
     </div>
 
     <!-- 侧边栏 -->
@@ -39,8 +45,8 @@
           v-for="item in filteredNavItems" :key="item.id"
           :class="['nav-btn', { active: currentView === item.id }]"
           :aria-label="item.label"
-          :data-tooltip="effectiveSidebarCollapsed ? item.label : null"
-          :title="effectiveSidebarCollapsed ? undefined : item.label"
+          :data-tooltip="navVisuallyCollapsed ? item.label : null"
+          :title="navVisuallyCollapsed ? undefined : item.label"
           @click="selectNav(item)"
         >
           <span class="icon">{{ item.icon }}</span>
@@ -108,8 +114,16 @@
     <!-- 主内容区 -->
     <main class="content">
       <!-- 我的脚本：脚本列表 -->
-      <AgentWorkbench
+      <BrowserWorkspace
         v-if="currentView === 'agent'"
+        ref="browserWorkspaceRef"
+        :left-component="AgentWorkbench"
+        :left-listeners="agentWorkbenchListeners"
+        :bindings="browserWorkspaceBindings"
+        :focused-binding-id="focusedBrowserBindingId"
+        :browser-panel-expanded="browserPanelExpanded"
+        @focus-binding="focusedBrowserBindingId = $event"
+        @browser-panel-expanded-change="onBrowserPanelExpandedChange"
       />
       <ScriptList
         v-if="currentView === 'scripts' && !activeScript"
@@ -117,12 +131,24 @@
         @reload="loadScriptGroups"
       />
       <!-- 脚本任务执行页 -->
-      <TaskRunner
-        v-else-if="activeScript && activeTaskId"
-        :adapter-id="activeScript.adapter_id"
-        :task="activeScript.tasks.find(t => t.task_id === activeTaskId)"
-        @status-change="onTaskStatusChange"
-      />
+      <BrowserWorkspace
+        v-else-if="currentView === 'scripts' && activeScript && activeTaskId"
+        ref="browserWorkspaceRef"
+        :bindings="browserWorkspaceBindings"
+        :focused-binding-id="focusedBrowserBindingId"
+        :browser-panel-expanded="browserPanelExpanded"
+        @focus-binding="focusedBrowserBindingId = $event"
+        @browser-panel-expanded-change="onBrowserPanelExpandedChange"
+      >
+        <template #control>
+          <TaskRunner
+            :adapter-id="activeScript.adapter_id"
+            :task="activeScript.tasks.find(t => t.task_id === activeTaskId)"
+            @status-change="onTaskStatusChange"
+            @browser-bindings-change="onTaskRunnerBrowserBindingsChange"
+          />
+        </template>
+      </BrowserWorkspace>
       <!-- 任务中心 -->
       <TaskCenter
         v-else-if="currentView === 'task_center' && !activeInstanceUid"
@@ -164,8 +190,9 @@
 </template>
 
 <script setup>
-import { computed, ref, onMounted, onUnmounted } from 'vue'
+import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import AgentWorkbench from './views/AgentWorkbench.vue'
+import BrowserWorkspace from './views/BrowserWorkspace.vue'
 import ScriptList  from './views/ScriptList.vue'
 import TaskRunner  from './views/TaskRunner.vue'
 import TaskCenter  from './views/TaskCenter.vue'
@@ -175,10 +202,12 @@ import LocalPromptLibrary from './views/LocalPromptLibrary.vue'
 import DataFiles   from './views/DataFiles.vue'
 import SettingsPage from './views/SettingsPage.vue'
 import CloudApprovalFrame from './views/CloudApprovalFrame.vue'
+import BrowserPanelToggle from './components/BrowserPanelToggle.vue'
 import SidebarUpdateFooter from './components/SidebarUpdateFooter.vue'
 import { buildScriptGroups } from './utils/scriptGroups'
 import { buildTaskOverviewProgress, isTaskLiveActive, resolveTaskProgressConfig } from './utils/taskProgress'
 import { readSidebarCollapsed, writeSidebarCollapsed } from './utils/sidebarState.js'
+import { loadBrowserWorkspacePreferences, saveBrowserWorkspacePreferences } from './utils/browserWorkspaceState.js'
 import { createUpdateActionRunner } from './utils/updateActions.js'
 
 const currentView = ref('agent')
@@ -200,7 +229,15 @@ const scriptGroups = ref([])
 const cloudApprovalStatus = ref(null)
 const focusSettingsPanelId = ref('')
 const sidebarCollapsed = ref(readSidebarCollapsed(window.localStorage))
+const browserWorkspacePrefs = loadBrowserWorkspacePreferences(window.localStorage)
+const browserPanelExpanded = ref(resolveInitialBrowserPanelExpanded(browserWorkspacePrefs.browserPanelExpanded))
+const browserWorkspaceRef = ref(null)
+const focusedBrowserBindingId = ref('')
+const agentBrowserBindings = ref([])
+const taskRunnerBrowserBindings = ref([])
+const narrowBrowserWorkspace = ref(false)
 const effectiveSidebarCollapsed = computed(() => !activeScript.value && sidebarCollapsed.value)
+const navVisuallyCollapsed = computed(() => effectiveSidebarCollapsed.value || narrowBrowserWorkspace.value)
 const updateStatus = ref({
   status: 'idle',
   currentVersion: '',
@@ -249,6 +286,53 @@ const cloudApprovalConfigured = computed(() => {
 const filteredNavItems = computed(() =>
   navItems.filter(item => item.id !== 'cloud_approval' || cloudApprovalConfigured.value)
 )
+const isBrowserWorkspaceView = computed(() =>
+  currentView.value === 'agent' ||
+  (currentView.value === 'scripts' && Boolean(activeScript.value && activeTaskId.value))
+)
+
+function refreshNarrowBrowserWorkspace() {
+  narrowBrowserWorkspace.value = isBrowserWorkspaceView.value && window.innerWidth <= 960
+}
+const fixtureCleanMode = computed(() => isBrowserWorkspaceAnchorFixture())
+const fixtureBrowserBindings = computed(() => {
+  if (!isBrowserWorkspaceAnchorFixture()) return []
+  return [
+    {
+      browser_binding_id: 'dev-anchor-temu-goods',
+      title: 'Temu 商品数据',
+      status: 'awaiting_approval',
+      state: 'bound',
+      statusLabel: '已暂停 · 等待确认',
+      pageTitle: 'Temu 卖家中心 · 商品数据',
+      url: 'agentseller.temu.com/newon/goods-data',
+      latencyMs: 86,
+      viewport: '1280×720',
+      devFixture: 'anchor',
+      watchable: true,
+    },
+    {
+      browser_binding_id: 'dev-anchor-temu-campaign',
+      title: 'Temu 活动数据',
+      status: 'running',
+      state: 'bound',
+      progress: '1/4',
+      pageTitle: 'Temu 卖家中心 · 活动数据',
+      url: 'agentseller.temu.com/newon/campaign-data',
+      latencyMs: 92,
+      devFixture: 'anchor',
+      watchable: true,
+    },
+  ]
+})
+const browserWorkspaceBindings = computed(() => {
+  if (fixtureBrowserBindings.value.length) return fixtureBrowserBindings.value
+  if (currentView.value === 'scripts' && activeScript.value && activeTaskId.value) return taskRunnerBrowserBindings.value
+  return agentBrowserBindings.value
+})
+const agentWorkbenchListeners = computed(() => ({
+  'browser-bindings-change': onAgentBrowserBindingsChange,
+}))
 
 function selectNav(item) {
   if (shouldClearActiveScriptForNav(item)) {
@@ -258,6 +342,55 @@ function selectNav(item) {
   currentView.value = item.id
   activeInstanceUid.value = ''
   if (item.id !== 'settings') focusSettingsPanelId.value = ''
+}
+
+function toggleBrowserPanel() {
+  const next = !browserPanelExpanded.value
+  browserPanelExpanded.value = next
+  browserWorkspaceRef.value?.setExpanded?.(next)
+  saveBrowserWorkspacePreferences(window.localStorage, {
+    browserPanelExpanded: next,
+    leftPanePercent: browserWorkspacePrefs.leftPanePercent,
+  })
+}
+
+function onBrowserPanelExpandedChange(expanded) {
+  browserPanelExpanded.value = expanded
+}
+
+function onAgentBrowserBindingsChange(bindings = []) {
+  if (fixtureBrowserBindings.value.length) return
+  agentBrowserBindings.value = Array.isArray(bindings) ? bindings : []
+  if (!focusedBrowserBindingId.value && agentBrowserBindings.value[0]?.browser_binding_id) {
+    focusedBrowserBindingId.value = agentBrowserBindings.value[0].browser_binding_id
+  }
+}
+
+function onTaskRunnerBrowserBindingsChange(bindings = []) {
+  if (fixtureBrowserBindings.value.length) return
+  taskRunnerBrowserBindings.value = Array.isArray(bindings) ? bindings : []
+  if (!focusedBrowserBindingId.value && taskRunnerBrowserBindings.value[0]?.browser_binding_id) {
+    focusedBrowserBindingId.value = taskRunnerBrowserBindings.value[0].browser_binding_id
+  }
+}
+
+function isBrowserWorkspaceAnchorFixture() {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('browserWorkspaceFixture') === 'anchor'
+  } catch {
+    return false
+  }
+}
+
+function resolveInitialBrowserPanelExpanded(defaultValue) {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    const requested = params.get('browserPanel')
+    if (requested === 'collapsed') return false
+    if (requested === 'expanded') return true
+  } catch {}
+  return defaultValue !== false
 }
 
 function shouldClearActiveScriptForNav(item) {
@@ -319,6 +452,7 @@ function openScript(group) {
   activeTaskId.value = group.tasks[0]?.task_id || null
   currentView.value = 'scripts'
   activeInstanceUid.value = ''
+  taskRunnerBrowserBindings.value = []
 }
 
 function exitScript() {
@@ -391,6 +525,12 @@ async function installUpdate() {
 let pollTimer = null
 let updateStatusCleanup = null
 onMounted(async () => {
+  refreshNarrowBrowserWorkspace()
+  window.addEventListener('resize', refreshNarrowBrowserWorkspace)
+  if (fixtureCleanMode.value) {
+    applyRuntimeStatus({ api: true, chrome: true, cdpPort: 9222 })
+    return
+  }
   window.cs.onStatus(({ key, value }) => { status.value[key] = value })
   if (typeof window.cs.onUpdateStatus === 'function') {
     updateStatusCleanup = window.cs.onUpdateStatus(nextStatus => {
@@ -429,8 +569,11 @@ onMounted(async () => {
 onUnmounted(() => {
   clearInterval(pollTimer)
   if (typeof updateStatusCleanup === 'function') updateStatusCleanup()
+  window.removeEventListener('resize', refreshNarrowBrowserWorkspace)
   window.cs.offStatus()
 })
+
+watch(isBrowserWorkspaceView, refreshNarrowBrowserWorkspace)
 
 // Expose to children via provide
 import { provide } from 'vue'
@@ -486,6 +629,10 @@ input, select, textarea { font-family: inherit; }
 }
 
 .layout.sidebar-collapsed {
+  grid-template-columns: 56px 1fr;
+}
+
+.layout.layout-browser-narrow {
   grid-template-columns: 56px 1fr;
 }
 

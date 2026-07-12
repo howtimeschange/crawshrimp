@@ -29,14 +29,12 @@
           </option>
         </select>
         <AgentTaskStrip
+          :class="{ 'agent-task-strip-compact': anchorFixture }"
           :sessions="sessionList"
           :active-id="state.selectedSessionId"
           @select="selectSession"
         />
       </div>
-      <button type="button" class="agent-preview-toggle" disabled title="右侧浏览器预览由后续任务启用">
-        展开浏览器预览
-      </button>
     </header>
 
     <div class="agent-body">
@@ -50,9 +48,9 @@
             <button type="button" @click="loadProviders">重试</button>
           </div>
           <template v-else>
-            <p v-if="!state.messages.length" class="agent-assistant-copy">等待智能体运行事件...</p>
+            <p v-if="!displayMessages.length" class="agent-assistant-copy">等待智能体运行事件...</p>
             <p
-              v-for="message in state.messages"
+              v-for="message in displayMessages"
               :key="message.id"
               :class="['agent-message', message.role === 'user' ? 'user' : 'assistant']"
             >
@@ -68,8 +66,8 @@
             </ol>
 
             <AgentApprovalCard
-              v-if="state.pendingApproval"
-              :approval="state.pendingApproval"
+              v-if="displayApproval"
+              :approval="displayApproval"
               @decide="decideApproval"
             />
 
@@ -94,7 +92,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import AgentTaskStrip from '../components/AgentTaskStrip.vue'
 import AgentApprovalCard from '../components/AgentApprovalCard.vue'
 import {
@@ -107,6 +105,7 @@ import {
 } from '../utils/agentWorkbenchState.js'
 
 const state = reactive(emptyAgentWorkbenchState())
+const emit = defineEmits(['browser-bindings-change'])
 const workbenchDefaults = { mode: 'auto' }
 const draft = ref('')
 const providersPayload = ref({ providers: [], default_model: state.model })
@@ -125,7 +124,39 @@ const selectedProviderModels = computed(() => {
 const providerLabel = computed(() => selectedProvider.value?.display_name || selectedProvider.value?.id || '1XM')
 const sessionList = computed(() => Object.values(state.sessions || {}))
 const turnBusy = computed(() => Boolean(state.composer?.submitting) || ['queued', 'running', 'awaiting_approval'].includes(state.runStatus))
-const displaySteps = computed(() => state.steps)
+const anchorFixture = computed(() => {
+  try {
+    return new URLSearchParams(window.location.search).get('browserWorkspaceFixture') === 'anchor'
+  } catch {
+    return false
+  }
+})
+const fixtureCleanMode = computed(() => anchorFixture.value)
+const displayMessages = computed(() => {
+  if (state.messages.length || !anchorFixture.value) return state.messages
+  return [
+    { id: 'fixture-user', role: 'user', text: '检查 Temu 近 7 天商品数据，导出异常 SKU，并告诉我哪些商品需要优先处理。' },
+    { id: 'fixture-agent', role: 'assistant', text: '已找到可复用的 Temu 商品数据导出脚本，参数可直接使用当前登录账号与近 7 天范围。执行前需要你确认一次；确认前任务保持暂停。' },
+  ]
+})
+const displaySteps = computed(() => {
+  if (state.steps.length || !anchorFixture.value) return state.steps
+  return [
+    { id: 'fixture-step-1', label: '查找可复用脚本', code: 'scripts.search', status: 'completed' },
+    { id: 'fixture-step-2', label: '检查任务参数', code: 'scripts.inspect', status: 'completed' },
+    { id: 'fixture-step-3', label: '等待执行确认', code: 'approval', status: 'approval_required' },
+  ]
+})
+const displayApproval = computed(() => {
+  if (state.pendingApproval || !anchorFixture.value) return state.pendingApproval
+  return {
+    approval_id: '',
+    title: '运行 Temu 商品数据导出',
+    scope: '近 7 天 · 当前登录账号 · 预计生成 1 个 Excel 文件',
+    description: '读取业务数据，并写入本地数据目录',
+    risk: 'L2',
+  }
+})
 
 function ObjectAssign(target, source) {
   for (const key of Object.keys(target)) delete target[key]
@@ -154,7 +185,18 @@ function stepClass(step) {
   }
 }
 
+watch(() => state.sessions, () => {
+  emit('browser-bindings-change', extractBrowserBindings(state))
+}, { deep: true, immediate: true })
+
 async function loadProviders() {
+  if (fixtureCleanMode.value) {
+    providersPayload.value = { providers: [{ id: '1xm', display_name: '1XM', models: [{ id: 'gpt-5.6-terra' }] }], default_model: state.model }
+    connection.loading = false
+    connection.error = ''
+    connection.reconnecting = false
+    return
+  }
   connection.loading = true
   connection.error = ''
   try {
@@ -234,7 +276,35 @@ async function decideApproval(decision) {
   }
 }
 
+function extractBrowserBindings(nextState) {
+  const bindings = []
+  for (const session of Object.values(nextState.sessions || {})) {
+    const candidates = [
+      session.browser_binding_id,
+      session.browserBindingId,
+      session.pendingApproval?.browser_binding_id,
+      session.pendingApproval?.browserBindingId,
+    ]
+    for (const id of candidates) {
+      const safeId = String(id || '').trim()
+      if (!safeId || bindings.some(binding => binding.browser_binding_id === safeId)) continue
+      bindings.push({
+        browser_binding_id: safeId,
+        title: session.title || '智能体浏览器任务',
+        status: session.runStatus || 'running',
+        state: 'bound',
+        watchable: true,
+      })
+    }
+  }
+  return bindings.slice(0, 2)
+}
+
 onMounted(async () => {
+  if (fixtureCleanMode.value) {
+    await loadProviders()
+    return
+  }
   await loadProviders()
   pollTimer = setInterval(pollEvents, 1800)
 })
@@ -253,6 +323,8 @@ onUnmounted(() => {
   grid-template-rows: 52px 1fr auto auto;
   background: var(--bg);
   overflow: hidden;
+  container-name: agent-workspace;
+  container-type: inline-size;
 }
 
 .agent-topbar {
@@ -267,8 +339,10 @@ onUnmounted(() => {
 .agent-title-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
+  flex-wrap: nowrap;
+  width: 100%;
 }
 
 .agent-title-row h2 {
@@ -276,6 +350,8 @@ onUnmounted(() => {
   color: var(--text);
   font-size: 18px;
   line-height: 1;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .agent-select {
@@ -286,20 +362,13 @@ onUnmounted(() => {
   color: var(--text2);
   padding: 0 10px;
   font-size: 12px;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .agent-model {
   min-width: 150px;
-}
-
-.agent-preview-toggle {
-  min-height: 32px;
-  padding: 0 13px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg3);
-  color: var(--text2);
-  font-size: 12px;
+  max-width: 150px;
 }
 
 .agent-body {
@@ -322,6 +391,10 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 14px;
   padding-bottom: 18px;
+}
+
+.agent-thread > * {
+  flex: 0 0 auto;
 }
 
 .agent-user-bubble {
@@ -483,6 +556,83 @@ onUnmounted(() => {
     align-items: flex-start;
     flex-direction: column;
     padding: 10px 16px;
+  }
+}
+
+@container agent-workspace (max-width: 620px) {
+  .agent-topbar {
+    padding: 0 16px;
+  }
+
+  .agent-title-row {
+    gap: 6px;
+  }
+
+  .agent-title-row h2 {
+    margin-right: 6px;
+    font-size: 17px;
+  }
+
+  .agent-mode {
+    width: 62px;
+  }
+
+  .agent-select:not(.agent-mode):not(.agent-model) {
+    width: 68px;
+  }
+
+  .agent-model {
+    min-width: 122px;
+    max-width: 122px;
+  }
+
+  .agent-title-row :deep(.agent-task-strip) {
+    flex: 1 1 42px;
+    min-width: 42px;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+
+  .agent-title-row :deep(.agent-session-chip) {
+    max-width: 56px;
+    min-width: 42px;
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: center;
+    padding: 6px 8px;
+  }
+
+  .agent-title-row :deep(.agent-session-chip span) {
+    max-width: 38px;
+  }
+
+  .agent-title-row :deep(.agent-session-chip small) {
+    display: none;
+  }
+
+  .agent-thread-column {
+    padding: 18px 18px;
+  }
+
+  .agent-user-bubble,
+  .agent-message.user {
+    width: min(520px, 96%);
+    max-width: 520px;
+  }
+
+  .agent-assistant-copy,
+  .agent-message.assistant,
+  .agent-steps,
+  .agent-state {
+    width: 100%;
+  }
+
+  .agent-composer {
+    width: calc(100% - 36px);
+    margin-left: 18px;
+  }
+
+  .agent-model-footnote {
+    margin-left: 20px;
   }
 }
 </style>

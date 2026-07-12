@@ -1,0 +1,136 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const test = require('node:test')
+
+const root = path.resolve(__dirname, '..')
+
+function read(relativePath) {
+  return fs.readFileSync(path.join(root, relativePath), 'utf8')
+}
+
+function exists(relativePath) {
+  return fs.existsSync(path.join(root, relativePath))
+}
+
+test('browser workspace component files exist in the renderer surface', () => {
+  for (const file of [
+    'app/src/renderer/components/BrowserViewport.vue',
+    'app/src/renderer/components/BrowserSessionStrip.vue',
+    'app/src/renderer/components/BrowserPanelToggle.vue',
+    'app/src/renderer/views/BrowserWorkspace.vue',
+  ]) {
+    assert.equal(exists(file), true, `${file} should exist`)
+  }
+})
+
+test('titlebar browser toggle is accessible and mounted outside the agent pane', () => {
+  const app = read('app/src/renderer/App.vue')
+  const toggle = read('app/src/renderer/components/BrowserPanelToggle.vue')
+
+  assert.match(app, /<BrowserPanelToggle\b/)
+  assert.match(toggle, /aria-controls="agent-browser-panel"/)
+  assert.match(toggle, /aria-expanded/)
+  assert.match(toggle, /收起浏览器预览/)
+  assert.match(toggle, /展开浏览器预览/)
+  assert.match(toggle, /min-(?:width|height):\s*32px/)
+  assert.doesNotMatch(read('app/src/renderer/views/AgentWorkbench.vue'), /agent-preview-toggle/)
+})
+
+test('workspace source keeps browser watch public and stops subscriptions by id', () => {
+  const workspace = read('app/src/renderer/views/BrowserWorkspace.vue')
+  const viewport = read('app/src/renderer/components/BrowserViewport.vue')
+  const combined = `${workspace}\n${viewport}`
+
+  assert.match(combined, /startBrowserWatch\(/)
+  assert.match(combined, /stopBrowserWatch\([^)]*subscriptionId/)
+  assert.match(combined, /openBrowserRealWindow\(/)
+  assert.match(combined, /onBrowserWatchPort\(/)
+  assert.match(combined, /consumer-ready/)
+  assert.match(combined, /ack/)
+  assert.doesNotMatch(combined, /target_id|webSocketDebuggerUrl|cdp_base_url|target_ws_url|profile|pid|token/i)
+})
+
+test('workspace implements approved layout constraints and mobile single-view switcher', () => {
+  const workspace = read('app/src/renderer/views/BrowserWorkspace.vue')
+  const strip = read('app/src/renderer/components/BrowserSessionStrip.vue')
+  const viewport = read('app/src/renderer/components/BrowserViewport.vue')
+
+  assert.match(workspace, /agent-browser-panel/)
+  assert.match(workspace, /32/)
+  assert.match(workspace, /55/)
+  assert.match(workspace, /控制/)
+  assert.match(workspace, /浏览器/)
+  assert.match(workspace, /@media\s*\(max-width:\s*960px\)/)
+  assert.match(strip, /slice\(0,\s*2\)/)
+  assert.match(viewport, /等待确认，尚未执行导出/)
+  assert.match(viewport, /在真实 Chrome 中打开/)
+  assert.match(viewport, /只读/)
+})
+
+test('agent narrow workspace keeps content and topbar compact without fixture-only hacks', () => {
+  const agent = read('app/src/renderer/views/AgentWorkbench.vue')
+
+  assert.match(agent, /container-type:\s*inline-size/)
+  assert.match(agent, /@container\s+agent-workspace\s+\(max-width:\s*620px\)/)
+  assert.match(agent, /agent-message\.user[\s\S]*max-width:\s*520px/)
+  assert.match(agent, /agent-steps[\s\S]*width:\s*100%/)
+  assert.match(agent, /agent-thread\s*>\s*\*[\s\S]*flex:\s*0\s+0\s+auto/)
+  assert.match(agent, /agent-title-row[\s\S]*flex-wrap:\s*nowrap/)
+  assert.match(agent, /agent-task-strip-compact/)
+})
+
+test('browser statusbar remains one line with priority ellipsis', () => {
+  const viewport = read('app/src/renderer/components/BrowserViewport.vue')
+
+  assert.match(viewport, /直播中 · Screencast/)
+  assert.match(viewport, /white-space:\s*nowrap/)
+  assert.match(viewport, /text-overflow:\s*ellipsis/)
+  assert.match(viewport, /browser-statusbar[\s\S]*height:\s*42px/)
+  assert.match(viewport, /browser-title[\s\S]*overflow:\s*hidden/)
+})
+
+test('anchor fixture is dev-only, clean, and matches source table density', () => {
+  const app = read('app/src/renderer/App.vue')
+  const agent = read('app/src/renderer/views/AgentWorkbench.vue')
+  const viewport = read('app/src/renderer/components/BrowserViewport.vue')
+
+  assert.match(app, /isBrowserWorkspaceAnchorFixture/)
+  assert.match(app, /fixtureCleanMode/)
+  assert.match(agent, /fixtureCleanMode/)
+  assert.equal((viewport.match(/<tr(?: class="warn")?><td/g) || []).length, 8)
+  assert.match(viewport, /<colgroup>[\s\S]*fixture-col-product[\s\S]*fixture-col-sku[\s\S]*<\/colgroup>/)
+  assert.match(viewport, /fixture-col-product[\s\S]*width:\s*3[4-8]%/)
+  assert.match(viewport, /fixture-col-stock[\s\S]*width:\s*15%/)
+  assert.match(viewport, /fixture-product-line[\s\S]*min-width:\s*0[\s\S]*overflow:\s*hidden/)
+  assert.match(viewport, /fixture-product-name[\s\S]*text-overflow:\s*ellipsis/)
+  assert.match(viewport, /fixture-product-code[\s\S]*text-overflow:\s*ellipsis/)
+  assert.match(viewport, /fixture-page mark[\s\S]*padding:\s*2px\s+5px/)
+  assert.match(viewport, /@media\s*\(max-width:\s*760px\)[\s\S]*fixture-body/)
+  assert.match(viewport, /fixture-filters[\s\S]*flex-wrap:\s*nowrap/)
+  assert.match(viewport, /fixture-page td[\s\S]*line-height:\s*1\.2/)
+})
+
+test('narrow 960px workspace uses mobile single-view layout and collapsed sidebar visuals', () => {
+  const app = read('app/src/renderer/App.vue')
+  const workspace = read('app/src/renderer/views/BrowserWorkspace.vue')
+
+  assert.match(workspace, /@media\s*\(max-width:\s*960px\)/)
+  assert.match(workspace, /workspace-divider[\s\S]*display:\s*none/)
+  assert.match(workspace, /mobile-switch[\s\S]*display:\s*flex/)
+  assert.match(app, /narrowBrowserWorkspace/)
+  assert.match(app, /layout-browser-narrow/)
+})
+
+test('task runner shares the browser workspace binding surface without private material', () => {
+  const app = read('app/src/renderer/App.vue')
+  const runner = read('app/src/renderer/views/TaskRunner.vue')
+
+  assert.match(app, /currentView === 'scripts' && activeScript && activeTaskId/)
+  assert.match(app, /<BrowserWorkspace[\s\S]*<TaskRunner/)
+  assert.match(runner, /browser-bindings-change/)
+  assert.match(runner, /normalizeTaskRunnerBrowserBinding/)
+  assert.doesNotMatch(`${app}\n${runner}`, /target_id|webSocketDebuggerUrl|cdp_base_url|target_ws_url/i)
+})

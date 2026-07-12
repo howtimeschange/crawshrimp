@@ -1034,7 +1034,7 @@ const props = defineProps({
   initialParams: { type: Object, default: () => ({}) },
   initialStep: { type: String, default: '' },
 })
-const emit = defineEmits(['status-change', 'instance-updated'])
+const emit = defineEmits(['status-change', 'instance-updated', 'browser-bindings-change'])
 
 const AI_CHAIN_STEP_IDS = new Set(['config', 'confirm', 'approval', 'create'])
 
@@ -1506,6 +1506,9 @@ const liveProgress = computed(() => ({
   ...(localLiveSnapshot.value || {}),
 }))
 const liveStatus = computed(() => liveProgress.value?.status || '')
+watch(liveProgress, live => {
+  emit('browser-bindings-change', normalizeTaskRunnerBrowserBinding(live))
+}, { deep: true, immediate: true })
 const paramsGridClass = computed(() =>
   props.adapterId === 'shopee-webchat-bulk-reply' ? 'params-grid-shopee-bulk' : ''
 )
@@ -2592,6 +2595,22 @@ function applyLocalLiveStatus(status) {
     ...(localLiveSnapshot.value || props.task?.live || {}),
     ...status,
   }
+}
+
+function normalizeTaskRunnerBrowserBinding(live = {}) {
+  const bindingId = String(live?.browser_binding_id || live?.browserBindingId || '').trim()
+  if (!bindingId) return []
+  return [{
+    browser_binding_id: bindingId,
+    title: props.task?.task_name || '脚本浏览器任务',
+    status: live.status || 'running',
+    state: live.browser_state || live.browserState || 'bound',
+    pageTitle: live.page_title || live.pageTitle || props.task?.task_name || '脚本浏览器任务',
+    url: live.url || live.page_url || '',
+    latencyMs: live.latency_ms ?? live.latencyMs ?? null,
+    viewport: live.viewport || '',
+    watchable: live.watchable !== false,
+  }]
 }
 
 async function pauseCurrentTask() {
