@@ -81,6 +81,10 @@ tasks:
     description: 抓取 Temu 商品数据（支付件数、趋势等），支持时间区间筛选
     script: goods-data.js
     entry_url: https://agentseller.temu.com/newon/goods-data
+    browser_concurrency:
+      mode: read_safe
+      site_scope: temu-seller
+      requires_foreground: false
     params:
       - id: mode
         type: radio
@@ -451,6 +455,10 @@ tasks:
     description: 抓取 Temu 后台「活动数据」列表数据，支持外层站点切换、活动类型/主题、SPU ID 与统计日期筛选，并自动全量翻页
     script: activity-data.js
     entry_url: https://agentseller.temu.com/main/act/data-full
+    browser_concurrency:
+      mode: read_safe
+      site_scope: temu-seller
+      requires_foreground: false
     params:
       - id: mode
         type: radio

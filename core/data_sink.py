@@ -76,6 +76,8 @@ def init_db():
         _ensure_column(conn, "task_runs", "last_seen_at", "TEXT")
         _ensure_column(conn, "task_runs", "phase", "TEXT DEFAULT ''")
         _ensure_column(conn, "task_runs", "current_row", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "task_runs", "run_uid", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "task_runs", "browser_binding_id", "TEXT NOT NULL DEFAULT ''")
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_task_runs_adapter_task
             ON task_runs (adapter_id, task_id)
@@ -1308,16 +1310,37 @@ def record_task_schedule_run(
     return update_task_schedule(schedule_uid, **fields)
 
 
-def begin_run(adapter_id: str, task_id: str) -> int:
+def begin_run(adapter_id: str, task_id: str, run_uid: str = "", status: str = "running", browser_binding_id: str = "") -> int:
     """Record a task run start, return run_id"""
     now = datetime.now().isoformat()
+    normalized_status = str(status or "running").strip() or "running"
     with _get_conn() as conn:
         cur = conn.execute("""
-            INSERT INTO task_runs (adapter_id, task_id, status, started_at, last_seen_at, phase, current_row)
-            VALUES (?, ?, 'running', ?, ?, '', 0)
-        """, (adapter_id, task_id, now, now))
+            INSERT INTO task_runs (
+                adapter_id, task_id, status, started_at, last_seen_at, phase, current_row,
+                run_uid, browser_binding_id
+            )
+            VALUES (?, ?, ?, ?, ?, '', 0, ?, ?)
+        """, (adapter_id, task_id, normalized_status, now, now, str(run_uid or "").strip(), str(browser_binding_id or "").strip()))
         conn.commit()
         return cur.lastrowid
+
+
+def get_run(run_id: int) -> Optional[dict]:
+    with _get_conn() as conn:
+        row = conn.execute("SELECT * FROM task_runs WHERE id=?", (int(run_id),)).fetchone()
+        return dict(row) if row else None
+
+
+def mark_run_dispatched(run_id: int, browser_binding_id: str = "") -> None:
+    now = datetime.now().isoformat()
+    with _get_conn() as conn:
+        conn.execute("""
+            UPDATE task_runs
+            SET status='running', last_seen_at=?, phase='dispatched', browser_binding_id=?
+            WHERE id=?
+        """, (now, str(browser_binding_id or "").strip(), int(run_id)))
+        conn.commit()
 
 
 def heartbeat_run(run_id: int, phase: str = "", current_row: int = 0, records_count: Optional[int] = None):

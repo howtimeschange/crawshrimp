@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from core import runtime_paths
+from core import data_sink, runtime_paths
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
 from core.browser_workspace.store import ACTIVE_STATES, BrowserBindingStore
 
@@ -51,6 +51,10 @@ class BindingStaleGeneration(BrowserWorkspaceError):
 
 class BrowserBindingIntegrityConflict(BrowserWorkspaceError):
     code = "browser_binding_integrity_conflict"
+
+
+class BindingAllocationError(BrowserWorkspaceError):
+    code = "binding_allocation_error"
 
 
 @dataclass(frozen=True)
@@ -155,6 +159,98 @@ class BrowserRuntimeService:
             return BrowserBinding.from_row(self.store.insert_binding(request))
         except sqlite3.IntegrityError as exc:
             raise self._binding_integrity_error(exc) from exc
+
+    def allocate_binding_request(
+        self,
+        *,
+        run_uid: str,
+        target_id: str,
+        adapter_id: str,
+        task_id: str,
+        site_scope: str = "",
+        owner: str = "",
+        runtime_id: str = "",
+        runtime_generation: str = "",
+        instance_uid: str = "",
+        url: str = "",
+        title: str = "",
+        main: bool = True,
+    ) -> BrowserBinding:
+        runtime = self.store.get_active_runtime()
+        if not runtime:
+            raise RuntimeNotReady("Managed browser runtime is not ready")
+        return self.allocate_binding(BrowserBindingRequest(
+            runtime_id=runtime_id or runtime["runtime_id"],
+            runtime_generation=runtime_generation or runtime["runtime_generation"],
+            target_id=target_id,
+            run_uid=run_uid,
+            instance_uid=instance_uid,
+            adapter_id=adapter_id,
+            task_id=task_id,
+            site_scope=site_scope,
+            url=url,
+            title=title,
+            main=main,
+            owner=owner or run_uid,
+        ))
+
+    async def allocate_for_run(
+        self,
+        *,
+        run_uid: str,
+        run_id: int,
+        adapter_id: str,
+        task_id: str,
+        entry_url: str,
+        site_scope: str = "",
+        instance_uid: str = "",
+        create_target=None,
+        close_target=None,
+    ) -> BrowserBinding:
+        target_id = ""
+        try:
+            runtime = self.store.get_active_runtime()
+            if not runtime:
+                raise RuntimeNotReady("Managed browser runtime is not ready")
+            if create_target is None:
+                from core.api_server import _create_browser_workspace_target
+                create_target = _create_browser_workspace_target
+            target = await create_target(entry_url or "about:blank")
+            target_id = str((target or {}).get("id") or "").strip()
+            if not target_id:
+                raise BindingAllocationError("created browser target did not return an id")
+            binding = self.allocate_binding(BrowserBindingRequest(
+                runtime_id=runtime["runtime_id"],
+                runtime_generation=runtime["runtime_generation"],
+                target_id=target_id,
+                run_uid=run_uid,
+                instance_uid=instance_uid,
+                adapter_id=adapter_id,
+                task_id=task_id,
+                site_scope=site_scope,
+                url=str((target or {}).get("url") or entry_url or ""),
+                title=str((target or {}).get("title") or ""),
+                main=True,
+                owner=run_uid,
+            ))
+            data_sink.mark_run_dispatched(run_id, binding.binding_id)
+            return binding
+        except Exception as exc:
+            data_sink.fail_run(run_id, str(exc))
+            if target_id and close_target is not None:
+                await close_target(target_id)
+            raise BindingAllocationError(str(exc)) from exc
+
+    async def compensate_failed_allocation(self, run_uid: str, close_target=None) -> None:
+        row = self.store.active_main_for_run(run_uid)
+        if not row:
+            return
+        target_id = str(row.get("target_id") or "").strip()
+        try:
+            self.release_binding(row["binding_id"], run_uid)
+        finally:
+            if target_id and close_target is not None:
+                await close_target(target_id)
 
     def get(self, binding_id: str) -> BrowserBinding:
         row = self.store.get_binding(binding_id)

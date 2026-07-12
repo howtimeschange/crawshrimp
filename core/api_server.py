@@ -22,6 +22,7 @@ import shutil
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -65,6 +66,7 @@ from core import scheduler as sched_module
 from core.cdp_bridge import CDPBridge, get_bridge, reset_bridge
 from core.browser_session import open_browser_session
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
+from core.browser_workspace.concurrency import BrowserConcurrencyBusy, BrowserConcurrencyPolicy, RunConcurrency
 from core.browser_workspace.service import (
     BindingNotFound,
     BindingNotActive,
@@ -108,6 +110,7 @@ _task_locks: dict[str, asyncio.Lock] = {}
 agent_service: AgentService | None = None
 _agent_service_lock = threading.Lock()
 browser_workspace = BrowserRuntimeService(BrowserBindingStore())
+run_concurrency = RunConcurrency(global_limit=2)
 
 
 class AgentRuntimeBridge:
@@ -4102,7 +4105,17 @@ def _serialize_task_param(adapter_id: str, param) -> dict:
     return data
 
 
-async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = None, runtime_options: Optional[dict] = None, run_control: Optional[dict] = None):
+async def _execute_task(
+    adapter_id: str,
+    task_id: str,
+    params: Optional[dict] = None,
+    runtime_options: Optional[dict] = None,
+    run_control: Optional[dict] = None,
+    *,
+    run_id: int | None = None,
+    run_uid: str = "",
+    binding_id: str = "",
+):
     """
     Core task execution pipeline:
     1. Find / create matching Chrome tab via CDP
@@ -4365,8 +4378,13 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
 
     run_params = dict(params or {})
     run_started_at = datetime.now().isoformat()
-    run_id = data_sink.begin_run(adapter_id, task_id)
+    if run_id is None:
+        run_id = data_sink.begin_run(adapter_id, task_id)
+    run_uid = str(run_uid or f"run_{run_id}").strip()
     run_params["__task_run_id"] = run_id
+    run_params["__task_run_uid"] = run_uid
+    if binding_id:
+        run_params["__browser_binding_id"] = binding_id
     run_params["__task_started_at"] = run_started_at
     try:
         data_sink.heartbeat_run(run_id, phase="starting", current_row=0, records_count=0)
@@ -7706,6 +7724,10 @@ async def _run_task_background(
     runtime_options: dict,
     run_control: Optional[dict],
     runtime_operation_token: str = "",
+    run_id: int | None = None,
+    run_uid: str = "",
+    binding_id: str = "",
+    concurrency_lease=None,
 ):
     instance_uid = str((params or {}).get("__task_instance_uid") or "").strip()
     jid = _run_jid(adapter_id, task_id, instance_uid)
@@ -7713,7 +7735,16 @@ async def _run_task_background(
     lock = _task_lock(_task_jid(adapter_id, task_id))
     try:
         async with lock:
-            await _execute_task(adapter_id, task_id, params, runtime_options, run_control=run_control)
+            await _execute_task(
+                adapter_id,
+                task_id,
+                params,
+                runtime_options,
+                run_control=run_control,
+                run_id=run_id,
+                run_uid=run_uid,
+                binding_id=binding_id,
+            )
     except Exception as exc:
         live = dict(_run_status.get(jid) or {})
         if live.get('status') in ACTIVE_LIVE_STATUSES or not live:
@@ -7735,8 +7766,31 @@ async def _run_task_background(
         for control_jid in control_jids:
             if _run_controls.get(control_jid) is run_control:
                 _run_controls.pop(control_jid, None)
+        if concurrency_lease is not None:
+            await concurrency_lease.release()
+        if binding_id and run_uid:
+            try:
+                browser_workspace.release_binding(binding_id, run_uid)
+            except BrowserWorkspaceError:
+                logger.debug("browser binding release skipped for %s", binding_id, exc_info=True)
         if runtime_operation_token:
             runtime_install_guard.end_operation(runtime_operation_token)
+
+
+async def _create_browser_workspace_target(url: str) -> dict:
+    return await get_bridge().new_tab_async(url or "about:blank")
+
+
+async def _close_browser_workspace_target(target_id: str) -> None:
+    await get_bridge().close_tab_async(target_id)
+
+
+def _task_browser_workspace_enabled(task) -> bool:
+    return bool(getattr(task, "browser_workspace", False) or getattr(task, "browser_concurrency", None))
+
+
+def _task_browser_concurrency_policy(task, fallback_site_scope: str = "") -> BrowserConcurrencyPolicy:
+    return BrowserConcurrencyPolicy.from_manifest(getattr(task, "browser_concurrency", None), fallback_site_scope)
 
 
 async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] = None, runtime_options: Optional[dict] = None):
@@ -7744,7 +7798,8 @@ async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] 
     m = adapter_loader.get_adapter(adapter_id)
     if not m:
         raise HTTPException(404, f"Adapter not found: {adapter_id}")
-    if not any(t.id == task_id for t in m.tasks):
+    task = next((t for t in m.tasks if t.id == task_id), None)
+    if not task:
         raise HTTPException(404, f"Task not found: {task_id}")
 
     run_params = dict(params or {})
@@ -7758,12 +7813,57 @@ async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] 
     run_control["task_id"] = task_id
     run_control["instance_uid"] = instance_uid
     primary_jid = _run_jid(adapter_id, task_id, instance_uid)
+    binding = None
+    concurrency_lease = None
+    run_id = None
+    run_uid = ""
+    browser_enabled = _task_browser_workspace_enabled(task)
+    operation_id = primary_jid
+    operation_status = "running"
+    if browser_enabled:
+        data_sink.init_db()
+        run_uid = f"run_{uuid.uuid4().hex}"
+        run_id = data_sink.begin_run(adapter_id, task_id, run_uid=run_uid, status="allocating")
+        operation_id = run_uid
+        operation_status = "allocating"
     runtime_operation_token = runtime_install_guard.begin_operation(
         "task",
-        primary_jid,
-        primary_jid,
-        "running",
+        operation_id,
+        operation_id,
+        operation_status,
     )
+    try:
+        if browser_enabled:
+            instance_uid = str(run_params.get("__task_instance_uid") or "").strip()
+            entry_url = str(getattr(task, "entry_url", "") or getattr(m, "entry_url", "") or "").strip()
+            policy = _task_browser_concurrency_policy(task, fallback_site_scope=adapter_id)
+            binding = await browser_workspace.allocate_for_run(
+                run_uid=run_uid,
+                run_id=run_id,
+                adapter_id=adapter_id,
+                task_id=task_id,
+                entry_url=entry_url,
+                site_scope=policy.site_scope or adapter_id,
+                instance_uid=instance_uid,
+                create_target=_create_browser_workspace_target,
+                close_target=_close_browser_workspace_target,
+            )
+            concurrency_lease = await run_concurrency.acquire(binding, policy)
+    except BrowserConcurrencyBusy as exc:
+        if run_id is not None:
+            data_sink.fail_run(run_id, str(exc))
+        if binding is not None:
+            await browser_workspace.compensate_failed_allocation(run_uid, _close_browser_workspace_target)
+        runtime_install_guard.end_operation(runtime_operation_token)
+        raise HTTPException(409, str(exc)) from exc
+    except BrowserWorkspaceError as exc:
+        runtime_install_guard.end_operation(runtime_operation_token)
+        raise _browser_workspace_http_error(exc) from exc
+    except Exception:
+        if run_id is not None:
+            data_sink.fail_run(run_id, "browser binding allocation failed")
+        runtime_install_guard.end_operation(runtime_operation_token)
+        raise
     background_coro = _run_task_background(
         adapter_id,
         task_id,
@@ -7771,16 +7871,28 @@ async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] 
         runtime_options or {},
         run_control,
         runtime_operation_token,
+        run_id,
+        run_uid,
+        binding.binding_id if binding else "",
+        concurrency_lease,
     )
     try:
         task_handle = asyncio.create_task(background_coro)
     except BaseException:
         background_coro.close()
+        if concurrency_lease is not None:
+            await concurrency_lease.release()
+        if binding is not None:
+            await browser_workspace.compensate_failed_allocation(run_uid, _close_browser_workspace_target)
+        if run_id is not None:
+            data_sink.fail_run(run_id, "create task failed")
         runtime_install_guard.end_operation(runtime_operation_token)
         raise
     run_control['task'] = task_handle
     for control_jid in control_jids:
         _run_controls[control_jid] = run_control
+    if binding is not None:
+        return {"ok": True, "run_uid": run_uid, "run_id": run_id, "browser_binding_id": binding.binding_id}
     return {"ok": True, "message": "Task started in background"}
 
 

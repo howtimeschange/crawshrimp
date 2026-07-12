@@ -80,6 +80,18 @@ class BrowserBindingStore:
             row = conn.execute("SELECT * FROM browser_runtimes WHERE runtime_id = ?", (runtime_id,)).fetchone()
             return dict(row) if row else None
 
+    def get_active_runtime(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM browser_runtimes
+                WHERE status = 'active'
+                ORDER BY last_heartbeat_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            return dict(row) if row else None
+
     def insert_binding(self, request: BrowserBindingRequest) -> dict[str, Any]:
         binding_id = f"bb_{uuid.uuid4().hex}"
         now = utc_now()
