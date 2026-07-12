@@ -30,6 +30,19 @@ async function createCdpSession(webSocketDebuggerUrl) {
   const emitter = new EventEmitter()
   const pending = new Map()
   let nextId = 1
+  let fatalEmitted = false
+
+  function rejectPending(error) {
+    for (const { reject } of pending.values()) reject(error)
+    pending.clear()
+  }
+
+  function emitFatal(error) {
+    rejectPending(error)
+    if (fatalEmitted) return
+    fatalEmitted = true
+    emitter.emit('fatal', publicError(error))
+  }
 
   ws.addEventListener('message', event => {
     const payload = parseJsonPayload(event.data)
@@ -45,8 +58,11 @@ async function createCdpSession(webSocketDebuggerUrl) {
 
   ws.addEventListener('close', () => {
     const error = new Error('CDP socket closed')
-    for (const { reject } of pending.values()) reject(error)
-    pending.clear()
+    emitFatal(error)
+  })
+
+  ws.addEventListener('error', event => {
+    emitFatal(event.error || new Error('CDP socket error'))
   })
 
   emitter.send = (method, params = {}) => {
@@ -103,7 +119,9 @@ class ScreencastPump {
     this.transferInFlight = false
     this.frameSeq = 0
     this.maxQueuedFrames = 0
+    this.fatalHandled = false
     this._onFrame = params => this.onFrame(params)
+    this._onFatal = error => this.onFatal(error)
   }
 
   async start(bootstrap = {}) {
@@ -115,6 +133,7 @@ class ScreencastPump {
       this.session = await this.connect(wsUrl)
       this.acceptingFrames = true
       this.session.on('Page.screencastFrame', this._onFrame)
+      this.session.on?.('fatal', this._onFatal)
       await this.session.send('Page.enable')
       await this.session.send('Runtime.enable')
       await this.session.send('Page.startScreencast', {
@@ -128,6 +147,18 @@ class ScreencastPump {
     } catch (error) {
       await this.stop()
       throw publicError(error)
+    }
+  }
+
+  onFatal(error) {
+    if (this.fatalHandled || this.stopped) return
+    this.fatalHandled = true
+    this.acceptingFrames = false
+    this.latestFrame = null
+    try {
+      this.onError(publicError(error, 'screencast socket failed'))
+    } finally {
+      this.stop().catch(() => {})
     }
   }
 
@@ -182,6 +213,7 @@ class ScreencastPump {
     this.session = null
     if (!session) return
     if (typeof session.off === 'function') session.off('Page.screencastFrame', this._onFrame)
+    if (typeof session.off === 'function') session.off('fatal', this._onFatal)
     const errors = []
     if (this.screencastStarted) {
       try {

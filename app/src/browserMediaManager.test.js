@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 const test = require('node:test')
 
-const { BrowserMediaManager } = require('./browserMediaManager')
+const { BrowserMediaManager, resolveTargetWebSocket } = require('./browserMediaManager')
 
 class FakePort extends EventEmitter {
   constructor(label) {
@@ -34,9 +34,10 @@ function sender(id, url = 'http://127.0.0.1:5173/') {
 }
 
 function makePumpFactory(events) {
-  return ({ bindingId, onFrameReady }) => {
+  return ({ bindingId, onFrameReady, onError }) => {
     const pump = {
       bindingId,
+      onError,
       started: false,
       stopped: false,
       async start(bootstrap) {
@@ -47,6 +48,9 @@ function makePumpFactory(events) {
       async stop() {
         events.push(['stop', bindingId])
         this.stopped = true
+      },
+      fail(error = new Error('fatal')) {
+        return this.onError?.(error)
       },
       emitFrame(payload = {}) {
         return onFrameReady({
@@ -197,4 +201,121 @@ test('force stop lets main-process lifecycle cleanup stop a subscription without
     ['start', 'bb-a', 'ws://private.test/devtools/page/a'],
     ['stop', 'bb-a'],
   ])
+})
+
+test('pump fatal errors force-stop only the owning active subscription and close its port', async () => {
+  const manager = makeManager()
+  const port = new FakePort('a')
+  const sub = await manager.startWatch('bb-a', port, sender('renderer-a'))
+
+  sub.pump.fail(new Error('socket died at ws://private.test/devtools/page/a'))
+  await new Promise(resolve => setImmediate(resolve))
+
+  assert.equal(manager.active, null)
+  assert.equal(manager.subscriptions.size, 0)
+  assert.equal(sub.pump.stopped, true)
+  assert.equal(port.closed, true)
+})
+
+test('late fatal errors from an old focused pump do not stop the new subscription', async () => {
+  const manager = makeManager()
+  const portA = new FakePort('a')
+  const portB = new FakePort('b')
+  const subA = await manager.startWatch('bb-a', portA, sender('renderer-a'))
+  const subB = await manager.startWatch('bb-b', portB, sender('renderer-a'))
+
+  subA.pump.fail(new Error('old socket close'))
+  await new Promise(resolve => setImmediate(resolve))
+
+  assert.equal(manager.active, subB)
+  assert.equal(manager.subscriptions.has(subB.subscriptionId), true)
+  assert.equal(portB.closed, false)
+})
+
+test('port close cleanup catches pump stop failures without unhandled rejection', async () => {
+  const events = []
+  const manager = makeManager({
+    createPump: ({ bindingId }) => ({
+      async start() {
+        events.push(['start', bindingId])
+      },
+      async stop() {
+        events.push(['stop', bindingId])
+        throw new Error('Page.stopScreencast failed at ws://private.test/devtools/page/a')
+      },
+    }),
+  })
+  const unhandled = []
+  const onUnhandled = reason => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const port = new FakePort('a')
+    await manager.startWatch('bb-a', port, sender('renderer-a'))
+    port.close()
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+
+    assert.deepEqual(unhandled, [])
+    assert.equal(manager.active, null)
+    assert.equal(manager.subscriptions.size, 0)
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+})
+
+test('open-real-window owner gate requires active binding and the same trusted sender', async () => {
+  const manager = makeManager()
+  const owner = sender('renderer-a')
+  const foreign = sender('renderer-b')
+
+  assert.throws(() => manager.assertBindingOwner('bb-a', owner), /active watch/i)
+
+  await manager.startWatch('bb-a', new FakePort('a'), owner)
+
+  assert.equal(manager.assertBindingOwner('bb-a', owner), true)
+  assert.throws(() => manager.assertBindingOwner('bb-b', owner), /binding owner/i)
+  assert.throws(() => manager.assertBindingOwner('bb-a', foreign), /binding owner/i)
+  assert.throws(() => manager.assertBindingOwner('bb-a', sender('evil', 'https://evil.test/')), /untrusted/i)
+})
+
+test('resolves the exact target page WebSocket from private bootstrap metadata', async () => {
+  const requested = []
+  const wsUrl = await resolveTargetWebSocket({
+    browser_binding_id: 'bb-a',
+    target_id: 'target-a',
+    cdp_base_url: 'http://127.0.0.1:9222',
+    browser_ws_url: 'ws://127.0.0.1:9222/devtools/browser/private',
+  }, async url => {
+    requested.push(String(url))
+    return {
+      ok: true,
+      json: async () => [
+        { id: 'target-b', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/b' },
+        { id: 'target-a', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/a' },
+      ],
+    }
+  })
+
+  assert.deepEqual(requested, ['http://127.0.0.1:9222/json/list'])
+  assert.equal(wsUrl, 'ws://127.0.0.1:9222/devtools/page/a')
+})
+
+test('missing target resolution rejects without leaking private bootstrap metadata', async () => {
+  await assert.rejects(
+    () => resolveTargetWebSocket({
+      browser_binding_id: 'bb-a',
+      target_id: 'target-a',
+      cdp_base_url: 'http://127.0.0.1:9222',
+      browser_ws_url: 'ws://127.0.0.1:9222/devtools/browser/private',
+      profile_path: '/tmp/private-profile',
+    }, async () => ({
+      ok: true,
+      json: async () => [{ id: 'target-b', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/b' }],
+    })),
+    error => {
+      assert.match(String(error.message), /target/)
+      assert.doesNotMatch(String(error.message), /target-a|9222|private-profile|ws:\/\//)
+      return true
+    },
+  )
 })

@@ -85,7 +85,7 @@ class BrowserMediaManager {
         bindingId: safeBindingId,
         viewportRevision,
         onFrameReady: frame => this.deliverFrame(subscriptionId, frame),
-        onError: () => {},
+        onError: error => this.handlePumpError(subscriptionId, error),
       })
       subscription.pump = pump
       this.armPort(subscription)
@@ -106,6 +106,17 @@ class BrowserMediaManager {
     }
     await this.stopSubscription(subscription)
     return { ok: true }
+  }
+
+  assertBindingOwner(bindingId, senderFrame) {
+    const safeBindingId = normalizeBindingId(bindingId)
+    this.assertTrusted(senderFrame)
+    const subscription = this.active
+    if (!subscription) throw new Error('no active watch subscription')
+    if (subscription.bindingId !== safeBindingId || !sameSender(subscription.senderFrame, senderFrame)) {
+      throw new Error('binding owner mismatch')
+    }
+    return true
   }
 
   async forceStopWatch(subscriptionId) {
@@ -131,11 +142,17 @@ class BrowserMediaManager {
 
   armPort(subscription) {
     const stop = () => {
-      void this.stopSubscription(subscription, { allowAnySender: true })
+      this.stopSubscription(subscription, { allowAnySender: true }).catch(() => {})
     }
     if (typeof subscription.port.once === 'function') subscription.port.once('close', stop)
     if (typeof subscription.port.on === 'function') subscription.port.on('messageerror', stop)
     if (typeof subscription.port.start === 'function') subscription.port.start()
+  }
+
+  handlePumpError(subscriptionId, _error) {
+    const subscription = this.subscriptions.get(subscriptionId)
+    if (!subscription || this.active !== subscription) return
+    this.stopSubscription(subscription, { allowAnySender: true }).catch(() => {})
   }
 
   deliverFrame(subscriptionId, frame) {
@@ -164,7 +181,14 @@ class BrowserMediaManager {
     subscription.active = false
     if (this.active === subscription) this.active = null
     this.subscriptions.delete(subscription.subscriptionId)
-    await subscription.pump?.stop?.()
+    try {
+      subscription.port?.close?.()
+    } catch {}
+    try {
+      await subscription.pump?.stop?.()
+    } catch (error) {
+      subscription.cleanupError = error
+    }
   }
 }
 

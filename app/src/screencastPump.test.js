@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 const test = require('node:test')
 
-const { ScreencastPump } = require('./screencastPump')
+const { ScreencastPump, createCdpSession } = require('./screencastPump')
 
 function deferred() {
   let resolve
@@ -36,6 +36,51 @@ function frame(session, id, data = `jpeg-${id}`) {
     data: Buffer.from(data).toString('base64'),
     metadata: { deviceWidth: 1200 + id, deviceHeight: 800 },
   })
+}
+
+class FakeWebSocket {
+  static OPEN = 1
+  static CONNECTING = 0
+  static instances = []
+
+  constructor(url) {
+    this.url = url
+    this.readyState = FakeWebSocket.CONNECTING
+    this.listeners = new Map()
+    this.sent = []
+    FakeWebSocket.instances.push(this)
+  }
+
+  addEventListener(name, handler, options = {}) {
+    const handlers = this.listeners.get(name) || []
+    handlers.push({ handler, once: Boolean(options.once) })
+    this.listeners.set(name, handlers)
+  }
+
+  dispatch(name, event = {}) {
+    const handlers = [...(this.listeners.get(name) || [])]
+    this.listeners.set(name, (this.listeners.get(name) || []).filter(item => !item.once))
+    for (const item of handlers) item.handler(event)
+  }
+
+  open() {
+    this.readyState = FakeWebSocket.OPEN
+    this.dispatch('open')
+  }
+
+  send(payload) {
+    this.sent.push(JSON.parse(payload))
+  }
+
+  close() {
+    this.readyState = 3
+    this.dispatch('close')
+  }
+
+  fail(error) {
+    this.readyState = 3
+    this.dispatch('error', { error })
+  }
 }
 
 test('acks screencast frames before handing JPEG bytes to the consumer', async () => {
@@ -137,4 +182,54 @@ test('start failure cleans up the CDP session and redacts private bootstrap from
     },
   )
   assert.equal(session.closed, 1)
+})
+
+test('CDP session rejects pending commands and emits one redacted fatal event on socket close', async () => {
+  const originalWebSocket = global.WebSocket
+  global.WebSocket = FakeWebSocket
+  FakeWebSocket.instances = []
+  try {
+    const creating = createCdpSession('ws://private.test/devtools/page/1')
+    await new Promise(resolve => setImmediate(resolve))
+    const socket = FakeWebSocket.instances[0]
+    socket.open()
+    const session = await creating
+    const fatalEvents = []
+    session.on('fatal', error => fatalEvents.push(error))
+
+    const pending = session.send('Runtime.evaluate', { expression: '1 + 1' })
+    socket.close()
+    socket.close()
+
+    await assert.rejects(pending, /CDP socket closed/)
+    assert.equal(fatalEvents.length, 1)
+    assert.match(String(fatalEvents[0].message), /CDP socket closed/)
+    assert.doesNotMatch(String(fatalEvents[0].message), /private\.test|ws:\/\//)
+  } finally {
+    global.WebSocket = originalWebSocket
+  }
+})
+
+test('CDP session emits one redacted fatal event on socket error', async () => {
+  const originalWebSocket = global.WebSocket
+  global.WebSocket = FakeWebSocket
+  FakeWebSocket.instances = []
+  try {
+    const creating = createCdpSession('ws://private.test/devtools/page/1')
+    await new Promise(resolve => setImmediate(resolve))
+    const socket = FakeWebSocket.instances[0]
+    socket.open()
+    const session = await creating
+    const fatalEvents = []
+    session.on('fatal', error => fatalEvents.push(error))
+
+    socket.fail(new Error('socket error at ws://private.test/devtools/page/1'))
+    socket.fail(new Error('second error at ws://private.test/devtools/page/1'))
+
+    assert.equal(fatalEvents.length, 1)
+    assert.match(String(fatalEvents[0].message), /socket error/)
+    assert.doesNotMatch(String(fatalEvents[0].message), /private\.test|ws:\/\//)
+  } finally {
+    global.WebSocket = originalWebSocket
+  }
 })

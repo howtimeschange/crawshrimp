@@ -21,6 +21,7 @@ test('main exposes watch IPC only through secure trusted handlers', () => {
   assert.match(source, /render-process-gone/)
   assert.match(source, /did-navigate/)
   assert.match(source, /browserMediaManager\.stopAll\(\)[\s\S]*stopManagedChromeFromState/)
+  assert.match(source, /browserMediaManager\.assertBindingOwner\(safeBindingId, event\.senderFrame\)[\s\S]*media-bootstrap/)
 })
 
 test('preload exposes safe watch controls and port subscription without arbitrary CDP', () => {

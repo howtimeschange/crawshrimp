@@ -2213,8 +2213,9 @@ secureHandle('browser:stop-watch', async (event, subscriptionId) => {
   return browserMediaManager.stopWatch(subscriptionId, event.senderFrame)
 })
 
-secureHandle('browser:open-real-window', async (_, bindingId) => {
+secureHandle('browser:open-real-window', async (event, bindingId) => {
   const safeBindingId = assertShortText(bindingId, 'bindingId', 160)
+  browserMediaManager.assertBindingOwner(safeBindingId, event.senderFrame)
   await mainApiCall('POST', `/browser/bindings/${encodeURIComponent(safeBindingId)}/media-bootstrap`, {}, {
     ensureReady: false,
     timeoutMs: 5000,
