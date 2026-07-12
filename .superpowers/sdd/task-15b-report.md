@@ -351,6 +351,151 @@ Result: passed with no output.
 
 - None known after the validation above.
 
+# Task 15 quality review fixes
+
+## RED Evidence
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_scripts_run_waits_for_exact_approval_before_dispatch_and_terminal_success -v
+```
+
+Initial result: failed because the approval decision response still exposed raw approval fields, including `nonce`.
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding.BrowserRunBindingTests.test_agent_runtime_bridge_stops_dispatched_run_through_run_control -v
+```
+
+Initial result: failed because the dispatched runtime handle did not expose the task-control JID required to stop the live background task.
+
+Command:
+
+```bash
+cd app && node --test src/renderer/utils/agentWorkbenchState.test.js
+```
+
+Initial result: failed because real backend `approval_required` events with top-level evidence fields did not populate `pendingApproval.evidence`.
+
+## GREEN Evidence
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_scripts_run_waits_for_exact_approval_before_dispatch_and_terminal_success -v
+```
+
+Result:
+
+```text
+Ran 1 test in 0.014s
+OK
+```
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding.BrowserRunBindingTests.test_agent_runtime_bridge_stops_dispatched_run_through_run_control -v
+```
+
+Result:
+
+```text
+Ran 1 test in 0.027s
+OK
+```
+
+Command:
+
+```bash
+cd app && node --test src/renderer/utils/agentWorkbenchState.test.js
+```
+
+Result:
+
+```text
+1..7
+# tests 7
+# pass 7
+# fail 0
+```
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approval_orchestration tests.test_agent_api tests.test_agent_approvals tests.test_agent_c1_tools tests.test_agent_store -v
+```
+
+Result:
+
+```text
+Ran 71 tests in 1.531s
+OK
+```
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding tests.test_api_task_lifecycle -v
+```
+
+Result:
+
+```text
+Ran 64 tests in 26.091s
+OK
+```
+
+Command:
+
+```bash
+cd app && node --test src/agentWorkerSupervisor.test.js src/renderer/utils/agentWorkbenchState.test.js agent-worker/test/runtimeAdapter.test.mjs agent-worker/test/qualityFixes.test.mjs
+```
+
+Result:
+
+```text
+1..40
+# tests 40
+# pass 40
+# fail 0
+```
+
+Command:
+
+```bash
+cd app && npm test
+```
+
+Result:
+
+```text
+1..315
+# tests 315
+# pass 315
+# fail 0
+```
+
+Command:
+
+```bash
+git diff --check
+```
+
+Result: passed with no output.
+
+## Implementation Notes
+
+- Agent approval decision endpoints now return a public DTO only, keeping nonce, hashes, canonical arguments, and runtime handles out of allow/reject responses.
+- Dispatched agent runtime handles now carry the control JID separately from the run UID, and cancellation waits for the live background task to finish cleanup before reporting terminal state.
+- The agent workbench reducer now normalizes real backend top-level approval evidence fields into the nested evidence object expected by the approval card, while still only accepting local artifact URLs under `/agent/approval-evidence/`.
+
+## Concerns
+
+- None known after the validation above.
+
 # Task 15 spec review fixes
 
 Status: DONE

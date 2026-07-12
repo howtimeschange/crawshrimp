@@ -440,36 +440,63 @@ class BrowserRunBindingTests(unittest.IsolatedAsyncioTestCase):
         original_concurrency = api_server.run_concurrency
         original_guard = api_server.runtime_install_guard
         original_controls = dict(api_server._run_controls)
+        original_status = dict(api_server._run_status)
         background_started = asyncio.Event()
-        release_background = asyncio.Event()
+        cancellation_started = asyncio.Event()
+        release_cancellation_cleanup = asyncio.Event()
 
-        async def fake_background(*args, **kwargs):
+        async def fake_execute(*args, **kwargs):
             background_started.set()
-            await release_background.wait()
+            run_id = kwargs.get("run_id")
+            api_server._run_status["temu::goods_data"] = {
+                "status": "running",
+                "run_id": run_id,
+                "adapter_id": "temu",
+                "task_id": "goods_data",
+            }
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancellation_started.set()
+                await release_cancellation_cleanup.wait()
+                data_sink.stop_run(run_id, 0, [], "cancelled")
+                raise
 
         try:
             api_server.browser_workspace = self.service
             api_server.run_concurrency = api_server.RunConcurrency(global_limit=2)
             api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
             api_server._run_controls.clear()
+            api_server._run_status.clear()
             bridge = api_server.AgentRuntimeBridge()
             with patch("core.api_server.adapter_loader.scan_all", return_value=None), \
                     patch("core.api_server.adapter_loader.get_adapter", return_value=FakeAdapter()), \
-                    patch("core.api_server._run_task_background", new=fake_background), \
+                    patch("core.api_server._execute_task", new=fake_execute), \
                     patch("core.api_server._create_browser_workspace_target", new=AsyncMock(return_value={"id": "target-bridge-stop", "url": "https://agentseller.temu.com/newon/goods-data"})):
                 prepared = await bridge.prepare_run("temu", "goods_data", {"mode": "new"})
                 runtime_handle = await bridge.dispatch_prepared_run(prepared["prepared_id"])
                 await asyncio.wait_for(background_started.wait(), timeout=1)
+                self.assertEqual(runtime_handle["run_uid"], prepared["run_uid"])
+                self.assertEqual(runtime_handle["control_jid"], "temu::goods_data")
+                self.assertNotEqual(runtime_handle["control_jid"], runtime_handle["run_uid"])
 
-                terminal = await bridge.stop_dispatched_run(runtime_handle, reason="cancelled")
+                stop_task = asyncio.create_task(bridge.stop_dispatched_run(runtime_handle, reason="cancelled"))
+                await asyncio.wait_for(cancellation_started.wait(), timeout=1)
+                await asyncio.sleep(0)
+                self.assertFalse(stop_task.done())
+                self.assertEqual(self.store.get_binding(prepared["browser_binding_id"])["state"], "bound")
 
-            self.assertEqual(terminal["status"], "cancelled")
+                release_cancellation_cleanup.set()
+                terminal = await asyncio.wait_for(stop_task, timeout=1)
+
+            self.assertEqual(terminal["status"], "stopped")
             self.assertTrue(terminal["terminal"])
             self.assertFalse(terminal["success"])
-            self.assertEqual(data_sink.get_run(prepared["task_run_id"])["status"], "cancelled")
-            self.assertEqual(self.store.get_binding(prepared["browser_binding_id"])["state"], "bound")
+            self.assertEqual(data_sink.get_run(prepared["task_run_id"])["status"], "stopped")
+            self.assertEqual(self.store.get_binding(prepared["browser_binding_id"])["state"], "released")
+            self.assertEqual(api_server.runtime_install_guard.readiness()["blockers"], [])
         finally:
-            release_background.set()
+            release_cancellation_cleanup.set()
             for control in list(api_server._run_controls.values()):
                 task_handle = control.get("task") if isinstance(control, dict) else None
                 if task_handle and not task_handle.done():
@@ -481,6 +508,8 @@ class BrowserRunBindingTests(unittest.IsolatedAsyncioTestCase):
             api_server.runtime_install_guard = original_guard
             api_server._run_controls.clear()
             api_server._run_controls.update(original_controls)
+            api_server._run_status.clear()
+            api_server._run_status.update(original_status)
 
     async def test_agent_runtime_bridge_recovery_releases_and_closes_verified_owned_target_once(self):
         from core import api_server

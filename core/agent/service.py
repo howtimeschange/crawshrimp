@@ -665,6 +665,16 @@ class AgentService:
             "scope": "tool_call",
         }
 
+    def _public_approval_decision_payload(self, approval: dict, decision: str) -> dict:
+        return {
+            "approval_id": approval["approval_id"],
+            "state": approval["state"],
+            "decision": str(decision or ""),
+            "turn_id": approval.get("turn_id", ""),
+            "tool_call_id": approval.get("tool_call_id", ""),
+            "canonical_tool": approval.get("canonical_tool", ""),
+        }
+
     async def decide_approval(self, approval_id: str, decision: str) -> dict:
         normalized = str(decision or "").strip()
         intent = self.store.get_prepared_intent_by_approval(approval_id)
@@ -672,7 +682,7 @@ class AgentService:
             return ApprovalService(self.store).decide(approval_id, normalized)
         if normalized == "reject":
             await self._terminalize_prepared_intent(intent, "rejected", "approval_rejected")
-            return self.store.get_approval(approval_id)
+            return self._public_approval_decision_payload(self.store.get_approval(approval_id), normalized)
         if normalized not in {"allow_once", "allow_session"}:
             raise ValueError("approval decision must be allow_once, allow_session, or reject")
         with self.store.transaction(immediate=True) as conn:
@@ -790,7 +800,7 @@ class AgentService:
             raise RuntimeError("prepared approval has no live waiter")
         if not waiter.done():
             waiter.set_result(runtime_handle)
-        return consumed
+        return self._public_approval_decision_payload(consumed, normalized)
 
     async def _finish_claimed_terminal_cleanup(self, intent: dict, target: str, reason: str) -> dict:
         cleanup_state = intent.get("_previous_state") or intent.get("state")

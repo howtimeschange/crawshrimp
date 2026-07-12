@@ -104,12 +104,14 @@ function reduceAgentEvent(state, event) {
   } else if (type === 'step_started' || type === 'step_completed' || type === 'tool_call' || type === 'tool_result') {
     appendStep(current, event, payload, type)
   } else if (type === 'approval_required') {
+    const evidence = normalizeApprovalEvidence(payload)
     current.pendingApproval = {
       approval_id: String(payload.approval_id || payload.id || ''),
       title: payload.title || payload.name || '需要确认后继续',
       description: payload.description || payload.summary || '',
       risk: payload.risk || payload.risk_level || 'L2',
       ...payload,
+      ...(evidence ? { evidence } : {}),
     }
     current.approvalStatus = 'pending'
   } else if (type === 'approval_decided' || type === 'approval_resolved') {
@@ -143,6 +145,23 @@ function cloneSession(session) {
 
 function turnSequenceKey(turnId, sequence) {
   return `${String(turnId || '__session__')}:${Number(sequence || 0) || 0}`
+}
+
+function normalizeApprovalEvidence(payload = {}) {
+  const nested = payload.evidence && typeof payload.evidence === 'object'
+    ? payload.evidence
+    : payload.approval_evidence && typeof payload.approval_evidence === 'object'
+      ? payload.approval_evidence
+      : null
+  if (nested) return nested
+  const artifactUrl = String(payload.evidence_url || payload.safe_evidence_url || '').trim()
+  if (!artifactUrl && !payload.evidence_hash && !payload.url && !payload.captured_at) return null
+  return {
+    artifact_hash: payload.evidence_hash || payload.artifact_hash || '',
+    artifact_url: artifactUrl.startsWith('/agent/approval-evidence/') ? artifactUrl : '',
+    url: payload.url || '',
+    captured_at: payload.captured_at || '',
+  }
 }
 
 export function currentTurnCursor(state) {

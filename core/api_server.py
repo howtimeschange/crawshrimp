@@ -240,7 +240,8 @@ class AgentRuntimeBridge:
             self._cancelled_prepared_ids.add(safe_id)
             raise
         return {
-            "run_id": result.get("run_uid") or prepared.run_uid or prepared.primary_jid,
+            "run_id": prepared.primary_jid,
+            "control_jid": prepared.primary_jid,
             "run_uid": prepared.run_uid,
             "task_run_id": prepared.run_id,
             "browser_binding_id": prepared.binding_id,
@@ -265,19 +266,21 @@ class AgentRuntimeBridge:
 
     async def stop_dispatched_run(self, runtime_handle: dict, reason: str = "cancelled") -> dict:
         handle = dict(runtime_handle or {})
-        jid = str(handle.get("run_id") or handle.get("run_uid") or "").strip()
+        jid = str(handle.get("control_jid") or handle.get("run_id") or "").strip()
+        task = None
         if jid:
+            control = _run_controls.get(jid)
+            task = control.get("task") if isinstance(control, dict) else None
             try:
                 _stop_run_jid(jid)
             except HTTPException as exc:
                 if exc.status_code != 409:
                     raise
-        task_run_id = handle.get("task_run_id")
-        if task_run_id is not None:
+        if task is not None:
             try:
-                data_sink.mark_run_terminal(int(task_run_id), "cancelled", str(reason or "cancelled"))
-            except Exception:
-                logger.debug("failed to mark dispatched run terminal during stop", exc_info=True)
+                await task
+            except asyncio.CancelledError:
+                pass
         return await self.wait_run_terminal(handle)
 
     async def recover_prepared_intent(self, intent: dict, status: str = "interrupted", reason: str = "gateway_recovered") -> dict:
@@ -5651,6 +5654,18 @@ class AgentApprovalDecisionRequest(BaseModel):
     decision: str
 
 
+def _public_agent_approval_decision_payload(approval: dict, decision: str = "") -> dict:
+    return {
+        "approval_id": approval["approval_id"],
+        "state": approval["state"],
+        "decision": str(decision or ""),
+        "turn_id": approval.get("turn_id", ""),
+        "tool_call_id": approval.get("tool_call_id", ""),
+        "canonical_tool": approval.get("canonical_tool", ""),
+        "scope": approval.get("scope", ""),
+    }
+
+
 class AgentApprovalConsumeRequest(BaseModel):
     invocation: ToolInvocation
 
@@ -6894,7 +6909,8 @@ async def decide_agent_approval(approval_id: str, req: AgentApprovalDecisionRequ
         service = _get_agent_service()
         if service.store.get_prepared_intent_by_approval(approval_id) is not None:
             return await service.decide_approval(approval_id, req.decision)
-        return ApprovalService(service.store).decide(approval_id, req.decision)
+        decided = ApprovalService(service.store).decide(approval_id, req.decision)
+        return _public_agent_approval_decision_payload(decided, req.decision)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent approval not found") from exc
     except ApprovalStateConflict as exc:

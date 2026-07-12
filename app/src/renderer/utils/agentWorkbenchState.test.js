@@ -21,6 +21,31 @@ test('event reducer de-duplicates sequence and keeps approval pending', () => {
   assert.equal(state.messages.length, 1)
 })
 
+test('approval_required normalizes real backend evidence payload for the approval card', () => {
+  const state = reduceAgentEvents(emptyAgentWorkbenchState(), [
+    {
+      sequence: 1,
+      type: 'approval_required',
+      payload: {
+        approval_id: 'approval-real',
+        canonical_tool: 'scripts.run',
+        evidence_hash: 'sha256:evidence-real',
+        evidence_url: '/agent/approval-evidence/binding-1/public.png',
+        url: 'https://agentseller.temu.com/newon/goods-data',
+        captured_at: '2026-07-13T00:00:00+00:00',
+      },
+    },
+  ])
+
+  assert.equal(state.pendingApproval.approval_id, 'approval-real')
+  assert.deepEqual(state.pendingApproval.evidence, {
+    artifact_hash: 'sha256:evidence-real',
+    artifact_url: '/agent/approval-evidence/binding-1/public.png',
+    url: 'https://agentseller.temu.com/newon/goods-data',
+    captured_at: '2026-07-13T00:00:00+00:00',
+  })
+})
+
 test('event reducer keeps sessions and turns isolated while sharing provider selection', () => {
   let state = emptyAgentWorkbenchState()
   state = selectAgentSession(state, 'session-a')

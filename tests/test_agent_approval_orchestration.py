@@ -186,6 +186,12 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
         decided = await self.service.decide_approval(approval["approval_id"], "allow_once")
         self.assertEqual(decided["state"], "consumed")
+        self.assertEqual(decided["approval_id"], approval["approval_id"])
+        self.assertNotIn("nonce", decided)
+        self.assertNotIn("args_hash", decided)
+        self.assertNotIn("artifact_hash", decided)
+        self.assertNotIn("runtime_handle", decided)
+        self.assertNotIn("canonical_args", decided)
         self.assertEqual(self.bridge.dispatched, ["prepared-1"])
         self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "running")
         self.assertFalse(pending.done())
