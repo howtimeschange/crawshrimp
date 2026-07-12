@@ -828,14 +828,18 @@ class AgentService:
         return self.store.get_prepared_intent(intent["intent_id"])
 
     async def _terminalize_prepared_intent(self, intent: dict, target: str, reason: str) -> dict:
-        if intent.get("state") not in NONTERMINAL_PREPARED_STATES:
-            return self.store.get_prepared_intent(intent["intent_id"])
-        expected = NONTERMINAL_PREPARED_STATES | {target}
+        intent_id = str(intent.get("intent_id") or "")
+        if not intent_id:
+            raise KeyError("prepared intent id is required")
         try:
             with self.store.transaction(immediate=True) as conn:
+                current = self.store.get_prepared_intent(intent_id, conn=conn)
+                previous_state = current["state"]
+                if previous_state not in NONTERMINAL_PREPARED_STATES:
+                    return current
                 claimed = self.store.update_prepared_intent_state(
-                    intent["intent_id"],
-                    expected,
+                    intent_id,
+                    {previous_state},
                     target,
                     reason,
                     conn=conn,
@@ -847,10 +851,10 @@ class AgentService:
                     "interrupted": "rejected",
                 }.get(target)
                 if approval_state:
-                    self.store.set_approval_terminal_state(intent["approval_id"], approval_state, conn=conn)
+                    self.store.set_approval_terminal_state(current["approval_id"], approval_state, conn=conn)
         except Exception:
-            return self.store.get_prepared_intent(intent["intent_id"])
-        claimed["_previous_state"] = intent.get("state")
+            return self.store.get_prepared_intent(intent_id)
+        claimed["_previous_state"] = previous_state
         await self._finish_claimed_terminal_cleanup(claimed, target, reason)
         if target in {"cancelled", "interrupted", "expired"}:
             try:

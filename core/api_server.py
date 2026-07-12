@@ -298,15 +298,24 @@ class AgentRuntimeBridge:
             binding = browser_workspace.store.get_binding(binding_id)
             if binding:
                 owns_binding = (
-                    str(binding.get("run_uid") or "") == run_uid
+                    str(binding.get("binding_id") or "") == binding_id
+                    and str(binding.get("run_uid") or "") == run_uid
                     and str(binding.get("runtime_generation") or "") == runtime_generation
                     and int(binding.get("target_generation") or 0) == int(target_generation or 0)
                 )
-                if owns_binding:
+                target_id = str(binding.get("target_id") or "").strip()
+                active_state = str(binding.get("state") or "") in {"allocating", "bound", "paused", "human_controlled"}
+                if owns_binding and active_state:
                     try:
                         browser_workspace.release_binding(binding_id, run_uid)
                     except Exception:
                         logger.debug("recovered prepared intent binding release skipped", exc_info=True)
+                    else:
+                        if target_id:
+                            try:
+                                await _close_browser_workspace_target(target_id)
+                            except Exception:
+                                logger.debug("recovered prepared intent target close skipped", exc_info=True)
         return {"ok": True, "status": status}
 
     async def wait_run_terminal(self, runtime_handle: dict, signal=None) -> dict:

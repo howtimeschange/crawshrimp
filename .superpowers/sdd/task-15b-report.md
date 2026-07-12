@@ -350,3 +350,112 @@ Result: passed with no output.
 ## Concerns
 
 - None known after the validation above.
+
+# Task 15 spec review fixes
+
+Status: DONE
+
+## RED Evidence
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding.BrowserRunBindingTests.test_agent_runtime_bridge_recovery_releases_and_closes_verified_owned_target_once tests.test_browser_run_binding.BrowserRunBindingTests.test_agent_runtime_bridge_recovery_does_not_close_mismatched_generation_target -v
+```
+
+Result before fix:
+
+```text
+FAILED (failures=1)
+test_agent_runtime_bridge_recovery_releases_and_closes_verified_owned_target_once: [] != ['target-recover-owned']
+```
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_repeated_stale_dispatched_terminalization_stops_runtime_once -v
+```
+
+Result before fix:
+
+```text
+FAILED (failures=1)
+AssertionError: 2 != 1
+```
+
+## GREEN Evidence
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approval_orchestration tests.test_agent_api tests.test_agent_approvals tests.test_agent_c1_tools tests.test_agent_store -v
+```
+
+Result:
+
+```text
+Ran 71 tests in 1.510s
+OK
+```
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding tests.test_api_task_lifecycle -v
+```
+
+Result:
+
+```text
+Ran 64 tests in 26.075s
+OK
+```
+
+Command:
+
+```bash
+cd app && node --test src/agentWorkerSupervisor.test.js agent-worker/test/runtimeAdapter.test.mjs agent-worker/test/qualityFixes.test.mjs
+```
+
+Result:
+
+```text
+1..33
+# tests 33
+# pass 33
+# fail 0
+```
+
+Command:
+
+```bash
+cd app && npm test
+```
+
+Result:
+
+```text
+1..314
+# tests 314
+# pass 314
+# fail 0
+```
+
+Command:
+
+```bash
+git diff --check
+```
+
+Result: passed with no output.
+
+## Implementation Notes
+
+- Production `AgentRuntimeBridge.recover_prepared_intent()` now resolves the persisted binding, verifies binding ID, run UID, runtime generation, and target generation, releases under the exact run owner, closes exactly that verified active target, and marks the task run terminal.
+- Mismatched or unrelated recovery input fails closed for browser cleanup: no binding release and no target close.
+- Repeated recovery is idempotent because released/non-active bindings are not closed again.
+- Prepared-intent terminal cleanup now claims from the actual SQLite row state under `BEGIN IMMEDIATE`; terminal-to-same-terminal is no longer a cleanup claim, and stale caller-supplied state no longer drives dispatched stop ownership.
+
+## Concerns
+
+- None known after the validation above.

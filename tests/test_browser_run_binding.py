@@ -482,6 +482,88 @@ class BrowserRunBindingTests(unittest.IsolatedAsyncioTestCase):
             api_server._run_controls.clear()
             api_server._run_controls.update(original_controls)
 
+    async def test_agent_runtime_bridge_recovery_releases_and_closes_verified_owned_target_once(self):
+        from core import api_server
+
+        run_id = data_sink.begin_run("temu", "goods_data", run_uid="run_recover_owned", status="awaiting_approval")
+        binding = await self.service.allocate_for_run(
+            run_uid="run_recover_owned",
+            run_id=run_id,
+            adapter_id="temu",
+            task_id="goods_data",
+            entry_url="https://agentseller.temu.com/newon/goods-data",
+            site_scope="temu-seller",
+            create_target=AsyncMock(return_value={"id": "target-recover-owned", "url": "https://agentseller.temu.com/newon/goods-data"}),
+        )
+        bridge = api_server.AgentRuntimeBridge()
+        original_workspace = api_server.browser_workspace
+        closed_targets = []
+
+        async def close_target(target_id):
+            closed_targets.append(target_id)
+
+        try:
+            api_server.browser_workspace = self.service
+            with patch("core.api_server._close_browser_workspace_target", new=close_target):
+                first = await bridge.recover_prepared_intent({
+                    "run_uid": "run_recover_owned",
+                    "task_run_id": run_id,
+                    "browser_binding_id": binding.binding_id,
+                    "runtime_generation": binding.runtime_generation,
+                    "target_generation": binding.target_generation,
+                })
+                second = await bridge.recover_prepared_intent({
+                    "run_uid": "run_recover_owned",
+                    "task_run_id": run_id,
+                    "browser_binding_id": binding.binding_id,
+                    "runtime_generation": binding.runtime_generation,
+                    "target_generation": binding.target_generation,
+                })
+        finally:
+            api_server.browser_workspace = original_workspace
+
+        self.assertEqual(first["status"], "interrupted")
+        self.assertEqual(second["status"], "interrupted")
+        self.assertEqual(closed_targets, ["target-recover-owned"])
+        self.assertEqual(self.store.get_binding(binding.binding_id)["state"], "released")
+        self.assertEqual(data_sink.get_run(run_id)["status"], "cancelled")
+
+    async def test_agent_runtime_bridge_recovery_does_not_close_mismatched_generation_target(self):
+        from core import api_server
+
+        run_id = data_sink.begin_run("temu", "goods_data", run_uid="run_recover_mismatch", status="awaiting_approval")
+        binding = await self.service.allocate_for_run(
+            run_uid="run_recover_mismatch",
+            run_id=run_id,
+            adapter_id="temu",
+            task_id="goods_data",
+            entry_url="https://agentseller.temu.com/newon/goods-data",
+            site_scope="temu-seller",
+            create_target=AsyncMock(return_value={"id": "target-recover-mismatch", "url": "https://agentseller.temu.com/newon/goods-data"}),
+        )
+        bridge = api_server.AgentRuntimeBridge()
+        original_workspace = api_server.browser_workspace
+        closed_targets = []
+
+        async def close_target(target_id):
+            closed_targets.append(target_id)
+
+        try:
+            api_server.browser_workspace = self.service
+            with patch("core.api_server._close_browser_workspace_target", new=close_target):
+                await bridge.recover_prepared_intent({
+                    "run_uid": "run_recover_mismatch",
+                    "task_run_id": run_id,
+                    "browser_binding_id": binding.binding_id,
+                    "runtime_generation": "other-generation",
+                    "target_generation": binding.target_generation,
+                })
+        finally:
+            api_server.browser_workspace = original_workspace
+
+        self.assertEqual(closed_targets, [])
+        self.assertEqual(self.store.get_binding(binding.binding_id)["state"], "bound")
+
     async def test_agent_runtime_bridge_fails_closed_for_non_browser_prepared_run(self):
         from core import api_server
 

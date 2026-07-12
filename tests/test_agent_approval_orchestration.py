@@ -442,6 +442,37 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.cancelled, [])
         self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "cancelled")
 
+    async def test_repeated_stale_dispatched_terminalization_stops_runtime_once(self):
+        ref = await self._capability_ref()
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-stale-stop",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-stale-stop",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        stale_dispatched = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+
+        await asyncio.gather(
+            self.service._terminalize_prepared_intent(stale_dispatched, "cancelled", "user_cancelled"),
+            self.service._terminalize_prepared_intent(stale_dispatched, "cancelled", "user_cancelled"),
+        )
+        with self.assertRaisesRegex(RuntimeError, "script run failed: cancelled|user_cancelled"):
+            await asyncio.wait_for(pending, timeout=1)
+
+        self.assertEqual(len(self.bridge.stopped), 1)
+        terminal_events = [
+            e for e in self.store.list_events(self.turn["turn_id"], 0)
+            if e["type"] == "turn_status" and e["payload"].get("status") == "cancelled"
+        ]
+        self.assertEqual(len(terminal_events), 1)
+
     async def test_startup_recovery_interrupts_old_generation_intents_and_is_idempotent(self):
         ref = await self._capability_ref()
         with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
