@@ -1449,6 +1449,51 @@ def list_active_runs(statuses: Optional[Iterable[str]] = None) -> List[dict]:
         return [dict(row) for row in rows]
 
 
+def find_active_task_run_conflict(
+    adapter_id: str,
+    task_id: str,
+    instance_uid: str = "",
+    statuses: Optional[Iterable[str]] = None,
+) -> Optional[dict]:
+    """Return one active run that conflicts with the task or task instance."""
+    active_statuses = [
+        str(item or "").strip()
+        for item in (statuses or ("running", "pausing", "paused", "stopping"))
+        if str(item or "").strip()
+    ]
+    if not active_statuses:
+        return None
+    placeholders = ",".join("?" for _ in active_statuses)
+    adapter = str(adapter_id or "").strip()
+    task = str(task_id or "").strip()
+    uid = str(instance_uid or "").strip()
+    values: list[Any] = [*active_statuses, adapter, task]
+    instance_clause = ""
+    if uid:
+        instance_clause = """
+               OR EXISTS (
+                    SELECT 1
+                    FROM task_instance_runs tir
+                    WHERE tir.run_id = task_runs.id
+                      AND tir.instance_uid = ?
+               )
+        """
+        values.append(uid)
+    with _get_conn() as conn:
+        row = conn.execute(f"""
+            SELECT *
+            FROM task_runs
+            WHERE status IN ({placeholders})
+              AND (
+                    (adapter_id = ? AND task_id = ?)
+                    {instance_clause}
+              )
+            ORDER BY id DESC
+            LIMIT 1
+        """, values).fetchone()
+        return dict(row) if row else None
+
+
 def get_latest_run(adapter_id: str, task_id: str) -> Optional[dict]:
     with _get_conn() as conn:
         row = conn.execute("""

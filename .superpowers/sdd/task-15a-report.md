@@ -41,3 +41,33 @@ status: DONE
 ## Concerns
 
 - None.
+
+## Spec Review Fixes
+
+status: DONE
+
+### RED Evidence
+
+- `PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding.BrowserRunBindingTests.test_prepare_task_run_rejects_duplicate_awaiting_approval_until_cancelled tests.test_browser_run_binding.BrowserRunBindingTests.test_cancel_during_dispatch_lease_acquire_does_not_steal_dispatch_resources tests.test_browser_run_binding.BrowserRunBindingTests.test_prepare_task_run_cancellation_closes_created_target_and_marks_run_error -v`: RED before fix, 3 failures.
+  - Duplicate prepared run failed with `AssertionError: HTTPException not raised`.
+  - Dispatch/cancel interleaving failed with `AssertionError: 'cancelled' != 'dispatched'`.
+  - Repeated prepare cleanup cancellation failed with `AssertionError: True is not false`.
+
+### Fix Summary
+
+- Added SQLite-backed `data_sink.find_active_task_run_conflict(...)` and wired Browser Workspace prepare to reject conflicts in `running`, `pausing`, `paused`, `stopping`, and `awaiting_approval`.
+- Linked task-instance runs during prepare so prepared-but-undispatched instance runs are durable conflict authority before Adapter dispatch.
+- Held the prepared-run lock through dispatch validation, concurrency acquisition, guard start, run-control registration, and background ownership transfer. A concurrent cancel now waits and then no-ops once dispatch owns resources.
+- Moved prepared-run cancellation cleanup into a shared shielded helper and made prepare-allocation failure cleanup use `_await_cleanup_to_completion(...)`.
+
+### Test Results
+
+- `PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding.BrowserRunBindingTests.test_prepare_task_run_rejects_duplicate_awaiting_approval_until_cancelled tests.test_browser_run_binding.BrowserRunBindingTests.test_cancel_during_dispatch_lease_acquire_does_not_steal_dispatch_resources tests.test_browser_run_binding.BrowserRunBindingTests.test_prepare_task_run_cancellation_closes_created_target_and_marks_run_error -v`: PASS, 3 tests.
+- `PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding -v`: PASS, 15 tests.
+- `PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding tests.test_api_task_lifecycle -v`: PASS, 54 tests.
+- `PYTHONPATH=. python3 -m unittest tests.test_browser_concurrency tests.test_browser_session_binding tests.test_agent_browser_binding tests.test_agent_approval_screenshot -v`: PASS, 19 tests.
+- `git diff --check`: PASS.
+
+### Concerns
+
+- None.
