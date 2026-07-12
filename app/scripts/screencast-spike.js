@@ -182,7 +182,10 @@ async function createOwnedFrameTarget(cdpBaseUrl, fetchImpl = fetch) {
 
 async function closeOwnedFrameTarget(cdpBaseUrl, targetId, fetchImpl = fetch) {
   if (!targetId) return
-  await fetchImpl(new URL(`/json/close/${encodeURIComponent(targetId)}`, cdpBaseUrl))
+  const response = await fetchImpl(new URL(`/json/close/${encodeURIComponent(targetId)}`, cdpBaseUrl))
+  if (!response.ok) {
+    throw new Error(`failed to close owned CDP target: ${response.status} ${response.statusText}`)
+  }
 }
 
 async function connectToTarget(target) {
@@ -250,6 +253,28 @@ async function exerciseReloadAndSecondClient(session, durationMs) {
   }
 }
 
+async function cleanupCdpSession(session, { stopScreencast }) {
+  const errors = []
+
+  if (stopScreencast) {
+    try {
+      await session.send('Page.stopScreencast')
+    } catch (error) {
+      errors.push(error)
+    }
+  }
+
+  try {
+    await session.close()
+  } catch (error) {
+    errors.push(error)
+  }
+
+  if (errors.length === 1) return errors[0]
+  if (errors.length > 1) return new AggregateError(errors, 'CDP session cleanup failed')
+  return null
+}
+
 async function runScreencastSpike({ connect = connectToCdpPage, cdpBaseUrl, durationMs = 30_000, slowConsumerMs = 0, diagnostics = null }) {
   const session = await connect(cdpBaseUrl)
   let queued = null
@@ -259,6 +284,9 @@ async function runScreencastSpike({ connect = connectToCdpPage, cdpBaseUrl, dura
   let maxQueuedFrames = 0
   let acceptingFrames = true
   let frameError = null
+  let screencastStarted = false
+  let result = null
+  let primaryError = null
 
   session.on('Page.screencastFrame', async ({ data, sessionId }) => {
     if (!acceptingFrames) return
@@ -284,25 +312,33 @@ async function runScreencastSpike({ connect = connectToCdpPage, cdpBaseUrl, dura
     drawing = false
   })
 
-  await session.send('Page.enable')
-  await session.send('Runtime.enable')
-  await session.send('Page.startScreencast', {
-    format: 'jpeg',
-    quality: 55,
-    maxWidth: 1280,
-    maxHeight: 720,
-    everyNthFrame: 1,
-  })
-
   try {
-    const result = await exerciseReloadAndSecondClient(session, durationMs)
+    await session.send('Page.enable')
+    await session.send('Runtime.enable')
+    await session.send('Page.startScreencast', {
+      format: 'jpeg',
+      quality: 55,
+      maxWidth: 1280,
+      maxHeight: 720,
+      everyNthFrame: 1,
+    })
+    screencastStarted = true
+
+    const exerciseResult = await exerciseReloadAndSecondClient(session, durationMs)
     if (frameError) throw frameError
-    return { frames, acks, maxQueuedFrames, ...result }
-  } finally {
-    acceptingFrames = false
-    await session.send('Page.stopScreencast')
-    await session.close()
+    result = { frames, acks, maxQueuedFrames, ...exerciseResult }
+  } catch (error) {
+    primaryError = error
   }
+
+  acceptingFrames = false
+  const cleanupError = await cleanupCdpSession(session, { stopScreencast: screencastStarted })
+  if (primaryError) {
+    if (cleanupError) primaryError.cleanupError = cleanupError
+    throw primaryError
+  }
+  if (cleanupError) throw cleanupError
+  return result
 }
 
 function defaultMinLiveFrames(durationMs, slowConsumerMs) {
@@ -404,5 +440,6 @@ if (require.main === module) {
 module.exports = {
   runScreencastSpike,
   runLiveScreencastGate,
+  closeOwnedFrameTarget,
   connectToCdpPage,
 }

@@ -2,7 +2,7 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 
-const { runLiveScreencastGate, runScreencastSpike } = require('./screencast-spike')
+const { closeOwnedFrameTarget, runLiveScreencastGate, runScreencastSpike } = require('./screencast-spike')
 
 function fakeCdpWithReloadAndSecondClient() {
   const sent = []
@@ -148,4 +148,59 @@ test('live gate creates and closes an owned target when frame volume is insuffic
     ['connect', 'owned-target'],
     ['close', 'http://127.0.0.1:9222', 'owned-target'],
   ])
+})
+
+test('closes the CDP session when setup fails after connect', async () => {
+  const sent = []
+  let closed = false
+  const session = new EventEmitter()
+  session.send = async (method, params = {}) => {
+    sent.push({ method, params })
+    if (method === 'Page.startScreencast') throw new Error('start failed')
+    return {}
+  }
+  session.close = async () => {
+    closed = true
+  }
+
+  await assert.rejects(
+    () => runScreencastSpike({ connect: async () => session, durationMs: 1 }),
+    /start failed/,
+  )
+
+  assert.equal(closed, true)
+  assert.deepEqual(sent.map(call => call.method), ['Page.enable', 'Runtime.enable', 'Page.startScreencast'])
+})
+
+test('closes the CDP session when stopping screencast fails', async () => {
+  let closed = false
+  const session = await fakeCdpWithReloadAndSecondClient()()
+  const originalSend = session.send
+  const originalClose = session.close
+  session.send = async (method, params = {}) => {
+    if (method === 'Page.stopScreencast') throw new Error('stop failed')
+    return originalSend(method, params)
+  }
+  session.close = async () => {
+    closed = true
+    await originalClose()
+  }
+
+  await assert.rejects(
+    () => runScreencastSpike({ connect: async () => session, durationMs: 10 }),
+    /stop failed/,
+  )
+
+  assert.equal(closed, true)
+})
+
+test('owned target close rejects non-OK CDP close responses', async () => {
+  await assert.rejects(
+    () => closeOwnedFrameTarget('http://127.0.0.1:9222', 'target-id', async () => ({
+      ok: false,
+      status: 500,
+      statusText: 'close failed',
+    })),
+    /failed to close owned CDP target: 500 close failed/,
+  )
 })
