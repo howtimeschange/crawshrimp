@@ -2,7 +2,7 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 
-const { runScreencastSpike } = require('./screencast-spike')
+const { runLiveScreencastGate, runScreencastSpike } = require('./screencast-spike')
 
 function fakeCdpWithReloadAndSecondClient() {
   const sent = []
@@ -88,4 +88,64 @@ test('acks every frame, keeps one queued frame, and permits a second CDP client'
     ],
   )
   assert.equal(connect.sent.filter(call => call.method === 'Page.screencastFrameAck').length, result.frames)
+})
+
+test('returns exactly the public spike result fields from the brief', async () => {
+  const result = await runScreencastSpike({
+    connect: fakeCdpWithReloadAndSecondClient(),
+    durationMs: 100,
+    slowConsumerMs: 20,
+  })
+
+  assert.deepEqual(Object.keys(result).sort(), [
+    'acks',
+    'frames',
+    'maxQueuedFrames',
+    'reloadRecovered',
+    'rssGrowthBytes',
+    'secondClientEvaluate',
+  ])
+})
+
+test('live gate creates and closes an owned target when frame volume is insufficient', async () => {
+  const calls = []
+  const target = { id: 'owned-target', webSocketDebuggerUrl: 'ws://owned-target' }
+
+  await assert.rejects(
+    () => runLiveScreencastGate({
+      cdpBaseUrl: 'http://127.0.0.1:9222',
+      durationMs: 20,
+      slowConsumerMs: 1,
+      minLiveFrames: 50,
+      createOwnedTarget: async (cdpBaseUrl) => {
+        calls.push(['create', cdpBaseUrl])
+        return target
+      },
+      closeOwnedTarget: async (cdpBaseUrl, targetId) => {
+        calls.push(['close', cdpBaseUrl, targetId])
+      },
+      connectToTarget: async (ownedTarget) => {
+        calls.push(['connect', ownedTarget.id])
+        const session = await fakeCdpWithReloadAndSecondClient()()
+        const originalSend = session.send
+        let emittedFrame = false
+        session.send = async (method, params = {}) => {
+          const result = await originalSend(method, params)
+          if (method === 'Page.startScreencast' && !emittedFrame) {
+            emittedFrame = true
+            await session.send('Page.stopScreencast')
+          }
+          return result
+        }
+        return session
+      },
+    }),
+    /insufficient live screencast frames/,
+  )
+
+  assert.deepEqual(calls, [
+    ['create', 'http://127.0.0.1:9222'],
+    ['connect', 'owned-target'],
+    ['close', 'http://127.0.0.1:9222', 'owned-target'],
+  ])
 })
