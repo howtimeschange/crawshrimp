@@ -32,6 +32,7 @@ const { createUpdateInstallCoordinator } = require('./updateInstallCoordinator')
 const { evaluateUpdatePlatform, resolveTestFeedUrl } = require('./updatePlatform')
 const { createAgentWorkerSupervisor } = require('./agentWorkerSupervisor')
 const { buildAgentWorkerEnv } = require('./agentWorkerProcess')
+const { buildPublicDesktopStatus } = require('./desktopStatus')
 const APP_METADATA = require('../package.json')
 
 const DEFAULT_API_PORT = parseInt(process.env.CRAWSHRIMP_PORT || '18765')
@@ -2119,22 +2120,20 @@ async function getDesktopStatus() {
   const backendHealth = await getBackendHealth()
   const backendAvailability = classifyBackendHealth(backendHealth, isCompatibleBackendRuntime)
   const chromeAvailable = (await probeChromeCdp()).ok
-  return {
-    api: backendAvailability.compatible,
-    apiReachable: backendAvailability.reachable,
-    apiState: backendController.getState(),
-    apiDiagnostic: backendController.getDiagnostics(),
-    chrome: chromeAvailable,
-    chromeDiagnostic: { ...lastChromeDiagnostic },
+  return buildPublicDesktopStatus({
+    backendAvailability,
+    backendState: backendController.getState(),
+    backendDiagnostic: backendController.getDiagnostics(),
+    chromeAvailable,
+    chromeDiagnostic: lastChromeDiagnostic,
     apiPort,
-    apiBase: `http://127.0.0.1:${apiPort}`,
     apiToken: getApiToken(),
     cdpPort: CDP_PORT,
     pythonBin: getPythonBin(),
     dataDir: getCrawshrimpDataDir(),
-    dataDirRecovery: { ...dataDirRecoveryInfo },
+    dataDirRecovery: dataDirRecoveryInfo,
     dev: IS_DEV,
-  }
+  })
 }
 
 secureHandle('get-status', async () => getDesktopStatus())

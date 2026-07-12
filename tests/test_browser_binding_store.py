@@ -73,6 +73,20 @@ class BrowserBindingStoreTests(unittest.TestCase):
         with self.assertRaises(RunAlreadyBound):
             self.service.allocate_binding(self.request(run_uid="r1", target_id="t2", main=True))
 
+    def test_db_run_uid_unique_race_maps_to_run_already_bound(self):
+        request = self.request(run_uid="r1", target_id="t1", main=True)
+        with patch.object(self.store, "active_main_for_run", return_value=None):
+            self.service.allocate_binding(request)
+            with self.assertRaises(RunAlreadyBound):
+                self.service.allocate_binding(self.request(run_uid="r1", target_id="t2", main=True))
+
+    def test_db_target_unique_conflict_maps_to_target_already_bound(self):
+        request = self.request(run_uid="r1", target_id="t1", main=True)
+        with patch.object(self.store, "active_main_for_run", return_value=None):
+            self.service.allocate_binding(request)
+            with self.assertRaises(TargetAlreadyBound):
+                self.service.allocate_binding(self.request(run_uid="r2", target_id="t1", main=True))
+
     def test_release_requires_owner_and_transitions_once(self):
         binding = self.service.allocate_binding(self.request(owner="owner-a"))
 

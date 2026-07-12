@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from core import runtime_paths
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
-from core.browser_workspace.store import BrowserBindingStore
+from core.browser_workspace.store import ACTIVE_STATES, BrowserBindingStore
 
 
 class BrowserWorkspaceError(RuntimeError):
@@ -39,6 +39,18 @@ class RunAlreadyBound(BrowserWorkspaceError):
 
 class BindingNotOwned(BrowserWorkspaceError):
     code = "binding_not_owned"
+
+
+class BindingNotActive(BrowserWorkspaceError):
+    code = "binding_not_active"
+
+
+class BindingStaleGeneration(BrowserWorkspaceError):
+    code = "binding_stale_generation"
+
+
+class BrowserBindingIntegrityConflict(BrowserWorkspaceError):
+    code = "browser_binding_integrity_conflict"
 
 
 @dataclass(frozen=True)
@@ -142,7 +154,7 @@ class BrowserRuntimeService:
         try:
             return BrowserBinding.from_row(self.store.insert_binding(request))
         except sqlite3.IntegrityError as exc:
-            raise TargetAlreadyBound("target already has an active browser binding") from exc
+            raise self._binding_integrity_error(exc) from exc
 
     def get(self, binding_id: str) -> BrowserBinding:
         row = self.store.get_binding(binding_id)
@@ -157,9 +169,19 @@ class BrowserRuntimeService:
         return self.store.row_to_public(row)
 
     def media_bootstrap(self, binding_id: str) -> dict:
+        binding = self.store.get_binding(binding_id)
+        if not binding:
+            raise BindingNotFound("browser binding not found")
+        if binding["state"] == "invalid":
+            raise BindingStaleGeneration("browser binding is not in the active runtime generation")
+        if binding["state"] not in ACTIVE_STATES:
+            raise BindingNotActive("browser binding is not active")
+        runtime = self.store.get_runtime(binding["runtime_id"])
+        if not runtime or runtime["status"] != "active" or runtime["runtime_generation"] != binding["runtime_generation"]:
+            raise BindingStaleGeneration("browser binding is not in the active runtime generation")
         row = self.store.get_binding_with_runtime(binding_id)
         if not row:
-            raise BindingNotFound("browser binding not found")
+            raise BindingStaleGeneration("browser binding is not in the active runtime generation")
         return self.store.row_to_private_bootstrap(row)
 
     def release_binding(self, binding_id: str, owner: str) -> BrowserBinding:
@@ -187,6 +209,19 @@ class BrowserRuntimeService:
             "1" if identity.managed else "0",
         ])
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _binding_integrity_error(exc: sqlite3.IntegrityError) -> BrowserWorkspaceError:
+        message = str(exc)
+        if "browser_bindings.run_uid" in message or "uq_active_browser_run_main" in message:
+            return RunAlreadyBound("run_uid already has an active main browser binding")
+        if (
+            "browser_bindings.runtime_id" in message
+            and "browser_bindings.runtime_generation" in message
+            and "browser_bindings.target_id" in message
+        ) or "uq_active_browser_target" in message:
+            return TargetAlreadyBound("target already has an active browser binding")
+        return BrowserBindingIntegrityConflict(f"browser binding integrity conflict: {message}")
 
     @classmethod
     def _validate_identity(cls, identity: ManagedRuntimeIdentity, process_verifier) -> None:

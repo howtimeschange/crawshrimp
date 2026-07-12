@@ -67,7 +67,9 @@ from core.browser_session import open_browser_session
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
 from core.browser_workspace.service import (
     BindingNotFound,
+    BindingNotActive,
     BindingNotOwned,
+    BindingStaleGeneration,
     BrowserRuntimeService,
     BrowserWorkspaceError,
     InvalidRuntimeIdentity,
@@ -5437,6 +5439,8 @@ def _browser_workspace_http_error(exc: BrowserWorkspaceError) -> HTTPException:
     status = 400
     if isinstance(exc, BindingNotFound):
         status = 404
+    elif isinstance(exc, (BindingNotActive, BindingStaleGeneration)):
+        status = 410
     elif isinstance(exc, (TargetAlreadyBound, RunAlreadyBound, RuntimeNotReady, BindingNotOwned)):
         status = 409
     elif isinstance(exc, InvalidRuntimeIdentity):

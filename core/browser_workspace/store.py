@@ -123,8 +123,12 @@ class BrowserBindingStore:
                 """
                 SELECT b.*, r.pid, r.profile_path, r.port, r.cdp_base_url, r.browser_ws_url, r.identity_hash
                 FROM browser_bindings b
-                JOIN browser_runtimes r ON r.runtime_id = b.runtime_id
+                JOIN browser_runtimes r
+                  ON r.runtime_id = b.runtime_id
+                 AND r.runtime_generation = b.runtime_generation
+                 AND r.status = 'active'
                 WHERE b.binding_id = ?
+                  AND b.state IN ('allocating','bound','paused','human_controlled')
                 """,
                 (binding_id,),
             ).fetchone()

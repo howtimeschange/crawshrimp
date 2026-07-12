@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from core import data_sink
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
-from core.browser_workspace.service import BrowserRuntimeService, InvalidRuntimeIdentity
+from core.browser_workspace.service import BrowserRuntimeService, BindingNotActive, BindingStaleGeneration, InvalidRuntimeIdentity
 from core.browser_workspace.store import BrowserBindingStore
 
 
@@ -100,6 +100,26 @@ class BrowserRuntimeServiceTests(unittest.TestCase):
         self.assertEqual(bootstrap["target_id"], "target-1")
         self.assertEqual(bootstrap["cdp_base_url"], "http://127.0.0.1:9222")
         self.assertEqual(bootstrap["browser_ws_url"], "ws://127.0.0.1:9222/devtools/browser/browser-1")
+
+    def test_media_bootstrap_rejects_released_binding(self):
+        self.service.ensure_runtime(self.identity())
+        binding = self.service.allocate_binding(self.request())
+        self.service.release_binding(binding.binding_id, "owner-1")
+
+        with self.assertRaises(BindingNotActive):
+            self.service.media_bootstrap(binding.binding_id)
+
+    def test_media_bootstrap_rejects_invalidated_old_generation_without_mixing_runtime_material(self):
+        self.service.ensure_runtime(self.identity(runtime_generation="g1"))
+        binding = self.service.allocate_binding(self.request(runtime_generation="g1"))
+
+        self.service.ensure_runtime(self.identity(
+            runtime_generation="g2",
+            browser_ws_url="ws://127.0.0.1:9222/devtools/browser/browser-g2",
+        ))
+
+        with self.assertRaises(BindingStaleGeneration):
+            self.service.media_bootstrap(binding.binding_id)
 
     def test_identity_must_be_managed_dedicated_localhost_9222(self):
         invalid_cases = [
