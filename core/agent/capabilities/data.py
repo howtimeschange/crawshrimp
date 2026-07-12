@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Any
+
+from core import data_sink
+from core.agent.policy import AgentPolicy
+from core.agent.store import AgentStore
+
+
+class DataCapabilities:
+    def __init__(self, store: AgentStore):
+        self.store = store
+        self.policy = AgentPolicy(store)
+
+    def list_outputs(self, session_id: str, limit: int = 50) -> dict:
+        outputs = []
+        for instance in data_sink.list_task_instances(status_group="", limit=limit):
+            detail = data_sink.get_task_instance_detail(instance.get("instance_uid") or "")
+            for artifact in detail.get("artifacts", []):
+                outputs.append(
+                    {
+                        "instance_uid": instance.get("instance_uid"),
+                        "adapter_id": instance.get("adapter_id"),
+                        "task_id": instance.get("task_id"),
+                        "artifact_id": artifact.get("id"),
+                        "kind": artifact.get("kind"),
+                        "label": artifact.get("label"),
+                        "path": artifact.get("path"),
+                    }
+                )
+        return {"outputs": outputs[: max(1, min(int(limit or 50), 100))]}
+
+    def preview_table(
+        self,
+        session_id: str,
+        turn_id: str,
+        path: str,
+        provider_id: str,
+        max_rows: int = 20,
+    ) -> dict:
+        rows = self._read_rows(path, max_rows=max_rows)
+        fields = sorted({str(key) for row in rows for key in row.keys()})
+        decision = self.policy.authorize_egress(
+            turn_id,
+            provider_id,
+            "business_summary",
+            row_count=len(rows),
+            fields=fields,
+        )
+        if not decision.allowed:
+            return {"requires_approval": decision.requires_approval, "reason": decision.reason}
+        return {"fields": fields, "rows": rows, "row_count": len(rows)}
+
+    def summarize_output(self, session_id: str, turn_id: str, path: str, provider_id: str) -> dict:
+        rows = self._read_rows(path, max_rows=100)
+        fields = sorted({str(key) for row in rows for key in row.keys()})
+        decision = self.policy.authorize_egress(
+            turn_id,
+            provider_id,
+            "business_summary",
+            row_count=len(rows),
+            fields=fields,
+        )
+        if not decision.allowed:
+            return {"requires_approval": decision.requires_approval, "reason": decision.reason}
+        return {"field_count": len(fields), "row_count": len(rows), "fields": fields}
+
+    def _read_rows(self, path: str, max_rows: int) -> list[dict[str, Any]]:
+        target = Path(path).expanduser()
+        if not target.exists() or not target.is_file():
+            raise FileNotFoundError(path)
+        safe_limit = max(1, min(int(max_rows or 20), 100))
+        if target.suffix.lower() == ".json":
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [dict(item) for item in data[:safe_limit] if isinstance(item, dict)]
+            if isinstance(data, dict):
+                rows = data.get("rows")
+                if isinstance(rows, list):
+                    return [dict(item) for item in rows[:safe_limit] if isinstance(item, dict)]
+                return [data]
+            return []
+        with target.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            return [dict(row) for _, row in zip(range(safe_limit), reader)]

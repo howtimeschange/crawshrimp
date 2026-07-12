@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -31,6 +31,19 @@ def _json_loads(raw: str | None) -> dict:
         return {}
     data = json.loads(raw)
     return data if isinstance(data, dict) else {}
+
+
+def _json_loads_any(raw: str | None):
+    if not raw:
+        return {}
+    return json.loads(raw)
+
+
+def _parse_iso(value: str) -> datetime:
+    text = str(value or "")
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    return datetime.fromisoformat(text)
 
 
 class AgentStore:
@@ -100,6 +113,8 @@ class AgentStore:
                     status TEXT NOT NULL,
                     input_json TEXT NOT NULL DEFAULT '{}',
                     output_json TEXT NOT NULL DEFAULT '{}',
+                    error TEXT NOT NULL DEFAULT '',
+                    idempotency_key TEXT UNIQUE,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(turn_id, sequence)
@@ -161,8 +176,50 @@ class AgentStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_approvals_turn
                     ON agent_approvals(turn_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS agent_capability_tokens (
+                    token TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    catalog_revision TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    consumed_at TEXT,
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS agent_capability_refs (
+                    capability_ref TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    catalog_revision TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    consumed_at TEXT,
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tool_calls_idempotency
+                    ON agent_tool_calls(idempotency_key)
+                    WHERE idempotency_key IS NOT NULL;
                 """
             )
+            self._ensure_column(conn, "agent_tool_calls", "error", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_tool_calls", "idempotency_key", "TEXT")
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tool_calls_idempotency
+                ON agent_tool_calls(idempotency_key)
+                WHERE idempotency_key IS NOT NULL
+                """
+            )
+
+    def _ensure_column(self, conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+        existing = {
+            str(row["name"])
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     @contextmanager
     def transaction(self, immediate: bool = False):
@@ -360,6 +417,229 @@ class AgentStore:
                 )
                 recovered.append(self._turn_from_row({**dict(row), "status": "interrupted", "checkpoint_json": json.dumps(checkpoint)}))
         return recovered
+
+    def save_capability_token(
+        self,
+        token: str,
+        session_id: str,
+        kind: str,
+        catalog_revision: str,
+        payload: dict,
+        expires_in: int = 600,
+    ) -> dict:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        expires_at = (now_dt + timedelta(seconds=int(expires_in or 0))).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_capability_tokens(
+                    token, session_id, kind, catalog_revision, payload_json,
+                    consumed_at, expires_at, created_at
+                ) VALUES(?,?,?,?,?,?,?,?)
+                """,
+                (
+                    token,
+                    session_id,
+                    kind,
+                    catalog_revision,
+                    json.dumps(payload or {}, ensure_ascii=False),
+                    None,
+                    expires_at,
+                    now,
+                ),
+            )
+        return {
+            "token": token,
+            "session_id": session_id,
+            "kind": kind,
+            "catalog_revision": catalog_revision,
+            "payload": payload or {},
+            "expires_at": expires_at,
+        }
+
+    def consume_capability_token(self, token: str, session_id: str, kind: str) -> dict:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM agent_capability_tokens WHERE token=?",
+                (token,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(token)
+            if row["session_id"] != session_id or row["kind"] != kind:
+                raise PermissionError("capability token binding mismatch")
+            if row["consumed_at"]:
+                raise PermissionError("capability token already consumed")
+            if _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
+                raise TimeoutError("capability token expired")
+            now = _now_iso()
+            conn.execute(
+                "UPDATE agent_capability_tokens SET consumed_at=? WHERE token=? AND consumed_at IS NULL",
+                (now, token),
+            )
+            return {
+                "token": row["token"],
+                "session_id": row["session_id"],
+                "kind": row["kind"],
+                "catalog_revision": row["catalog_revision"],
+                "payload": _json_loads(row["payload_json"]),
+                "expires_at": row["expires_at"],
+            }
+
+    def save_capability_ref(
+        self,
+        capability_ref: str,
+        session_id: str,
+        kind: str,
+        catalog_revision: str,
+        payload: dict,
+        expires_in: int = 600,
+    ) -> dict:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        expires_at = (now_dt + timedelta(seconds=int(expires_in or 0))).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_capability_refs(
+                    capability_ref, session_id, kind, catalog_revision, payload_json,
+                    consumed_at, expires_at, created_at
+                ) VALUES(?,?,?,?,?,?,?,?)
+                """,
+                (
+                    capability_ref,
+                    session_id,
+                    kind,
+                    catalog_revision,
+                    json.dumps(payload or {}, ensure_ascii=False),
+                    None,
+                    expires_at,
+                    now,
+                ),
+            )
+        return {
+            "capability_ref": capability_ref,
+            "session_id": session_id,
+            "kind": kind,
+            "catalog_revision": catalog_revision,
+            "payload": payload or {},
+            "expires_at": expires_at,
+        }
+
+    def consume_capability_ref(self, capability_ref: str, session_id: str, kind: str) -> dict:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM agent_capability_refs WHERE capability_ref=?",
+                (capability_ref,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(capability_ref)
+            if row["session_id"] != session_id or row["kind"] != kind:
+                raise PermissionError("capability ref binding mismatch")
+            if row["consumed_at"]:
+                raise PermissionError("capability ref already consumed")
+            if _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
+                raise TimeoutError("capability ref expired")
+            now = _now_iso()
+            conn.execute(
+                "UPDATE agent_capability_refs SET consumed_at=? WHERE capability_ref=? AND consumed_at IS NULL",
+                (now, capability_ref),
+            )
+            return {
+                "capability_ref": row["capability_ref"],
+                "session_id": row["session_id"],
+                "kind": row["kind"],
+                "catalog_revision": row["catalog_revision"],
+                "payload": _json_loads(row["payload_json"]),
+                "expires_at": row["expires_at"],
+            }
+
+    def begin_tool_call(
+        self,
+        turn_id: str,
+        tool_call_id: str,
+        tool_name: str,
+        args: dict,
+        idempotency_key: str,
+    ) -> tuple[dict, bool]:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if idempotency_key:
+                row = conn.execute(
+                    "SELECT * FROM agent_tool_calls WHERE idempotency_key=?",
+                    (idempotency_key,),
+                ).fetchone()
+                if row is not None:
+                    return self._tool_call_from_row(row), False
+            sequence = conn.execute(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM agent_tool_calls WHERE turn_id=?",
+                (turn_id,),
+            ).fetchone()[0]
+            conn.execute(
+                """
+                INSERT INTO agent_tool_calls(
+                    tool_call_id, turn_id, sequence, tool_name, status,
+                    input_json, output_json, error, idempotency_key, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    tool_call_id,
+                    turn_id,
+                    sequence,
+                    tool_name,
+                    "pending",
+                    json.dumps(args or {}, ensure_ascii=False),
+                    "{}",
+                    "",
+                    idempotency_key or None,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM agent_tool_calls WHERE tool_call_id=?",
+                (tool_call_id,),
+            ).fetchone()
+        return self._tool_call_from_row(row), True
+
+    def complete_tool_call(self, tool_call_id: str, output: dict) -> dict:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE agent_tool_calls
+                SET status='completed', output_json=?, error='', updated_at=?
+                WHERE tool_call_id=?
+                """,
+                (json.dumps(output or {}, ensure_ascii=False), now, tool_call_id),
+            )
+        return self.get_tool_call(tool_call_id)
+
+    def fail_tool_call(self, tool_call_id: str, error: str) -> dict:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE agent_tool_calls
+                SET status='failed', error=?, updated_at=?
+                WHERE tool_call_id=?
+                """,
+                (str(error or ""), now, tool_call_id),
+            )
+        return self.get_tool_call(tool_call_id)
+
+    def get_tool_call(self, tool_call_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_tool_calls WHERE tool_call_id=?",
+                (tool_call_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(tool_call_id)
+        return self._tool_call_from_row(row)
 
     def upsert_agent_provider_config(self, provider_id: str, config: dict) -> dict:
         now = _now_iso()
@@ -628,6 +908,21 @@ class AgentStore:
             "type": row["event_type"],
             "payload": _json_loads(row["payload_json"]),
             "created_at": row["created_at"],
+        }
+
+    def _tool_call_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "tool_call_id": row["tool_call_id"],
+            "turn_id": row["turn_id"],
+            "sequence": row["sequence"],
+            "tool_name": row["tool_name"],
+            "status": row["status"],
+            "input": _json_loads(row["input_json"]),
+            "output": _json_loads_any(row["output_json"]),
+            "error": row["error"] if "error" in row.keys() else "",
+            "idempotency_key": row["idempotency_key"] if "idempotency_key" in row.keys() else None,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
         }
 
     def _approval_from_row(self, row: sqlite3.Row) -> dict:

@@ -44,7 +44,14 @@ class AgentPolicy:
         self.store = store
         self.max_detail_rows = int(max_detail_rows)
 
-    def authorize_egress(self, turn_id: str, provider_id: str, level: str, row_count: int = 0) -> PolicyDecision:
+    def authorize_egress(
+        self,
+        turn_id: str,
+        provider_id: str,
+        level: str,
+        row_count: int = 0,
+        fields: list[str] | None = None,
+    ) -> PolicyDecision:
         normalized_level = str(level or "none")
         normalized_provider = str(provider_id or "")
         if normalized_level == "sensitive_forbidden":

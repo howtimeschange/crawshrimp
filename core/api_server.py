@@ -43,6 +43,7 @@ from core.agent.approvals import (
     ApprovalNotUsable,
     ApprovalStateConflict,
 )
+from core.agent.capabilities.scripts import CapabilityBindingError
 from core.agent.models import AgentStateConflict, ModelRef, ToolInvocation
 from core.agent.providers import ProviderNetworkError, UnknownProviderError
 from core.agent.service import AgentService
@@ -5283,6 +5284,14 @@ class AgentApprovalConsumeRequest(BaseModel):
     invocation: ToolInvocation
 
 
+class AgentToolExecuteRequest(BaseModel):
+    turn_id: str
+    tool_call_id: str
+    name: str
+    args: dict = {}
+    idempotency_key: str = ""
+
+
 @app.middleware("http")
 async def require_local_api_token(request: Request, call_next):
     if request.method == "OPTIONS" or _is_public_api_path(request.url.path):
@@ -6193,6 +6202,24 @@ def list_agent_events(turn_id: str, after: int = 0):
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
     except AgentStateConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/agent/tools/execute")
+async def execute_agent_tool(req: AgentToolExecuteRequest):
+    try:
+        return _get_agent_service().execute_tool(
+            turn_id=req.turn_id,
+            tool_call_id=req.tool_call_id,
+            wire_name=req.name,
+            args=req.args,
+            idempotency_key=req.idempotency_key,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent turn or tool resource not found") from exc
+    except (CapabilityBindingError, PermissionError, TimeoutError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/agent/approvals")

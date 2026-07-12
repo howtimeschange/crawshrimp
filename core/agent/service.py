@@ -2,9 +2,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from core.agent.capabilities.chrome import ChromeCapabilities
+from core.agent.capabilities.data import DataCapabilities
+from core.agent.capabilities.scripts import CapabilityBindingError, ScriptCapabilities
 from core.agent.models import ModelRef
 from core.agent.providers import ProviderService
 from core.agent.store import AgentStore
+from core.agent.tool_registry import canonical_id_for_wire, execution_tool_ids
 from core import runtime_paths
 
 
@@ -48,3 +52,90 @@ class AgentService:
 
     def test_provider(self, provider_id: str) -> dict:
         return self.providers.test_provider(provider_id)
+
+    def execute_tool(
+        self,
+        turn_id: str,
+        tool_call_id: str,
+        wire_name: str,
+        args: dict,
+        idempotency_key: str,
+    ) -> dict:
+        canonical = canonical_id_for_wire(wire_name)
+        if canonical not in execution_tool_ids():
+            raise ValueError(f"unsupported agent tool: {wire_name}")
+
+        call, should_dispatch = self.store.begin_tool_call(
+            turn_id=turn_id,
+            tool_call_id=tool_call_id,
+            tool_name=canonical,
+            args=args or {},
+            idempotency_key=idempotency_key,
+        )
+        if not should_dispatch:
+            return {
+                "tool_call_id": call["tool_call_id"],
+                "status": call["status"],
+                "output": call["output"],
+            }
+
+        try:
+            turn = self.store.get_turn(turn_id)
+            session_id = turn["session_id"]
+            output = self._dispatch_c1_tool(canonical, session_id, turn_id, args or {})
+            stored = self.store.complete_tool_call(tool_call_id, output)
+        except Exception as exc:
+            self.store.fail_tool_call(tool_call_id, str(exc))
+            raise
+        return {
+            "tool_call_id": stored["tool_call_id"],
+            "status": stored["status"],
+            "output": stored["output"],
+        }
+
+    def _dispatch_c1_tool(self, canonical: str, session_id: str, turn_id: str, args: dict) -> dict:
+        if canonical == "scripts.search":
+            return ScriptCapabilities(self.store).search(session_id, args.get("query", ""))
+        if canonical == "scripts.inspect":
+            return ScriptCapabilities(self.store).inspect(
+                session_id,
+                args.get("search_token", ""),
+                args.get("adapter_id", ""),
+                args.get("task_id", ""),
+            )
+        if canonical == "scripts.run":
+            return ScriptCapabilities(self.store).run(
+                session_id,
+                args.get("capability_ref", ""),
+                args.get("params") or {},
+            )
+        if canonical == "scripts.get_run":
+            return ScriptCapabilities(self.store).get_run(session_id, args.get("run_id", ""))
+        if canonical == "scripts.control":
+            return ScriptCapabilities(self.store).control(
+                session_id,
+                args.get("run_id", ""),
+                args.get("action", ""),
+            )
+        if canonical == "chrome.health":
+            return ChromeCapabilities().health(session_id)
+        if canonical == "chrome.list_tabs":
+            return ChromeCapabilities().list_tabs(session_id)
+        if canonical == "data.list_outputs":
+            return DataCapabilities(self.store).list_outputs(session_id, args.get("limit", 50))
+        if canonical == "data.preview_table":
+            return DataCapabilities(self.store).preview_table(
+                session_id,
+                turn_id,
+                args.get("path", ""),
+                args.get("provider_id") or self.store.get_turn(turn_id)["model_ref"]["provider_id"],
+                args.get("max_rows", 20),
+            )
+        if canonical == "data.summarize_output":
+            return DataCapabilities(self.store).summarize_output(
+                session_id,
+                turn_id,
+                args.get("path", ""),
+                args.get("provider_id") or self.store.get_turn(turn_id)["model_ref"]["provider_id"],
+            )
+        raise CapabilityBindingError(f"unimplemented C1 tool: {canonical}")
