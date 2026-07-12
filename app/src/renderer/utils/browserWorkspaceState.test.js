@@ -5,6 +5,7 @@ import {
   BROWSER_WORKSPACE_PREFS_KEY,
   focusBinding,
   loadBrowserWorkspacePreferences,
+  normalizeBrowserBindings,
   setBrowserPanelExpanded,
   shouldWatchFocusedBinding,
   stateWithRuns,
@@ -67,4 +68,62 @@ test('stale async watch starts cannot overwrite a newer active binding', () => {
   assert.equal(isCurrentWatchRequest(first, second, 'bb-a'), false)
   assert.equal(isCurrentWatchRequest(first, second, 'bb-b'), false)
   assert.equal(isCurrentWatchRequest(second, second, 'bb-b'), true)
+})
+
+test('normalizes browser bindings with a fail-closed public allowlist', () => {
+  const [binding] = normalizeBrowserBindings([
+    {
+      browser_binding_id: ' bb-public ',
+      bindingId: 'bb-private-alias',
+      title: '商品数据',
+      status: 'awaiting_approval',
+      state: 'bound',
+      statusLabel: '已暂停 · 等待确认',
+      progress: '1/4',
+      pageTitle: 'Temu 卖家中心 · 商品数据',
+      url: 'agentseller.temu.com/newon/goods-data',
+      latencyMs: 86,
+      latency_ms: 87,
+      viewport: '1280×720',
+      thumbnailUrl: 'data:image/png;base64,public',
+      watchable: true,
+      devFixture: 'anchor',
+      target_id: 'target-private',
+      targetId: 'target-private-camel',
+      webSocketDebuggerUrl: 'ws://private',
+      cdp_base_url: 'http://private',
+      browser_ws_url: 'ws://private-browser',
+      target_ws_url: 'ws://private-target',
+      profile_path: '/private/profile',
+      profilePath: '/private/profile-camel',
+      pid: 1234,
+      token: 'secret-token',
+      run_uid: 'run-private',
+      focused: true,
+      frame: { jpeg: 'private-frame-bytes' },
+      frameBytes: 'private-frame-bytes',
+      nestedPrivate: {
+        target_id: 'nested-target',
+        token: 'nested-token',
+      },
+      unknownField: 'must-not-survive',
+    },
+  ])
+
+  assert.deepEqual(binding, {
+    browser_binding_id: 'bb-public',
+    title: '商品数据',
+    status: 'awaiting_approval',
+    state: 'bound',
+    statusLabel: '已暂停 · 等待确认',
+    progress: '1/4',
+    pageTitle: 'Temu 卖家中心 · 商品数据',
+    url: 'agentseller.temu.com/newon/goods-data',
+    latencyMs: 86,
+    latency_ms: 87,
+    viewport: '1280×720',
+    thumbnailUrl: 'data:image/png;base64,public',
+    watchable: true,
+    devFixture: 'anchor',
+  })
 })

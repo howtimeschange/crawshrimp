@@ -89,17 +89,40 @@ export function normalizeBrowserBindings(bindings = []) {
     const id = publicBindingId(binding)
     if (!id || seen.has(id)) continue
     seen.add(id)
-    normalized.push({
-      ...binding,
+    const publicBinding = {
       browser_binding_id: id,
-      title: binding.title || binding.run_title || binding.task_title || '浏览器任务',
-      status: binding.status || binding.run_status || binding.state || 'bound',
-      state: binding.state || 'bound',
+      title: firstNonEmptyString(binding.title, binding.run_title, binding.task_title) || '浏览器任务',
+      status: firstNonEmptyString(binding.status, binding.run_status, binding.state) || 'bound',
+      state: firstNonEmptyString(binding.state) || 'bound',
       watchable: binding.watchable !== false,
-    })
+    }
+    copyPublicBindingField(publicBinding, binding, 'statusLabel')
+    copyPublicBindingField(publicBinding, binding, 'progress')
+    copyPublicBindingField(publicBinding, binding, 'pageTitle')
+    copyPublicBindingField(publicBinding, binding, 'url')
+    copyPublicBindingField(publicBinding, binding, 'latencyMs')
+    copyPublicBindingField(publicBinding, binding, 'latency_ms')
+    copyPublicBindingField(publicBinding, binding, 'viewport')
+    copyPublicBindingField(publicBinding, binding, 'thumbnailUrl')
+    copyPublicBindingField(publicBinding, binding, 'devFixture')
+    normalized.push(publicBinding)
     if (normalized.length >= 2) break
   }
   return normalized
+}
+
+function copyPublicBindingField(target, source, field) {
+  if (source?.[field] !== undefined && source?.[field] !== null) {
+    target[field] = source[field]
+  }
+}
+
+function firstNonEmptyString(...values) {
+  for (const value of values) {
+    const normalized = String(value || '').trim()
+    if (normalized) return normalized
+  }
+  return ''
 }
 
 export function nextWatchRequest(current, bindingId) {
