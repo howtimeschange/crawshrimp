@@ -112,6 +112,22 @@ class AgentStore:
                     payload_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS agent_provider_configs (
+                    provider_id TEXT PRIMARY KEY,
+                    config_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS agent_credentials (
+                    provider_id TEXT PRIMARY KEY,
+                    origin TEXT NOT NULL,
+                    encrypted_blob BLOB NOT NULL,
+                    mask TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -298,6 +314,84 @@ class AgentStore:
                 )
                 recovered.append(self._turn_from_row({**dict(row), "status": "interrupted", "checkpoint_json": json.dumps(checkpoint)}))
         return recovered
+
+    def upsert_agent_provider_config(self, provider_id: str, config: dict) -> dict:
+        now = _now_iso()
+        payload = json.dumps(config or {}, ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_provider_configs(provider_id, config_json, created_at, updated_at)
+                VALUES(?,?,?,?)
+                ON CONFLICT(provider_id) DO UPDATE SET
+                    config_json=excluded.config_json,
+                    updated_at=excluded.updated_at
+                """,
+                (provider_id, payload, now, now),
+            )
+        return self.get_agent_provider_config(provider_id)
+
+    def get_agent_provider_config(self, provider_id: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_provider_configs WHERE provider_id=?",
+                (provider_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "provider_id": row["provider_id"],
+            "config": _json_loads(row["config_json"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_agent_provider_configs(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM agent_provider_configs ORDER BY provider_id ASC").fetchall()
+        return [
+            {
+                "provider_id": row["provider_id"],
+                "config": _json_loads(row["config_json"]),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
+
+    def upsert_agent_credential(self, provider_id: str, origin: str, encrypted_blob: bytes, mask: str) -> dict:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_credentials(provider_id, origin, encrypted_blob, mask, created_at, updated_at)
+                VALUES(?,?,?,?,?,?)
+                ON CONFLICT(provider_id) DO UPDATE SET
+                    origin=excluded.origin,
+                    encrypted_blob=excluded.encrypted_blob,
+                    mask=excluded.mask,
+                    updated_at=excluded.updated_at
+                """,
+                (provider_id, origin, sqlite3.Binary(encrypted_blob), mask, now, now),
+            )
+        return self.get_agent_credential(provider_id)
+
+    def get_agent_credential(self, provider_id: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_credentials WHERE provider_id=?",
+                (provider_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "provider_id": row["provider_id"],
+            "origin": row["origin"],
+            "encrypted_blob": bytes(row["encrypted_blob"]),
+            "mask": row["mask"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
 
     def _session_from_row(self, row: sqlite3.Row) -> dict:
         return {

@@ -36,6 +36,7 @@ from pydantic import BaseModel
 
 from core import runtime_paths
 from core.agent.models import AgentStateConflict, ModelRef
+from core.agent.providers import ProviderNetworkError, UnknownProviderError
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
 from core.config import load_config, patch_config, save_config
@@ -5256,6 +5257,10 @@ class AgentTurnCreateRequest(BaseModel):
     model: ModelRef
 
 
+class AgentCredentialRequest(BaseModel):
+    api_key: str
+
+
 @app.middleware("http")
 async def require_local_api_token(request: Request, call_next):
     if request.method == "OPTIONS" or _is_public_api_path(request.url.path):
@@ -6166,6 +6171,40 @@ def list_agent_events(turn_id: str, after: int = 0):
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
     except AgentStateConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/agent/providers")
+def list_agent_providers():
+    service = _get_agent_service()
+    return {"providers": service.list_providers_public(), "default_model": service.default_model_ref()}
+
+
+@app.post("/agent/providers/{provider_id}/credentials")
+def save_agent_provider_credential(provider_id: str, req: AgentCredentialRequest):
+    try:
+        return _get_agent_service().store_credential(provider_id, req.api_key)
+    except UnknownProviderError as exc:
+        raise HTTPException(status_code=404, detail="agent provider not found") from exc
+
+
+@app.post("/agent/providers/{provider_id}/refresh-models")
+def refresh_agent_provider_models(provider_id: str):
+    try:
+        return _get_agent_service().refresh_models(provider_id)
+    except UnknownProviderError as exc:
+        raise HTTPException(status_code=404, detail="agent provider not found") from exc
+    except ProviderNetworkError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/agent/providers/{provider_id}/test")
+def test_agent_provider(provider_id: str):
+    try:
+        return _get_agent_service().test_provider(provider_id)
+    except UnknownProviderError as exc:
+        raise HTTPException(status_code=404, detail="agent provider not found") from exc
+    except ProviderNetworkError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 # ─── Health ───

@@ -1,0 +1,82 @@
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+
+from core.agent.credential_store import (
+    AgentCredentialStore,
+    CredentialOriginMismatch,
+    mask_api_key,
+    normalize_origin,
+)
+from core.agent.providers import ProviderService
+from core.agent.store import AgentStore
+
+
+class AgentCredentialStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.store = AgentStore(self.root / "agent-runtime.db")
+        self.credentials = AgentCredentialStore(self.store, self.root)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_round_trip_encrypts_at_rest_and_binds_exact_normalized_origin(self):
+        result = self.credentials.put("1xm", "sk-unit-secret", "https://api.1xm.ai/v1")
+
+        self.assertEqual(result, {"configured": True, "mask": "sk-…cret"})
+        raw = self.store.get_agent_credential("1xm")
+        self.assertEqual(raw["origin"], "https://api.1xm.ai")
+        self.assertNotIn(b"sk-unit-secret", raw["encrypted_blob"])
+        self.assertEqual(
+            self.credentials.read_for_worker("1xm", "https://api.1xm.ai/chat/completions"),
+            "sk-unit-secret",
+        )
+
+    def test_credential_origin_mismatch_rejects_worker_read(self):
+        self.credentials.put("1xm", "sk-unit-secret", "https://api.1xm.ai/v1")
+
+        with self.assertRaises(CredentialOriginMismatch):
+            self.credentials.read_for_worker("1xm", "https://proxy.example/v1")
+
+    def test_master_key_is_random_persisted_32_bytes_and_posix_0600(self):
+        self.credentials.put("1xm", "sk-unit-secret", "https://api.1xm.ai/v1")
+        key_path = self.root / "agent-master.key"
+
+        first = key_path.read_bytes()
+        self.assertEqual(len(first), 32)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+
+        reopened = AgentCredentialStore(AgentStore(self.root / "agent-runtime.db"), self.root)
+        self.assertEqual(reopened.read_for_worker("1xm", "https://api.1xm.ai/v1/models"), "sk-unit-secret")
+
+    def test_normalize_origin_rejects_userinfo_and_handles_default_ports_and_ipv6(self):
+        self.assertEqual(normalize_origin("https://api.1xm.ai:443/v1"), "https://api.1xm.ai")
+        self.assertEqual(normalize_origin("http://127.0.0.1:80/v1"), "http://127.0.0.1")
+        self.assertEqual(normalize_origin("http://[::1]:11434/v1"), "http://[::1]:11434")
+        with self.assertRaises(ValueError):
+            normalize_origin("https://user:pass@api.1xm.ai/v1")
+
+    def test_redirect_never_carries_authorization_to_a_new_origin(self):
+        service = ProviderService(self.store, data_root=self.root)
+        service.store_credential("1xm", "sk-unit-secret")
+
+        with self.assertRaises(CredentialOriginMismatch):
+            service.follow_provider_redirect(
+                "1xm",
+                "https://api.1xm.ai/v1/chat/completions",
+                "https://proxy.example/v1/chat/completions",
+            )
+
+    def test_mask_api_key_keeps_only_public_preview(self):
+        self.assertEqual(mask_api_key("sk-unit-secret"), "sk-…cret")
+        self.assertEqual(mask_api_key("short"), "••••")
+        self.assertEqual(mask_api_key(""), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

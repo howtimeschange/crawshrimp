@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from core.agent.models import ModelRef
+from core.agent.providers import ProviderService
 from core.agent.store import AgentStore
+from core import runtime_paths
 
 
 class AgentService:
-    def __init__(self, store: AgentStore):
+    def __init__(self, store: AgentStore, data_root: str | Path | None = None):
         self.store = store
+        self.providers = ProviderService(store, data_root or runtime_paths.data_root())
 
     def close(self) -> None:
         self.store.close()
@@ -25,3 +30,18 @@ class AgentService:
 
     def recover_interrupted_turns(self) -> list[dict]:
         return self.store.recover_interrupted_turns()
+
+    def list_providers_public(self) -> list[dict]:
+        return self.providers.list_public()
+
+    def default_model_ref(self) -> dict:
+        return self.providers.default_model_ref()
+
+    def store_credential(self, provider_id: str, api_key: str) -> dict:
+        return self.providers.store_credential(provider_id, api_key)
+
+    def refresh_models(self, provider_id: str) -> dict:
+        return self.providers.refresh_models(provider_id)
+
+    def test_provider(self, provider_id: str) -> dict:
+        return self.providers.test_provider(provider_id)

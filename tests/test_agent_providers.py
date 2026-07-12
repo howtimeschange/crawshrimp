@@ -1,0 +1,259 @@
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from core.agent.providers import (
+    DEFAULT_1XM_BASE_URL,
+    DEFAULT_AGENT_MODEL_REF,
+    EXPECTED_1XM_MODELS,
+    ProviderNetworkError,
+    ProviderService,
+    validate_provider_base_url,
+)
+from core.agent.store import AgentStore
+
+
+class AgentProviderTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.store = AgentStore(self.root / "agent-runtime.db")
+        self.service = ProviderService(self.store, data_root=self.root)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_seeded_1xm_provider_catalog_uses_verified_models_and_flat_tool_choice(self):
+        public = self.service.list_public()
+        onexm = public[0]
+
+        self.assertEqual(onexm["id"], "1xm")
+        self.assertEqual(onexm["base_url"], DEFAULT_1XM_BASE_URL)
+        self.assertEqual(onexm["compat"], {"tool_choice_style": "flat_name"})
+        self.assertEqual([model["id"] for model in onexm["models"]], EXPECTED_1XM_MODELS)
+        self.assertEqual(self.service.default_model_ref(), DEFAULT_AGENT_MODEL_REF)
+
+    def test_upserted_custom_provider_is_listed_without_credentials(self):
+        self.service.upsert(
+            {
+                "id": "custom_local",
+                "type": "openai_compatible",
+                "display_name": "Local Compatible",
+                "enabled": True,
+                "base_url": "http://127.0.0.1:11434/v1",
+                "api_protocol": "openai-completions",
+                "network_profile": "local",
+                "models_source": "manual",
+                "models": [{"id": "local-model"}],
+            }
+        )
+
+        providers = {item["id"]: item for item in self.service.list_public()}
+
+        self.assertEqual(providers["custom_local"]["credential"], {"configured": False, "mask": ""})
+        self.assertEqual(providers["custom_local"]["models"], [{"id": "local-model"}])
+
+    def test_default_config_contains_agent_provider_metadata_without_credentials(self):
+        with patch.dict(os.environ, {"CRAWSHRIMP_DATA": str(self.root)}, clear=False):
+            from core.config import load_config
+
+            agent_config = load_config()["agent"]
+
+        self.assertEqual(agent_config["default_model"], DEFAULT_AGENT_MODEL_REF)
+        self.assertEqual(agent_config["providers"]["1xm"]["base_url"], DEFAULT_1XM_BASE_URL)
+        self.assertEqual(agent_config["providers"]["1xm"]["compat"], {"tool_choice_style": "flat_name"})
+        self.assertEqual(agent_config["providers"]["1xm"]["preferred_models"], EXPECTED_1XM_MODELS)
+        self.assertNotIn("api_key", json.dumps(agent_config, ensure_ascii=False))
+
+    def test_public_provider_never_returns_plaintext_key_or_image_key_fallback(self):
+        with patch.dict(
+            os.environ,
+            {
+                "CRAWSHRIMP_DATA": str(self.root),
+            },
+            clear=False,
+        ):
+            from core.config import patch_config
+
+            patch_config({"ai": {"1xm": {"gpt_image_2k_key": "sk-image-secret"}}})
+
+        self.service.store_credential("1xm", "sk-unit-secret")
+
+        public = self.service.list_public()[0]
+        serialized = json.dumps(public, ensure_ascii=False)
+        self.assertNotIn("sk-unit-secret", serialized)
+        self.assertNotIn("sk-image-secret", serialized)
+        self.assertEqual(public["credential"], {"configured": True, "mask": "sk-…cret"})
+
+    def test_internet_profile_rejects_private_resolution(self):
+        with self.assertRaises(ProviderNetworkError):
+            validate_provider_base_url(
+                "https://proxy.example/v1",
+                "internet",
+                resolver=lambda *_: [(None, None, None, None, ("169.254.169.254", 443))],
+            )
+
+    def test_internet_profile_rejects_userinfo_and_plain_http(self):
+        for url in ["https://user:pass@api.example/v1", "http://api.example/v1"]:
+            with self.subTest(url=url), self.assertRaises(ProviderNetworkError):
+                validate_provider_base_url(
+                    url,
+                    "internet",
+                    resolver=lambda *_: [(None, None, None, None, ("198.51.100.10", 443))],
+                )
+
+    def test_local_profile_requires_loopback_resolution(self):
+        self.assertEqual(
+            validate_provider_base_url(
+                "http://127.0.0.1:11434/v1",
+                "local",
+                resolver=lambda *_: [(None, None, None, None, ("127.0.0.1", 11434))],
+            ),
+            "http://127.0.0.1:11434",
+        )
+        with self.assertRaises(ProviderNetworkError):
+            validate_provider_base_url(
+                "http://192.168.1.20:11434/v1",
+                "local",
+                resolver=lambda *_: [(None, None, None, None, ("192.168.1.20", 11434))],
+            )
+
+    def test_refresh_models_uses_authorized_same_origin_transport(self):
+        self.service.store_credential("1xm", "sk-unit-secret")
+        seen = {}
+
+        def transport(request):
+            seen.update(request)
+            return {"status": 200, "json": {"data": [{"id": "gpt-5.6-terra"}, {"id": "manual-extra"}]}}
+
+        result = self.service.refresh_models("1xm", transport=transport)
+
+        self.assertEqual(result["models"], ["gpt-5.6-terra", "manual-extra"])
+        self.assertEqual(seen["url"], "https://api.1xm.ai/v1/models")
+        self.assertEqual(seen["headers"]["Authorization"], "Bearer sk-unit-secret")
+
+    def test_cross_origin_redirect_is_rejected_before_authorization_is_constructed(self):
+        self.service.store_credential("1xm", "sk-unit-secret")
+        observed = []
+
+        def transport(request):
+            observed.append(request)
+            if len(observed) == 1:
+                return {
+                    "status": 307,
+                    "headers": {"location": "https://proxy.example/v1/models"},
+                    "json": {},
+                }
+            self.fail("cross-origin redirect must not be followed")
+
+        with self.assertRaises(ProviderNetworkError):
+            self.service.refresh_models("1xm", transport=transport)
+
+        self.assertEqual(observed[0]["headers"]["Authorization"], "Bearer sk-unit-secret")
+        self.assertEqual(len(observed), 1)
+
+    def test_same_origin_redirect_is_followed_once_with_authorization(self):
+        self.service.store_credential("1xm", "sk-unit-secret")
+        observed = []
+
+        def transport(request):
+            observed.append(request)
+            if len(observed) == 1:
+                return {"status": 307, "headers": {"location": "/v1/models?after=1"}, "json": {}}
+            return {"status": 200, "json": {"data": [{"id": "gpt-5.6-terra"}]}}
+
+        result = self.service.refresh_models("1xm", transport=transport, max_redirects=1)
+
+        self.assertEqual(result["models"], ["gpt-5.6-terra"])
+        self.assertEqual(observed[1]["url"], "https://api.1xm.ai/v1/models?after=1")
+        self.assertEqual(observed[1]["headers"]["Authorization"], "Bearer sk-unit-secret")
+
+
+class AgentProviderApiTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _api_request(self, method: str, path: str, json_body: dict | None = None):
+        async def run_request():
+            from core import api_server
+            from core.agent.service import AgentService
+            from core.agent.store import AgentStore
+
+            original_service = api_server.agent_service
+            api_server.agent_service = AgentService(AgentStore(self.root / "agent-runtime.db"), data_root=self.root)
+            body = json.dumps(json_body or {}).encode("utf-8") if json_body is not None else b""
+            messages = []
+            request_sent = False
+
+            async def receive():
+                nonlocal request_sent
+                if not request_sent:
+                    request_sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                messages.append(message)
+
+            try:
+                await api_server.app(
+                    {
+                        "type": "http",
+                        "asgi": {"version": "3.0"},
+                        "http_version": "1.1",
+                        "method": method,
+                        "scheme": "http",
+                        "path": path,
+                        "raw_path": path.encode("utf-8"),
+                        "query_string": b"",
+                        "headers": [
+                            (api_server.API_TOKEN_HEADER.encode("latin-1"), b"test-token"),
+                            (b"content-type", b"application/json"),
+                        ],
+                        "client": ("127.0.0.1", 12345),
+                        "server": ("127.0.0.1", 18765),
+                    },
+                    receive,
+                    send,
+                )
+            finally:
+                api_server.agent_service.close()
+                api_server.agent_service = original_service
+            status_code = next((item["status"] for item in messages if item["type"] == "http.response.start"), 500)
+            response_body = b"".join(item.get("body", b"") for item in messages if item["type"] == "http.response.body")
+            return status_code, json.loads(response_body.decode("utf-8") or "{}")
+
+        with patch.dict(os.environ, {"CRAWSHRIMP_API_TOKEN": "test-token"}, clear=False):
+            return asyncio.run(run_request())
+
+    def test_provider_list_and_credential_api_returns_only_masked_key(self):
+        status_code, body = self._api_request("GET", "/agent/providers")
+        self.assertEqual(status_code, 200)
+        self.assertEqual(body["default_model"], DEFAULT_AGENT_MODEL_REF)
+        self.assertEqual(body["providers"][0]["credential"], {"configured": False, "mask": ""})
+
+        status_code, body = self._api_request(
+            "POST",
+            "/agent/providers/1xm/credentials",
+            {"api_key": "sk-unit-secret"},
+        )
+        self.assertEqual(status_code, 200)
+        self.assertEqual(body, {"configured": True, "mask": "sk-…cret"})
+
+        status_code, body = self._api_request("GET", "/agent/providers")
+        self.assertEqual(status_code, 200)
+        serialized = json.dumps(body, ensure_ascii=False)
+        self.assertIn("sk-…cret", serialized)
+        self.assertNotIn("sk-unit-secret", serialized)
+
+
+if __name__ == "__main__":
+    unittest.main()

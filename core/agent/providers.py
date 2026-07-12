@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+import ipaddress
+import json
+import socket
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+from urllib.request import Request, urlopen
+
+from core.agent.credential_store import AgentCredentialStore, CredentialOriginMismatch, normalize_origin
+from core.agent.store import AgentStore
+
+
+DEFAULT_1XM_BASE_URL = "https://api.1xm.ai/v1"
+EXPECTED_1XM_MODELS = [
+    "gpt-5.5",
+    "gpt-5.4-mini",
+    "gpt-5.6-luna",
+    "gpt-5.6-terra",
+    "gpt-5.6-sol",
+    "gpt-5.4",
+    "gpt-5.5-openai-compact",
+]
+DEFAULT_AGENT_MODEL_REF = {"provider_id": "1xm", "model_id": "gpt-5.6-terra"}
+
+
+class ProviderNetworkError(RuntimeError):
+    pass
+
+
+class UnknownProviderError(KeyError):
+    pass
+
+
+def _is_forbidden_internet_ip(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip.is_reserved
+    )
+
+
+def validate_provider_base_url(url: str, network_profile: str, resolver=socket.getaddrinfo) -> str:
+    parsed = urlparse(str(url or "").strip())
+    if parsed.username or parsed.password:
+        raise ProviderNetworkError("provider base_url must not include userinfo")
+    if not parsed.scheme or not parsed.hostname:
+        raise ProviderNetworkError("provider base_url must include scheme and hostname")
+    profile = str(network_profile or "internet")
+    if profile == "internet" and parsed.scheme.lower() != "https":
+        raise ProviderNetworkError("internet provider base_url must use HTTPS")
+    if profile == "local" and parsed.scheme.lower() not in {"http", "https"}:
+        raise ProviderNetworkError("local provider base_url must use HTTP or HTTPS")
+    if profile not in {"internet", "local"}:
+        raise ProviderNetworkError(f"unsupported provider network profile: {profile}")
+
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        resolved = resolver(parsed.hostname, port, type=socket.SOCK_STREAM)
+    except TypeError:
+        resolved = resolver(parsed.hostname, port)
+    except OSError as exc:
+        raise ProviderNetworkError(f"provider host resolution failed: {parsed.hostname}") from exc
+    addresses = [item[4][0] for item in resolved]
+    if not addresses:
+        raise ProviderNetworkError("provider host did not resolve")
+    for address in addresses:
+        ip = ipaddress.ip_address(address)
+        if profile == "internet" and _is_forbidden_internet_ip(address):
+            raise ProviderNetworkError(f"internet provider resolved to forbidden address: {address}")
+        if profile == "local" and not ip.is_loopback:
+            raise ProviderNetworkError(f"local provider must resolve to loopback: {address}")
+    return normalize_origin(url)
+
+
+def _default_transport(request: dict) -> dict:
+    req = Request(request["url"], headers=request.get("headers") or {}, method=request.get("method") or "GET")
+    with urlopen(req, timeout=request.get("timeout", 10)) as response:
+        raw = response.read(1024 * 1024)
+        data = json.loads(raw.decode("utf-8") or "{}")
+        return {"status": response.status, "headers": dict(response.headers.items()), "json": data}
+
+
+class ProviderService:
+    def __init__(self, store: AgentStore, data_root: str | Path):
+        self.store = store
+        self.data_root = Path(data_root)
+        self.credentials = AgentCredentialStore(store, self.data_root)
+
+    def default_model_ref(self) -> dict:
+        return dict(DEFAULT_AGENT_MODEL_REF)
+
+    def list_public(self) -> list[dict]:
+        providers = [self._public_provider(self._provider_config("1xm"))]
+        for stored in self.store.list_agent_provider_configs():
+            if stored["provider_id"] == "1xm":
+                continue
+            providers.append(self._public_provider(stored["config"]))
+        return providers
+
+    def upsert(self, config: dict) -> dict:
+        provider_id = str(config.get("id") or "").strip()
+        if not provider_id:
+            raise ValueError("provider id is required")
+        merged = self._merge_provider_config(config)
+        self.store.upsert_agent_provider_config(provider_id, merged)
+        return self._public_provider(merged)
+
+    def store_credential(self, provider_id: str, api_key: str) -> dict:
+        provider = self._provider_config(provider_id)
+        return self.credentials.put(provider_id, api_key, provider["base_url"])
+
+    def credential_for_worker(self, provider_id: str, expected_origin: str) -> str:
+        return self.credentials.read_for_worker(provider_id, expected_origin)
+
+    def refresh_models(self, provider_id: str, transport=None, max_redirects: int = 1) -> dict:
+        provider = self._provider_config(provider_id)
+        url = provider["base_url"].rstrip("/") + "/models"
+        response = self._authorized_request(provider_id, url, transport or _default_transport, max_redirects)
+        payload = response.get("json") or {}
+        models = [str(item.get("id")) for item in payload.get("data", []) if isinstance(item, dict) and item.get("id")]
+        if models:
+            provider["models"] = [{"id": model_id, "supports_tools": "unknown"} for model_id in models]
+            self.store.upsert_agent_provider_config(provider_id, provider)
+        return {"provider_id": provider_id, "models": models}
+
+    def test_provider(self, provider_id: str, transport=None) -> dict:
+        result = self.refresh_models(provider_id, transport=transport)
+        return {"ok": True, "provider_id": provider_id, "models": result["models"]}
+
+    def follow_provider_redirect(self, provider_id: str, current_url: str, location: str) -> str:
+        next_url = urljoin(current_url, location)
+        if normalize_origin(current_url) != normalize_origin(next_url):
+            raise CredentialOriginMismatch(provider_id)
+        return next_url
+
+    def _authorized_request(self, provider_id: str, url: str, transport, max_redirects: int) -> dict:
+        current_url = url
+        for _ in range(max_redirects + 1):
+            credential = self.credentials.read_for_worker(provider_id, current_url)
+            response = transport(
+                {
+                    "method": "GET",
+                    "url": current_url,
+                    "headers": {"Authorization": f"Bearer {credential}"},
+                    "timeout": 10,
+                }
+            )
+            status = int(response.get("status") or 0)
+            if status not in {301, 302, 303, 307, 308}:
+                if status >= 400:
+                    raise ProviderNetworkError(f"provider request failed with HTTP {status}")
+                return response
+            location = (response.get("headers") or {}).get("location") or (response.get("headers") or {}).get("Location")
+            if not location:
+                raise ProviderNetworkError("provider redirect missing Location")
+            try:
+                current_url = self.follow_provider_redirect(provider_id, current_url, location)
+            except CredentialOriginMismatch as exc:
+                raise ProviderNetworkError(str(exc)) from exc
+        raise ProviderNetworkError("provider redirect limit exceeded")
+
+    def _provider_config(self, provider_id: str) -> dict:
+        if provider_id != "1xm":
+            stored = self.store.get_agent_provider_config(provider_id)
+            if stored:
+                return stored["config"]
+            raise UnknownProviderError(provider_id)
+        return self._merge_provider_config(self._seed_1xm())
+
+    def _merge_provider_config(self, config: dict) -> dict:
+        provider_id = str(config.get("id") or "")
+        stored = self.store.get_agent_provider_config(provider_id)
+        if stored:
+            merged = dict(config)
+            merged.update(stored["config"])
+            return merged
+        return dict(config)
+
+    def _public_provider(self, provider: dict) -> dict:
+        return {
+            "id": provider["id"],
+            "type": provider["type"],
+            "display_name": provider["display_name"],
+            "enabled": bool(provider.get("enabled")),
+            "base_url": provider.get("base_url", ""),
+            "api_protocol": provider["api_protocol"],
+            "network_profile": provider.get("network_profile", "internet"),
+            "compat": provider.get("compat") or {},
+            "models_source": provider.get("models_source", "static"),
+            "models": provider.get("models") or [],
+            "credential": self.credentials.public_status(provider["id"]),
+        }
+
+    def _seed_1xm(self) -> dict:
+        return {
+            "id": "1xm",
+            "type": "openai_compatible",
+            "display_name": "1XM",
+            "enabled": True,
+            "base_url": DEFAULT_1XM_BASE_URL,
+            "api_protocol": "openai-completions",
+            "network_profile": "internet",
+            "compat": {"tool_choice_style": "flat_name"},
+            "models_source": "list_endpoint",
+            "models": [{"id": model_id, "supports_tools": True, "verified": True} for model_id in EXPECTED_1XM_MODELS],
+        }

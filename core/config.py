@@ -28,6 +28,44 @@ DEFAULT_CONFIG = {
             "gemini_3_pro_image_preview_key": "",
         },
     },
+    "agent": {
+        "enabled": False,
+        "default_mode": "auto",
+        "loop_engine": "pi_agent_core",
+        "loop_engine_version": "0.80.6",
+        "tool_execution": "sequential",
+        "max_tool_rounds": 12,
+        "default_model": {
+            "provider_id": "1xm",
+            "model_id": "gpt-5.6-terra",
+        },
+        "providers": {
+            "1xm": {
+                "type": "openai_compatible",
+                "display_name": "1XM",
+                "enabled": True,
+                "base_url": "https://api.1xm.ai/v1",
+                "api_protocol": "openai-completions",
+                "auth_configured": False,
+                "compat": {
+                    "tool_choice_style": "flat_name",
+                },
+                "models_source": "list_endpoint",
+                "preferred_models": [
+                    "gpt-5.5",
+                    "gpt-5.4-mini",
+                    "gpt-5.6-luna",
+                    "gpt-5.6-terra",
+                    "gpt-5.6-sol",
+                    "gpt-5.4",
+                    "gpt-5.5-openai-compact",
+                ],
+                "allowed_base_urls": [
+                    "https://api.1xm.ai/v1",
+                ],
+            },
+        },
+    },
     "cloud_approval": {
         "base_url": "",
         "machine_name": "",
