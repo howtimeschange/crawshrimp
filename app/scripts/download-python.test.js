@@ -505,3 +505,90 @@ exit 0
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('download-python retries native dependency failures with cross-install', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-python-native-fallback-'))
+
+  try {
+    const appDir = path.join(tmp, 'app')
+    const scriptsDir = path.join(appDir, 'scripts')
+    const coreDir = path.join(tmp, 'core')
+    const fakeBinDir = path.join(tmp, 'bin')
+    const bundleDir = path.join(appDir, 'python-dist', 'mac-x64')
+    const sitePackages = path.join(bundleDir, 'lib', 'python3.12', 'site-packages')
+    fs.mkdirSync(scriptsDir, { recursive: true })
+    fs.mkdirSync(coreDir, { recursive: true })
+    fs.mkdirSync(fakeBinDir, { recursive: true })
+    fs.mkdirSync(path.join(bundleDir, 'bin'), { recursive: true })
+    fs.copyFileSync(scriptPath, path.join(scriptsDir, 'download-python.sh'))
+    fs.writeFileSync(path.join(coreDir, 'requirements.txt'), 'cryptography>=42.0\n')
+
+    writeExecutable(
+      path.join(bundleDir, 'bin', 'python3'),
+      `#!/usr/bin/env bash
+if [ "$1" = "-V" ]; then
+  echo "Python 3.12.13"
+  exit 0
+fi
+if [ "$1" = "-m" ] && [ "$2" = "pip" ] && [ "$3" = "--version" ]; then
+  echo "pip 0.0.0"
+  exit 0
+fi
+if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then
+  echo "native pip cannot build cryptography" >&2
+  exit 1
+fi
+exit 0
+`
+    )
+
+    writeExecutable(
+      path.join(fakeBinDir, 'python3'),
+      `#!/usr/bin/env bash
+if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then
+  if [ "$3" = "--version" ]; then
+    echo "pip 0.0.0"
+    exit 0
+  fi
+  shift 2
+  target=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --target)
+        shift
+        target="$1"
+        ;;
+    esac
+    shift || true
+  done
+  if [ -z "$target" ]; then
+    echo "missing --target" >&2
+    exit 2
+  fi
+  mkdir -p "$target/cryptography"
+  echo cross-installed > "$target/cryptography/MARKER"
+  exit 0
+fi
+exit 0
+`
+    )
+
+    const result = spawnSync('bash', [path.join(scriptsDir, 'download-python.sh')], {
+      cwd: appDir,
+      env: {
+        ...process.env,
+        PATH: `${fakeBinDir}${path.delimiter}${process.env.PATH}`,
+        PYTHON_TARGETS: 'mac-x64',
+        PYTHON: path.join(fakeBinDir, 'python3'),
+      },
+      encoding: 'utf8',
+    })
+
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+    assert.match(result.stdout, /Native dependency install failed for mac-x64/)
+    assert.match(result.stdout, /Cross-installing backend requirements into mac-x64/)
+    assert.ok(fs.existsSync(path.join(sitePackages, 'cryptography', 'MARKER')))
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

@@ -93,7 +93,7 @@ test('desktop services restart when macOS reopens the app after all windows clos
 test('desktop hides native application menu on Windows and Linux', () => {
   const main = readRepoFile('app/src/main.js')
 
-  assert.match(main, /const \{ app, BrowserWindow, Menu, ipcMain, shell, dialog, session \} = require\('electron'\)/)
+  assert.match(main, /const \{ app, BrowserWindow, Menu, ipcMain, shell, dialog, session, MessageChannelMain \} = require\('electron'\)/)
   assert.match(main, /function hideNativeAppMenu\(\) \{\s*if \(process\.platform === 'darwin'\) return\s*Menu\.setApplicationMenu\(null\)\s*\}/)
   assert.match(main, /autoHideMenuBar: process\.platform !== 'darwin'/)
   assert.match(main, /if \(process\.platform !== 'darwin'\) \{\s*mainWindow\.setMenuBarVisibility\(false\)\s*\}/)
@@ -217,8 +217,10 @@ test('desktop status requires a compatible owned backend, not only an HTTP respo
 
   assert.match(main, /const backendHealth = await getBackendHealth\(\)/)
   assert.match(main, /const backendAvailability = classifyBackendHealth\(backendHealth, isCompatibleBackendRuntime\)/)
-  assert.match(main, /api:\s+backendAvailability\.compatible/)
-  assert.match(main, /apiReachable:\s+backendAvailability\.reachable/)
+  assert.match(main, /return buildPublicDesktopStatus\(\{[\s\S]*backendAvailability,/)
+  const desktopStatus = readRepoFile('app/src/desktopStatus.js')
+  assert.match(desktopStatus, /api: Boolean\(input\.backendAvailability\?\.compatible\)/)
+  assert.match(desktopStatus, /apiReachable: Boolean\(input\.backendAvailability\?\.reachable\)/)
 })
 
 test('desktop backend receives a resolved writable CRAWSHRIMP_DATA directory', () => {

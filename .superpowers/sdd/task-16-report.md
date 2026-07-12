@@ -4,8 +4,8 @@ Status: DONE_WITH_CONCERNS
 
 ## Commit
 
-Committed local checkpoint: `test: close agent browser workspace release gates`.
-See `git log -1` for the immutable commit SHA.
+Previous local checkpoint: `9c100ce978c8fc76290b03d484cb5708320e7d15 test: close agent browser workspace release gates`.
+This report is updated with superseding local gate-fix evidence before the next checkpoint commit.
 
 ## Summary
 
@@ -26,25 +26,21 @@ Implemented deterministic Agent + Browser Workspace build/security gates:
 - `cd app && npm audit --omit=dev`: PASS, `found 0 vulnerabilities`
 - `cd app && node scripts/build-agent-worker.mjs && node dist/agent-worker/index.cjs --self-test`: PASS, worker bundle `157273 bytes`, self-test hello emitted protocol `agent-worker.v1`
 - `cd app && node scripts/agent-build-gates.js`: PASS all gate checks
-- `cd app && node --test scripts/agent-build-gates.test.js`: PASS, 6/6
-- `node --test tests/agent-browser-security.test.js`: PASS, 4/4
+- `cd app && node --test scripts/download-python.test.js scripts/agent-build-gates.test.js`: PASS, 11/11
+- `node --test tests/agent-browser-security.test.js`: PASS via focused Browser Workspace JS rerun
 - `cd app && node --test src/agentWorkerSupervisor.test.js agent-worker/test/runtimeAdapter.test.mjs`: PASS, 24/24
 - Agent Python focused suites: PASS, 74/74
 - Browser Workspace Python focused suites: PASS, 77/77
 - Browser Workspace JS focused suites: PASS, 16/16
-- `cd app && npm test`: PASS, 325/325
-- `cd app && npm run vite:build`: PASS with existing large-chunk warning
+- `cd app && npm test`: PASS, 326/326
+- `cd app && npm run build:mac`: PASS with existing Vite large-chunk warning; produced signed arm64/x64 app bundles plus DMG/ZIP artifacts
 - Full Python discover: PASS, 745 tests, 1 skipped
+- `node --test tests/*.test.js`: PASS, 849/849
 
 ## Failed Or Blocked Evidence
 
-- `cd app && npm run build:mac`: BLOCKED by missing `app/python-dist/mac-arm64`; electron-builder stopped in `afterPack`.
-- Partial macOS app structure was inspected:
-  - `dist/mac-arm64/抓虾.app/Contents/Resources/app.asar` exists.
-  - strict codesign verification failed because packaging was incomplete.
-  - `codesign -dv` showed ad-hoc signing, no TeamIdentifier, no sealed resources.
-  - Notarization was not run or claimed.
-- `node --test tests/*.test.js`: FAIL, 841/849 passed. The 8 failures are broad existing source-text/runtime assertions outside the new Task 16 gate implementation:
+- Superseded: `cd app && npm run build:mac` was previously blocked by missing `app/python-dist/mac-arm64`; this is no longer current after `cd app && bash scripts/download-python.sh` completed.
+- Superseded: `node --test tests/*.test.js` previously failed 841/849. It now passes 849/849 after updating stale source-contract assertions:
   - `App registers intelligent agent as the first top-level route and renders the workbench`
   - `Agent workbench source declares auto mode and two-level provider model controls`
   - `Agent workbench does not inject demo events by default and preserves approval decisions`
@@ -53,9 +49,19 @@ Implemented deterministic Agent + Browser Workspace build/security gates:
   - `collapsed primary navigation exposes immediate hover and keyboard tooltips`
   - `desktop hides native application menu on Windows and Linux`
   - `desktop status requires a compatible owned backend, not only an HTTP responder`
+- macOS notarization: NOT RUN/BLOCKED. electron-builder skipped notarization because notarize options were unable to be generated.
 
 ## External Blockers
 
 - Real Windows x64 acceptance: NOT RUN/BLOCKED. No real Windows x64 machine/OS build was available. This is a desktop release blocker.
-- macOS completed package/signing/notarization acceptance: BLOCKED until bundled Python is downloaded and a full package is built. No notarization claim is made.
-- 30-minute CPU/RSS/frames/drops and installer/update/SQLite acceptance: NOT RUN/BLOCKED due missing completed desktop artifact and unavailable real Windows machine. This is a desktop release blocker.
+- 30-minute CPU/RSS/frames/drops and installer/update/SQLite acceptance: NOT RUN/BLOCKED. This is a desktop release blocker.
+- macOS notarization: NOT RUN/BLOCKED. No notarization claim is made.
+
+## Local Package Evidence
+
+- `cd app && bash scripts/download-python.sh`: PASS for default targets `mac-arm64`, `mac-x64`, `win-x64`.
+- mac-x64 native install initially failed building `cryptography` from source due missing `pkg-config`/OpenSSL discovery on this machine; `download-python.sh` now falls back to the existing wheel-only cross-install path and completed.
+- `app/dist/crawshrimp-v2.1.0-mac-arm64.dmg`, `app/dist/crawshrimp-v2.1.0-mac-arm64.zip`, `app/dist/crawshrimp-v2.1.0-mac-x64.dmg`, `app/dist/crawshrimp-v2.1.0-mac-x64.zip`, and `app/dist/latest-mac.yml` were produced.
+- Both `app/dist/mac-arm64/抓虾.app` and `app/dist/mac/抓虾.app` contain `Contents/Resources/app.asar`, `Contents/Resources/python`, `Contents/Resources/python-scripts/core`, and `Contents/Resources/python-scripts/adapters`.
+- `codesign --verify --deep --strict --verbose=2` passed for both app bundles.
+- `codesign -dv --verbose=4` showed Developer ID Application authority, `TeamIdentifier=62AR7GLNK3`, hardened runtime, and sealed resources for both app bundles.

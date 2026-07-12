@@ -150,7 +150,8 @@ test('renderer shell wires the collapsible update footer without remounting cont
   assert.match(app, /function shouldClearActiveScriptForNav\(item\)/)
   assert.match(app, /return Boolean\(activeScript\.value\) && item\.id !== currentView\.value/)
   assert.match(app, /if \(shouldClearActiveScriptForNav\(item\)\) \{[\s\S]*?activeScript\.value = null[\s\S]*?activeTaskId\.value = null[\s\S]*?\}/)
-  assert.match(app, /'sidebar-collapsed': effectiveSidebarCollapsed/)
+  assert.match(app, /'sidebar-collapsed': navVisuallyCollapsed/)
+  assert.match(app, /const navVisuallyCollapsed = computed\(\(\) => effectiveSidebarCollapsed\.value \|\| narrowBrowserWorkspace\.value\)/)
   assert.match(app, /<button\s+v-if="!activeScript"[\s\S]*?class="collapse-btn"/)
   assert.match(app, /<nav v-if="!activeScript"/)
   assert.doesNotMatch(app, /<nav v-if="!activeScript \|\|/)
@@ -174,8 +175,8 @@ test('renderer shell wires the collapsible update footer without remounting cont
 test('collapsed primary navigation exposes immediate hover and keyboard tooltips', () => {
   const app = readRepoFile('app/src/renderer/App.vue')
 
-  assert.match(app, /:data-tooltip="effectiveSidebarCollapsed \? item\.label : null"/)
-  assert.match(app, /:title="effectiveSidebarCollapsed \? undefined : item\.label"/)
+  assert.match(app, /:data-tooltip="navVisuallyCollapsed \? item\.label : null"/)
+  assert.match(app, /:title="navVisuallyCollapsed \? undefined : item\.label"/)
   assert.match(cssRule(app, '.sidebar-collapsed .sidebar'), /overflow:\s*visible/)
   assert.match(cssRule(app, '.sidebar-collapsed .sidebar'), /z-index:\s*20/)
   assert.match(cssRule(app, '.sidebar-collapsed nav'), /overflow:\s*visible/)

@@ -212,10 +212,13 @@ install_requirements() {
   if ! "$py_bin" -m pip --version >/dev/null 2>&1; then
     "$py_bin" -m ensurepip --upgrade
   fi
-  PYTHONNOUSERSITE=1 "$py_bin" -m pip install \
+  if ! PYTHONNOUSERSITE=1 "$py_bin" -m pip install \
     --disable-pip-version-check \
     --no-warn-script-location \
-    -r "$REQUIREMENTS_FILE"
+    -r "$REQUIREMENTS_FILE"; then
+    echo "[warn] Native dependency install failed for $key; retrying with cross-install"
+    install_requirements_cross "$key" "$dest"
+  fi
 
   cp "$REQUIREMENTS_FILE" "$marker"
   echo "[ok] $key requirements installed"

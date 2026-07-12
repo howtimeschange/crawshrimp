@@ -22,26 +22,36 @@ Machine: macOS local runner, Asia/Shanghai.
 ## G2 Browser Workspace And Packaging Gates
 
 - PASS: `PYTHONPATH=. python3 -m unittest tests.test_browser_binding_store tests.test_browser_runtime_service tests.test_browser_run_binding tests.test_browser_concurrency tests.test_js_runner_binding_ownership tests.test_agent_browser_binding tests.test_agent_approval_screenshot -v`
-  - Result: `Ran 77 tests in 1.610s`, `OK`
+  - Final rerun result: `Ran 77 tests in 1.711s`, `OK`
 - PASS: `cd app && npm test`
-  - Result: `# tests 325`, `# pass 325`, `# fail 0`
-- PASS WITH WARNING: `cd app && npm run vite:build`
-  - Result: build completed.
+  - Final rerun result: `# tests 326`, `# pass 326`, `# fail 0`
+- PASS WITH WARNING: `cd app && npm run build:mac`
+  - Result: Vite build completed, agent worker rebuilt, electron-builder completed arm64 and x64 macOS packages with `--publish=never`.
   - Warning: Vite reported one chunk larger than 500 kB; renderer main JS was about `2,468.05 kB` before gzip.
-- BLOCKED: `cd app && npm run build:mac`
-  - Result: failed in electron-builder `afterPack`.
-  - Blocking output: bundled Python not found at `app/python-dist/mac-arm64`; command says to run `app/scripts/download-python.sh`.
-  - Partial artifact existed at `app/dist/mac-arm64/抓虾.app` with `Contents/Resources/app.asar`.
-  - `codesign --verify --deep --strict --verbose=2 dist/mac-arm64/抓虾.app` failed: `code has no resources but signature indicates they must be present`.
-  - `codesign -dv --verbose=4` showed `Signature=adhoc`, `TeamIdentifier=not set`, `Sealed Resources=none`.
-  - No notarization was performed or claimed.
+  - Python bundle prep: `cd app && bash scripts/download-python.sh` completed all default targets: `mac-arm64`, `mac-x64`, `win-x64`.
+  - Supersedes earlier blocked evidence: the previous `app/python-dist/mac-arm64` missing failure is no longer current.
+  - Native mac-x64 dependency install first failed building `cryptography` from source because this machine has no `pkg-config`/OpenSSL discovery path; `download-python.sh` now retries with the existing wheel-only cross-install path and completed.
+  - Artifacts:
+    - `app/dist/crawshrimp-v2.1.0-mac-arm64.dmg` (`256M`)
+    - `app/dist/crawshrimp-v2.1.0-mac-arm64.zip` (`257M`)
+    - `app/dist/crawshrimp-v2.1.0-mac-x64.dmg` (`272M`)
+    - `app/dist/crawshrimp-v2.1.0-mac-x64.zip` (`273M`)
+    - `app/dist/latest-mac.yml`
+  - Bundle structure checked for both `app/dist/mac-arm64/抓虾.app` and `app/dist/mac/抓虾.app`: `Contents/Resources/app.asar`, `Contents/Resources/python`, `Contents/Resources/python-scripts/core`, and `Contents/Resources/python-scripts/adapters` all exist.
+  - Codesign verification:
+    - PASS: `codesign --verify --deep --strict --verbose=2 app/dist/mac-arm64/抓虾.app`
+    - PASS: `codesign -dv --verbose=4 app/dist/mac-arm64/抓虾.app` showed `Authority=Developer ID Application: yicheng xing (62AR7GLNK3)`, `TeamIdentifier=62AR7GLNK3`, `Runtime Version=26.4.0`, `Sealed Resources version=2`.
+    - PASS: `codesign --verify --deep --strict --verbose=2 app/dist/mac/抓虾.app`
+    - PASS: `codesign -dv --verbose=4 app/dist/mac/抓虾.app` showed `Authority=Developer ID Application: yicheng xing (62AR7GLNK3)`, `TeamIdentifier=62AR7GLNK3`, `Runtime Version=26.4.0`, `Sealed Resources version=2`.
+  - Notarization was not run; electron-builder output: `skipped macOS notarization reason=\`notarize\` options were unable to be generated`.
 - PASS: `node --test tests/browser-screencast-ipc.test.js tests/browser-workspace-ui.test.js tests/agent-browser-security.test.js`
   - Result: `# tests 16`, `# pass 16`, `# fail 0`
 - PASS: `PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py' -v`
   - Result: `Ran 745 tests in 40.836s`, `OK (skipped=1)`
-- FAIL: `node --test tests/*.test.js`
-  - Result: `# tests 849`, `# pass 841`, `# fail 8`
-  - Failing tests:
+- PASS: `node --test tests/*.test.js`
+  - Supersedes earlier failing evidence: the previous `841/849` result is no longer current.
+  - Final rerun result: `# tests 849`, `# pass 849`, `# fail 0`, `# duration_ms 43283.660583`
+  - Earlier stale source-contract failures fixed:
     - `App registers intelligent agent as the first top-level route and renders the workbench`
     - `Agent workbench source declares auto mode and two-level provider model controls`
     - `Agent workbench does not inject demo events by default and preserves approval decisions`
@@ -53,10 +63,27 @@ Machine: macOS local runner, Asia/Shanghai.
 
 ## Real Platform Acceptance
 
-- macOS local package acceptance: NOT RUN/BLOCKED because `app/python-dist/mac-arm64` was unavailable and `build:mac` did not produce a completed signed app/DMG/ZIP.
+- macOS local package/signing acceptance: PASS for local artifact production and local codesign verification on this macOS machine. Notarization was NOT RUN/BLOCKED because notarization options were not generated.
 - Windows x64 real-machine acceptance: NOT RUN/BLOCKED. No real Windows x64 machine/OS build was available in this execution. This is a desktop release blocker.
-- 30-minute CPU/RSS/frames/drops: NOT RUN/BLOCKED. No completed desktop artifact and no real Windows acceptance surface were available.
+- 30-minute CPU/RSS/frames/drops: NOT RUN/BLOCKED. No 30-minute platform acceptance run was executed. This remains a desktop release blocker.
 - Installer launch/update drain/SQLite migration on real Windows: NOT RUN/BLOCKED. This is a desktop release blocker.
+
+## Task 16 Local Gate Fixes
+
+- Fixed stale source-contract assertions in:
+  - `tests/agent-workbench-navigation.test.js`
+  - `tests/ai-image-workbench-responsive.test.js`
+  - `tests/desktop-auto-update.test.js`
+  - `tests/desktop-backend-startup.test.js`
+- Added `download-python` regression coverage for native dependency-install failure fallback.
+- Updated `app/scripts/download-python.sh` to retry through existing cross-install when native target pip fails, covering the mac-x64 `cryptography`/OpenSSL source-build failure seen on this host.
+- Final focused gate evidence:
+  - `cd app && node --test scripts/download-python.test.js scripts/agent-build-gates.test.js`: PASS, `# tests 11`, `# pass 11`, `# fail 0`
+  - `cd app && node scripts/agent-build-gates.js`: PASS all gate checks
+  - `cd app && node scripts/build-agent-worker.mjs && node dist/agent-worker/index.cjs --self-test`: PASS, worker bundle `157273 bytes`, self-test protocol `agent-worker.v1`
+  - `cd app && node --test src/agentWorkerSupervisor.test.js agent-worker/test/runtimeAdapter.test.mjs`: PASS, `# tests 24`, `# pass 24`, `# fail 0`
+  - Agent Python focused suites: PASS, `Ran 74 tests in 1.470s`, `OK`
+  - Browser Workspace Python focused suites: PASS, `Ran 77 tests in 1.711s`, `OK`
 
 ## Implemented Gates
 
