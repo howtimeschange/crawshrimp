@@ -79,7 +79,9 @@ class BrowserMediaManager {
 
     try {
       const bootstrap = await this.fetchMediaBootstrap(safeBindingId)
+      this.assertCurrentSubscription(subscription)
       const webSocketDebuggerUrl = await resolveTargetWebSocket(bootstrap, this.fetchImpl)
+      this.assertCurrentSubscription(subscription)
       const viewportRevision = Number(bootstrap?.target_generation || bootstrap?.viewport_revision || 1) || 1
       const pump = this.createPump({
         bindingId: safeBindingId,
@@ -88,8 +90,13 @@ class BrowserMediaManager {
         onError: error => this.handlePumpError(subscriptionId, error),
       })
       subscription.pump = pump
+      this.assertCurrentSubscription(subscription)
       this.armPort(subscription)
       await pump.start({ webSocketDebuggerUrl })
+      if (!this.isCurrentSubscription(subscription)) {
+        await this.stopPumpQuietly(subscription, pump)
+        this.assertCurrentSubscription(subscription)
+      }
       return subscription
     } catch (error) {
       await this.stopSubscription(subscription, { allowAnySender: true })
@@ -138,6 +145,26 @@ class BrowserMediaManager {
 
   assertTrusted(senderFrame) {
     if (!this.isTrustedSender(senderFrame)) throw new Error('untrusted browser watch sender')
+  }
+
+  isCurrentSubscription(subscription) {
+    return Boolean(
+      subscription?.active &&
+      this.active === subscription &&
+      this.subscriptions.get(subscription.subscriptionId) === subscription
+    )
+  }
+
+  assertCurrentSubscription(subscription) {
+    if (!this.isCurrentSubscription(subscription)) throw new Error('watch subscription was superseded')
+  }
+
+  async stopPumpQuietly(subscription, pump) {
+    try {
+      await pump?.stop?.()
+    } catch (error) {
+      subscription.cleanupError = error
+    }
   }
 
   armPort(subscription) {

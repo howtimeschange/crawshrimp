@@ -33,6 +33,16 @@ function sender(id, url = 'http://127.0.0.1:5173/') {
   }
 }
 
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
+
 function makePumpFactory(events) {
   return ({ bindingId, onFrameReady, onError }) => {
     const pump = {
@@ -113,6 +123,36 @@ test('switching focus stops the old pump before starting the new binding without
     ['stop', 'bb-a'],
     ['start', 'bb-b', 'ws://private.test/devtools/page/b'],
   ])
+})
+
+test('stale bootstrap completion after focus switch does not start an orphan pump', async () => {
+  const events = []
+  const aBootstrap = deferred()
+  const manager = makeManager({
+    fetchMediaBootstrap: async bindingId => {
+      if (bindingId === 'bb-a') return aBootstrap.promise
+      return manager.bootstraps.get(bindingId)
+    },
+    createPump: makePumpFactory(events),
+  })
+  const owner = sender('renderer-a')
+  const portA = new FakePort('a')
+  const portB = new FakePort('b')
+
+  const startA = manager.startWatch('bb-a', portA, owner).catch(error => error)
+  await new Promise(resolve => setImmediate(resolve))
+
+  const subB = await manager.startWatch('bb-b', portB, owner)
+  aBootstrap.resolve(manager.bootstraps.get('bb-a'))
+  await startA
+
+  assert.deepEqual(events, [
+    ['start', 'bb-b', 'ws://private.test/devtools/page/b'],
+  ])
+  assert.equal(portA.closed, true)
+  assert.equal(manager.active, subB)
+  assert.equal(manager.subscriptions.size, 1)
+  assert.equal(manager.subscriptions.has(subB.subscriptionId), true)
 })
 
 test('frame payloads expose only public metadata and transferable JPEG bytes', async () => {
