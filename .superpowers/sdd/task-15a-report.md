@@ -1,0 +1,43 @@
+status: DONE
+
+## RED Evidence
+
+- `PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding.BrowserRunBindingTests.test_prepare_task_run_allocates_browser_binding_without_dispatch_side_effects -v`
+  - RED before implementation: failed with `AttributeError: module 'core.api_server' has no attribute '_prepare_task_run'`.
+
+## Implementation Summary
+
+- Added `_PreparedTaskRun`, `_prepare_task_run`, `_dispatch_prepared_task_run`, and `_cancel_prepared_task_run` in `core/api_server.py`.
+- Kept `_start_task_run(...)` as the compatibility entry point; it now prepares and immediately dispatches.
+- Browser Workspace prepare now scans/validates adapter/task, checks the existing active-run conflicts, copies params/runtime options, creates an `awaiting_approval` run row, creates the target, and allocates an exact binding without guard, lease, control, background task, or Adapter execution.
+- Dispatch validates the prepared binding against the stored run owner, runtime generation, target id, and target generation before acquiring concurrency, starting the runtime guard, registering run controls, and creating `_run_task_background`.
+- Cancel is idempotent for undispatched prepared runs, releases any partial lease/guard, releases the owned binding, closes the prepared target, and marks the existing run terminal through `data_sink.fail_run`.
+- Non-browser `_start_task_run` behavior remains prepare-then-dispatch with the existing public response shape.
+
+## File List
+
+- `core/api_server.py`
+- `tests/test_browser_run_binding.py`
+- `.superpowers/sdd/task-15a-report.md`
+
+## Test Results
+
+- `PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding tests.test_api_task_lifecycle -v`: PASS, 52 tests.
+- `PYTHONPATH=. python3 -m unittest tests.test_browser_concurrency tests.test_browser_session_binding tests.test_agent_browser_binding tests.test_agent_approval_screenshot -v`: PASS, 19 tests.
+- `git diff --check`: PASS.
+
+## Coverage Notes
+
+- Added lifecycle saga coverage for prepare-only side effects, immediate dispatch, resource transfer, pre-dispatch cancel, stale runtime/target-generation rejection, state-machine errors, prepare cancellation cleanup, and dispatch cancellation through existing concurrency-acquire cancellation coverage.
+- Existing lifecycle tests continue to cover non-browser start behavior and runtime update-drain blocking.
+
+## Self Review
+
+- Dispatch is single-use and fail-closed for double dispatch and dispatch-after-cancel.
+- Cancel-after-dispatch returns without stealing resources owned by the background cleanup path.
+- BrowserBinding/SQLite state remains the durable authority; the prepared handle only carries resource references and exact generation evidence for dispatch validation.
+- No approval waiter, decision dispatch, expiry/restart recovery, Renderer change, shell/file tool, target ID exposure, or CDP URL exposure was added.
+
+## Concerns
+
+- None.

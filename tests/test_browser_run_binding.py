@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -192,6 +193,391 @@ class BrowserRunBindingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(args[7], result["run_uid"])
             self.assertEqual(args[8], result["browser_binding_id"])
         finally:
+            api_server.browser_workspace = original_workspace
+            api_server.run_concurrency = original_concurrency
+            api_server.runtime_install_guard = original_guard
+            api_server._run_controls.clear()
+            api_server._run_controls.update(original_controls)
+
+    async def test_prepare_task_run_allocates_browser_binding_without_dispatch_side_effects(self):
+        from core import api_server
+
+        class FakeTask:
+            id = "goods_data"
+            entry_url = "https://agentseller.temu.com/newon/goods-data"
+            browser_workspace = True
+            browser_concurrency = {"mode": "read_safe", "site_scope": "temu-seller", "requires_foreground": False}
+
+        class FakeAdapter:
+            id = "temu"
+            entry_url = "https://agentseller.temu.com"
+            tasks = [FakeTask()]
+
+        class TrackingConcurrency:
+            def __init__(self):
+                self.calls = 0
+
+            async def acquire(self, *_args):
+                self.calls += 1
+
+        original_workspace = api_server.browser_workspace
+        original_concurrency = api_server.run_concurrency
+        original_guard = api_server.runtime_install_guard
+        original_controls = dict(api_server._run_controls)
+        tracking_concurrency = TrackingConcurrency()
+
+        try:
+            api_server.browser_workspace = self.service
+            api_server.run_concurrency = tracking_concurrency
+            api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
+            api_server._run_controls.clear()
+            with patch("core.api_server.adapter_loader.scan_all", return_value=None), \
+                    patch("core.api_server.adapter_loader.get_adapter", return_value=FakeAdapter()), \
+                    patch("core.api_server._run_task_background", new=AsyncMock()) as background, \
+                    patch("core.api_server._create_browser_workspace_target", new=AsyncMock(return_value={"id": "target-prepare", "url": "https://agentseller.temu.com/newon/goods-data"})):
+                prepared = await api_server._prepare_task_run("temu", "goods_data", {"mode": "new"}, {})
+
+            self.assertEqual(prepared.state, "prepared")
+            self.assertRegex(prepared.run_uid, r"^run_")
+            self.assertRegex(prepared.binding_id, r"^bb_")
+            self.assertEqual(self.store.get_binding(prepared.binding_id)["state"], "bound")
+            self.assertEqual(data_sink.get_run(prepared.run_id)["status"], "awaiting_approval")
+            self.assertEqual(tracking_concurrency.calls, 0)
+            self.assertEqual(api_server.runtime_install_guard.readiness()["blockers"], [])
+            self.assertEqual(api_server._run_controls, {})
+            background.assert_not_called()
+        finally:
+            with contextlib.suppress(Exception):
+                await api_server._cancel_prepared_task_run(prepared)
+            api_server.browser_workspace = original_workspace
+            api_server.run_concurrency = original_concurrency
+            api_server.runtime_install_guard = original_guard
+            api_server._run_controls.clear()
+            api_server._run_controls.update(original_controls)
+
+    async def test_dispatch_prepared_task_run_acquires_resources_and_registers_background_once(self):
+        from core import api_server
+
+        class FakeTask:
+            id = "goods_data"
+            entry_url = "https://agentseller.temu.com/newon/goods-data"
+            browser_workspace = True
+            browser_concurrency = {"mode": "read_safe", "site_scope": "temu-seller", "requires_foreground": False}
+
+        class FakeAdapter:
+            id = "temu"
+            entry_url = "https://agentseller.temu.com"
+            tasks = [FakeTask()]
+
+        class TrackingLease:
+            def __init__(self):
+                self.releases = 0
+
+            async def release(self):
+                self.releases += 1
+
+        class TrackingConcurrency:
+            def __init__(self):
+                self.calls = []
+                self.lease = TrackingLease()
+
+            async def acquire(self, binding, policy):
+                self.calls.append((binding, policy))
+                return self.lease
+
+        original_workspace = api_server.browser_workspace
+        original_concurrency = api_server.run_concurrency
+        original_guard = api_server.runtime_install_guard
+        original_controls = dict(api_server._run_controls)
+        created_background = []
+        tracking_concurrency = TrackingConcurrency()
+        prepared = None
+
+        async def fake_background(*args, **kwargs):
+            created_background.append((args, kwargs))
+
+        try:
+            api_server.browser_workspace = self.service
+            api_server.run_concurrency = tracking_concurrency
+            api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
+            api_server._run_controls.clear()
+            with patch("core.api_server.adapter_loader.scan_all", return_value=None), \
+                    patch("core.api_server.adapter_loader.get_adapter", return_value=FakeAdapter()), \
+                    patch("core.api_server._run_task_background", new=AsyncMock(side_effect=fake_background)), \
+                    patch("core.api_server._create_browser_workspace_target", new=AsyncMock(return_value={"id": "target-dispatch", "url": "https://agentseller.temu.com/newon/goods-data"})):
+                prepared = await api_server._prepare_task_run("temu", "goods_data", {"mode": "new"}, {})
+                self.assertEqual(api_server.runtime_install_guard.readiness()["blockers"], [])
+                result = await api_server._dispatch_prepared_task_run(prepared)
+                await asyncio.sleep(0)
+
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["run_uid"], prepared.run_uid)
+            self.assertEqual(result["run_id"], prepared.run_id)
+            self.assertEqual(result["browser_binding_id"], prepared.binding_id)
+            self.assertEqual(prepared.state, "dispatched")
+            self.assertEqual(data_sink.get_run(prepared.run_id)["status"], "running")
+            self.assertEqual(len(tracking_concurrency.calls), 1)
+            self.assertEqual(tracking_concurrency.calls[0][0].binding_id, prepared.binding_id)
+            self.assertEqual(len(created_background), 1)
+            self.assertEqual(created_background[0][0][9], tracking_concurrency.lease)
+            self.assertEqual(tracking_concurrency.lease.releases, 0)
+            self.assertEqual(
+                {(item["kind"], item["id"]) for item in api_server.runtime_install_guard.readiness()["blockers"]},
+                {("task", prepared.run_uid)},
+            )
+            await api_server._cleanup_browser_run_resources(
+                concurrency_lease=tracking_concurrency.lease,
+                binding_id=prepared.binding_id,
+                run_uid=prepared.run_uid,
+                runtime_operation_token=prepared.runtime_operation_token,
+            )
+            self.assertEqual(tracking_concurrency.lease.releases, 1)
+            self.assertEqual(api_server.runtime_install_guard.readiness()["blockers"], [])
+        finally:
+            for control in list(api_server._run_controls.values()):
+                task_handle = control.get("task") if isinstance(control, dict) else None
+                if task_handle and not task_handle.done():
+                    task_handle.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task_handle
+            api_server.browser_workspace = original_workspace
+            api_server.run_concurrency = original_concurrency
+            api_server.runtime_install_guard = original_guard
+            api_server._run_controls.clear()
+            api_server._run_controls.update(original_controls)
+
+    async def test_cancel_prepared_task_run_releases_binding_target_and_marks_terminal(self):
+        from core import api_server
+
+        class FakeTask:
+            id = "goods_data"
+            entry_url = "https://agentseller.temu.com/newon/goods-data"
+            browser_workspace = True
+            browser_concurrency = {"mode": "read_safe", "site_scope": "temu-seller", "requires_foreground": False}
+
+        class FakeAdapter:
+            id = "temu"
+            entry_url = "https://agentseller.temu.com"
+            tasks = [FakeTask()]
+
+        original_workspace = api_server.browser_workspace
+        original_concurrency = api_server.run_concurrency
+        original_guard = api_server.runtime_install_guard
+        original_controls = dict(api_server._run_controls)
+        closed_targets = []
+
+        async def close_target(target_id):
+            closed_targets.append(target_id)
+
+        try:
+            api_server.browser_workspace = self.service
+            api_server.run_concurrency = api_server.RunConcurrency(global_limit=2)
+            api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
+            api_server._run_controls.clear()
+            with patch("core.api_server.adapter_loader.scan_all", return_value=None), \
+                    patch("core.api_server.adapter_loader.get_adapter", return_value=FakeAdapter()), \
+                    patch("core.api_server._run_task_background", new=AsyncMock()) as background, \
+                    patch("core.api_server._create_browser_workspace_target", new=AsyncMock(return_value={"id": "target-cancel-prepared", "url": "https://agentseller.temu.com/newon/goods-data"})), \
+                    patch("core.api_server._close_browser_workspace_target", new=close_target):
+                prepared = await api_server._prepare_task_run("temu", "goods_data", {}, {})
+                await api_server._cancel_prepared_task_run(prepared, status="cancelled", error="approval cancelled")
+                await api_server._cancel_prepared_task_run(prepared, status="cancelled", error="approval cancelled again")
+
+            self.assertEqual(prepared.state, "cancelled")
+            self.assertEqual(closed_targets, ["target-cancel-prepared"])
+            self.assertEqual(self.store.get_binding(prepared.binding_id)["state"], "released")
+            run = data_sink.get_run(prepared.run_id)
+            self.assertEqual(run["status"], "error")
+            self.assertEqual(run["error"], "approval cancelled")
+            self.assertEqual(api_server._run_controls, {})
+            background.assert_not_called()
+        finally:
+            api_server.browser_workspace = original_workspace
+            api_server.run_concurrency = original_concurrency
+            api_server.runtime_install_guard = original_guard
+            api_server._run_controls.clear()
+            api_server._run_controls.update(original_controls)
+
+    async def test_prepare_task_run_cancellation_closes_created_target_and_marks_run_error(self):
+        from core import api_server
+
+        class FakeTask:
+            id = "goods_data"
+            entry_url = "https://agentseller.temu.com/newon/goods-data"
+            browser_workspace = True
+            browser_concurrency = {"mode": "read_safe", "site_scope": "temu-seller", "requires_foreground": False}
+
+        class FakeAdapter:
+            id = "temu"
+            entry_url = "https://agentseller.temu.com"
+            tasks = [FakeTask()]
+
+        original_workspace = api_server.browser_workspace
+        original_concurrency = api_server.run_concurrency
+        original_guard = api_server.runtime_install_guard
+        original_controls = dict(api_server._run_controls)
+        close_started = asyncio.Event()
+        close_can_finish = asyncio.Event()
+        closed_targets = []
+
+        async def close_target(target_id):
+            closed_targets.append(target_id)
+            close_started.set()
+            await close_can_finish.wait()
+
+        try:
+            api_server.browser_workspace = self.service
+            api_server.run_concurrency = api_server.RunConcurrency(global_limit=2)
+            api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
+            api_server._run_controls.clear()
+            with patch("core.api_server.adapter_loader.scan_all", return_value=None), \
+                    patch("core.api_server.adapter_loader.get_adapter", return_value=FakeAdapter()), \
+                    patch.object(self.service, "allocate_binding_request", side_effect=asyncio.CancelledError), \
+                    patch("core.api_server._create_browser_workspace_target", new=AsyncMock(return_value={"id": "target-prepare-cancel", "url": "https://agentseller.temu.com/newon/goods-data"})), \
+                    patch("core.api_server._close_browser_workspace_target", new=close_target):
+                task = asyncio.create_task(api_server._prepare_task_run("temu", "goods_data", {}, {}))
+                await asyncio.wait_for(close_started.wait(), timeout=1)
+                self.assertEqual(closed_targets, ["target-prepare-cancel"])
+                self.assertFalse(task.done())
+                self.assertEqual(api_server._run_controls, {})
+                self.assertEqual(api_server.runtime_install_guard.readiness()["blockers"], [])
+                close_can_finish.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                latest = data_sink.get_latest_run("temu", "goods_data")
+                self.assertEqual(data_sink.get_run(latest["id"])["status"], "error")
+        finally:
+            close_can_finish.set()
+            api_server.browser_workspace = original_workspace
+            api_server.run_concurrency = original_concurrency
+            api_server.runtime_install_guard = original_guard
+            api_server._run_controls.clear()
+            api_server._run_controls.update(original_controls)
+
+    async def test_dispatch_rejects_stale_prepared_binding_before_adapter_execution(self):
+        from core import api_server
+
+        class FakeTask:
+            id = "goods_data"
+            entry_url = "https://agentseller.temu.com/newon/goods-data"
+            browser_workspace = True
+            browser_concurrency = {"mode": "read_safe", "site_scope": "temu-seller", "requires_foreground": False}
+
+        class FakeAdapter:
+            id = "temu"
+            entry_url = "https://agentseller.temu.com"
+            tasks = [FakeTask()]
+
+        original_workspace = api_server.browser_workspace
+        original_concurrency = api_server.run_concurrency
+        original_guard = api_server.runtime_install_guard
+        original_controls = dict(api_server._run_controls)
+        closed_targets = []
+
+        async def close_target(target_id):
+            closed_targets.append(target_id)
+
+        try:
+            api_server.browser_workspace = self.service
+            api_server.run_concurrency = api_server.RunConcurrency(global_limit=2)
+            api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
+            api_server._run_controls.clear()
+            with patch("core.api_server.adapter_loader.scan_all", return_value=None), \
+                    patch("core.api_server.adapter_loader.get_adapter", return_value=FakeAdapter()), \
+                    patch("core.api_server._run_task_background", new=AsyncMock()) as background, \
+                    patch("core.api_server._create_browser_workspace_target", new=AsyncMock(return_value={"id": "target-stale", "url": "https://agentseller.temu.com/newon/goods-data"})), \
+                    patch("core.api_server._close_browser_workspace_target", new=close_target):
+                prepared = await api_server._prepare_task_run("temu", "goods_data", {}, {})
+                self.service.ensure_runtime(ManagedRuntimeIdentity(
+                    runtime_id="managed-chrome-9222",
+                    profile_id="default",
+                    runtime_generation="g2",
+                    pid=4321,
+                    profile_path=str(self.profile),
+                    port=9222,
+                    cdp_base_url="http://127.0.0.1:9222",
+                    browser_ws_url="ws://127.0.0.1:9222/devtools/browser/browser-2",
+                    managed=True,
+                ))
+                with self.assertRaises(api_server.BrowserWorkspaceError):
+                    await api_server._dispatch_prepared_task_run(prepared)
+
+            self.assertEqual(prepared.state, "cancelled")
+            self.assertEqual(closed_targets, ["target-stale"])
+            self.assertEqual(data_sink.get_run(prepared.run_id)["status"], "error")
+            self.assertEqual(api_server._run_controls, {})
+            self.assertEqual(api_server.runtime_install_guard.readiness()["blockers"], [])
+            background.assert_not_called()
+        finally:
+            api_server.browser_workspace = original_workspace
+            api_server.run_concurrency = original_concurrency
+            api_server.runtime_install_guard = original_guard
+            api_server._run_controls.clear()
+            api_server._run_controls.update(original_controls)
+
+    async def test_prepared_task_run_state_machine_rejects_double_dispatch_and_cancel_after_dispatch(self):
+        from core import api_server
+
+        class FakeTask:
+            id = "goods_data"
+            entry_url = "https://agentseller.temu.com/newon/goods-data"
+            browser_workspace = True
+            browser_concurrency = {"mode": "read_safe", "site_scope": "temu-seller", "requires_foreground": False}
+
+        class FakeSecondTask:
+            id = "activity_data"
+            entry_url = "https://agentseller.temu.com/newon/activity-data"
+            browser_workspace = True
+            browser_concurrency = {"mode": "read_safe", "site_scope": "temu-seller", "requires_foreground": False}
+
+        class FakeAdapter:
+            id = "temu"
+            entry_url = "https://agentseller.temu.com"
+            tasks = [FakeTask(), FakeSecondTask()]
+
+        original_workspace = api_server.browser_workspace
+        original_concurrency = api_server.run_concurrency
+        original_guard = api_server.runtime_install_guard
+        original_controls = dict(api_server._run_controls)
+
+        try:
+            api_server.browser_workspace = self.service
+            api_server.run_concurrency = api_server.RunConcurrency(global_limit=2)
+            api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
+            api_server._run_controls.clear()
+            with patch("core.api_server.adapter_loader.scan_all", return_value=None), \
+                    patch("core.api_server.adapter_loader.get_adapter", return_value=FakeAdapter()), \
+                    patch("core.api_server._run_task_background", new=AsyncMock()), \
+                    patch("core.api_server._create_browser_workspace_target", new=AsyncMock(side_effect=[
+                        {"id": "target-once", "url": "https://agentseller.temu.com/newon/goods-data"},
+                        {"id": "target-cancelled", "url": "https://agentseller.temu.com/newon/goods-data"},
+                    ])):
+                prepared = await api_server._prepare_task_run("temu", "goods_data", {}, {})
+                await api_server._dispatch_prepared_task_run(prepared)
+                with self.assertRaisesRegex(RuntimeError, "already dispatched"):
+                    await api_server._dispatch_prepared_task_run(prepared)
+                await api_server._cancel_prepared_task_run(prepared)
+                self.assertEqual(prepared.state, "dispatched")
+                await api_server._cleanup_browser_run_resources(
+                    concurrency_lease=prepared.concurrency_lease,
+                    binding_id=prepared.binding_id,
+                    run_uid=prepared.run_uid,
+                    runtime_operation_token=prepared.runtime_operation_token,
+                )
+
+                cancelled = await api_server._prepare_task_run("temu", "activity_data", {"__task_instance_uid": "second"}, {})
+                await api_server._cancel_prepared_task_run(cancelled)
+                with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                    await api_server._dispatch_prepared_task_run(cancelled)
+
+            self.assertEqual(self.store.get_binding(prepared.binding_id)["state"], "released")
+        finally:
+            for control in list(api_server._run_controls.values()):
+                task_handle = control.get("task") if isinstance(control, dict) else None
+                if task_handle and not task_handle.done():
+                    task_handle.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task_handle
             api_server.browser_workspace = original_workspace
             api_server.run_concurrency = original_concurrency
             api_server.runtime_install_guard = original_guard

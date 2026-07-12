@@ -25,9 +25,10 @@ import time
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 from urllib.parse import urlencode, parse_qs, urlparse, unquote
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -7898,7 +7899,87 @@ def _task_browser_concurrency_policy(task, fallback_site_scope: str = "") -> Bro
     return BrowserConcurrencyPolicy.from_manifest(getattr(task, "browser_concurrency", None), fallback_site_scope)
 
 
-async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] = None, runtime_options: Optional[dict] = None):
+@dataclass
+class _PreparedTaskRun:
+    adapter_id: str
+    task_id: str
+    params: dict
+    runtime_options: dict
+    control_jids: list[str]
+    primary_jid: str
+    instance_uid: str
+    browser_enabled: bool
+    policy: BrowserConcurrencyPolicy | None = None
+    run_id: int | None = None
+    run_uid: str = ""
+    binding_id: str = ""
+    runtime_id: str = ""
+    runtime_generation: str = ""
+    target_id: str = ""
+    target_generation: int = 0
+    state: str = "prepared"
+    runtime_operation_token: str = ""
+    concurrency_lease: Any = None
+    run_control: dict | None = None
+    _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+
+
+def _prepared_run_operation(prepared: _PreparedTaskRun) -> tuple[str, str]:
+    if prepared.browser_enabled:
+        return prepared.run_uid, "allocating"
+    return prepared.primary_jid, "running"
+
+
+async def _allocate_prepared_browser_binding(
+    *,
+    adapter_id: str,
+    task_id: str,
+    task,
+    adapter,
+    run_params: dict,
+    run_uid: str,
+    run_id: int,
+    policy: BrowserConcurrencyPolicy,
+):
+    target_id = ""
+    binding = None
+    try:
+        entry_url = str(getattr(task, "entry_url", "") or getattr(adapter, "entry_url", "") or "").strip()
+        target = await _create_browser_workspace_target(entry_url or "about:blank")
+        target_id = str((target or {}).get("id") or "").strip()
+        if not target_id:
+            raise BrowserWorkspaceError("created browser target did not return an id")
+        binding = browser_workspace.allocate_binding_request(
+            run_uid=run_uid,
+            target_id=target_id,
+            adapter_id=adapter_id,
+            task_id=task_id,
+            site_scope=policy.site_scope or adapter_id,
+            instance_uid=str(run_params.get("__task_instance_uid") or "").strip(),
+            url=str((target or {}).get("url") or entry_url or ""),
+            title=str((target or {}).get("title") or ""),
+            owner=run_uid,
+        )
+        return binding
+    except BaseException as exc:
+        if binding is not None:
+            try:
+                browser_workspace.release_binding(binding.binding_id, run_uid)
+            except BrowserWorkspaceError:
+                pass
+        if target_id:
+            try:
+                await _close_browser_workspace_target(target_id)
+            except BaseException:
+                logger.debug("browser target close skipped after prepare failure: %s", target_id, exc_info=True)
+        try:
+            data_sink.fail_run(run_id, str(exc))
+        except BaseException:
+            logger.debug("run failure persistence skipped for %s", run_uid, exc_info=True)
+        raise
+
+
+async def _prepare_task_run(adapter_id: str, task_id: str, params: Optional[dict] = None, runtime_options: Optional[dict] = None):
     adapter_loader.scan_all()
     m = adapter_loader.get_adapter(adapter_id)
     if not m:
@@ -7913,108 +7994,169 @@ async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] 
     if any(_task_is_active(control_jid) for control_jid in control_jids):
         raise HTTPException(409, "任务正在运行中，请先暂停/继续/停止当前任务")
 
-    run_control = _build_run_control()
-    run_control["adapter_id"] = adapter_id
-    run_control["task_id"] = task_id
-    run_control["instance_uid"] = instance_uid
     primary_jid = _run_jid(adapter_id, task_id, instance_uid)
-    binding = None
-    concurrency_lease = None
-    run_id = None
-    run_uid = ""
     browser_enabled = _task_browser_workspace_enabled(task)
-    operation_id = primary_jid
-    operation_status = "running"
+    prepared = _PreparedTaskRun(
+        adapter_id=adapter_id,
+        task_id=task_id,
+        params=run_params,
+        runtime_options=dict(runtime_options or {}),
+        control_jids=control_jids,
+        primary_jid=primary_jid,
+        instance_uid=instance_uid,
+        browser_enabled=browser_enabled,
+    )
     if browser_enabled:
         data_sink.init_db()
-        run_uid = f"run_{uuid.uuid4().hex}"
-        run_id = data_sink.begin_run(adapter_id, task_id, run_uid=run_uid, status="allocating")
-        operation_id = run_uid
-        operation_status = "allocating"
-    runtime_operation_token = runtime_install_guard.begin_operation(
-        "task",
-        operation_id,
-        operation_id,
-        operation_status,
-    )
+        prepared.run_uid = f"run_{uuid.uuid4().hex}"
+        prepared.run_id = data_sink.begin_run(adapter_id, task_id, run_uid=prepared.run_uid, status="awaiting_approval")
+        prepared.policy = _task_browser_concurrency_policy(task, fallback_site_scope=adapter_id)
+        binding = await _allocate_prepared_browser_binding(
+            adapter_id=adapter_id,
+            task_id=task_id,
+            task=task,
+            adapter=m,
+            run_params=run_params,
+            run_uid=prepared.run_uid,
+            run_id=prepared.run_id,
+            policy=prepared.policy,
+        )
+        prepared.binding_id = binding.binding_id
+        prepared.runtime_id = binding.runtime_id
+        prepared.runtime_generation = binding.runtime_generation
+        prepared.target_id = binding.target_id
+        prepared.target_generation = binding.target_generation
+    return prepared
+
+
+async def _dispatch_prepared_task_run(prepared: _PreparedTaskRun):
+    async with prepared._lock:
+        if prepared.state == "dispatched":
+            raise RuntimeError("prepared task run already dispatched")
+        if prepared.state == "cancelled":
+            raise RuntimeError("prepared task run already cancelled")
+        prepared.state = "dispatching"
+
+    binding = None
     try:
-        if browser_enabled:
-            instance_uid = str(run_params.get("__task_instance_uid") or "").strip()
-            entry_url = str(getattr(task, "entry_url", "") or getattr(m, "entry_url", "") or "").strip()
-            policy = _task_browser_concurrency_policy(task, fallback_site_scope=adapter_id)
-            binding = await browser_workspace.allocate_for_run(
-                run_uid=run_uid,
-                run_id=run_id,
-                adapter_id=adapter_id,
-                task_id=task_id,
-                entry_url=entry_url,
-                site_scope=policy.site_scope or adapter_id,
-                instance_uid=instance_uid,
-                create_target=_create_browser_workspace_target,
-                close_target=_close_browser_workspace_target,
-            )
-            concurrency_lease = await run_concurrency.acquire(binding, policy)
+        if prepared.browser_enabled:
+            binding = browser_workspace.get_current(prepared.binding_id)
+            if (
+                binding.run_uid != prepared.run_uid
+                or binding.runtime_id != prepared.runtime_id
+                or binding.runtime_generation != prepared.runtime_generation
+                or binding.target_id != prepared.target_id
+                or int(binding.target_generation) != int(prepared.target_generation)
+                or not browser_workspace.validate_binding_target(
+                    prepared.binding_id,
+                    prepared.target_id,
+                    prepared.target_generation,
+                )
+            ):
+                raise BrowserWorkspaceError("prepared browser binding is stale")
+            prepared.concurrency_lease = await run_concurrency.acquire(binding, prepared.policy)
+
+        operation_id, operation_status = _prepared_run_operation(prepared)
+        prepared.runtime_operation_token = runtime_install_guard.begin_operation(
+            "task",
+            operation_id,
+            operation_id,
+            operation_status,
+        )
+        prepared.run_control = _build_run_control()
+        prepared.run_control["adapter_id"] = prepared.adapter_id
+        prepared.run_control["task_id"] = prepared.task_id
+        prepared.run_control["instance_uid"] = prepared.instance_uid
+        if prepared.browser_enabled:
+            data_sink.mark_run_dispatched(prepared.run_id, prepared.binding_id)
+        background_coro = _run_task_background(
+            prepared.adapter_id,
+            prepared.task_id,
+            prepared.params,
+            prepared.runtime_options,
+            prepared.run_control,
+            prepared.runtime_operation_token,
+            prepared.run_id,
+            prepared.run_uid,
+            prepared.binding_id,
+            prepared.concurrency_lease,
+        )
+        try:
+            task_handle = asyncio.create_task(background_coro)
+        except BaseException:
+            background_coro.close()
+            raise
+        prepared.run_control['task'] = task_handle
+        for control_jid in prepared.control_jids:
+            _run_controls[control_jid] = prepared.run_control
+        prepared.state = "dispatched"
+        if prepared.browser_enabled:
+            return {"ok": True, "run_uid": prepared.run_uid, "run_id": prepared.run_id, "browser_binding_id": prepared.binding_id}
+        return {"ok": True, "message": "Task started in background"}
     except BrowserConcurrencyBusy as exc:
-        await _cleanup_pre_dispatch_browser_saga(
-            concurrency_lease=concurrency_lease,
-            binding=binding,
-            run_uid=run_uid,
-            run_id=run_id,
-            runtime_operation_token=runtime_operation_token,
-            error=str(exc),
-        )
+        await _cancel_prepared_task_run(prepared, error=str(exc))
         raise HTTPException(409, str(exc)) from exc
-    except BrowserWorkspaceError as exc:
-        await _cleanup_pre_dispatch_browser_saga(
-            concurrency_lease=concurrency_lease,
-            binding=binding,
-            run_uid=run_uid,
-            run_id=run_id,
-            runtime_operation_token=runtime_operation_token,
-            error=str(exc),
-        )
-        raise _browser_workspace_http_error(exc) from exc
-    except BaseException as exc:
-        await _cleanup_pre_dispatch_browser_saga(
-            concurrency_lease=concurrency_lease,
-            binding=binding,
-            run_uid=run_uid,
-            run_id=run_id,
-            runtime_operation_token=runtime_operation_token,
-            error="browser binding allocation cancelled" if isinstance(exc, asyncio.CancelledError) else "browser binding allocation failed",
-        )
+    except BrowserWorkspaceError:
+        await _cancel_prepared_task_run(prepared, error="prepared browser binding is stale")
         raise
-    background_coro = _run_task_background(
-        adapter_id,
-        task_id,
-        run_params,
-        runtime_options or {},
-        run_control,
-        runtime_operation_token,
-        run_id,
-        run_uid,
-        binding.binding_id if binding else "",
-        concurrency_lease,
-    )
-    try:
-        task_handle = asyncio.create_task(background_coro)
     except BaseException:
-        background_coro.close()
-        await _cleanup_pre_dispatch_browser_saga(
-            concurrency_lease=concurrency_lease,
-            binding=binding,
-            run_uid=run_uid,
-            run_id=run_id,
-            runtime_operation_token=runtime_operation_token,
-            error="create task failed",
-        )
+        await _cancel_prepared_task_run(prepared, error="create task failed" if prepared.runtime_operation_token else "task dispatch failed")
         raise
-    run_control['task'] = task_handle
-    for control_jid in control_jids:
-        _run_controls[control_jid] = run_control
-    if binding is not None:
-        return {"ok": True, "run_uid": run_uid, "run_id": run_id, "browser_binding_id": binding.binding_id}
-    return {"ok": True, "message": "Task started in background"}
+
+
+async def _cancel_prepared_task_run(
+    prepared: _PreparedTaskRun,
+    *,
+    status: str = "cancelled",
+    error: str = "prepared task run cancelled",
+) -> None:
+    async with prepared._lock:
+        if prepared.state == "cancelled":
+            return
+        if prepared.state == "dispatched":
+            return
+        prepared.state = "cancelling"
+    try:
+        async def cleanup() -> None:
+            if prepared.concurrency_lease is not None:
+                try:
+                    await prepared.concurrency_lease.release()
+                except BaseException:
+                    logger.debug("browser concurrency lease release skipped for %s", prepared.run_uid, exc_info=True)
+            if prepared.binding_id and prepared.run_uid:
+                try:
+                    browser_workspace.release_binding(prepared.binding_id, prepared.run_uid)
+                except BaseException:
+                    logger.debug("browser binding release skipped for %s", prepared.binding_id, exc_info=True)
+                if prepared.target_id:
+                    try:
+                        await _close_browser_workspace_target(prepared.target_id)
+                    except BaseException:
+                        logger.debug("browser target close skipped for %s", prepared.target_id, exc_info=True)
+            if prepared.run_id is not None:
+                try:
+                    data_sink.fail_run(prepared.run_id, error or status)
+                except BaseException:
+                    logger.debug("run failure persistence skipped for %s", prepared.run_uid, exc_info=True)
+            if prepared.runtime_operation_token:
+                try:
+                    runtime_install_guard.end_operation(prepared.runtime_operation_token)
+                except BaseException:
+                    logger.debug("runtime operation cleanup skipped for %s", prepared.run_uid or prepared.binding_id, exc_info=True)
+
+        await _await_cleanup_to_completion(cleanup())
+    finally:
+        prepared.concurrency_lease = None
+        prepared.runtime_operation_token = ""
+        prepared.state = "cancelled"
+
+
+async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] = None, runtime_options: Optional[dict] = None):
+    prepared = await _prepare_task_run(adapter_id, task_id, params, runtime_options)
+    try:
+        return await _dispatch_prepared_task_run(prepared)
+    except BrowserWorkspaceError as exc:
+        raise _browser_workspace_http_error(exc) from exc
 
 
 @app.post("/tasks/{adapter_id}/{task_id}/run")
