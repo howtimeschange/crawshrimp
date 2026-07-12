@@ -40,6 +40,7 @@ class AgentC1ToolTests(unittest.TestCase):
         self.store = AgentStore(self.root / "agent-runtime.db")
         self.session_a = self.store.create_session("执行", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         self.session_b = self.store.create_session("执行", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        self.turn_a = self.store.create_turn(self.session_a["session_id"], "run", "执行", self.session_a["model_ref"])
         self.adapter = AdapterManifest(
             id="temu",
             name="Temu",
@@ -49,7 +50,10 @@ class AgentC1ToolTests(unittest.TestCase):
                     id="goods_data",
                     name="商品数据",
                     script="goods.js",
-                    params=[],
+                    params=[
+                        {"id": "time_range", "label": "时间范围", "type": "text", "required": True},
+                        {"id": "limit", "label": "条数", "type": "number", "default": 20},
+                    ],
                 )
             ],
         )
@@ -84,26 +88,31 @@ class AgentC1ToolTests(unittest.TestCase):
         ref = scripts.inspect(self.session_a["session_id"], token, "temu", "goods_data")["capability_ref"]
 
         with self.assertRaises(CapabilityBindingError):
-            asyncio.run(scripts.run(self.session_b["session_id"], ref, {"time_range": "近7日"}))
+            asyncio.run(scripts.run(self.session_b["session_id"], self.turn_a["turn_id"], "call-cross-session", ref, {"time_range": "近7日"}))
 
     def test_search_token_and_capability_ref_bind_catalog_and_arguments(self):
         scripts = ScriptCapabilities(
             self.store,
             catalog_provider=lambda: [self.adapter],
-            run_dispatcher=lambda adapter_id, task_id, params: {"adapter_id": adapter_id, "task_id": task_id, "params": params},
+            run_dispatcher=lambda adapter_id, task_id, params: {
+                "run_id": f"{adapter_id}::{task_id}",
+                "adapter_id": adapter_id,
+                "task_id": task_id,
+                "params": params,
+            },
         )
 
         token = scripts.search(self.session_a["session_id"], "temu")["search_token"]
         ref = scripts.inspect(self.session_a["session_id"], token, "temu", "goods_data")["capability_ref"]
-        result = asyncio.run(scripts.run(self.session_a["session_id"], ref, {"time_range": "近7日"}))
+        result = asyncio.run(scripts.run(self.session_a["session_id"], self.turn_a["turn_id"], "call-direct-run", ref, {"time_range": "近7日"}))
 
         self.assertEqual(result["status"], "submitted")
-        self.assertEqual(result["run"]["adapter_id"], "temu")
-        self.assertEqual(result["run"]["task_id"], "goods_data")
+        self.assertIn("run_ref", result)
+        self.assertNotIn("run", result)
         with self.assertRaises(CapabilityBindingError):
             scripts.inspect(self.session_a["session_id"], token, "temu", "goods_data")
         with self.assertRaises(CapabilityBindingError):
-            asyncio.run(scripts.run(self.session_a["session_id"], ref, {"time_range": "近30日"}))
+            asyncio.run(scripts.run(self.session_a["session_id"], self.turn_a["turn_id"], "call-direct-run-again", ref, {"time_range": "近30日"}))
 
 
 class AgentC1ApiTests(unittest.TestCase):
@@ -208,6 +217,90 @@ class AgentC1ApiTests(unittest.TestCase):
         self.assertTrue(first_body["output"]["available"])
         self.assertEqual(self.store.get_tool_call("call-chrome-health")["status"], "completed")
 
+    def test_idempotency_key_reuse_with_different_request_returns_retryable_409(self):
+        with patch("core.agent.capabilities.chrome.get_bridge") as get_bridge:
+            get_bridge.return_value.is_available.return_value = True
+            first_status, _first_body = self._api_request(
+                "POST",
+                "/agent/tools/execute",
+                {
+                    "turn_id": self.turn["turn_id"],
+                    "tool_call_id": "call-health-a",
+                    "name": "chrome_health",
+                    "args": {},
+                    "idempotency_key": "idem-conflict",
+                },
+            )
+            second_status, second_body = self._api_request(
+                "POST",
+                "/agent/tools/execute",
+                {
+                    "turn_id": self.turn["turn_id"],
+                    "tool_call_id": "call-tabs-b",
+                    "name": "chrome_list_tabs",
+                    "args": {"unexpected": True},
+                    "idempotency_key": "idem-conflict",
+                },
+            )
+
+        self.assertEqual(first_status, 200)
+        self.assertEqual(second_status, 409)
+        self.assertEqual(second_body["detail"]["code"], "idempotency_conflict")
+        self.assertFalse(second_body["detail"]["retryable"])
+        self.assertIn("different request", second_body["detail"]["message"])
+
+    def test_pending_idempotency_replay_returns_retryable_409_not_empty_success(self):
+        call, should_dispatch = self.store.begin_tool_call(
+            turn_id=self.turn["turn_id"],
+            tool_call_id="call-pending",
+            tool_name="chrome.health",
+            args={},
+            idempotency_key="idem-pending",
+        )
+        self.assertTrue(should_dispatch)
+        self.assertEqual(call["status"], "pending")
+
+        status, body = self._api_request(
+            "POST",
+            "/agent/tools/execute",
+            {
+                "turn_id": self.turn["turn_id"],
+                "tool_call_id": "call-pending",
+                "name": "chrome_health",
+                "args": {},
+                "idempotency_key": "idem-pending",
+            },
+        )
+
+        self.assertEqual(status, 409)
+        self.assertEqual(body["detail"]["code"], "tool_call_in_progress")
+        self.assertTrue(body["detail"]["retryable"])
+
+    def test_failed_idempotent_replay_returns_persisted_error_without_dispatch(self):
+        async def fail_once():
+            with self.assertRaises(RuntimeError):
+                await self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-failed-replay",
+                    "scripts_get_run",
+                    {"run_ref": "runref-missing"},
+                    "idem-failed-replay",
+                )
+
+        asyncio.run(fail_once())
+        replay = asyncio.run(
+            self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-failed-replay",
+                "scripts_get_run",
+                {"run_ref": "runref-missing"},
+                "idem-failed-replay",
+            )
+        )
+
+        self.assertEqual(replay["status"], "failed")
+        self.assertIn("runtime bridge", replay["error"])
+
 
 class FakeRuntimeBridge:
     def __init__(self):
@@ -242,7 +335,17 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
             id="temu",
             name="Temu",
             entry_url="https://agentseller.temu.com",
-            tasks=[TaskDefinition(id="goods_data", name="商品数据", script="goods.js", params=[])],
+            tasks=[
+                TaskDefinition(
+                    id="goods_data",
+                    name="商品数据",
+                    script="goods.js",
+                    params=[
+                        {"id": "time_range", "label": "时间范围", "type": "text", "required": True},
+                        {"id": "limit", "label": "条数", "type": "number", "default": 20},
+                    ],
+                )
+            ],
         )
 
     def tearDown(self):
@@ -284,29 +387,41 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
             )
             second = await self.service.execute_tool(
                 self.turn["turn_id"],
-                "call-run-replay",
+                "call-run",
                 "scripts_run",
                 {"capability_ref": ref, "params": {"time_range": "近7日"}},
                 "idem-run",
             )
 
         self.assertEqual(first, second)
-        self.assertEqual(first["output"]["run"]["run_id"], "temu::goods_data")
-        self.assertEqual(self.bridge.started, [("temu", "goods_data", {"time_range": "近7日"})])
+        self.assertIn("run_ref", first["output"])
+        self.assertNotIn("run", first["output"])
+        self.assertNotIn("run_id", first["output"])
+        self.assertEqual(self.bridge.started, [("temu", "goods_data", {"time_range": "近7日", "limit": 20})])
 
     async def test_scripts_get_run_and_control_use_runtime_bridge_and_validate_action(self):
+        ref = await self._capability_ref()
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            submitted = await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-submit-for-control",
+                "scripts_run",
+                {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                "idem-submit-for-control",
+            )
+        run_ref = submitted["output"]["run_ref"]
         status = await self.service.execute_tool(
             self.turn["turn_id"],
             "call-status",
             "scripts_get_run",
-            {"run_id": "temu::goods_data"},
+            {"run_ref": run_ref},
             "idem-status",
         )
         paused = await self.service.execute_tool(
             self.turn["turn_id"],
             "call-pause",
             "scripts_control",
-            {"run_id": "temu::goods_data", "action": "pause"},
+            {"run_ref": run_ref, "action": "pause"},
             "idem-pause",
         )
 
@@ -318,11 +433,11 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.turn["turn_id"],
                 "call-invalid-control",
                 "scripts_control",
-                {"run_id": "temu::goods_data", "action": "delete"},
+                {"run_ref": run_ref, "action": "delete"},
                 "idem-invalid-control",
             )
 
-    async def test_scripts_run_failure_marks_tool_call_failed(self):
+    async def test_scripts_run_failure_marks_tool_call_failed_and_releases_capability_ref(self):
         ref = await self._capability_ref()
         self.bridge.fail_start = True
 
@@ -332,13 +447,74 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.turn["turn_id"],
                     "call-run-fail",
                     "scripts_run",
-                    {"capability_ref": ref, "params": {}},
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
                     "idem-run-fail",
                 )
 
         persisted = self.store.get_tool_call("call-run-fail")
         self.assertEqual(persisted["status"], "failed")
         self.assertIn("runner exploded", persisted["error"])
+
+        self.bridge.fail_start = False
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            retried = await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-run-after-fail",
+                "scripts_run",
+                {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                "idem-run-after-fail",
+            )
+        self.assertEqual(retried["status"], "completed")
+
+    async def test_scripts_run_rejects_unknown_internal_params_before_dispatch(self):
+        ref = await self._capability_ref()
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            with self.assertRaises(ValueError):
+                await self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-schema-bypass",
+                    "scripts_run",
+                    {
+                        "capability_ref": ref,
+                        "params": {"time_range": "近7日", "__task_instance_uid": "task-instance-1"},
+                    },
+                    "idem-run-schema-bypass",
+                )
+
+        self.assertEqual(self.bridge.started, [])
+
+    async def test_run_ref_is_session_bound_and_raw_runtime_id_is_rejected(self):
+        ref = await self._capability_ref()
+        other_session = self.service.create_session("执行", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        other_turn = self.service.create_turn(other_session["session_id"], "other", "执行", other_session["model_ref"])
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            submitted = await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-run-owned",
+                "scripts_run",
+                {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                "idem-run-owned",
+            )
+        run_ref = submitted["output"]["run_ref"]
+
+        with self.assertRaises(CapabilityBindingError):
+            await self.service.execute_tool(
+                other_turn["turn_id"],
+                "call-cross-session-status",
+                "scripts_get_run",
+                {"run_ref": run_ref},
+                "idem-cross-session-status",
+            )
+        with self.assertRaises(CapabilityBindingError):
+            await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-raw-jid-status",
+                "scripts_get_run",
+                {"run_ref": "temu::goods_data"},
+                "idem-raw-jid-status",
+            )
 
 
 class RecordingPolicy:

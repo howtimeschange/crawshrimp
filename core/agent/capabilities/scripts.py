@@ -7,7 +7,7 @@ import secrets
 from typing import Callable, Iterable
 
 from core import adapter_loader
-from core.agent.store import AgentStore
+from core.agent.store import AgentStore, CapabilityRefInProgress
 
 
 class CapabilityBindingError(RuntimeError):
@@ -51,6 +51,19 @@ def _task_id(task: object) -> str:
 
 def _task_name(task: object) -> str:
     return str(task.get("name") if isinstance(task, dict) else getattr(task, "name", ""))
+
+
+def _task_params_schema(task: object) -> list[dict]:
+    params = getattr(task, "params", task.get("params", []) if isinstance(task, dict) else [])
+    result = []
+    for item in params or []:
+        if isinstance(item, dict):
+            result.append(dict(item))
+        elif hasattr(item, "model_dump"):
+            result.append(item.model_dump(mode="json"))
+        elif hasattr(item, "dict"):
+            result.append(item.dict())
+    return result
 
 
 class ScriptCapabilities:
@@ -114,7 +127,7 @@ class ScriptCapabilities:
         if task is None:
             raise CapabilityBindingError("script capability no longer exists")
         ref = secrets.token_urlsafe(32)
-        params_schema = getattr(task, "params", task.get("params", []) if isinstance(task, dict) else [])
+        params_schema = _task_params_schema(task)
         self.store.save_capability_ref(
             ref,
             session_id=session_id,
@@ -123,6 +136,7 @@ class ScriptCapabilities:
             payload={
                 "adapter_id": adapter_id,
                 "task_id": task_id,
+                "params_schema": params_schema,
                 "params_schema_hash": self._hash_payload(params_schema),
             },
             expires_in=600,
@@ -131,35 +145,64 @@ class ScriptCapabilities:
             "capability_ref": ref,
             "adapter_id": adapter_id,
             "task_id": task_id,
-            "params": json.loads(json.dumps(params_schema, ensure_ascii=False, default=str)),
+            "params": params_schema,
         }
 
-    async def run(self, session_id: str, capability_ref: str, params: dict) -> dict:
+    async def run(self, session_id: str, turn_id: str, tool_call_id: str, capability_ref: str, params: dict) -> dict:
+        claim_owner = str(tool_call_id or "")
         try:
-            ref = self.store.consume_capability_ref(capability_ref, session_id=session_id, kind="script_run")
-        except (KeyError, PermissionError, TimeoutError) as exc:
+            ref = self.store.claim_capability_ref(
+                capability_ref,
+                session_id=session_id,
+                kind="script_run",
+                claim_owner=claim_owner,
+            )
+        except (KeyError, PermissionError, TimeoutError, CapabilityRefInProgress) as exc:
             raise CapabilityBindingError(str(exc)) from exc
         payload = ref["payload"]
-        adapters = list(self.catalog_provider() or [])
-        if _catalog_revision(adapters) != ref["catalog_revision"]:
-            raise CapabilityBindingError("script catalog changed before run")
-        run = await self._start_runtime_run(payload["adapter_id"], payload["task_id"], dict(params or {}))
-        return {"status": "submitted", "run": run}
+        try:
+            adapters = list(self.catalog_provider() or [])
+            if _catalog_revision(adapters) != ref["catalog_revision"]:
+                raise CapabilityBindingError("script catalog changed before run")
+            validated = self._validate_params(payload.get("params_schema") or [], params or {})
+            run = await self._start_runtime_run(payload["adapter_id"], payload["task_id"], validated)
+            self._runtime_run_id(run)
+        except Exception:
+            self.store.release_capability_ref_claim(capability_ref, claim_owner)
+            raise
+        self.store.consume_claimed_capability_ref(capability_ref, claim_owner)
+        saved = self.store.save_run_ref(
+            session_id=session_id,
+            turn_id=turn_id,
+            tool_call_id=tool_call_id,
+            runtime_handle=run,
+        )
+        return {"status": "submitted", "run_ref": saved["run_ref"]}
 
-    async def get_run(self, session_id: str, run_id: str) -> dict:
+    async def get_run(self, session_id: str, run_ref: str) -> dict:
         if not self.runtime_bridge or not hasattr(self.runtime_bridge, "get_run"):
             raise RuntimeError("agent runtime bridge is not configured")
+        try:
+            binding = self.store.resolve_run_ref(run_ref, session_id)
+        except (KeyError, PermissionError, TimeoutError) as exc:
+            raise CapabilityBindingError(str(exc)) from exc
+        run_id = self._runtime_run_id(binding["runtime_handle"])
         result = self.runtime_bridge.get_run(run_id)
         if inspect.isawaitable(result):
             result = await result
         return dict(result or {})
 
-    async def control(self, session_id: str, run_id: str, action: str) -> dict:
+    async def control(self, session_id: str, run_ref: str, action: str) -> dict:
         normalized = str(action or "").strip().lower()
         if normalized not in {"pause", "resume", "stop"}:
             raise ValueError("scripts.control action must be pause, resume, or stop")
         if not self.runtime_bridge or not hasattr(self.runtime_bridge, "control"):
             raise RuntimeError("agent runtime bridge is not configured")
+        try:
+            binding = self.store.resolve_run_ref(run_ref, session_id)
+        except (KeyError, PermissionError, TimeoutError) as exc:
+            raise CapabilityBindingError(str(exc)) from exc
+        run_id = self._runtime_run_id(binding["runtime_handle"])
         result = self.runtime_bridge.control(run_id, normalized)
         if inspect.isawaitable(result):
             result = await result
@@ -177,6 +220,51 @@ class ScriptCapabilities:
     def _hash_payload(self, payload: object) -> str:
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         return hashlib.sha256(body).hexdigest()
+
+    def _validate_params(self, params_schema: list[dict], params: dict) -> dict:
+        supplied = dict(params or {})
+        schema_by_id = {}
+        for item in params_schema or []:
+            if not isinstance(item, dict):
+                continue
+            param_id = str(item.get("id") or "").strip()
+            if param_id:
+                schema_by_id[param_id] = item
+        unknown = sorted(set(supplied) - set(schema_by_id))
+        if unknown:
+            raise ValueError(f"undeclared script params: {', '.join(unknown)}")
+        result = {}
+        for param_id, spec in schema_by_id.items():
+            has_value = param_id in supplied
+            value = supplied.get(param_id)
+            if not has_value:
+                if "default" in spec and spec.get("default") is not None:
+                    value = spec.get("default")
+                    has_value = True
+                elif spec.get("required"):
+                    raise ValueError(f"required script param missing: {param_id}")
+            if not has_value:
+                continue
+            result[param_id] = self._coerce_param(param_id, spec, value)
+        return result
+
+    def _coerce_param(self, param_id: str, spec: dict, value):
+        param_type = str(spec.get("type") or "")
+        if param_type == "number":
+            try:
+                number = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"script param must be numeric: {param_id}") from exc
+            return int(number) if number.is_integer() else number
+        if param_type in {"text", "textarea", "week", "month"}:
+            return "" if value is None else str(value)
+        return value
+
+    def _runtime_run_id(self, handle: dict) -> str:
+        run_id = str((handle or {}).get("run_id") or (handle or {}).get("jid") or "").strip()
+        if not run_id:
+            raise CapabilityBindingError("runtime handle does not include a run id")
+        return run_id
 
     async def _start_runtime_run(self, adapter_id: str, task_id: str, params: dict) -> dict:
         if self.run_dispatcher is not None:

@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -78,6 +79,81 @@ class AgentStoreTests(unittest.TestCase):
         self.assertEqual(reopened.get_turn(completed["turn_id"])["status"], "completed")
         self.assertEqual(reopened.list_events(queued["turn_id"], 1)[-1]["payload"]["status"], "interrupted")
         self.assertEqual(reopened.list_events(running["turn_id"], 2)[-1]["payload"]["status"], "interrupted")
+
+    def test_idempotency_key_is_dispatched_once_across_store_connections(self):
+        store = AgentStore(self.db_path)
+        session = store.create_session("auto", ModelRef(provider_id="codex", model_id="gpt-5"))
+        turn = store.create_turn(session["session_id"], "race", "auto", session["model_ref"])
+        barrier = threading.Barrier(2)
+        results = []
+        lock = threading.Lock()
+
+        def begin_from_connection(index: int) -> None:
+            local_store = AgentStore(self.db_path)
+            barrier.wait(timeout=5)
+            try:
+                call, should_dispatch = local_store.begin_tool_call(
+                    turn_id=turn["turn_id"],
+                    tool_call_id="call-race",
+                    tool_name="chrome.health",
+                    args={},
+                    idempotency_key="idem-race",
+                )
+                outcome = ("dispatch" if should_dispatch else "replay", call["status"])
+            except RuntimeError as exc:
+                outcome = ("in_progress", getattr(exc, "retryable", False))
+            with lock:
+                results.append(outcome)
+
+        threads = [threading.Thread(target=begin_from_connection, args=(idx,)) for idx in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual([item[0] for item in results].count("dispatch"), 1)
+        self.assertIn(("in_progress", True), results)
+
+    def test_capability_ref_can_only_be_claimed_once_across_store_connections(self):
+        store = AgentStore(self.db_path)
+        session = store.create_session("auto", ModelRef(provider_id="codex", model_id="gpt-5"))
+        store.save_capability_ref(
+            "cap-race",
+            session_id=session["session_id"],
+            kind="script_run",
+            catalog_revision="rev-1",
+            payload={"adapter_id": "temu", "task_id": "goods_data", "params_schema": []},
+        )
+        barrier = threading.Barrier(2)
+        results = []
+        lock = threading.Lock()
+
+        def claim_from_connection(index: int) -> None:
+            local_store = AgentStore(self.db_path)
+            barrier.wait(timeout=5)
+            try:
+                local_store.claim_capability_ref(
+                    "cap-race",
+                    session_id=session["session_id"],
+                    kind="script_run",
+                    claim_owner=f"call-{index}",
+                )
+                outcome = ("claimed", True)
+            except RuntimeError as exc:
+                outcome = ("in_progress", getattr(exc, "retryable", False))
+            with lock:
+                results.append(outcome)
+
+        threads = [threading.Thread(target=claim_from_connection, args=(idx,)) for idx in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual([item[0] for item in results].count("claimed"), 1)
+        self.assertIn(("in_progress", True), results)
 
 
 class AgentApiTests(unittest.TestCase):

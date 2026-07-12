@@ -47,7 +47,7 @@ from core.agent.capabilities.scripts import CapabilityBindingError
 from core.agent.models import AgentStateConflict, ModelRef, ToolInvocation
 from core.agent.providers import ProviderNetworkError, UnknownProviderError
 from core.agent.service import AgentService
-from core.agent.store import AgentStore
+from core.agent.store import AgentIdempotencyConflict, AgentStore, AgentToolCallInProgress
 from core.config import load_config, patch_config, save_config
 from core.cloud_approval_client import CloudApprovalClient, CloudApprovalError
 from core.cloud_approval_url import (
@@ -6282,6 +6282,15 @@ async def execute_agent_tool(req: AgentToolExecuteRequest):
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent turn or tool resource not found") from exc
+    except (AgentIdempotencyConflict, AgentToolCallInProgress) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": getattr(exc, "code", "agent_tool_conflict"),
+                "message": str(exc),
+                "retryable": bool(getattr(exc, "retryable", False)),
+            },
+        ) from exc
     except (CapabilityBindingError, PermissionError, TimeoutError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:

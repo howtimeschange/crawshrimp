@@ -82,18 +82,22 @@ class AgentService:
             tool_name=canonical,
             args=args or {},
             idempotency_key=idempotency_key,
+            schema_version=1,
         )
         if not should_dispatch:
-            return {
+            replay = {
                 "tool_call_id": call["tool_call_id"],
                 "status": call["status"],
                 "output": call["output"],
             }
+            if call["status"] == "failed":
+                replay["error"] = call.get("error", "")
+            return replay
 
         try:
             turn = self.store.get_turn(turn_id)
             session_id = turn["session_id"]
-            output = await self._dispatch_c1_tool(canonical, session_id, turn_id, args or {})
+            output = await self._dispatch_c1_tool(canonical, session_id, turn_id, tool_call_id, args or {})
             stored = self.store.complete_tool_call(tool_call_id, output)
         except Exception as exc:
             self.store.fail_tool_call(tool_call_id, str(exc))
@@ -104,7 +108,7 @@ class AgentService:
             "output": stored["output"],
         }
 
-    async def _dispatch_c1_tool(self, canonical: str, session_id: str, turn_id: str, args: dict) -> dict:
+    async def _dispatch_c1_tool(self, canonical: str, session_id: str, turn_id: str, tool_call_id: str, args: dict) -> dict:
         scripts = ScriptCapabilities(self.store, runtime_bridge=self.runtime_bridge)
         if canonical == "scripts.search":
             return scripts.search(session_id, args.get("query", ""))
@@ -118,15 +122,17 @@ class AgentService:
         if canonical == "scripts.run":
             return await scripts.run(
                 session_id,
+                turn_id,
+                tool_call_id,
                 args.get("capability_ref", ""),
                 args.get("params") or {},
             )
         if canonical == "scripts.get_run":
-            return await scripts.get_run(session_id, args.get("run_id", ""))
+            return await scripts.get_run(session_id, args.get("run_ref") or args.get("run_id", ""))
         if canonical == "scripts.control":
             return await scripts.control(
                 session_id,
-                args.get("run_id", ""),
+                args.get("run_ref") or args.get("run_id", ""),
                 args.get("action", ""),
             )
         if canonical == "chrome.health":
