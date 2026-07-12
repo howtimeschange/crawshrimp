@@ -4,11 +4,12 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from core import adapter_loader, runtime_paths
 from core.agent.capabilities import browser as browser_module
-from core.agent.capabilities.browser import BrowserCapabilities
+from core.agent.capabilities.browser import BrowserBindingRequired, BrowserCapabilities
 from core.agent.capabilities.author import (
     AgentInstallPolicyError,
     ArtifactHashMismatch,
@@ -38,6 +39,27 @@ def _manifest(adapter_id: str = "agent-demo") -> str:
             "      type: manual",
         ]
     )
+
+
+class FakeBrowserWorkspace:
+    def __init__(self, target_id="tab-1"):
+        self.binding = SimpleNamespace(
+            binding_id="bb-bound",
+            run_uid="run-bound",
+            target_id=target_id,
+            runtime_generation="g1",
+            target_generation=1,
+        )
+
+    def get_current(self, binding_id):
+        if binding_id != self.binding.binding_id:
+            raise KeyError(binding_id)
+        return self.binding
+
+    def get_current_for_run(self, run_uid):
+        if run_uid != self.binding.run_uid:
+            raise KeyError(run_uid)
+        return self.binding
 
 
 class AgentAuthorToolTests(unittest.TestCase):
@@ -194,12 +216,18 @@ class AgentAuthorToolTests(unittest.TestCase):
     def test_browser_observe_uses_restricted_snapshot_runner_without_eval_args(self):
         runner = Mock()
         runner.observe.return_value = {"ok": True, "title": "Demo", "url": "https://example.com"}
-        browser = BrowserCapabilities(observe_runner=runner)
+        browser = BrowserCapabilities(observe_runner=runner, browser_workspace=FakeBrowserWorkspace())
 
-        result = browser.observe("session-1", current_tab_id="tab-1")
+        result = browser.observe("session-1", browser_binding_id="bb-bound")
 
         self.assertEqual(result["title"], "Demo")
-        runner.observe.assert_called_once_with(session_id="session-1", current_tab_id="tab-1")
+        runner.observe.assert_called_once_with(
+            session_id="session-1",
+            browser_binding_id="bb-bound",
+            target_id="tab-1",
+            runtime_generation="g1",
+            target_generation=1,
+        )
 
     def test_browser_observe_requires_existing_tab_and_uses_only_fixed_snapshot_expression(self):
         bridge = Mock()
@@ -220,7 +248,7 @@ class AgentAuthorToolTests(unittest.TestCase):
         with patch.object(browser_module, "open_browser_session", side_effect=AssertionError("observe must not open browser sessions")):
             with patch.object(browser_module, "get_bridge", return_value=bridge):
                 with patch.object(browser_module, "JSRunner", return_value=runner):
-                    result = asyncio.run(BrowserCapabilities().observe_async("session-1", current_tab_id="tab-1"))
+                    result = asyncio.run(BrowserCapabilities(browser_workspace=FakeBrowserWorkspace()).observe_async("session-1", browser_binding_id="bb-bound"))
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["tab"]["id"], "tab-1")
@@ -231,7 +259,7 @@ class AgentAuthorToolTests(unittest.TestCase):
         bridge.new_tab.assert_not_called()
 
         with self.assertRaises(TypeError):
-            BrowserCapabilities().observe_async("session-1", current_tab_id="tab-1", entry_url="https://evil.test")
+            BrowserCapabilities(browser_workspace=FakeBrowserWorkspace()).observe_async("session-1", browser_binding_id="bb-bound", entry_url="https://evil.test")
 
     def test_browser_observe_one_shot_error_fails_without_retry_or_reconnect(self):
         bridge = Mock()
@@ -251,23 +279,23 @@ class AgentAuthorToolTests(unittest.TestCase):
         with patch.object(browser_module, "get_bridge", return_value=bridge):
             with patch.object(browser_module, "JSRunner", return_value=runner):
                 with self.assertRaises(RuntimeError):
-                    asyncio.run(BrowserCapabilities().observe_async("session-1", current_tab_id="tab-1"))
+                    asyncio.run(BrowserCapabilities(browser_workspace=FakeBrowserWorkspace()).observe_async("session-1", browser_binding_id="bb-bound"))
 
         runner.evaluate.assert_called_once_with(browser_module.DOM_SNAPSHOT_EXPR)
         runner.evaluate_with_reconnect.assert_not_called()
         runner._refresh_ws_url.assert_not_called()
         bridge.new_tab.assert_not_called()
 
-    def test_browser_observe_fails_without_explicit_current_tab_id(self):
-        with self.assertRaises(ValueError):
+    def test_browser_observe_fails_without_explicit_binding_or_run_uid(self):
+        with self.assertRaises(BrowserBindingRequired):
             asyncio.run(BrowserCapabilities().observe_async("session-1"))
 
-    def test_browser_observe_fails_when_current_tab_id_is_not_found(self):
+    def test_browser_observe_fails_when_bound_target_is_not_found(self):
         bridge = Mock()
         bridge.get_tabs.return_value = [{"id": "other", "type": "page", "webSocketDebuggerUrl": "ws://other"}]
         with patch.object(browser_module, "get_bridge", return_value=bridge):
             with self.assertRaises(RuntimeError):
-                asyncio.run(BrowserCapabilities().observe_async("session-1", current_tab_id="missing"))
+                asyncio.run(BrowserCapabilities(browser_workspace=FakeBrowserWorkspace(target_id="missing")).observe_async("session-1", browser_binding_id="bb-bound"))
 
     def test_knowledge_search_reuses_existing_search_without_rebuild_arg(self):
         searcher = Mock(return_value={"ok": True, "cards": [{"title": "Known"}]})

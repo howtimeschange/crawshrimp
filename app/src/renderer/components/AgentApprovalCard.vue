@@ -12,6 +12,20 @@
         <dd>{{ approval.description || approval.summary || '读取业务数据，并写入本地数据目录' }}</dd>
       </div>
     </dl>
+    <div v-if="evidence" class="agent-approval-evidence">
+      <img v-if="evidenceImageUrl" :src="evidenceImageUrl" alt="审批截图" loading="lazy">
+      <div v-else class="agent-approval-evidence-placeholder">截图证据已记录</div>
+      <dl>
+        <div v-if="evidence.url">
+          <dt>页面</dt>
+          <dd>{{ evidence.url }}</dd>
+        </div>
+        <div v-if="evidence.captured_at">
+          <dt>时间</dt>
+          <dd>{{ evidence.captured_at }}</dd>
+        </div>
+      </dl>
+    </div>
     <div class="agent-approval-actions">
       <button type="button" class="agent-primary" @click="$emit('decide', 'allow_once')">允许一次</button>
       <button type="button" class="agent-secondary" @click="$emit('decide', 'allow_session')">本会话允许同类操作</button>
@@ -21,10 +35,22 @@
 </template>
 
 <script setup>
-defineProps({
+import { computed } from 'vue'
+
+const props = defineProps({
   approval: { type: Object, required: true },
 })
 defineEmits(['decide'])
+
+const evidence = computed(() => {
+  const candidate = props.approval?.evidence || props.approval?.approval_evidence || null
+  return candidate && typeof candidate === 'object' ? candidate : null
+})
+
+const evidenceImageUrl = computed(() => {
+  const url = String(evidence.value?.artifact_url || '')
+  return url.startsWith('/agent/approval-evidence/') ? url : ''
+})
 </script>
 
 <style scoped>
@@ -72,6 +98,41 @@ defineEmits(['decide'])
   color: var(--text2);
   font-size: 12px;
   line-height: 1.5;
+}
+
+.agent-approval-evidence {
+  display: grid;
+  grid-template-columns: minmax(120px, 180px) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+  margin: 0 0 14px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.agent-approval-evidence img,
+.agent-approval-evidence-placeholder {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  border-radius: 6px;
+  object-fit: cover;
+  background: var(--bg);
+}
+
+.agent-approval-evidence-placeholder {
+  display: grid;
+  place-items: center;
+  color: var(--text3);
+  font-size: 12px;
+}
+
+.agent-approval-evidence dl {
+  margin: 0;
+}
+
+.agent-approval-evidence dd {
+  overflow-wrap: anywhere;
 }
 
 .agent-approval-actions {

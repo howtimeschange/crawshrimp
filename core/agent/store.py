@@ -230,6 +230,10 @@ class AgentStore:
                     expires_at TEXT NOT NULL,
                     nonce TEXT NOT NULL,
                     browser_generation TEXT,
+                    browser_binding_id TEXT NOT NULL DEFAULT '',
+                    runtime_generation TEXT NOT NULL DEFAULT '',
+                    target_generation INTEGER,
+                    evidence_hash TEXT NOT NULL DEFAULT '',
                     consumed_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -323,6 +327,10 @@ class AgentStore:
             self._ensure_column(conn, "agent_run_refs", "request_hash", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_run_refs", "state", "TEXT NOT NULL DEFAULT 'submitted'")
             self._ensure_column(conn, "agent_run_refs", "updated_at", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_approvals", "browser_binding_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_approvals", "runtime_generation", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_approvals", "target_generation", "INTEGER")
+            self._ensure_column(conn, "agent_approvals", "evidence_hash", "TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tool_calls_idempotency
@@ -1456,9 +1464,10 @@ class AgentStore:
                     approval_id, session_id, turn_id, tool_call_id, tool_name,
                     canonical_tool, schema_version, args_hash, artifact_hash,
                     risk_effect_level, risk_egress_level, scope, state,
-                    expires_at, nonce, browser_generation, consumed_at,
+                    expires_at, nonce, browser_generation, browser_binding_id,
+                    runtime_generation, target_generation, evidence_hash, consumed_at,
                     created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     approval_id,
@@ -1477,6 +1486,10 @@ class AgentStore:
                     ticket["expires_at"],
                     ticket["nonce"],
                     ticket.get("browser_generation"),
+                    ticket.get("browser_binding_id") or "",
+                    ticket.get("runtime_generation") or "",
+                    ticket.get("target_generation"),
+                    ticket.get("evidence_hash") or ticket.get("artifact_hash") or "",
                     ticket.get("consumed_at"),
                     ticket["created_at"],
                     ticket["updated_at"],
@@ -1736,6 +1749,10 @@ class AgentStore:
             "expires_at": row["expires_at"],
             "nonce": row["nonce"],
             "browser_generation": row["browser_generation"],
+            "browser_binding_id": row["browser_binding_id"] if "browser_binding_id" in row.keys() else "",
+            "runtime_generation": row["runtime_generation"] if "runtime_generation" in row.keys() else "",
+            "target_generation": row["target_generation"] if "target_generation" in row.keys() else None,
+            "evidence_hash": row["evidence_hash"] if "evidence_hash" in row.keys() else row["artifact_hash"],
             "consumed_at": row["consumed_at"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],

@@ -118,6 +118,10 @@ class ApprovalService:
             "scope",
             "nonce",
             "browser_generation",
+            "browser_binding_id",
+            "runtime_generation",
+            "target_generation",
+            "evidence_hash",
         ]
         for field in fields:
             if ticket.get(field) != normalized.get(field):
@@ -140,4 +144,8 @@ class ApprovalService:
             "scope": item.approval_scope,
             "nonce": item.approval_nonce,
             "browser_generation": item.browser_generation,
+            "browser_binding_id": str(item.browser_binding_id or ""),
+            "runtime_generation": str(item.runtime_generation or ""),
+            "target_generation": item.target_generation,
+            "evidence_hash": str(item.evidence_hash or item.artifact_hash or ""),
         }

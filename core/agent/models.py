@@ -22,8 +22,12 @@ class ToolInvocation(BaseModel):
     schema_version: int = 1
     args: dict = Field(default_factory=dict)
     artifact_hash: str = ""
+    evidence_hash: str = ""
     risk: Risk | dict | None = None
     browser_generation: str | None = None
+    browser_binding_id: str = ""
+    runtime_generation: str = ""
+    target_generation: int | None = None
     approval_scope: str | None = None
     approval_nonce: str | None = None
 

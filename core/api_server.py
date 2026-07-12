@@ -68,6 +68,7 @@ from core.browser_session import open_browser_session
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
 from core.browser_workspace.concurrency import BrowserConcurrencyBusy, BrowserConcurrencyPolicy, RunConcurrency
 from core.browser_workspace.service import (
+    ApprovalEvidenceCaptureError,
     BindingNotFound,
     BindingNotActive,
     BindingNotOwned,
@@ -100,7 +101,7 @@ API_VERSION = "1.4.16"
 API_TOKEN_HEADER = "x-crawshrimp-token"
 MAIN_TOKEN_HEADER = "x-crawshrimp-main-token"
 PUBLIC_API_PATHS = {"/health", "/docs", "/openapi.json", "/redoc", "/docs/oauth2-redirect"}
-PUBLIC_API_PREFIXES = ("/adapter-assets/", "/tmall-ai-image-approval/")
+PUBLIC_API_PREFIXES = ("/adapter-assets/", "/tmall-ai-image-approval/", "/agent/approval-evidence/")
 
 # In-memory task run state for live status / logs
 _run_logs: dict = {}   # job_id -> list[str]
@@ -5485,6 +5486,8 @@ def _browser_workspace_http_error(exc: BrowserWorkspaceError) -> HTTPException:
         status = 409
     elif isinstance(exc, InvalidRuntimeIdentity):
         status = 400
+    elif isinstance(exc, ApprovalEvidenceCaptureError):
+        status = 409
     return HTTPException(status_code=status, detail={"code": exc.code, "message": str(exc)})
 
 
@@ -5540,6 +5543,15 @@ def invalidate_browser_runtime_generation(req: BrowserRuntimeInvalidateRequest, 
 def browser_binding_media_bootstrap(binding_id: str, _: None = Depends(require_main_token)):
     try:
         return browser_workspace.media_bootstrap(binding_id)
+    except BrowserWorkspaceError as exc:
+        raise _browser_workspace_http_error(exc) from exc
+
+
+@app.get("/agent/approval-evidence/{binding_id}/{filename}")
+def get_agent_approval_evidence(binding_id: str, filename: str):
+    try:
+        path = browser_workspace.resolve_approval_evidence_path(binding_id, filename)
+        return FileResponse(path, media_type="image/png")
     except BrowserWorkspaceError as exc:
         raise _browser_workspace_http_error(exc) from exc
 

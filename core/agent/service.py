@@ -327,6 +327,8 @@ class AgentService:
             return await BrowserCapabilities().observe_async(
                 session_id,
                 current_tab_id=args.get("current_tab_id", ""),
+                run_uid=args.get("run_uid", ""),
+                browser_binding_id=args.get("browser_binding_id", ""),
             )
         if canonical == "knowledge.search":
             return KnowledgeCapabilities().search(

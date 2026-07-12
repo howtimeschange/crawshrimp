@@ -10,25 +10,43 @@ from core.js_runner import JSRunner
 from core.probe_service import DOM_SNAPSHOT_EXPR
 
 
+class BrowserBindingRequired(RuntimeError):
+    pass
+
+
 class BrowserCapabilities:
-    def __init__(self, observe_runner: Callable | None = None):
+    def __init__(self, observe_runner: Callable | None = None, browser_workspace=None):
         self.observe_runner = observe_runner
+        self.browser_workspace = browser_workspace
 
-    def observe(self, session_id: str, current_tab_id: str = "") -> dict:
+    def observe(self, session_id: str, current_tab_id: str = "", run_uid: str = "", browser_binding_id: str = "", focused_binding_id: str = "") -> dict:
         if self.observe_runner is not None:
-            result = self.observe_runner.observe(session_id=session_id, current_tab_id=str(current_tab_id or ""))
+            binding = self._resolve_binding(run_uid=run_uid, browser_binding_id=browser_binding_id)
+            result = self.observe_runner.observe(
+                session_id=session_id,
+                browser_binding_id=binding.binding_id,
+                target_id=binding.target_id,
+                runtime_generation=binding.runtime_generation,
+                target_generation=binding.target_generation,
+            )
             return dict(result or {})
-        return asyncio.run(self.observe_async(session_id, current_tab_id))
+        return asyncio.run(self.observe_async(session_id, current_tab_id, run_uid=run_uid, browser_binding_id=browser_binding_id))
 
-    async def observe_async(self, session_id: str, current_tab_id: str = "") -> dict:
+    async def observe_async(self, session_id: str, current_tab_id: str = "", run_uid: str = "", browser_binding_id: str = "") -> dict:
         if self.observe_runner is not None:
-            result = self.observe_runner.observe(session_id=session_id, current_tab_id=str(current_tab_id or ""))
+            binding = self._resolve_binding(run_uid=run_uid, browser_binding_id=browser_binding_id)
+            result = self.observe_runner.observe(
+                session_id=session_id,
+                browser_binding_id=binding.binding_id,
+                target_id=binding.target_id,
+                runtime_generation=binding.runtime_generation,
+                target_generation=binding.target_generation,
+            )
             if inspect.isawaitable(result):
                 result = await result
             return dict(result or {})
-        tab_id = str(current_tab_id or "").strip()
-        if not tab_id:
-            raise ValueError("browser.observe requires current_tab_id")
+        binding = self._resolve_binding(run_uid=run_uid, browser_binding_id=browser_binding_id)
+        tab_id = binding.target_id
         bridge = get_bridge()
         get_tabs_async = getattr(bridge, "get_tabs_async", None)
         tabs = None
@@ -55,4 +73,22 @@ class BrowserCapabilities:
         else:
             row = result.data[0] or {}
             dom = row if isinstance(row, dict) else {}
-        return {"ok": True, "tab": tab, "dom": dom}
+        return {
+            "ok": True,
+            "browser_binding_id": binding.binding_id,
+            "run_uid": binding.run_uid,
+            "tab": tab,
+            "dom": dom,
+        }
+
+    def _resolve_binding(self, *, run_uid: str = "", browser_binding_id: str = ""):
+        if not self.browser_workspace:
+            from core.api_server import browser_workspace
+            self.browser_workspace = browser_workspace
+        binding_id = str(browser_binding_id or "").strip()
+        run = str(run_uid or "").strip()
+        if binding_id:
+            return self.browser_workspace.get_current(binding_id)
+        if run:
+            return self.browser_workspace.get_current_for_run(run)
+        raise BrowserBindingRequired("browser.observe requires run_uid or browser_binding_id")

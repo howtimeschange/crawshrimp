@@ -325,9 +325,6 @@ class BrowserBindingStore:
         return {
             "browser_binding_id": row["binding_id"],
             "binding_id": row["binding_id"],
-            "runtime_id": row["runtime_id"],
-            "runtime_generation": row["runtime_generation"],
-            "target_generation": row["target_generation"],
             "run_uid": row["run_uid"],
             "instance_uid": row["instance_uid"],
             "adapter_id": row["adapter_id"],

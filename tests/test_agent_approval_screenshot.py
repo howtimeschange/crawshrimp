@@ -1,0 +1,113 @@
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from core import data_sink
+from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
+from core.browser_workspace.service import (
+    ApprovalEvidenceCaptureError,
+    BrowserRuntimeService,
+    BindingStaleGeneration,
+)
+from core.browser_workspace.store import BrowserBindingStore
+
+
+class FakeCdp:
+    def __init__(self, screenshot=b"png-bytes", url="https://seller.example.test/item"):
+        self.screenshot = screenshot
+        self.url = url
+        self.captured_targets = []
+
+    async def capture_screenshot(self, target_id):
+        self.captured_targets.append(target_id)
+        if isinstance(self.screenshot, Exception):
+            raise self.screenshot
+        return self.screenshot
+
+    async def target_url(self, target_id):
+        if isinstance(self.url, Exception):
+            raise self.url
+        return self.url
+
+
+class AgentApprovalScreenshotTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.profile = self.root / "chrome-profile"
+        self.profile.mkdir()
+        self.profile.chmod(0o700)
+        self.runtime_patcher = patch("core.runtime_paths.data_root", return_value=self.root)
+        self.runtime_patcher.start()
+        data_sink.init_db()
+        self.store = BrowserBindingStore()
+        self.cdp = FakeCdp()
+        self.service = BrowserRuntimeService(self.store, process_verifier=lambda _identity: None, cdp_client=self.cdp)
+        self.service.ensure_runtime(self.identity("g1"))
+        self.binding = self.service.allocate_binding(BrowserBindingRequest(
+            runtime_id="managed-chrome-9222",
+            runtime_generation="g1",
+            target_id="target-a",
+            run_uid="run-a",
+            instance_uid="instance-a",
+            adapter_id="tmall",
+            task_id="write-task",
+            site_scope="https://seller.example.test",
+            url="https://seller.example.test/page",
+            title="Seller",
+            main=True,
+            owner="run-a",
+        ))
+
+    def tearDown(self):
+        self.runtime_patcher.stop()
+        self.tmp.cleanup()
+
+    def identity(self, runtime_generation):
+        return ManagedRuntimeIdentity(
+            runtime_id="managed-chrome-9222",
+            profile_id="default",
+            runtime_generation=runtime_generation,
+            pid=4321,
+            profile_path=str(self.profile),
+            port=9222,
+            cdp_base_url="http://127.0.0.1:9222",
+            browser_ws_url="ws://127.0.0.1:9222/devtools/browser/browser-1",
+            managed=True,
+        )
+
+    def test_capture_approval_evidence_uses_exact_target_and_safe_artifact_reference(self):
+        evidence = asyncio.run(self.service.capture_approval_evidence(self.binding.binding_id))
+
+        self.assertEqual(self.cdp.captured_targets, ["target-a"])
+        self.assertEqual(evidence["url"], "https://seller.example.test/item")
+        self.assertEqual(evidence["runtime_generation"], "g1")
+        self.assertEqual(evidence["target_generation"], 1)
+        self.assertRegex(evidence["artifact_hash"], r"^sha256:[a-f0-9]{64}$")
+        self.assertTrue(evidence["artifact_path"].startswith("agent-approval-evidence/"))
+        self.assertNotIn(str(self.root), evidence["artifact_path"])
+        self.assertTrue(evidence["artifact_url"].startswith("/agent/approval-evidence/"))
+        self.assertTrue((self.root / evidence["artifact_path"]).exists())
+
+    def test_capture_fails_closed_when_runtime_or_target_is_stale(self):
+        self.service.invalidate_generation("managed-chrome-9222", "g1")
+
+        with self.assertRaises(BindingStaleGeneration):
+            asyncio.run(self.service.capture_approval_evidence(self.binding.binding_id))
+
+    def test_capture_fails_closed_without_persisting_when_screenshot_or_url_fails(self):
+        for failing_cdp in [FakeCdp(screenshot=RuntimeError("shot failed")), FakeCdp(url=RuntimeError("url failed"))]:
+            service = BrowserRuntimeService(self.store, process_verifier=lambda _identity: None, cdp_client=failing_cdp)
+            before = list((self.root / "agent-approval-evidence").glob("**/*")) if (self.root / "agent-approval-evidence").exists() else []
+
+            with self.assertRaises(ApprovalEvidenceCaptureError):
+                asyncio.run(service.capture_approval_evidence(self.binding.binding_id))
+
+            after = list((self.root / "agent-approval-evidence").glob("**/*")) if (self.root / "agent-approval-evidence").exists() else []
+            self.assertEqual(before, after)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,7 +5,9 @@ import asyncio
 import os
 import subprocess
 import sqlite3
+import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -56,6 +58,10 @@ class BrowserBindingIntegrityConflict(BrowserWorkspaceError):
 
 class BindingAllocationError(BrowserWorkspaceError):
     code = "binding_allocation_error"
+
+
+class ApprovalEvidenceCaptureError(BrowserWorkspaceError):
+    code = "approval_evidence_capture_error"
 
 
 @dataclass(frozen=True)
@@ -142,9 +148,10 @@ class ProcessIdentityVerifier:
 
 
 class BrowserRuntimeService:
-    def __init__(self, store: BrowserBindingStore | None = None, process_verifier=None):
+    def __init__(self, store: BrowserBindingStore | None = None, process_verifier=None, cdp_client=None):
         self.store = store or BrowserBindingStore()
         self.process_verifier = process_verifier or (lambda identity: ProcessIdentityVerifier().verify(identity))
+        self.cdp_client = cdp_client
 
     def ensure_runtime(self, identity: ManagedRuntimeIdentity) -> dict:
         self._validate_identity(identity, self.process_verifier)
@@ -267,11 +274,88 @@ class BrowserRuntimeService:
             raise BindingNotFound("browser binding not found")
         return BrowserBinding.from_row(row)
 
+    def get_current(self, binding_id: str) -> BrowserBinding:
+        binding = self.get(binding_id)
+        if binding.state == "invalid":
+            raise BindingStaleGeneration("browser binding is not in the active runtime generation")
+        if binding.state not in ACTIVE_STATES:
+            raise BindingNotActive("browser binding is not active")
+        runtime = self.store.get_runtime(binding.runtime_id)
+        if not runtime or runtime.get("status") != "active" or runtime.get("runtime_generation") != binding.runtime_generation:
+            raise BindingStaleGeneration("browser binding is not in the active runtime generation")
+        if not self.store.get_binding_with_runtime(binding_id):
+            raise BindingStaleGeneration("browser binding is not in the active runtime generation")
+        return binding
+
+    def get_current_for_run(self, run_uid: str) -> BrowserBinding:
+        row = self.store.active_main_for_run(str(run_uid or "").strip())
+        if not row:
+            raise BindingNotFound("browser binding not found for run")
+        return self.get_current(row["binding_id"])
+
     def get_public_binding(self, binding_id: str) -> dict:
         row = self.store.get_binding(binding_id)
         if not row:
             raise BindingNotFound("browser binding not found")
         return self.store.row_to_public(row)
+
+    async def capture_approval_evidence(self, binding_id: str) -> dict:
+        binding = self.get_current(binding_id)
+        cdp = self.cdp_client
+        if cdp is None:
+            from core.cdp_bridge import get_bridge
+            cdp = get_bridge()
+        try:
+            screenshot = cdp.capture_screenshot(binding.target_id)
+            if asyncio.iscoroutine(screenshot) or hasattr(screenshot, "__await__"):
+                screenshot = await screenshot
+            url = cdp.target_url(binding.target_id) if hasattr(cdp, "target_url") else binding.url
+            if asyncio.iscoroutine(url) or hasattr(url, "__await__"):
+                url = await url
+        except Exception as exc:
+            raise ApprovalEvidenceCaptureError(str(exc)) from exc
+        if not screenshot:
+            raise ApprovalEvidenceCaptureError("approval evidence screenshot is empty")
+        url = str(url or "").strip()
+        if not url:
+            raise ApprovalEvidenceCaptureError("approval evidence URL is empty")
+        payload = bytes(screenshot)
+        digest = hashlib.sha256(payload).hexdigest()
+        relative_dir = Path("agent-approval-evidence") / binding.binding_id
+        filename = f"{uuid.uuid4().hex}.png"
+        root = runtime_paths.data_root().resolve()
+        target_dir = (root / relative_dir).resolve()
+        if root not in target_dir.parents and target_dir != root:
+            raise ApprovalEvidenceCaptureError("invalid approval evidence path")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_path = (target_dir / filename).resolve()
+        if target_dir not in target_path.parents:
+            raise ApprovalEvidenceCaptureError("invalid approval evidence file")
+        target_path.write_bytes(payload)
+        relative_path = str((relative_dir / filename).as_posix())
+        return {
+            "artifact_path": relative_path,
+            "artifact_hash": f"sha256:{digest}",
+            "artifact_url": f"/agent/approval-evidence/{binding.binding_id}/{filename}",
+            "url": url,
+            "runtime_generation": binding.runtime_generation,
+            "target_generation": binding.target_generation,
+            "captured_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def resolve_approval_evidence_path(self, binding_id: str, filename: str) -> Path:
+        safe_binding = str(binding_id or "").strip()
+        safe_filename = str(filename or "").strip()
+        if not safe_binding.startswith("bb_") or "/" in safe_binding or "\\" in safe_binding:
+            raise BindingNotFound("approval evidence not found")
+        if not safe_filename.endswith(".png") or "/" in safe_filename or "\\" in safe_filename or ".." in safe_filename:
+            raise BindingNotFound("approval evidence not found")
+        root = runtime_paths.data_root().resolve()
+        path = (root / "agent-approval-evidence" / safe_binding / safe_filename).resolve()
+        evidence_root = (root / "agent-approval-evidence").resolve()
+        if evidence_root not in path.parents or path.is_symlink() or not path.is_file():
+            raise BindingNotFound("approval evidence not found")
+        return path
 
     def media_bootstrap(self, binding_id: str) -> dict:
         binding = self.store.get_binding(binding_id)
