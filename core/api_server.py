@@ -26,7 +26,7 @@ import uuid
 import zipfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, List, Optional
 from urllib.parse import urlencode, parse_qs, urlparse, unquote
@@ -116,6 +116,14 @@ run_concurrency = RunConcurrency(global_limit=2)
 
 
 class AgentRuntimeBridge:
+    _POLL_INTERVAL_SECONDS = 0.05
+
+    def __init__(self):
+        self.process_generation = f"gateway-bridge-{uuid.uuid4().hex}"
+        self._prepared_runs: dict[str, _PreparedTaskRun] = {}
+        self._cancelled_prepared_ids: set[str] = set()
+        self._registry_lock = asyncio.Lock()
+
     async def start_run(self, adapter_id: str, task_id: str, params: dict) -> dict:
         result = await _start_task_run(adapter_id, task_id, params or {}, {})
         run_id = _run_jid(adapter_id, task_id, str((params or {}).get("__task_instance_uid") or "").strip())
@@ -143,6 +151,161 @@ class AgentRuntimeBridge:
         if action == "stop":
             return {**_stop_run_jid(jid), "run_id": jid}
         raise ValueError("scripts.control action must be pause, resume, or stop")
+
+    async def prepare_run(self, adapter_id: str, task_id: str, params: dict) -> dict:
+        prepared = await _prepare_task_run(adapter_id, task_id, params or {}, {})
+        if not prepared.browser_enabled or not prepared.binding_id:
+            await _cancel_prepared_task_run(
+                prepared,
+                status="error",
+                error="prepared approvals require a browser binding",
+            )
+            raise RuntimeError("prepared approvals require a browser-backed task")
+
+        prepared_id = f"prepared_{secrets.token_urlsafe(32)}"
+        async with self._registry_lock:
+            self._prepared_runs[prepared_id] = prepared
+        adapter_label, task_label = self._prepared_labels(adapter_id, task_id)
+        return {
+            "prepared_id": prepared_id,
+            "run_uid": prepared.run_uid,
+            "task_run_id": prepared.run_id,
+            "browser_binding_id": prepared.binding_id,
+            "process_generation": self.process_generation,
+            "runtime_generation": prepared.runtime_generation,
+            "target_generation": prepared.target_generation,
+            "adapter_id": prepared.adapter_id,
+            "task_id": prepared.task_id,
+            "adapter_label": adapter_label,
+            "task_label": task_label,
+        }
+
+    def _prepared_labels(self, adapter_id: str, task_id: str) -> tuple[str, str]:
+        try:
+            adapter_loader.scan_all()
+            adapter = adapter_loader.get_adapter(adapter_id)
+        except BaseException:
+            return adapter_id, task_id
+        adapter_label = str(getattr(adapter, "name", "") or getattr(adapter, "id", "") or adapter_id)
+        task_label = task_id
+        for task in getattr(adapter, "tasks", []) or []:
+            if str(getattr(task, "id", "") or "") == task_id:
+                task_label = str(getattr(task, "name", "") or getattr(task, "id", "") or task_id)
+                break
+        return adapter_label, task_label
+
+    async def _get_prepared(self, prepared_id: str):
+        safe_id = str(prepared_id or "").strip()
+        async with self._registry_lock:
+            prepared = self._prepared_runs.get(safe_id)
+        if prepared is None:
+            raise RuntimeError("prepared run is unknown or no longer owned by this gateway generation")
+        return prepared
+
+    async def capture_approval_evidence(self, prepared_id: str) -> dict:
+        prepared = await self._get_prepared(prepared_id)
+        if prepared.state != "prepared":
+            raise RuntimeError(f"prepared run already {prepared.state}")
+        if not prepared.binding_id:
+            await self.cancel_prepared_run(
+                prepared_id,
+                status="error",
+                error="prepared approvals require a browser binding",
+            )
+            raise RuntimeError("prepared approvals require a browser binding")
+        evidence = dict(await browser_workspace.capture_approval_evidence(prepared.binding_id) or {})
+        if (
+            str(evidence.get("runtime_generation") or "") != str(prepared.runtime_generation)
+            or int(evidence.get("target_generation") or -1) != int(prepared.target_generation)
+        ):
+            raise BrowserWorkspaceError("approval evidence generation mismatch")
+        evidence_hash = str(evidence.get("evidence_hash") or evidence.get("artifact_hash") or "").strip()
+        evidence_url = str(evidence.get("evidence_url") or evidence.get("artifact_url") or evidence.get("safe_evidence_url") or "").strip()
+        return {
+            "evidence_hash": evidence_hash,
+            "evidence_url": evidence_url,
+            "url": str(evidence.get("url") or ""),
+            "captured_at": evidence.get("captured_at") or datetime.now(timezone.utc).isoformat(),
+        }
+
+    async def dispatch_prepared_run(self, prepared_id: str) -> dict:
+        safe_id = str(prepared_id or "").strip()
+        async with self._registry_lock:
+            prepared = self._prepared_runs.pop(safe_id, None)
+        if prepared is None:
+            raise RuntimeError("prepared run is unknown or already dispatched")
+        try:
+            result = dict(await _dispatch_prepared_task_run(prepared) or {})
+        except BaseException:
+            self._cancelled_prepared_ids.add(safe_id)
+            raise
+        return {
+            "run_id": result.get("run_uid") or prepared.run_uid or prepared.primary_jid,
+            "run_uid": prepared.run_uid,
+            "task_run_id": prepared.run_id,
+            "browser_binding_id": prepared.binding_id,
+            "runtime_generation": prepared.runtime_generation,
+            "target_generation": prepared.target_generation,
+        }
+
+    async def cancel_prepared_run(self, prepared_id: str, status: str = "cancelled", error: str = "cancelled") -> dict:
+        safe_id = str(prepared_id or "").strip()
+        async with self._registry_lock:
+            prepared = self._prepared_runs.get(safe_id)
+            already_cancelled = safe_id in self._cancelled_prepared_ids
+        if prepared is None:
+            if already_cancelled:
+                return {"ok": True, "prepared_id": safe_id, "status": "cancelled"}
+            raise RuntimeError("prepared run is unknown or no longer cancellable")
+        await _cancel_prepared_task_run(prepared, status=status, error=error)
+        async with self._registry_lock:
+            self._prepared_runs.pop(safe_id, None)
+            self._cancelled_prepared_ids.add(safe_id)
+        return {"ok": True, "prepared_id": safe_id, "status": status}
+
+    async def wait_run_terminal(self, runtime_handle: dict, signal=None) -> dict:
+        handle = dict(runtime_handle or {})
+        task_run_id = handle.get("task_run_id")
+        if task_run_id is None:
+            raise RuntimeError("runtime handle missing task_run_id")
+        while True:
+            if signal is not None and getattr(signal, "is_set", lambda: False)():
+                raise asyncio.CancelledError()
+            run = data_sink.get_run(int(task_run_id))
+            status = str((run or {}).get("status") or "unknown").strip().lower()
+            if status == "done":
+                return {
+                    "status": "completed",
+                    "terminal": True,
+                    "success": True,
+                    "run_id": handle.get("run_id") or handle.get("run_uid") or "",
+                    "run_uid": handle.get("run_uid") or (run or {}).get("run_uid") or "",
+                    "task_run_id": int(task_run_id),
+                    "browser_binding_id": handle.get("browser_binding_id") or (run or {}).get("browser_binding_id") or "",
+                }
+            if status in {"completed", "success", "succeeded"}:
+                return {
+                    "status": "completed",
+                    "terminal": True,
+                    "success": True,
+                    "run_id": handle.get("run_id") or handle.get("run_uid") or "",
+                    "run_uid": handle.get("run_uid") or (run or {}).get("run_uid") or "",
+                    "task_run_id": int(task_run_id),
+                    "browser_binding_id": handle.get("browser_binding_id") or (run or {}).get("browser_binding_id") or "",
+                }
+            if status in {"error", "rejected", "expired", "cancelled", "canceled", "stopped", "failed"}:
+                normalized = "cancelled" if status == "canceled" else status
+                return {
+                    "status": normalized,
+                    "terminal": True,
+                    "success": False,
+                    "run_id": handle.get("run_id") or handle.get("run_uid") or "",
+                    "run_uid": handle.get("run_uid") or (run or {}).get("run_uid") or "",
+                    "task_run_id": int(task_run_id),
+                    "browser_binding_id": handle.get("browser_binding_id") or (run or {}).get("browser_binding_id") or "",
+                    "error": (run or {}).get("error") or normalized,
+                }
+            await asyncio.sleep(self._POLL_INTERVAL_SECONDS)
 
 
 def _resolve_existing_agent_output_path(path: str) -> Path | None:

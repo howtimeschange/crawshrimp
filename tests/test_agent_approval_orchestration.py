@@ -16,6 +16,7 @@ class PreparedRuntimeBridge:
         self.evidence = []
         self.dispatched = []
         self.cancelled = []
+        self.dispatch_error = None
         self.terminal = asyncio.Event()
         self.terminal_payload = {"status": "completed", "success": True, "terminal": True}
 
@@ -45,6 +46,8 @@ class PreparedRuntimeBridge:
 
     async def dispatch_prepared_run(self, prepared_id):
         self.dispatched.append(prepared_id)
+        if self.dispatch_error is not None:
+            raise self.dispatch_error
         return {"run_id": "runtime-run-1", "prepared_id": prepared_id}
 
     async def wait_run_terminal(self, runtime_handle, signal=None):
@@ -54,6 +57,21 @@ class PreparedRuntimeBridge:
     async def cancel_prepared_run(self, prepared_id, status="cancelled", error="cancelled"):
         self.cancelled.append((prepared_id, status, error))
         return {"ok": True}
+
+
+class LegacyRuntimeBridge:
+    def __init__(self):
+        self.start_calls = []
+
+    async def start_run(self, adapter_id, task_id, params):
+        self.start_calls.append((adapter_id, task_id, dict(params or {})))
+        return {"run_id": "legacy-run-1"}
+
+    def get_run(self, run_id):
+        return {"run_id": run_id, "status": "running"}
+
+    def control(self, run_id, action):
+        return {"run_id": run_id, "action": action}
 
 
 class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
@@ -186,3 +204,54 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await asyncio.wait_for(pending, timeout=1)
         self.assertEqual(self.store.get_tool_call("call-run-reject")["status"], "failed")
+
+    async def test_scripts_run_fails_closed_when_runtime_bridge_lacks_prepared_interface(self):
+        ref = await self._capability_ref()
+        legacy_bridge = LegacyRuntimeBridge()
+        self.service.runtime_bridge = legacy_bridge
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            with self.assertRaisesRegex(RuntimeError, "prepared runtime bridge"):
+                await self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-legacy",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-legacy",
+                )
+
+        self.assertEqual(legacy_bridge.start_calls, [])
+        self.assertEqual(self.store.get_tool_call("call-run-legacy")["status"], "failed")
+
+    async def test_allow_dispatch_failure_compensates_intent_waiter_and_reserved_run_ref(self):
+        ref = await self._capability_ref()
+        self.bridge.dispatch_error = RuntimeError("dispatch exploded")
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-dispatch-fail",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-dispatch-fail",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        with self.assertRaisesRegex(RuntimeError, "prepared dispatch failed"):
+            await self.service.decide_approval(approval["approval_id"], "allow_once")
+
+        with self.assertRaisesRegex(RuntimeError, "dispatch exploded"):
+            await asyncio.wait_for(pending, timeout=1)
+
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        self.assertEqual(intent["state"], "failed")
+        self.assertIn("dispatch exploded", intent["terminal_reason"])
+        self.assertEqual(self.store.get_run_ref_by_tool_call("call-run-dispatch-fail")["state"], "failed")
+        self.assertEqual(self.store.get_tool_call("call-run-dispatch-fail")["status"], "failed")
+        self.assertEqual(self.bridge.dispatched, ["prepared-1"])
+
+        with self.assertRaises(Exception):
+            await self.service.decide_approval(approval["approval_id"], "allow_once")
+        self.assertEqual(self.bridge.dispatched, ["prepared-1"])

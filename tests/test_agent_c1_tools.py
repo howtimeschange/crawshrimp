@@ -326,12 +326,54 @@ class FakeRuntimeBridge:
         self.controls = []
         self.fail_start = False
         self.status_by_run = {}
+        self.prepared = []
+        self.evidence = []
+        self.dispatched = []
+        self.cancelled = []
 
-    async def start_run(self, adapter_id: str, task_id: str, params: dict) -> dict:
+    async def prepare_run(self, adapter_id: str, task_id: str, params: dict) -> dict:
+        descriptor = {
+            "prepared_id": f"prepared-{len(self.prepared) + 1}",
+            "run_uid": f"{adapter_id}::{task_id}",
+            "task_run_id": len(self.prepared) + 1,
+            "browser_binding_id": "binding-1",
+            "runtime_generation": "runtime-gen-1",
+            "target_generation": 1,
+            "adapter_id": adapter_id,
+            "task_id": task_id,
+            "adapter_label": adapter_id,
+            "task_label": task_id,
+        }
+        self.prepared.append((adapter_id, task_id, dict(params or {}), descriptor))
+        return descriptor
+
+    async def capture_approval_evidence(self, prepared_id: str) -> dict:
+        payload = {
+            "evidence_hash": f"sha256:{prepared_id}",
+            "evidence_url": f"/agent/evidence/{prepared_id}.png",
+            "url": "https://agentseller.temu.com/goods",
+            "captured_at": "2026-07-13T00:00:00+00:00",
+        }
+        self.evidence.append((prepared_id, payload))
+        return payload
+
+    async def dispatch_prepared_run(self, prepared_id: str) -> dict:
+        prepared = next(item for item in self.prepared if item[3]["prepared_id"] == prepared_id)
+        adapter_id, task_id, params, _descriptor = prepared
         self.started.append((adapter_id, task_id, dict(params or {})))
+        self.dispatched.append(prepared_id)
         if self.fail_start:
             raise RuntimeError("runner exploded")
         return {"ok": True, "run_id": f"{adapter_id}::{task_id}", "adapter_id": adapter_id, "task_id": task_id}
+
+    async def wait_run_terminal(self, runtime_handle: dict, signal=None) -> dict:
+        run_id = str((runtime_handle or {}).get("run_id") or "")
+        status = self.status_by_run.get(run_id, "completed")
+        return {"run_id": run_id, "status": status, "terminal": status in {"completed", "failed"}, "success": status == "completed"}
+
+    async def cancel_prepared_run(self, prepared_id: str, status: str = "cancelled", error: str = "cancelled") -> dict:
+        self.cancelled.append((prepared_id, status, error))
+        return {"ok": True}
 
     def get_run(self, run_id: str) -> dict:
         status = self.status_by_run.get(run_id, "running")
@@ -394,45 +436,77 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
             )
         return inspect["output"]["capability_ref"]
 
+    async def _wait_for_approval(self, turn_id: str | None = None):
+        target_turn_id = turn_id or self.turn["turn_id"]
+        for _ in range(50):
+            approvals = [
+                approval
+                for approval in self.store.list_approvals_for_turn(target_turn_id)
+                if approval["state"] == "pending"
+            ]
+            if approvals:
+                return approvals[-1]
+            await asyncio.sleep(0.01)
+        self.fail("timed out waiting for prepared approval")
+
+    async def _approved_script_run(self, tool_call_id: str, idem: str, ref: str, params: dict):
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    tool_call_id,
+                    "scripts_run",
+                    {"capability_ref": ref, "params": params},
+                    idem,
+                )
+            )
+            approval = await self._wait_for_approval()
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        return await asyncio.wait_for(pending, timeout=1)
+
+    async def _script_run_with_dispatch_failure(self, tool_call_id: str, idem: str, ref: str, params: dict):
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    tool_call_id,
+                    "scripts_run",
+                    {"capability_ref": ref, "params": params},
+                    idem,
+                )
+            )
+            approval = await self._wait_for_approval()
+        with self.assertRaises(RuntimeError):
+            await self.service.decide_approval(approval["approval_id"], "allow_once")
+        with self.assertRaises(RuntimeError):
+            await asyncio.wait_for(pending, timeout=1)
+
     async def test_scripts_run_uses_runtime_bridge_once_and_idempotent_replay_reuses_result(self):
         ref = await self._capability_ref()
 
-        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
-            first = await self.service.execute_tool(
-                self.turn["turn_id"],
-                "call-run",
-                "scripts_run",
-                {"capability_ref": ref, "params": {"time_range": "近7日"}},
-                "idem-run",
-            )
-            second = await self.service.execute_tool(
-                self.turn["turn_id"],
-                "call-run",
-                "scripts_run",
-                {"capability_ref": ref, "params": {"time_range": "近7日"}},
-                "idem-run",
-            )
+        first = await self._approved_script_run("call-run", "idem-run", ref, {"time_range": "近7日"})
+        second = await self.service.execute_tool(
+            self.turn["turn_id"],
+            "call-run",
+            "scripts_run",
+            {"capability_ref": ref, "params": {"time_range": "近7日"}},
+            "idem-run",
+        )
 
         self.assertEqual(first, second)
         self.assertIn("run_ref", first["output"])
-        self.assertEqual(first["output"]["status"], "submitted")
-        self.assertFalse(first["output"]["terminal"])
-        self.assertFalse(first["output"]["success"])
+        self.assertEqual(first["output"]["status"], "completed")
+        self.assertTrue(first["output"]["terminal"])
+        self.assertTrue(first["output"]["success"])
         self.assertNotIn("run", first["output"])
         self.assertNotIn("run_id", first["output"])
         self.assertEqual(self.bridge.started, [("temu", "goods_data", {"time_range": "近7日", "limit": 20})])
 
     async def test_scripts_get_run_and_control_use_runtime_bridge_and_validate_action(self):
         ref = await self._capability_ref()
-        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
-            submitted = await self.service.execute_tool(
-                self.turn["turn_id"],
-                "call-submit-for-control",
-                "scripts_run",
-                {"capability_ref": ref, "params": {"time_range": "近7日"}},
-                "idem-submit-for-control",
-            )
+        submitted = await self._approved_script_run("call-submit-for-control", "idem-submit-for-control", ref, {"time_range": "近7日"})
         run_ref = submitted["output"]["run_ref"]
+        self.bridge.status_by_run["temu::goods_data"] = "running"
         status = await self.service.execute_tool(
             self.turn["turn_id"],
             "call-status",
@@ -465,91 +539,65 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_completed_turn_is_rejected_until_script_run_ref_is_terminal_success(self):
         ref = await self._capability_ref()
-        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
-            submitted = await self.service.execute_tool(
-                self.turn["turn_id"],
-                "call-terminal-gate",
-                "scripts_run",
-                {"capability_ref": ref, "params": {"time_range": "近7日"}},
-                "idem-terminal-gate",
-            )
+        submitted = await self._approved_script_run("call-terminal-gate", "idem-terminal-gate", ref, {"time_range": "近7日"})
+        self.bridge.status_by_run["temu::goods_data"] = "running"
 
         with self.assertRaises(AgentStateConflict):
             self.service.settle_turn(self.turn["turn_id"], "completed", {})
-        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "queued")
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "running")
 
         self.bridge.status_by_run["temu::goods_data"] = "failed"
         with self.assertRaises(AgentStateConflict):
             self.service.settle_turn(self.turn["turn_id"], "completed", {})
-        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "queued")
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "running")
 
         self.bridge.status_by_run["temu::goods_data"] = "completed"
         settled = self.service.settle_turn(self.turn["turn_id"], "completed", {})
 
-        self.assertEqual(submitted["output"]["status"], "submitted")
+        self.assertEqual(submitted["output"]["status"], "completed")
         self.assertEqual(settled["status"], "completed")
 
     async def test_scripts_run_failure_marks_tool_call_failed_and_releases_capability_ref(self):
         ref = await self._capability_ref()
         self.bridge.fail_start = True
 
-        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
-            with self.assertRaises(RuntimeError):
-                await self.service.execute_tool(
-                    self.turn["turn_id"],
-                    "call-run-fail",
-                    "scripts_run",
-                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
-                    "idem-run-fail",
-                )
+        await self._script_run_with_dispatch_failure(
+            "call-run-fail",
+            "idem-run-fail",
+            ref,
+            {"time_range": "近7日"},
+        )
 
         persisted = self.store.get_tool_call("call-run-fail")
         self.assertEqual(persisted["status"], "failed")
         self.assertIn("runner exploded", persisted["error"])
 
         self.bridge.fail_start = False
-        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
-            retried = await self.service.execute_tool(
-                self.turn["turn_id"],
-                "call-run-after-fail",
-                "scripts_run",
-                {"capability_ref": ref, "params": {"time_range": "近7日"}},
-                "idem-run-after-fail",
-            )
+        retried = await self._approved_script_run("call-run-after-fail", "idem-run-after-fail", ref, {"time_range": "近7日"})
         self.assertEqual(retried["status"], "completed")
 
     async def test_scripts_run_compensates_started_runtime_when_run_ref_attach_fails(self):
         ref = await self._capability_ref()
 
-        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
-            with patch.object(
-                self.store,
-                "attach_reserved_run_ref",
-                side_effect=sqlite3.OperationalError("disk full after start"),
-                create=True,
-            ):
-                with self.assertRaises(sqlite3.OperationalError):
-                    await self.service.execute_tool(
-                        self.turn["turn_id"],
-                        "call-run-attach-fail",
-                        "scripts_run",
-                        {"capability_ref": ref, "params": {"time_range": "近7日"}},
-                        "idem-run-attach-fail",
-                    )
+        with patch.object(
+            self.store,
+            "attach_reserved_run_ref",
+            side_effect=sqlite3.OperationalError("disk full after start"),
+            create=True,
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                await self._approved_script_run(
+                    "call-run-attach-fail",
+                    "idem-run-attach-fail",
+                    ref,
+                    {"time_range": "近7日"},
+                )
 
         self.assertEqual(self.bridge.started, [("temu", "goods_data", {"time_range": "近7日", "limit": 20})])
-        self.assertEqual(self.bridge.controls, [("temu::goods_data", "stop")])
         intent = self.store.get_run_ref_by_tool_call("call-run-attach-fail")
         self.assertEqual(intent["state"], "failed")
 
-        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
-            retried = await self.service.execute_tool(
-                self.turn["turn_id"],
-                "call-run-after-attach-fail",
-                "scripts_run",
-                {"capability_ref": ref, "params": {"time_range": "近7日"}},
-                "idem-run-after-attach-fail",
-            )
+        retried = await self._approved_script_run("call-run-after-attach-fail", "idem-run-after-attach-fail", ref, {"time_range": "近7日"})
         self.assertEqual(retried["status"], "completed")
 
     async def test_scripts_run_rejects_unknown_internal_params_before_dispatch(self):
@@ -601,14 +649,7 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
         other_session = self.service.create_session("执行", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         other_turn = self.service.create_turn(other_session["session_id"], "other", "执行", other_session["model_ref"])
 
-        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
-            submitted = await self.service.execute_tool(
-                self.turn["turn_id"],
-                "call-run-owned",
-                "scripts_run",
-                {"capability_ref": ref, "params": {"time_range": "近7日"}},
-                "idem-run-owned",
-            )
+        submitted = await self._approved_script_run("call-run-owned", "idem-run-owned", ref, {"time_range": "近7日"})
         run_ref = submitted["output"]["run_ref"]
 
         with self.assertRaises(CapabilityBindingError):

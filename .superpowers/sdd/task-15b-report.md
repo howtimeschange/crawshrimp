@@ -143,3 +143,95 @@ Public-data review:
 - This commit wires the live prepared approval path but does not fully implement every lifecycle item in the Task 15B brief. Active approval expiry, Gateway-startup recovery of old-generation prepared intents, cleanup-aware `cancel_turn`/`interrupt_turn`, Worker-crash convergence, and after-dispatch abort ownership still need a deeper follow-up.
 - The route handler remains sync-compatible for existing direct unit tests by using `asyncio.run()` only for Agent-owned prepared approvals. That is acceptable for FastAPI's sync handler thread, but a future async-only API refactor should remove this compromise.
 - Dispatch failure after ticket consumption is guarded by SQLite state but still needs a dedicated compensation test and cleanup path.
+
+# Task 15B1 real bridge
+
+## RED Evidence
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approval_orchestration.AgentApprovalOrchestrationTests.test_scripts_run_fails_closed_when_runtime_bridge_lacks_prepared_interface -v
+```
+
+Result before implementation:
+
+```text
+FAIL: RuntimeError not raised
+```
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding.BrowserRunBindingTests.test_agent_runtime_bridge_prepared_run_safe_evidence_and_cancel tests.test_browser_run_binding.BrowserRunBindingTests.test_agent_runtime_bridge_dispatches_once_and_waits_for_terminal_done -v
+```
+
+Result before implementation:
+
+```text
+AttributeError: 'AgentRuntimeBridge' object has no attribute 'prepare_run'
+```
+
+## GREEN Evidence
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approval_orchestration tests.test_agent_browser_binding tests.test_agent_approval_screenshot tests.test_agent_c1_tools -v
+```
+
+Result:
+
+```text
+Ran 36 tests in 0.677s
+OK
+```
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_browser_run_binding tests.test_api_task_lifecycle -v
+```
+
+Result:
+
+```text
+Ran 61 tests in 26.011s
+OK
+```
+
+Command:
+
+```bash
+cd app && node --test agent-worker/test/runtimeAdapter.test.mjs agent-worker/test/qualityFixes.test.mjs
+```
+
+Result:
+
+```text
+1..20
+# tests 20
+# pass 20
+# fail 0
+```
+
+Command:
+
+```bash
+git diff --check
+```
+
+Result: passed with no output.
+
+## Implementation Notes
+
+- Added real `AgentRuntimeBridge` prepared methods backed by an in-memory opaque prepared-run registry.
+- Safe prepared descriptors and evidence responses exclude target/runtime IDs, PID/profile/CDP/socket data, params, nonce, and artifact paths.
+- `dispatch_prepared_run()` claims registry authority once, delegates to Task 15A dispatch/cleanup, and returns a safe runtime handle.
+- `cancel_prepared_run()` joins Task 15A cancellation and is idempotent after cleanup.
+- `wait_run_terminal()` polls durable task state with a bounded interval and normalizes `done` to `completed`.
+- `AgentService` now fails closed when a prepared runtime bridge is unavailable and compensates dispatch failures after approval consumption.
+
+## Concerns
+
+- Task 15B2 lifecycle items remain out of scope: active expiry, startup recovery, turn cleanup, and after-dispatch abort ownership.

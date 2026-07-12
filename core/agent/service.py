@@ -323,13 +323,7 @@ class AgentService:
                     args.get("capability_ref", ""),
                     args.get("params") or {},
                 )
-            return await scripts.run(
-                session_id,
-                turn_id,
-                tool_call_id,
-                args.get("capability_ref", ""),
-                args.get("params") or {},
-            )
+            raise RuntimeError("prepared runtime bridge is required for scripts.run")
         if canonical == "scripts.get_run":
             return await scripts.get_run(session_id, args.get("run_ref") or args.get("run_id", ""))
         if canonical == "scripts.control":
@@ -653,9 +647,47 @@ class AgentService:
             "running",
             {"approval_id": approval_id, "tool_call_id": claimed_intent["tool_call_id"]},
         )
-        runtime_handle = dict(await self._maybe_await(
-            self.runtime_bridge.dispatch_prepared_run(claimed_intent["prepared_id"])
-        ) or {})
+        try:
+            runtime_handle = dict(await self._maybe_await(
+                self.runtime_bridge.dispatch_prepared_run(claimed_intent["prepared_id"])
+            ) or {})
+        except Exception as exc:
+            failure = str(exc) or "prepared dispatch failed"
+            with self.store.transaction(immediate=True) as conn:
+                self.store.update_prepared_intent_state(
+                    claimed_intent["intent_id"],
+                    {"dispatching"},
+                    "failed",
+                    failure,
+                    conn=conn,
+                )
+            try:
+                self.store.mark_run_ref_failed(claimed_intent["run_ref"], "failed")
+            except Exception:
+                pass
+            try:
+                await self._maybe_await(self.runtime_bridge.cancel_prepared_run(
+                    claimed_intent["prepared_id"],
+                    status="error",
+                    error=failure,
+                ))
+            except Exception:
+                pass
+            waiter = self._approval_waiters.pop(approval_id, None)
+            if waiter is not None and not waiter.done():
+                waiter.set_exception(RuntimeError(failure))
+            try:
+                self.store.fail_tool_call(claimed_intent["tool_call_id"], failure)
+            except Exception:
+                pass
+            try:
+                self.store.release_capability_ref_claim(
+                    claimed_intent["capability_ref"],
+                    claimed_intent["tool_call_id"],
+                )
+            except Exception:
+                pass
+            raise RuntimeError(f"prepared dispatch failed: {failure}") from exc
         self.store.update_prepared_intent_state(
             claimed_intent["intent_id"],
             {"dispatching"},
@@ -664,6 +696,19 @@ class AgentService:
         )
         waiter = self._approval_waiters.get(approval_id)
         if waiter is None:
+            try:
+                self.store.fail_tool_call(claimed_intent["tool_call_id"], "prepared approval waiter disappeared")
+            except Exception:
+                pass
+            try:
+                self.store.transition_turn(
+                    claimed_intent["turn_id"],
+                    {"running", "awaiting_approval"},
+                    "failed",
+                    {"approval_id": approval_id, "tool_call_id": claimed_intent["tool_call_id"], "error": "prepared approval waiter disappeared"},
+                )
+            except Exception:
+                pass
             raise RuntimeError("prepared approval has no live waiter")
         if not waiter.done():
             waiter.set_result(runtime_handle)
