@@ -242,6 +242,54 @@ test('gateway requests time out and do not follow redirects with Authorization',
   }
 })
 
+test('gateway callTool uses an extended timeout while bootstrap keeps the short timeout', async () => {
+  const requests = []
+  const client = new GatewayClient({
+    baseUrl: 'http://127.0.0.1:9',
+    workerToken: 'secret-token',
+    timeoutMs: 20,
+    toolTimeoutMs: 80,
+    fetchImpl: async (url, init) => {
+      requests.push({ url, signal: init.signal })
+      return new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new Error('fetch aborted')), { once: true })
+      })
+    },
+  })
+
+  const bootstrapStarted = client.bootstrap('slow-bootstrap')
+  const bootstrapRejected = assert.rejects(bootstrapStarted, /timed out|aborted/i)
+  await new Promise((resolve) => setTimeout(resolve, 35))
+  await bootstrapRejected
+
+  const toolStarted = client.callTool({ id: 'call-1', name: 'scripts_run', arguments: {} })
+  const toolRejected = assert.rejects(toolStarted, /timed out|aborted/i)
+  await new Promise((resolve) => setTimeout(resolve, 35))
+  assert.equal(requests.length, 2)
+  assert.equal(requests[1].signal.aborted, false)
+  await toolRejected
+})
+
+test('gateway callTool external abort is prompt despite extended timeout', async () => {
+  const controller = new AbortController()
+  const client = new GatewayClient({
+    baseUrl: 'http://127.0.0.1:9',
+    workerToken: 'secret-token',
+    timeoutMs: 20,
+    toolTimeoutMs: 500,
+    fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(new Error('fetch aborted')), { once: true })
+    }),
+  })
+
+  const started = client.callTool({ id: 'call-2', name: 'scripts_run', arguments: {} }, { signal: controller.signal })
+  const rejected = assert.rejects(started, /timed out|aborted/i)
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  controller.abort()
+
+  await rejected
+})
+
 test('tool names use strict ASCII grammar and reject namespace/confusable shapes', () => {
   for (const name of ['Scripts.Search', 'scripts/search', ' scripts_search', 'édit', 'ｂash', 'pi_coding_agent', 'read_file', '_hidden', 'a'.repeat(129)]) {
     assert.throws(() => validateBootstrap({

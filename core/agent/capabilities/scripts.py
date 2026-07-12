@@ -220,6 +220,34 @@ class ScriptCapabilities:
         self.store.consume_claimed_capability_ref(capability_ref, claim_owner)
         return {"status": "submitted", "terminal": False, "success": False, "run_ref": saved["run_ref"]}
 
+    def validate_and_claim_run(self, session_id: str, tool_call_id: str, capability_ref: str, params: dict) -> dict:
+        claim_owner = str(tool_call_id or "")
+        try:
+            ref = self.store.claim_capability_ref(
+                capability_ref,
+                session_id=session_id,
+                kind="script_run",
+                claim_owner=claim_owner,
+            )
+        except (KeyError, PermissionError, TimeoutError, CapabilityRefInProgress) as exc:
+            raise CapabilityBindingError(str(exc)) from exc
+        try:
+            adapters = list(self.catalog_provider() or [])
+            if _catalog_revision(adapters) != ref["catalog_revision"]:
+                raise CapabilityBindingError("script catalog changed before run")
+            payload = ref["payload"]
+            validated = self._validate_params(payload.get("params_schema") or [], params or {})
+            return {
+                "capability_ref": capability_ref,
+                "claim_owner": claim_owner,
+                "adapter_id": payload["adapter_id"],
+                "task_id": payload["task_id"],
+                "params": validated,
+            }
+        except Exception:
+            self.store.release_capability_ref_claim(capability_ref, claim_owner)
+            raise
+
     async def get_run(self, session_id: str, run_ref: str) -> dict:
         if not self.runtime_bridge or not hasattr(self.runtime_bridge, "get_run"):
             raise RuntimeError("agent runtime bridge is not configured")

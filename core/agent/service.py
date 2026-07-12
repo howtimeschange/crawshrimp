@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
 import os
 import secrets
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from core.agent.approvals import ApprovalService
 from core.agent.capabilities.chrome import ChromeCapabilities
 from core.agent.capabilities.data import DataCapabilities
 from core.agent.capabilities.author import AuthorCapabilities
 from core.agent.capabilities.browser import BrowserCapabilities
 from core.agent.capabilities.knowledge import KnowledgeCapabilities
 from core.agent.capabilities.scripts import CapabilityBindingError, ScriptCapabilities, normalize_run_status
-from core.agent.models import AgentStateConflict, ModelRef
+from core.agent.models import AgentStateConflict, ModelRef, ToolInvocation
+from core.agent.policy import canonical_args_hash
 from core.agent.providers import ProviderService
 from core.agent.store import AgentStore
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire
@@ -40,6 +45,7 @@ class AgentService:
         self.development_zone = bool(development_zone)
         self.process_generation = f"gateway-{uuid4().hex}"
         self.owner = f"pid:{os.getpid()}"
+        self._approval_waiters: dict[str, asyncio.Future] = {}
         self.store.recover_stale_tool_calls(self.process_generation)
         if resolver is None:
             self.providers = ProviderService(store, self.data_root)
@@ -308,6 +314,15 @@ class AgentService:
                 args.get("task_id", ""),
             )
         if canonical == "scripts.run":
+            if self._supports_prepared_runtime_bridge():
+                return await self._run_script_with_prepared_approval(
+                    scripts,
+                    session_id,
+                    turn_id,
+                    tool_call_id,
+                    args.get("capability_ref", ""),
+                    args.get("params") or {},
+                )
             return await scripts.run(
                 session_id,
                 turn_id,
@@ -371,6 +386,288 @@ class AgentService:
                 install_mode=args.get("install_mode", "copy"),
             )
         raise CapabilityBindingError(f"unimplemented C1 tool: {canonical}")
+
+    def _supports_prepared_runtime_bridge(self) -> bool:
+        required = [
+            "prepare_run",
+            "capture_approval_evidence",
+            "dispatch_prepared_run",
+            "cancel_prepared_run",
+            "wait_run_terminal",
+        ]
+        return bool(self.runtime_bridge) and all(hasattr(self.runtime_bridge, name) for name in required)
+
+    async def _maybe_await(self, value):
+        if inspect.isawaitable(value):
+            return await value
+        return value
+
+    async def _run_script_with_prepared_approval(
+        self,
+        scripts: ScriptCapabilities,
+        session_id: str,
+        turn_id: str,
+        tool_call_id: str,
+        capability_ref: str,
+        params: dict,
+    ) -> dict:
+        claimed = scripts.validate_and_claim_run(session_id, tool_call_id, capability_ref, params)
+        reserved_run_ref = ""
+        prepared_id = ""
+        approval_id = ""
+        try:
+            reserved = self.store.reserve_run_ref(
+                session_id=session_id,
+                turn_id=turn_id,
+                tool_call_id=tool_call_id,
+                capability_ref=capability_ref,
+            )
+            reserved_run_ref = reserved["run_ref"]
+            prepared = dict(await self._maybe_await(
+                self.runtime_bridge.prepare_run(claimed["adapter_id"], claimed["task_id"], claimed["params"])
+            ) or {})
+            prepared_id = str(prepared.get("prepared_id") or "")
+            if not prepared_id:
+                raise RuntimeError("prepared runtime descriptor missing prepared_id")
+            evidence = dict(await self._maybe_await(self.runtime_bridge.capture_approval_evidence(prepared_id)) or {})
+            evidence_hash = str(evidence.get("evidence_hash") or evidence.get("artifact_hash") or "")
+            if not evidence_hash:
+                raise RuntimeError("approval evidence hash is required")
+            approval_id = self._persist_prepared_approval(
+                session_id=session_id,
+                turn_id=turn_id,
+                tool_call_id=tool_call_id,
+                capability_ref=capability_ref,
+                run_ref=reserved_run_ref,
+                claimed=claimed,
+                prepared=prepared,
+                evidence=evidence,
+                evidence_hash=evidence_hash,
+            )
+            loop = asyncio.get_running_loop()
+            waiter = loop.create_future()
+            self._approval_waiters[approval_id] = waiter
+            self.store.transition_turn(
+                turn_id,
+                {"queued", "running", "awaiting_approval"},
+                "awaiting_approval",
+                {"awaiting_approval_id": approval_id, "tool_call_id": tool_call_id},
+            )
+            self.store.append_worker_event(
+                turn_id=turn_id,
+                event_id=f"approval-required-{approval_id}",
+                event_type="approval_required",
+                payload=self._public_approval_payload(approval_id, prepared, evidence),
+                idempotency_key=f"approval-required:{approval_id}",
+            )
+            runtime_handle = await waiter
+            terminal = normalize_run_status(dict(await self._maybe_await(
+                self.runtime_bridge.wait_run_terminal(runtime_handle)
+            ) or {}))
+            if not terminal["terminal"]:
+                raise RuntimeError("prepared run ended without terminal status")
+            if not terminal["success"]:
+                self.store.update_prepared_intent_state(
+                    self.store.get_prepared_intent_by_approval(approval_id)["intent_id"],
+                    {"dispatching", "dispatched"},
+                    "failed",
+                    terminal["status"],
+                )
+                raise RuntimeError(f"script run failed: {terminal['status']}")
+            saved = self.store.attach_reserved_run_ref(reserved_run_ref, runtime_handle)
+            self.store.update_prepared_intent_state(
+                self.store.get_prepared_intent_by_approval(approval_id)["intent_id"],
+                {"dispatching", "dispatched"},
+                "completed",
+                terminal["status"],
+            )
+            self.store.consume_claimed_capability_ref(capability_ref, claimed["claim_owner"])
+            return {
+                "status": terminal["status"],
+                "terminal": True,
+                "success": True,
+                "run_ref": saved["run_ref"],
+            }
+        except Exception:
+            if approval_id:
+                self._approval_waiters.pop(approval_id, None)
+            if prepared_id and not approval_id:
+                try:
+                    await self._maybe_await(self.runtime_bridge.cancel_prepared_run(
+                        prepared_id,
+                        status="cancelled",
+                        error="approval_preparation_failed",
+                    ))
+                except Exception:
+                    pass
+            if reserved_run_ref:
+                try:
+                    self.store.mark_run_ref_failed(reserved_run_ref, "failed")
+                except Exception:
+                    pass
+            self.store.release_capability_ref_claim(capability_ref, claimed["claim_owner"])
+            raise
+
+    def _persist_prepared_approval(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        tool_call_id: str,
+        capability_ref: str,
+        run_ref: str,
+        claimed: dict,
+        prepared: dict,
+        evidence: dict,
+        evidence_hash: str,
+    ) -> str:
+        now = datetime.now(timezone.utc)
+        expires_at = (now + timedelta(minutes=30)).isoformat()
+        nonce = secrets.token_urlsafe(32)
+        canonical_args = {
+            "capability_ref": capability_ref,
+            "params": claimed["params"],
+        }
+        invocation = ToolInvocation(
+            session_id=session_id,
+            turn_id=turn_id,
+            tool_call_id=tool_call_id,
+            tool_name="scripts.run",
+            canonical_tool="scripts.run",
+            schema_version=1,
+            args=canonical_args,
+            artifact_hash=evidence_hash,
+            evidence_hash=evidence_hash,
+            risk={"effect_level": "remote_mutate", "egress_level": "business_detail"},
+            browser_generation=prepared.get("browser_generation"),
+            browser_binding_id=str(prepared.get("browser_binding_id") or ""),
+            runtime_generation=str(prepared.get("runtime_generation") or ""),
+            target_generation=prepared.get("target_generation"),
+            approval_scope="tool_call",
+            approval_nonce=nonce,
+        )
+        normalized = ApprovalService(self.store)._normalized_invocation(invocation)
+        ticket = {
+            **normalized,
+            "state": "pending",
+            "expires_at": expires_at,
+            "created_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+            "consumed_at": None,
+        }
+        with self.store.transaction(immediate=True) as conn:
+            approval = self.store.create_approval(ticket, conn=conn)
+            self.store.create_prepared_intent(
+                {
+                    "process_generation": self.process_generation,
+                    "session_id": session_id,
+                    "turn_id": turn_id,
+                    "tool_call_id": tool_call_id,
+                    "run_ref": run_ref,
+                    "capability_ref": capability_ref,
+                    "adapter_id": claimed["adapter_id"],
+                    "task_id": claimed["task_id"],
+                    "canonical_args": canonical_args,
+                    "args_hash": canonical_args_hash("scripts.run", 1, canonical_args),
+                    "prepared_id": prepared["prepared_id"],
+                    "run_uid": prepared.get("run_uid") or "",
+                    "task_run_id": str(prepared.get("task_run_id") or ""),
+                    "browser_binding_id": prepared.get("browser_binding_id") or "",
+                    "runtime_generation": prepared.get("runtime_generation") or "",
+                    "target_generation": prepared.get("target_generation"),
+                    "approval_id": approval["approval_id"],
+                    "evidence_hash": evidence_hash,
+                    "evidence_url": evidence.get("evidence_url") or evidence.get("safe_evidence_url") or "",
+                    "state": "awaiting_approval",
+                    "expires_at": expires_at,
+                    "created_at": now.isoformat(),
+                    "updated_at": now.isoformat(),
+                },
+                conn=conn,
+            )
+            return approval["approval_id"]
+
+    def _public_approval_payload(self, approval_id: str, prepared: dict, evidence: dict) -> dict:
+        return {
+            "approval_id": approval_id,
+            "canonical_tool": "scripts.run",
+            "adapter_id": prepared.get("adapter_id"),
+            "task_id": prepared.get("task_id"),
+            "adapter_label": prepared.get("adapter_label"),
+            "task_label": prepared.get("task_label"),
+            "browser_binding_id": prepared.get("browser_binding_id"),
+            "runtime_generation": prepared.get("runtime_generation"),
+            "target_generation": prepared.get("target_generation"),
+            "evidence_hash": evidence.get("evidence_hash"),
+            "evidence_url": evidence.get("evidence_url") or evidence.get("safe_evidence_url"),
+            "url": evidence.get("url"),
+            "captured_at": evidence.get("captured_at"),
+            "risk": {"effect_level": "remote_mutate", "egress_level": "business_detail"},
+            "scope": "tool_call",
+        }
+
+    async def decide_approval(self, approval_id: str, decision: str) -> dict:
+        normalized = str(decision or "").strip()
+        intent = self.store.get_prepared_intent_by_approval(approval_id)
+        if intent is None:
+            return ApprovalService(self.store).decide(approval_id, normalized)
+        if normalized == "reject":
+            with self.store.transaction(immediate=True) as conn:
+                updated = self.store.update_approval_state(approval_id, "rejected", conn=conn)
+                claimed_intent = self.store.update_prepared_intent_state(
+                    intent["intent_id"],
+                    {"awaiting_approval"},
+                    "rejected",
+                    "approval_rejected",
+                    conn=conn,
+                )
+            await self._maybe_await(self.runtime_bridge.cancel_prepared_run(
+                claimed_intent["prepared_id"],
+                status="rejected",
+                error="approval_rejected",
+            ))
+            waiter = self._approval_waiters.pop(approval_id, None)
+            if waiter is not None and not waiter.done():
+                waiter.set_exception(RuntimeError("approval_rejected"))
+            return updated
+        if normalized not in {"allow_once", "allow_session"}:
+            raise ValueError("approval decision must be allow_once, allow_session, or reject")
+        with self.store.transaction(immediate=True) as conn:
+            ticket = self.store.get_approval(approval_id, conn=conn)
+            if normalized == "allow_session" and ticket["risk_effect_level"] == "irreversible":
+                raise ValueError("irreversible approvals can only be allowed once")
+            approved = self.store.update_approval_state(approval_id, "approved", conn=conn)
+            if normalized == "allow_session":
+                self.store.create_approval_grant(approved, conn=conn)
+            consumed = self.store.mark_approval_consumed(approval_id, conn=conn)
+            claimed_intent = self.store.update_prepared_intent_state(
+                intent["intent_id"],
+                {"awaiting_approval"},
+                "dispatching",
+                "",
+                conn=conn,
+            )
+        self.store.transition_turn(
+            claimed_intent["turn_id"],
+            {"awaiting_approval", "running"},
+            "running",
+            {"approval_id": approval_id, "tool_call_id": claimed_intent["tool_call_id"]},
+        )
+        runtime_handle = dict(await self._maybe_await(
+            self.runtime_bridge.dispatch_prepared_run(claimed_intent["prepared_id"])
+        ) or {})
+        self.store.update_prepared_intent_state(
+            claimed_intent["intent_id"],
+            {"dispatching"},
+            "dispatched",
+            "",
+        )
+        waiter = self._approval_waiters.get(approval_id)
+        if waiter is None:
+            raise RuntimeError("prepared approval has no live waiter")
+        if not waiter.done():
+            waiter.set_result(runtime_handle)
+        return consumed
 
     def _data_capabilities(self) -> DataCapabilities:
         return DataCapabilities(

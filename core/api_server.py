@@ -6662,7 +6662,10 @@ def issue_agent_approval(req: AgentApprovalIssueRequest):
 @app.post("/agent/approvals/{approval_id}/decision")
 def decide_agent_approval(approval_id: str, req: AgentApprovalDecisionRequest):
     try:
-        return ApprovalService(_get_agent_service().store).decide(approval_id, req.decision)
+        service = _get_agent_service()
+        if service.store.get_prepared_intent_by_approval(approval_id) is not None:
+            return asyncio.run(service.decide_approval(approval_id, req.decision))
+        return ApprovalService(service.store).decide(approval_id, req.decision)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent approval not found") from exc
     except ApprovalStateConflict as exc:
@@ -6674,6 +6677,8 @@ def decide_agent_approval(approval_id: str, req: AgentApprovalDecisionRequest):
 @app.post("/agent/approvals/{approval_id}/consume")
 def consume_agent_approval(approval_id: str, req: AgentApprovalConsumeRequest):
     try:
+        if _get_agent_service().store.get_prepared_intent_by_approval(approval_id) is not None:
+            raise ApprovalNotUsable("agent_owned_prepared_approval")
         return ApprovalService(_get_agent_service().store).consume(approval_id, req.invocation)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent approval not found") from exc

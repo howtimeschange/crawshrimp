@@ -304,6 +304,37 @@ class AgentStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS agent_prepared_intents (
+                    intent_id TEXT PRIMARY KEY,
+                    process_generation TEXT NOT NULL,
+                    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    turn_id TEXT NOT NULL REFERENCES agent_turns(turn_id) ON DELETE CASCADE,
+                    tool_call_id TEXT NOT NULL,
+                    run_ref TEXT NOT NULL REFERENCES agent_run_refs(run_ref) ON DELETE CASCADE,
+                    capability_ref TEXT NOT NULL,
+                    adapter_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    canonical_args_json TEXT NOT NULL DEFAULT '{}',
+                    args_hash TEXT NOT NULL,
+                    prepared_id TEXT NOT NULL,
+                    run_uid TEXT NOT NULL DEFAULT '',
+                    task_run_id TEXT NOT NULL DEFAULT '',
+                    browser_binding_id TEXT NOT NULL DEFAULT '',
+                    runtime_generation TEXT NOT NULL DEFAULT '',
+                    target_generation INTEGER,
+                    approval_id TEXT NOT NULL REFERENCES agent_approvals(approval_id) ON DELETE CASCADE,
+                    evidence_hash TEXT NOT NULL DEFAULT '',
+                    evidence_url TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL,
+                    terminal_reason TEXT NOT NULL DEFAULT '',
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_prepared_intents_approval
+                    ON agent_prepared_intents(approval_id);
+                CREATE INDEX IF NOT EXISTS idx_agent_prepared_intents_turn
+                    ON agent_prepared_intents(turn_id, state, created_at);
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tool_calls_idempotency
                     ON agent_tool_calls(idempotency_key)
                     WHERE idempotency_key IS NOT NULL;
@@ -1469,9 +1500,11 @@ class AgentStore:
             raise TimeoutError("run ref expired")
         return self._run_ref_from_row(row)
 
-    def create_approval(self, ticket: dict) -> dict:
+    def create_approval(self, ticket: dict, conn: sqlite3.Connection | None = None) -> dict:
+        owned = conn is None
+        conn = conn or self._connect()
         approval_id = f"approval-{uuid4().hex}"
-        with self._connect() as conn:
+        try:
             conn.execute(
                 """
                 INSERT INTO agent_approvals(
@@ -1509,7 +1542,137 @@ class AgentStore:
                     ticket["updated_at"],
                 ),
             )
-        return self.get_approval(approval_id)
+            if owned:
+                conn.commit()
+            return self.get_approval(approval_id, conn=conn)
+        finally:
+            if owned:
+                conn.close()
+
+    def create_prepared_intent(self, intent: dict, conn: sqlite3.Connection | None = None) -> dict:
+        owned = conn is None
+        conn = conn or self._connect()
+        now = _now_iso()
+        intent_id = str(intent.get("intent_id") or f"intent-{uuid4().hex}")
+        try:
+            conn.execute(
+                """
+                INSERT INTO agent_prepared_intents(
+                    intent_id, process_generation, session_id, turn_id, tool_call_id,
+                    run_ref, capability_ref, adapter_id, task_id, canonical_args_json,
+                    args_hash, prepared_id, run_uid, task_run_id, browser_binding_id,
+                    runtime_generation, target_generation, approval_id, evidence_hash,
+                    evidence_url, state, terminal_reason, expires_at, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    intent_id,
+                    str(intent["process_generation"]),
+                    intent["session_id"],
+                    intent["turn_id"],
+                    intent["tool_call_id"],
+                    intent["run_ref"],
+                    intent["capability_ref"],
+                    intent["adapter_id"],
+                    intent["task_id"],
+                    json.dumps(intent.get("canonical_args") or {}, ensure_ascii=False, sort_keys=True),
+                    intent["args_hash"],
+                    intent["prepared_id"],
+                    str(intent.get("run_uid") or ""),
+                    str(intent.get("task_run_id") or ""),
+                    str(intent.get("browser_binding_id") or ""),
+                    str(intent.get("runtime_generation") or ""),
+                    intent.get("target_generation"),
+                    intent["approval_id"],
+                    str(intent.get("evidence_hash") or ""),
+                    str(intent.get("evidence_url") or ""),
+                    str(intent.get("state") or "awaiting_approval"),
+                    str(intent.get("terminal_reason") or ""),
+                    intent["expires_at"],
+                    intent.get("created_at") or now,
+                    intent.get("updated_at") or now,
+                ),
+            )
+            if owned:
+                conn.commit()
+            return self.get_prepared_intent(intent_id, conn=conn)
+        finally:
+            if owned:
+                conn.close()
+
+    def get_prepared_intent(self, intent_id: str, conn: sqlite3.Connection | None = None) -> dict:
+        owned = conn is None
+        conn = conn or self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM agent_prepared_intents WHERE intent_id=?",
+                (intent_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(intent_id)
+            return self._prepared_intent_from_row(row)
+        finally:
+            if owned:
+                conn.close()
+
+    def get_prepared_intent_by_approval(self, approval_id: str, conn: sqlite3.Connection | None = None) -> dict | None:
+        owned = conn is None
+        conn = conn or self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM agent_prepared_intents WHERE approval_id=?",
+                (approval_id,),
+            ).fetchone()
+            return self._prepared_intent_from_row(row) if row else None
+        finally:
+            if owned:
+                conn.close()
+
+    def update_prepared_intent_state(
+        self,
+        intent_id: str,
+        expected: set[str],
+        target: str,
+        terminal_reason: str = "",
+        conn: sqlite3.Connection | None = None,
+    ) -> dict:
+        owned = conn is None
+        conn = conn or self._connect()
+        now = _now_iso()
+        try:
+            placeholders = ",".join("?" for _ in expected)
+            params = [target, str(terminal_reason or ""), now, intent_id, *sorted(expected)]
+            cursor = conn.execute(
+                f"""
+                UPDATE agent_prepared_intents
+                SET state=?, terminal_reason=?, updated_at=?
+                WHERE intent_id=? AND state IN ({placeholders})
+                """,
+                params,
+            )
+            if cursor.rowcount == 0:
+                row = conn.execute(
+                    "SELECT state FROM agent_prepared_intents WHERE intent_id=?",
+                    (intent_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(intent_id)
+                raise ApprovalStateConflict(intent_id, row["state"], expected)
+            result = self.get_prepared_intent(intent_id, conn=conn)
+            if owned:
+                conn.commit()
+            return result
+        finally:
+            if owned:
+                conn.close()
+
+    def list_approvals_for_turn(self, turn_id: str) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM agent_approvals WHERE turn_id=? ORDER BY created_at ASC",
+                (turn_id,),
+            ).fetchall()
+        return [self._approval_from_row(row) for row in rows]
 
     def get_approval(self, approval_id: str, conn: sqlite3.Connection | None = None) -> dict:
         owned = conn is None
@@ -1768,6 +1931,35 @@ class AgentStore:
             "target_generation": row["target_generation"] if "target_generation" in row.keys() else None,
             "evidence_hash": row["evidence_hash"] if "evidence_hash" in row.keys() else row["artifact_hash"],
             "consumed_at": row["consumed_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _prepared_intent_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "intent_id": row["intent_id"],
+            "process_generation": row["process_generation"],
+            "session_id": row["session_id"],
+            "turn_id": row["turn_id"],
+            "tool_call_id": row["tool_call_id"],
+            "run_ref": row["run_ref"],
+            "capability_ref": row["capability_ref"],
+            "adapter_id": row["adapter_id"],
+            "task_id": row["task_id"],
+            "canonical_args": _json_loads(row["canonical_args_json"]),
+            "args_hash": row["args_hash"],
+            "prepared_id": row["prepared_id"],
+            "run_uid": row["run_uid"],
+            "task_run_id": row["task_run_id"],
+            "browser_binding_id": row["browser_binding_id"],
+            "runtime_generation": row["runtime_generation"],
+            "target_generation": row["target_generation"],
+            "approval_id": row["approval_id"],
+            "evidence_hash": row["evidence_hash"],
+            "evidence_url": row["evidence_url"],
+            "state": row["state"],
+            "terminal_reason": row["terminal_reason"],
+            "expires_at": row["expires_at"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }

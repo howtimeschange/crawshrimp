@@ -1,4 +1,5 @@
 const DEFAULT_TIMEOUT_MS = 30000
+const DEFAULT_TOOL_TIMEOUT_MS = 30 * 60 * 1000
 
 function combineAbortSignals(signal, timeoutMs) {
   const controller = new AbortController()
@@ -19,7 +20,13 @@ function combineAbortSignals(signal, timeoutMs) {
 }
 
 export class GatewayClient {
-  constructor({ baseUrl, workerToken, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+  constructor({
+    baseUrl,
+    workerToken,
+    fetchImpl = globalThis.fetch,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    toolTimeoutMs = DEFAULT_TOOL_TIMEOUT_MS,
+  }) {
     if (!baseUrl) throw new Error('Gateway baseUrl is required')
     if (!workerToken) throw new Error('Worker token is required')
     const parsed = new URL(baseUrl)
@@ -30,6 +37,7 @@ export class GatewayClient {
     this.workerToken = workerToken
     this.fetchImpl = fetchImpl
     this.timeoutMs = timeoutMs
+    this.toolTimeoutMs = toolTimeoutMs
   }
 
   async bootstrap(turnId, { signal } = {}) {
@@ -41,7 +49,7 @@ export class GatewayClient {
       method: 'POST',
       body: JSON.stringify({ toolCall }),
       signal,
-    })
+    }, { timeoutMs: this.toolTimeoutMs })
   }
 
   async emit(event, { signal } = {}) {
@@ -52,8 +60,9 @@ export class GatewayClient {
     })
   }
 
-  async #request(path, init = {}) {
-    const timeout = combineAbortSignals(init.signal, this.timeoutMs)
+  async #request(path, init = {}, options = {}) {
+    const timeoutMs = options.timeoutMs ?? this.timeoutMs
+    const timeout = combineAbortSignals(init.signal, timeoutMs)
     try {
       const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         ...init,
