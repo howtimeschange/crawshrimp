@@ -301,7 +301,6 @@ test('spawned NDJSON worker accepts abort while a tool call is active', async ()
       ...process.env,
       NODE_ENV: 'test',
       AGENT_WORKER_GATEWAY_URL: 'http://127.0.0.1:' + port,
-      AGENT_WORKER_TOKEN: 'worker-token',
       AGENT_WORKER_TEST_FAUX_PROVIDER: 'tool-hang',
     },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -309,7 +308,12 @@ test('spawned NDJSON worker accepts abort while a tool call is active', async ()
 
   try {
     const settledPromise = readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.TURN_SETTLED && message.turnId === 'turn-ndjson', 1500)
-    worker.stdin.write(JSON.stringify({ type: 'start_turn', turnId: 'turn-ndjson', messages: [{ role: 'user', content: 'go' }] }) + '\n')
+    worker.stdin.write(JSON.stringify({
+      type: 'start_turn',
+      turnId: 'turn-ndjson',
+      messages: [{ role: 'user', content: 'go' }],
+      gateway: { baseUrl: 'http://127.0.0.1:' + port, workerToken: 'worker-token' },
+    }) + '\n')
     await readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.HELLO, 1000)
     await toolCallStarted
     worker.stdin.write(JSON.stringify({ type: 'abort_turn', turnId: 'turn-ndjson' }) + '\n')

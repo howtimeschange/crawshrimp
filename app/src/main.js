@@ -27,6 +27,7 @@ const { createUpdateService } = require('./updateService')
 const { createUpdateInstallCoordinator } = require('./updateInstallCoordinator')
 const { evaluateUpdatePlatform, resolveTestFeedUrl } = require('./updatePlatform')
 const { createAgentWorkerSupervisor } = require('./agentWorkerSupervisor')
+const { buildAgentWorkerEnv } = require('./agentWorkerProcess')
 const APP_METADATA = require('../package.json')
 
 const DEFAULT_API_PORT = parseInt(process.env.CRAWSHRIMP_PORT || '18765')
@@ -780,8 +781,6 @@ function createWindow() {
 
 // ── FastAPI backend ────────────────────────────────────────────────────────────
 let backendProcess = null
-let pendingAgentWorkerToken = ''
-let activeAgentWorkerToken = ''
 let agentTurnStartQueue = Promise.resolve()
 
 function getAgentWorkerEntryPath() {
@@ -794,17 +793,13 @@ function spawnAgentWorkerProcess() {
   if (!fs.existsSync(workerPath)) {
     throw new Error(`Agent Worker CJS bundle is missing: ${workerPath}`)
   }
-  const workerToken = pendingAgentWorkerToken || activeAgentWorkerToken
-  if (!workerToken) throw new Error('Agent Worker token is missing')
   return spawn(process.execPath, [workerPath], {
     cwd: path.dirname(workerPath),
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      AGENT_WORKER_GATEWAY_URL: `http://127.0.0.1:${apiPort}`,
-      AGENT_WORKER_TOKEN: workerToken,
-    },
+    env: buildAgentWorkerEnv({
+      baseEnv: process.env,
+      gatewayUrl: `http://127.0.0.1:${apiPort}`,
+    }),
   })
 }
 
@@ -813,12 +808,6 @@ const agentWorkerSupervisor = createAgentWorkerSupervisor({
   postGateway: (urlPath, body) => apiCall('POST', urlPath, body || {}, { ensureReady: false }),
   restartMax: 3,
 })
-for (const eventName of ['completed', 'failed', 'cancelled', 'interrupted']) {
-  agentWorkerSupervisor.on(eventName, () => {
-    if (eventName !== 'interrupted') activeAgentWorkerToken = ''
-  })
-}
-
 function spawnBackendProcess() {
   const pythonBin  = getPythonBin()
   const serverScript = getApiServerScript()
@@ -2122,15 +2111,11 @@ secureHandle('agent:start-turn', async (_, sessionId, payload = {}) => {
       process_id: processId,
       expires_in: 300,
     })
-    pendingAgentWorkerToken = issued.token
-    activeAgentWorkerToken = issued.token
-    try {
-      await agentWorkerSupervisor.startTurn(turn.turn_id, {
-        messages: Array.isArray(body.messages) ? body.messages : [{ role: 'user', content: turn.content }],
-      })
-    } finally {
-      pendingAgentWorkerToken = ''
-    }
+    await agentWorkerSupervisor.startTurn(turn.turn_id, {
+      messages: Array.isArray(body.messages) ? body.messages : [{ role: 'user', content: turn.content }],
+      gatewayUrl: `http://127.0.0.1:${apiPort}`,
+      workerToken: issued.token,
+    })
     return { ...turn, worker: agentWorkerSupervisor.diagnostics() }
   }
   const queued = agentTurnStartQueue.then(run, run)

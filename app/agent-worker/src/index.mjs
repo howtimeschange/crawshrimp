@@ -4,7 +4,6 @@ import { MAX_MESSAGE_BYTES, MESSAGE_TYPES, makeHello, encodeMessage, parseMessag
 import { configureProviders } from './providerRegistry.mjs'
 import { adaptProviderPayload, createWorkerRuntime, validateBootstrap } from './runtimeAdapter.mjs'
 
-let gateway
 let writeQueue = Promise.resolve()
 const activeTurns = new Map()
 
@@ -65,20 +64,24 @@ export { configureProviders }
 export { adaptProviderPayload, createWorkerRuntime, validateBootstrap } from './runtimeAdapter.mjs'
 export { PROTOCOL_VERSION } from './protocol.mjs'
 
-export async function startTurn({ turnId, messages = [] }) {
+export async function startTurn({ turnId, messages = [], gateway: gatewayConfig = {} }) {
   if (activeTurns.has(turnId)) throw new Error(`Turn already active: ${turnId}`)
   const controller = new AbortController()
-  const state = { controller, runtime: undefined, aborted: false }
+  const turnGateway = new GatewayClient({
+    baseUrl: gatewayConfig.baseUrl || process.env.AGENT_WORKER_GATEWAY_URL,
+    workerToken: gatewayConfig.workerToken,
+  })
+  const state = { controller, runtime: undefined, aborted: false, gateway: turnGateway }
   activeTurns.set(turnId, state)
 
   try {
-    const bootstrap = validateBootstrap(await gateway.bootstrap(turnId, { signal: controller.signal }))
+    const bootstrap = validateBootstrap(await turnGateway.bootstrap(turnId, { signal: controller.signal }))
     if (state.aborted || controller.signal.aborted) return await settleAborted(turnId)
 
     const testProvider = makeTestProvider(bootstrap)
     const configuredModels = testProvider ? undefined : configureProviders([{ ...bootstrap.provider, credential: bootstrap.selectedCredential }])
     const provider = testProvider || makeProviderFromModels(configuredModels, bootstrap)
-    const runtime = createWorkerRuntime({ bootstrap, provider, gateway })
+    const runtime = createWorkerRuntime({ bootstrap, provider, gateway: turnGateway })
     state.runtime = runtime
     await writeMessage(makeHello({ tools: bootstrap.tools }))
     if (state.aborted || controller.signal.aborted) return await settleAborted(turnId)
@@ -128,7 +131,7 @@ async function handleMessage(message) {
       await writeMessage({ type: MESSAGE_TYPES.START_REJECTED, turnId: message.turnId, status: 'duplicate' })
       return
     }
-    const promise = startTurn({ turnId: message.turnId, messages: message.messages || [] })
+    const promise = startTurn({ turnId: message.turnId, messages: message.messages || [], gateway: message.gateway || {} })
       .catch((error) => writeMessage({ type: MESSAGE_TYPES.TURN_SETTLED, turnId: message.turnId, status: 'error', error: publicErrorMessage(error) }))
     const state = activeTurns.get(message.turnId)
     if (state) state.promise = promise
@@ -191,9 +194,6 @@ async function main() {
     return
   }
 
-  const baseUrl = process.env.AGENT_WORKER_GATEWAY_URL
-  const workerToken = process.env.AGENT_WORKER_TOKEN
-  gateway = new GatewayClient({ baseUrl, workerToken })
   await readNdjson(process.stdin)
   await Promise.allSettled([...activeTurns.keys()].map((turnId) => abortTurn(turnId)))
   await Promise.allSettled([...activeTurns.values()].map((turn) => turn.promise))

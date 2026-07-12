@@ -190,6 +190,19 @@ class AgentWorkerApiTests(unittest.TestCase):
                 "idempotencyKey": "idem-tool-1",
             },
         }
+        new_payload = {
+            "toolCall": {
+                "id": "tool-call-2",
+                "name": "scripts_search",
+                "arguments": {"query": "temu"},
+                "idempotencyKey": "idem-tool-2",
+            },
+        }
+        event = {
+            "event_id": "evt-after-terminal",
+            "type": "agent_delta",
+            "payload": {"text": "late"},
+        }
 
         async def dispatch_once(canonical, session_id, turn_id, tool_call_id, args):
             return {"search_token": "search-token-1", "items": []}
@@ -198,12 +211,47 @@ class AgentWorkerApiTests(unittest.TestCase):
             first = self._api_request("POST", "/agent-worker/tools/call", payload, headers=headers)
             interrupted = self._api_request("POST", f"/agent/turns/{self.turn['turn_id']}/interrupted", {"reason": "worker_exit_23"})
             second = self._api_request("POST", "/agent-worker/tools/call", payload, headers=headers)
+            new_call = self._api_request("POST", "/agent-worker/tools/call", new_payload, headers=headers)
+            late_event = self._api_request("POST", f"/agent/worker/turns/{self.turn['turn_id']}/events", event, headers=headers)
 
         self.assertEqual(first[0], 200)
         self.assertEqual(interrupted[0], 200)
         self.assertEqual(second[0], 200)
+        self.assertIn(new_call[0], {403, 409})
+        self.assertEqual(late_event[0], 401)
         self.assertEqual(first[1], second[1])
         self.assertEqual(dispatch.await_count, 1)
+
+    def test_terminal_turn_rejects_bootstrap_and_worker_token_issue(self):
+        self._api_request("POST", f"/agent/turns/{self.turn['turn_id']}/settle", {"status": "completed", "checkpoint": {}})
+
+        issued = self._api_request("POST", f"/agent/turns/{self.turn['turn_id']}/worker-token", {"process_id": "late"})
+        self.assertIn(issued[0], {403, 409})
+
+    def test_worker_event_idempotency_is_bound_to_turn(self):
+        token_one = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]
+        other = self.service.create_turn(
+            self.session["session_id"],
+            "inspect other",
+            "auto",
+            self.session["model_ref"],
+        )
+        token_two = self.service.issue_worker_token(other["turn_id"], process_id="worker-2")["token"]
+        first_headers = [(b"x-crawshrimp-worker-token", token_one.encode("utf-8")), (b"content-type", b"application/json")]
+        second_headers = [(b"x-crawshrimp-worker-token", token_two.encode("utf-8")), (b"content-type", b"application/json")]
+        event = {
+            "event_id": "evt-cross",
+            "idempotency_key": "idem-cross",
+            "type": "agent_delta",
+            "payload": {"secret": "turn-one"},
+        }
+
+        first = self._api_request("POST", f"/agent/worker/turns/{self.turn['turn_id']}/events", event, headers=first_headers)
+        second = self._api_request("POST", f"/agent/worker/turns/{other['turn_id']}/events", event, headers=second_headers)
+
+        self.assertEqual(first[0], 200)
+        self.assertEqual(second[0], 409)
+        self.assertNotIn("turn-one", json.dumps(second[1], ensure_ascii=False))
 
 
 if __name__ == "__main__":

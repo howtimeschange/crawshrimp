@@ -36,6 +36,24 @@ class FakeWorker extends EventEmitter {
     }
   }
 
+  backpressureWriteOnce() {
+    let used = false
+    const originalWrite = this.stdin.write.bind(this.stdin)
+    this.stdin.write = (chunk, callback) => {
+      originalWrite(chunk)
+      if (!used) {
+        used = true
+        setTimeout(() => {
+          if (callback) callback()
+          this.stdin.emit('drain')
+        }, 10)
+        return false
+      }
+      if (callback) callback()
+      return true
+    }
+  }
+
   kill() {
     this.killed = true
     this.emit('exit', null, 'SIGTERM')
@@ -143,6 +161,38 @@ test('worker settled message writes exactly one gateway terminal state', async (
   assert.equal(fake.gatewayCalls.filter(item => item.path === '/agent/turns/turn-done/settle').length, 1)
 })
 
+test('worker turn_status cannot locally terminalize without gateway settlement', async () => {
+  const fake = fakeOptions()
+  const supervisor = createAgentWorkerSupervisor(fake.options)
+  const start = supervisor.startTurn('turn-spoof')
+  fake.workers[0].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
+  await start
+
+  fake.workers[0].sendMessage({ type: 'turn_status', turnId: 'turn-spoof', status: 'completed' })
+  await delay(1)
+
+  assert.deepEqual(supervisor.diagnostics().activeTurnIds, ['turn-spoof'])
+  assert.deepEqual(fake.gatewayCalls, [])
+})
+
+test('gateway settle failure keeps turn active', async () => {
+  const fake = fakeOptions({
+    postGateway: async () => {
+      throw new Error('settle failed')
+    },
+  })
+  const supervisor = createAgentWorkerSupervisor(fake.options)
+  const start = supervisor.startTurn('turn-settle-fail')
+  fake.workers[0].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
+  await start
+
+  fake.workers[0].sendMessage({ type: 'turn_settled', turnId: 'turn-settle-fail', status: 'completed' })
+  await delay(1)
+
+  assert.deepEqual(supervisor.diagnostics().activeTurnIds, ['turn-settle-fail'])
+  assert.match(supervisor.diagnostics().lastError, /settle failed/)
+})
+
 test('drain interrupts active turns exactly once before killing worker', async () => {
   const fake = fakeOptions()
   const supervisor = createAgentWorkerSupervisor(fake.options)
@@ -194,4 +244,51 @@ test('broken pipe interrupts active turn through the gateway', async () => {
   await supervisor.sendToWorker({ type: 'tool_result', turnId: 'turn-pipe', toolCallId: 'tool-done' })
 
   assert.equal(fake.gatewayCalls.at(-1).path, '/agent/turns/turn-pipe/interrupted')
+})
+
+test('startTurn sends per-turn private worker token without exposing diagnostics', async () => {
+  const fake = fakeOptions()
+  const supervisor = createAgentWorkerSupervisor(fake.options)
+  const start = supervisor.startTurn('turn-token', {
+    workerToken: 'worker-secret-token-1234567890',
+    gatewayUrl: 'http://127.0.0.1:18765',
+    messages: [],
+  })
+  fake.workers[0].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
+  await start
+
+  const startFrame = fake.workers[0].sent.find(item => item.type === 'start_turn')
+  assert.equal(startFrame.gateway.workerToken, 'worker-secret-token-1234567890')
+  assert.equal(startFrame.gateway.baseUrl, 'http://127.0.0.1:18765')
+  assert.doesNotMatch(JSON.stringify(supervisor.diagnostics()), /worker-secret-token/)
+})
+
+test('oversized unterminated stdout frame is bounded and interrupts active turn', async () => {
+  const fake = fakeOptions()
+  const supervisor = createAgentWorkerSupervisor(fake.options)
+  const start = supervisor.startTurn('turn-large-stdout')
+  fake.workers[0].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
+  await start
+
+  fake.workers[0].stdout.write(Buffer.alloc(1024 * 1024 + 1, 0x61))
+  await delay(1)
+
+  assert.match(supervisor.diagnostics().lastError, /too large/i)
+  assert.equal(fake.gatewayCalls.at(-1).path, '/agent/turns/turn-large-stdout/interrupted')
+})
+
+test('sendToWorker waits for stdin drain when backpressured', async () => {
+  const fake = fakeOptions()
+  const supervisor = createAgentWorkerSupervisor(fake.options)
+  const start = supervisor.startTurn('turn-backpressure')
+  fake.workers[0].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
+  await start
+  fake.workers[0].backpressureWriteOnce()
+
+  let resolved = false
+  const sent = supervisor.sendToWorker({ type: 'abort_turn', turnId: 'turn-backpressure' }).then(() => { resolved = true })
+  await delay(1)
+  assert.equal(resolved, false)
+  await sent
+  assert.equal(resolved, true)
 })

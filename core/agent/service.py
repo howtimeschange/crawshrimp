@@ -11,11 +11,14 @@ from core.agent.capabilities.author import AuthorCapabilities
 from core.agent.capabilities.browser import BrowserCapabilities
 from core.agent.capabilities.knowledge import KnowledgeCapabilities
 from core.agent.capabilities.scripts import CapabilityBindingError, ScriptCapabilities
-from core.agent.models import ModelRef
+from core.agent.models import AgentStateConflict, ModelRef
 from core.agent.providers import ProviderService
 from core.agent.store import AgentStore
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire
 from core import runtime_paths
+
+ACTIVE_WORKER_TURN_STATUSES = {"queued", "running", "awaiting_approval"}
+TERMINAL_TURN_STATUSES = {"completed", "failed", "cancelled", "interrupted"}
 
 
 class AgentService:
@@ -66,6 +69,8 @@ class AgentService:
 
     def issue_worker_token(self, turn_id: str, process_id: str, expires_in: int = 300) -> dict:
         turn = self.store.get_turn(turn_id)
+        if turn["status"] not in ACTIVE_WORKER_TURN_STATUSES:
+            raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
         token = f"worker-{secrets.token_urlsafe(32)}"
         return self.store.save_worker_token(
             token,
@@ -78,6 +83,8 @@ class AgentService:
     def worker_bootstrap(self, turn_id: str, token: str) -> dict:
         binding = self.store.consume_worker_bootstrap(token, turn_id)
         turn = self.store.get_turn(turn_id)
+        if turn["status"] not in ACTIVE_WORKER_TURN_STATUSES:
+            raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
         if turn["status"] == "queued":
             turn = self.store.transition_turn(turn_id, {"queued"}, "running", {
                 **turn.get("checkpoint", {}),
@@ -129,6 +136,9 @@ class AgentService:
 
     def append_worker_event(self, turn_id: str, token: str, event: dict) -> dict:
         self.store.validate_worker_token(token, turn_id)
+        turn = self.store.get_turn(turn_id)
+        if turn["status"] not in ACTIVE_WORKER_TURN_STATUSES:
+            raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
         return self.store.append_worker_event(
             turn_id=turn_id,
             event_id=str(event.get("event_id") or ""),
@@ -144,17 +154,20 @@ class AgentService:
             {"queued", "running", "awaiting_approval"},
             "cancelled",
             {**turn.get("checkpoint", {}), "cancel_reason": "user_cancelled"},
+            revoke_worker_tokens=True,
         )
 
     def interrupt_turn(self, turn_id: str, reason: str) -> dict:
         turn = self.store.get_turn(turn_id)
-        if turn["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+        if turn["status"] in TERMINAL_TURN_STATUSES:
+            self.store.revoke_worker_tokens_for_turn(turn_id)
             return turn
         return self.store.transition_turn(
             turn_id,
             {"queued", "running", "awaiting_approval"},
             "interrupted",
             {**turn.get("checkpoint", {}), "interrupt_reason": str(reason or "worker_interrupted")},
+            revoke_worker_tokens=True,
         )
 
     def settle_turn(self, turn_id: str, status: str, checkpoint: dict | None = None) -> dict:
@@ -162,13 +175,15 @@ class AgentService:
         if target not in {"completed", "failed", "cancelled", "interrupted"}:
             raise ValueError("agent turn settle status must be completed, failed, cancelled, or interrupted")
         turn = self.store.get_turn(turn_id)
-        if turn["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+        if turn["status"] in TERMINAL_TURN_STATUSES:
+            self.store.revoke_worker_tokens_for_turn(turn_id)
             return turn
         return self.store.transition_turn(
             turn_id,
             {"queued", "running", "awaiting_approval"},
             target,
             {**turn.get("checkpoint", {}), **(checkpoint or {})},
+            revoke_worker_tokens=True,
         )
 
     def list_providers_public(self) -> list[dict]:
@@ -199,6 +214,27 @@ class AgentService:
         allowed = {tool.canonical_id for tool in build_tool_specs(turn["mode"], development_zone=self.development_zone)}
         if canonical not in allowed:
             raise ValueError(f"unsupported agent tool: {wire_name}")
+        if turn["status"] in TERMINAL_TURN_STATUSES:
+            replayed = self.store.replay_completed_tool_call(
+                turn_id=turn_id,
+                tool_call_id=tool_call_id,
+                tool_name=canonical,
+                args=args or {},
+                idempotency_key=idempotency_key,
+                schema_version=1,
+            )
+            if replayed is None:
+                raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
+            replay = {
+                "tool_call_id": replayed["tool_call_id"],
+                "status": replayed["status"],
+                "output": replayed["output"],
+            }
+            if replayed["status"] == "failed":
+                replay["error"] = replayed.get("error", "")
+            return replay
+        if turn["status"] not in ACTIVE_WORKER_TURN_STATUSES:
+            raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
 
         call, should_dispatch = self.store.begin_tool_call(
             turn_id=turn_id,

@@ -67,12 +67,16 @@ test('bootstrap can be aborted before Gateway responds', async () => {
   const port = await listen(server)
   const worker = spawnWorker({
     AGENT_WORKER_GATEWAY_URL: 'http://127.0.0.1:' + port,
-    AGENT_WORKER_TOKEN: 'worker-token',
     AGENT_WORKER_TEST_FAUX_PROVIDER: 'complete',
   })
 
   try {
-    worker.stdin.write(JSON.stringify({ type: MESSAGE_TYPES.START_TURN, turnId: 'bootstrap-hang', messages: [] }) + '\n')
+    worker.stdin.write(JSON.stringify({
+      type: MESSAGE_TYPES.START_TURN,
+      turnId: 'bootstrap-hang',
+      messages: [],
+      gateway: { baseUrl: 'http://127.0.0.1:' + port, workerToken: 'worker-token' },
+    }) + '\n')
     worker.stdin.write(JSON.stringify({ type: MESSAGE_TYPES.ABORT_TURN, turnId: 'bootstrap-hang' }) + '\n')
     const ack = await readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.ABORT_ACK, 1000)
     assert.equal(ack.status, 'accepted')
@@ -112,18 +116,86 @@ test('each NDJSON start_turn gets a fresh bootstrap and tool set', async () => {
   const port = await listen(server)
   const worker = spawnWorker({
     AGENT_WORKER_GATEWAY_URL: 'http://127.0.0.1:' + port,
-    AGENT_WORKER_TOKEN: 'worker-token',
     AGENT_WORKER_TEST_FAUX_PROVIDER: 'complete',
   })
 
   try {
-    worker.stdin.write(JSON.stringify({ type: MESSAGE_TYPES.START_TURN, turnId: 'turn-a', messages: [] }) + '\n')
+    worker.stdin.write(JSON.stringify({
+      type: MESSAGE_TYPES.START_TURN,
+      turnId: 'turn-a',
+      messages: [],
+      gateway: { baseUrl: 'http://127.0.0.1:' + port, workerToken: 'worker-token-a' },
+    }) + '\n')
     const first = await readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.TURN_SETTLED && message.turnId === 'turn-a', 1000)
     assert.equal(first.status, 'completed')
-    worker.stdin.write(JSON.stringify({ type: MESSAGE_TYPES.START_TURN, turnId: 'turn-b', messages: [] }) + '\n')
+    worker.stdin.write(JSON.stringify({
+      type: MESSAGE_TYPES.START_TURN,
+      turnId: 'turn-b',
+      messages: [],
+      gateway: { baseUrl: 'http://127.0.0.1:' + port, workerToken: 'worker-token-b' },
+    }) + '\n')
     const second = await readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.TURN_SETTLED && message.turnId === 'turn-b', 1000)
     assert.equal(second.status, 'completed')
     assert.deepEqual(bootstraps, ['turn-a', 'turn-b'])
+  } finally {
+    worker.kill('SIGTERM')
+    server.close()
+  }
+})
+
+test('start_turn private gateway token is used per turn without env bearer token', async () => {
+  const authorizations = []
+  const server = createServer((req, res) => {
+    if (req.url?.startsWith('/agent-worker/turns/')) {
+      authorizations.push([decodeURIComponent(req.url.split('/')[3]), req.headers.authorization])
+      const turnId = decodeURIComponent(req.url.split('/')[3])
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({
+        turnId,
+        provider: { id: 'faux-test', model: 'faux-model' },
+        credentials: [],
+        tools: [{ name: 'scripts_search', description: 'Tool', parameters: { type: 'object' } }],
+      }))
+      return
+    }
+    if (req.url === '/agent-worker/events' || req.url === '/agent-worker/tools/call') {
+      authorizations.push([req.url, req.headers.authorization])
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    res.statusCode = 404
+    res.end()
+  })
+  const port = await listen(server)
+  const worker = spawnWorker({
+    AGENT_WORKER_GATEWAY_URL: 'http://127.0.0.1:' + port,
+    AGENT_WORKER_TOKEN: undefined,
+    AGENT_WORKER_TEST_FAUX_PROVIDER: 'complete',
+  })
+
+  try {
+    worker.stdin.write(JSON.stringify({
+      type: MESSAGE_TYPES.START_TURN,
+      turnId: 'turn-private-a',
+      messages: [],
+      gateway: { baseUrl: 'http://127.0.0.1:' + port, workerToken: 'token-a' },
+    }) + '\n')
+    const first = await readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.TURN_SETTLED && message.turnId === 'turn-private-a', 1000)
+    assert.equal(first.status, 'completed')
+
+    worker.stdin.write(JSON.stringify({
+      type: MESSAGE_TYPES.START_TURN,
+      turnId: 'turn-private-b',
+      messages: [],
+      gateway: { baseUrl: 'http://127.0.0.1:' + port, workerToken: 'token-b' },
+    }) + '\n')
+    const second = await readJsonLine(worker.stdout, (message) => message.type === MESSAGE_TYPES.TURN_SETTLED && message.turnId === 'turn-private-b', 1000)
+    assert.equal(second.status, 'completed')
+    assert.deepEqual(authorizations.filter(([path]) => path.startsWith('turn-private')), [
+      ['turn-private-a', 'Bearer token-a'],
+      ['turn-private-b', 'Bearer token-b'],
+    ])
   } finally {
     worker.kill('SIGTERM')
     server.close()

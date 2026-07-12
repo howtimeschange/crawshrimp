@@ -447,7 +447,7 @@ class AgentStore:
             if owned:
                 conn.close()
 
-    def transition_turn(self, turn_id: str, expected: set[str], target: str, checkpoint: dict) -> dict:
+    def transition_turn(self, turn_id: str, expected: set[str], target: str, checkpoint: dict, revoke_worker_tokens: bool = False) -> dict:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -467,6 +467,8 @@ class AgentStore:
                 (target, json.dumps(checkpoint or {}, ensure_ascii=False), now, turn_id),
             )
             self.append_event(turn_id, "turn_status", {"status": target}, conn=conn)
+            if revoke_worker_tokens:
+                self.revoke_worker_tokens_for_turn(turn_id, conn=conn)
         return self.get_turn(turn_id)
 
     def save_worker_token(self, token: str, session_id: str, turn_id: str, process_id: str, expires_in: int = 300) -> dict:
@@ -523,10 +525,10 @@ class AgentStore:
             raise PermissionError("worker token not found")
         return row, digest
 
-    def _worker_binding_from_row(self, row: sqlite3.Row) -> dict:
+    def _worker_binding_from_row(self, row: sqlite3.Row, allow_revoked: bool = False) -> dict:
         if row["scope"] != "agent_worker":
             raise PermissionError("worker token scope mismatch")
-        if row["revoked_at"]:
+        if row["revoked_at"] and not allow_revoked:
             raise PermissionError("worker token revoked")
         if _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
             raise TimeoutError("worker token expired")
@@ -537,6 +539,7 @@ class AgentStore:
             "bootstrap_consumed_at": row["bootstrap_consumed_at"],
             "expires_at": row["expires_at"],
             "scope": row["scope"],
+            "revoked": bool(row["revoked_at"]),
         }
 
     def validate_worker_token(self, token: str, turn_id: str) -> dict:
@@ -546,10 +549,10 @@ class AgentStore:
             raise PermissionError("worker token binding mismatch")
         return self._worker_binding_from_row(row)
 
-    def resolve_worker_token(self, token: str) -> dict:
+    def resolve_worker_token(self, token: str, allow_revoked: bool = False) -> dict:
         with self._connect() as conn:
             row, _digest = self._worker_token_row(conn, token)
-        return self._worker_binding_from_row(row)
+        return self._worker_binding_from_row(row, allow_revoked=allow_revoked)
 
     def consume_worker_bootstrap(self, token: str, turn_id: str) -> dict:
         with self._connect() as conn:
@@ -593,6 +596,8 @@ class AgentStore:
                     (idempotency_key,),
                 ).fetchone()
             if existing is not None:
+                if existing["turn_id"] != turn_id:
+                    raise AgentIdempotencyConflict("worker event idempotency key belongs to a different turn")
                 return self._event_from_row(existing)
             turn_exists = conn.execute("SELECT 1 FROM agent_turns WHERE turn_id=?", (turn_id,)).fetchone()
             if turn_exists is None:
@@ -621,6 +626,27 @@ class AgentStore:
             )
             row = conn.execute("SELECT * FROM agent_events WHERE event_id=?", (final_event_id,)).fetchone()
         return self._event_from_row(row)
+
+    def revoke_worker_tokens_for_turn(self, turn_id: str, conn: sqlite3.Connection | None = None) -> int:
+        owned = conn is None
+        if owned:
+            conn = self._connect()
+        try:
+            now = _now_iso()
+            cursor = conn.execute(
+                """
+                UPDATE agent_worker_tokens
+                SET revoked_at=COALESCE(revoked_at, ?)
+                WHERE turn_id=?
+                """,
+                (now, turn_id),
+            )
+            if owned:
+                conn.commit()
+            return int(cursor.rowcount or 0)
+        finally:
+            if owned:
+                conn.close()
 
     def list_events(self, turn_id: str, after_sequence: int = 0) -> list[dict]:
         with self._connect() as conn:
@@ -1043,6 +1069,37 @@ class AgentStore:
                 (tool_call_id,),
             ).fetchone()
         return self._tool_call_from_row(row), True
+
+    def replay_completed_tool_call(
+        self,
+        turn_id: str,
+        tool_call_id: str,
+        tool_name: str,
+        args: dict,
+        idempotency_key: str,
+        schema_version: int = 1,
+    ) -> dict | None:
+        if not idempotency_key:
+            return None
+        request_hash = _canonical_request_hash(tool_name, schema_version, args or {})
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_tool_calls WHERE idempotency_key=?",
+                (idempotency_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        if (
+            row["turn_id"] != turn_id
+            or row["tool_call_id"] != tool_call_id
+            or row["tool_name"] != tool_name
+            or int(row["schema_version"] or 1) != int(schema_version or 1)
+            or str(row["request_hash"] or "") != request_hash
+        ):
+            raise AgentIdempotencyConflict("same idempotency key was used for a different request")
+        if row["status"] in {"pending", "running"}:
+            raise AgentToolCallInProgress("tool call is still in progress")
+        return self._tool_call_from_row(row)
 
     def recover_stale_tool_calls(self, current_generation: str) -> list[dict]:
         now = _now_iso()

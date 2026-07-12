@@ -6349,6 +6349,8 @@ def issue_agent_worker_token(turn_id: str, req: AgentWorkerTokenIssueRequest):
         return _get_agent_service().issue_worker_token(turn_id, req.process_id, req.expires_in)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
+    except AgentStateConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/agent/worker/turns/{turn_id}/bootstrap")
@@ -6376,6 +6378,8 @@ def append_agent_worker_event(turn_id: str, req: AgentWorkerEventRequest, reques
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
     except (PermissionError, TimeoutError) as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except (AgentIdempotencyConflict, AgentStateConflict) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/agent-worker/events")
@@ -6402,6 +6406,8 @@ async def append_agent_worker_event_legacy(request: Request):
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
     except (PermissionError, TimeoutError) as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except (AgentIdempotencyConflict, AgentStateConflict) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/agent-worker/tools/call")
@@ -6415,9 +6421,10 @@ async def execute_agent_worker_tool_legacy(request: Request):
         raise HTTPException(status_code=400, detail="toolCall is required")
     token = _worker_token_from_request(request)
     try:
-        binding = _get_agent_service().store.resolve_worker_token(token)
+        binding = _get_agent_service().store.resolve_worker_token(token, allow_revoked=True)
         turn_id = str(tool_call.get("turnId") or tool_call.get("turn_id") or binding["turn_id"]).strip()
-        _get_agent_service().store.validate_worker_token(token, turn_id)
+        if turn_id != binding["turn_id"]:
+            raise PermissionError("worker token binding mismatch")
         return await _get_agent_service().execute_tool(
             turn_id=turn_id,
             tool_call_id=str(tool_call.get("id") or ""),
@@ -6435,6 +6442,8 @@ async def execute_agent_worker_tool_legacy(request: Request):
             "message": str(exc),
             "retryable": bool(getattr(exc, "retryable", False)),
         }) from exc
+    except AgentStateConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (CapabilityBindingError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -67,5 +67,16 @@ export function parseMessage(line) {
   if (message.type === MESSAGE_TYPES.START_TURN && message.messages !== undefined && !Array.isArray(message.messages)) {
     throw new Error('start_turn messages must be an array')
   }
+  if (message.type === MESSAGE_TYPES.START_TURN && message.gateway !== undefined) {
+    if (!message.gateway || typeof message.gateway !== 'object' || Array.isArray(message.gateway)) {
+      throw new Error('start_turn gateway must be an object')
+    }
+    if (typeof message.gateway.workerToken !== 'string' || !message.gateway.workerToken) {
+      throw new Error('start_turn gateway.workerToken is required')
+    }
+    if (message.gateway.baseUrl !== undefined && typeof message.gateway.baseUrl !== 'string') {
+      throw new Error('start_turn gateway.baseUrl must be a string')
+    }
+  }
   return message
 }

@@ -5,6 +5,7 @@ const crypto = require('crypto')
 
 const AGENT_WORKER_PROTOCOL_VERSION = 'agent-worker.v1'
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted'])
+const MAX_STDOUT_FRAME_BYTES = 1024 * 1024
 
 function sanitizeDiagnostic(value) {
   return String(value || '')
@@ -50,7 +51,8 @@ function createAgentWorkerSupervisor({
   let stopping = false
   let replacingWorker = false
   let lastError = ''
-  let stdoutBuffer = ''
+  let stdoutBuffer = Buffer.alloc(0)
+  let discardingOversizedStdout = false
 
   function clearWorkerListeners(child) {
     if (!child) return
@@ -164,26 +166,41 @@ function createAgentWorkerSupervisor({
       })
       return
     }
-    if (message.type === 'turn_status' && message.turnId) {
-      const target = String(message.status || '')
-      if (TERMINAL_STATUSES.has(target)) terminalizeTurn(message.turnId, target, 'worker_terminal')
-    }
   }
 
   function spawn() {
     clearWorkerListeners(worker)
     worker = spawnWorker()
     ready = createDeferred()
-    stdoutBuffer = ''
+    stdoutBuffer = Buffer.alloc(0)
+    discardingOversizedStdout = false
 
     worker.stdout?.on('data', chunk => {
-      stdoutBuffer += String(chunk)
-      let index = stdoutBuffer.indexOf('\n')
-      while (index >= 0) {
-        const line = stdoutBuffer.slice(0, index).trim()
-        stdoutBuffer = stdoutBuffer.slice(index + 1)
-        if (line) handleWorkerMessage(parseNdjsonLine(line))
-        index = stdoutBuffer.indexOf('\n')
+      let data = Buffer.from(chunk)
+      while (data.length > 0) {
+        const newlineIndex = data.indexOf(0x0a)
+        const segment = newlineIndex === -1 ? data : data.subarray(0, newlineIndex)
+        data = newlineIndex === -1 ? Buffer.alloc(0) : data.subarray(newlineIndex + 1)
+
+        if (discardingOversizedStdout) {
+          if (newlineIndex !== -1) discardingOversizedStdout = false
+          continue
+        }
+
+        if (stdoutBuffer.length + segment.length > MAX_STDOUT_FRAME_BYTES) {
+          stdoutBuffer = Buffer.alloc(0)
+          discardingOversizedStdout = newlineIndex === -1
+          lastError = 'worker stdout frame too large'
+          interruptActiveTurns('worker_stdout_frame_too_large').catch(() => {})
+          continue
+        }
+
+        stdoutBuffer = Buffer.concat([stdoutBuffer, segment])
+        if (newlineIndex !== -1) {
+          const line = stdoutBuffer.toString('utf8').trim()
+          stdoutBuffer = Buffer.alloc(0)
+          if (line) handleWorkerMessage(parseNdjsonLine(line))
+        }
       }
     })
     worker.stderr?.on('data', chunk => {
@@ -213,13 +230,36 @@ function createAgentWorkerSupervisor({
   }
 
   function writeNdjson(message) {
-    if (!worker?.stdin?.write) throw new Error('Agent Worker is not running')
-    worker.stdin.write(`${JSON.stringify(message)}\n`)
+    if (!worker?.stdin?.write) return Promise.reject(new Error('Agent Worker is not running'))
+    return new Promise((resolve, reject) => {
+      const line = `${JSON.stringify(message)}\n`
+      let settled = false
+      const cleanup = () => {
+        worker?.stdin?.off?.('error', onError)
+      }
+      const finish = (error) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (error) reject(error)
+        else resolve()
+      }
+      const onError = (error) => finish(error)
+      worker.stdin.once?.('error', onError)
+      try {
+        const accepted = worker.stdin.write(line, (error) => finish(error))
+        if (accepted === false) {
+          worker.stdin.once?.('drain', () => finish())
+        }
+      } catch (error) {
+        finish(error)
+      }
+    })
   }
 
   async function sendToWorker(message) {
     try {
-      writeNdjson(message)
+      await writeNdjson(message)
     } catch (error) {
       if (error?.code === 'EPIPE' || /broken pipe/i.test(String(error?.message || error))) {
         lastError = 'worker pipe closed'
@@ -243,6 +283,12 @@ function createAgentWorkerSupervisor({
       requestId: crypto.randomUUID(),
       turnId: normalizedTurnId,
       messages: Array.isArray(payload?.messages) ? payload.messages : [],
+      ...(payload?.workerToken ? {
+        gateway: {
+          baseUrl: String(payload.gatewayUrl || ''),
+          workerToken: String(payload.workerToken),
+        },
+      } : {}),
     })
     await ensureWorkerReady()
     return { turnId: normalizedTurnId, status: 'running' }
