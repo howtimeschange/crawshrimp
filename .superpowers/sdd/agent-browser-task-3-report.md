@@ -82,3 +82,46 @@
 ## Commit
 
 - Containing commit: `feat: add secure agent provider configuration` (see `git log -1 --oneline` for the final hash).
+
+# Stage-1 Security Fixes
+
+## Findings Fixed
+
+- Critical: production provider HTTP transport no longer auto-follows redirects before the exact-origin gate. `_default_transport()` now uses a no-redirect urllib opener so every 30x returns to `_authorized_request()` for bounded same-origin validation.
+- Important: provider base URL validation is now enforced on upsert, credential save, refresh/test use, and redirect destinations. Invalid configs are rejected before persistence or transport use.
+- Important: 1XM refresh preserves the P0 selectable catalog as exactly the seven verified IDs in documented order. Remote `/models` responses can update availability metadata for the allowlist only; arbitrary unverified IDs are not exposed for 1XM. Custom compatible providers can still refresh arbitrary returned IDs.
+
+## RED Evidence
+
+- `PYTHONPATH=. python3 -m unittest tests.test_agent_providers -v`
+  - Failed on the new production redirect regression: `ProviderNetworkError not raised`; the local cross-origin redirect was followed by urllib before manual origin validation.
+  - Failed on invalid provider upsert: `ProviderNetworkError not raised`; invalid local non-loopback config persisted.
+  - Failed on persisted invalid provider refresh: test transport was called, proving validation did not run before use.
+  - Failed on 1XM allowlist preservation: returned `['gpt-5.6-terra', 'manual-extra']` instead of the seven verified IDs.
+
+## GREEN Evidence
+
+- `PYTHONPATH=. python3 -m unittest tests.test_agent_providers -v`
+  - PASS: 14 tests.
+- `PYTHONPATH=. python3 -m unittest tests.test_agent_providers tests.test_agent_credentials tests.test_ai_settings_config -v`
+  - PASS: 23 tests.
+- `PYTHONPATH=. python3 -m unittest tests.test_agent_store -v`
+  - PASS: 7 tests.
+- `PYTHONPATH=. python3 -m unittest discover tests -p 'test_*.py' -v`
+  - PASS: 562 tests, 1 skipped.
+- `npm test`
+  - Not rerun in this fix pass because no `app/`, after-pack, package, or frontend files are touched by the Stage-1 fix diff. The prior Task 3 package run remained `234 OK`.
+
+## Security Results
+
+- Local loopback HTTP regression proves production `_default_transport()` does not follow a cross-origin 307 and the redirected endpoint receives no follow-up request or Authorization header.
+- Invalid local provider config (`http://192.168.1.20:11434/v1`, `network_profile=local`) is rejected and not persisted.
+- Already-persisted invalid provider config is revalidated before refresh, and transport is not called.
+- Same-origin redirect remains allowed within explicit redirect bounds and carries Authorization only after exact-origin and network-profile validation.
+- Tests use deterministic resolver injection for provider unit/API paths; production keeps real `socket.getaddrinfo` resolution.
+- No live 1XM calls and no real API keys were used.
+
+## Remaining Concerns
+
+- The Minor existing master-key length/mode revalidation issue from the Stage-1 review remains intentionally out of scope for this fix pass, per instructions.
+- 1XM DNS in this local environment resolves to a reserved address, so tests inject deterministic safe resolver data; production still uses real resolution and will fail closed on unsafe resolution.

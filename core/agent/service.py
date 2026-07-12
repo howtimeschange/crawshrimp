@@ -9,9 +9,12 @@ from core import runtime_paths
 
 
 class AgentService:
-    def __init__(self, store: AgentStore, data_root: str | Path | None = None):
+    def __init__(self, store: AgentStore, data_root: str | Path | None = None, resolver=None):
         self.store = store
-        self.providers = ProviderService(store, data_root or runtime_paths.data_root())
+        if resolver is None:
+            self.providers = ProviderService(store, data_root or runtime_paths.data_root())
+        else:
+            self.providers = ProviderService(store, data_root or runtime_paths.data_root(), resolver=resolver)
 
     def close(self) -> None:
         self.store.close()

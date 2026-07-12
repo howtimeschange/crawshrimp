@@ -5,7 +5,8 @@ import json
 import socket
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from core.agent.credential_store import AgentCredentialStore, CredentialOriginMismatch, normalize_origin
 from core.agent.store import AgentStore
@@ -77,18 +78,29 @@ def validate_provider_base_url(url: str, network_profile: str, resolver=socket.g
     return normalize_origin(url)
 
 
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _default_transport(request: dict) -> dict:
     req = Request(request["url"], headers=request.get("headers") or {}, method=request.get("method") or "GET")
-    with urlopen(req, timeout=request.get("timeout", 10)) as response:
+    opener = build_opener(_NoRedirectHandler)
+    try:
+        response = opener.open(req, timeout=request.get("timeout", 10))
+    except HTTPError as exc:
+        response = exc
+    with response:
         raw = response.read(1024 * 1024)
-        data = json.loads(raw.decode("utf-8") or "{}")
+        data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
         return {"status": response.status, "headers": dict(response.headers.items()), "json": data}
 
 
 class ProviderService:
-    def __init__(self, store: AgentStore, data_root: str | Path):
+    def __init__(self, store: AgentStore, data_root: str | Path, resolver=socket.getaddrinfo):
         self.store = store
         self.data_root = Path(data_root)
+        self.resolver = resolver
         self.credentials = AgentCredentialStore(store, self.data_root)
 
     def default_model_ref(self) -> dict:
@@ -107,11 +119,13 @@ class ProviderService:
         if not provider_id:
             raise ValueError("provider id is required")
         merged = self._merge_provider_config(config)
+        self._validate_provider_config(merged)
         self.store.upsert_agent_provider_config(provider_id, merged)
         return self._public_provider(merged)
 
     def store_credential(self, provider_id: str, api_key: str) -> dict:
         provider = self._provider_config(provider_id)
+        self._validate_provider_config(provider)
         return self.credentials.put(provider_id, api_key, provider["base_url"])
 
     def credential_for_worker(self, provider_id: str, expected_origin: str) -> str:
@@ -119,12 +133,14 @@ class ProviderService:
 
     def refresh_models(self, provider_id: str, transport=None, max_redirects: int = 1) -> dict:
         provider = self._provider_config(provider_id)
+        self._validate_provider_config(provider)
         url = provider["base_url"].rstrip("/") + "/models"
-        response = self._authorized_request(provider_id, url, transport or _default_transport, max_redirects)
+        response = self._authorized_request(provider, url, transport or _default_transport, max_redirects)
         payload = response.get("json") or {}
-        models = [str(item.get("id")) for item in payload.get("data", []) if isinstance(item, dict) and item.get("id")]
+        remote_models = [str(item.get("id")) for item in payload.get("data", []) if isinstance(item, dict) and item.get("id")]
+        models = self._refreshed_model_ids(provider_id, remote_models)
         if models:
-            provider["models"] = [{"id": model_id, "supports_tools": "unknown"} for model_id in models]
+            provider["models"] = self._model_infos_for_refresh(provider_id, models, set(remote_models))
             self.store.upsert_agent_provider_config(provider_id, provider)
         return {"provider_id": provider_id, "models": models}
 
@@ -132,13 +148,16 @@ class ProviderService:
         result = self.refresh_models(provider_id, transport=transport)
         return {"ok": True, "provider_id": provider_id, "models": result["models"]}
 
-    def follow_provider_redirect(self, provider_id: str, current_url: str, location: str) -> str:
+    def follow_provider_redirect(self, provider_id: str, current_url: str, location: str, network_profile: str | None = None) -> str:
         next_url = urljoin(current_url, location)
+        if network_profile is not None:
+            validate_provider_base_url(next_url, network_profile, resolver=self.resolver)
         if normalize_origin(current_url) != normalize_origin(next_url):
             raise CredentialOriginMismatch(provider_id)
         return next_url
 
-    def _authorized_request(self, provider_id: str, url: str, transport, max_redirects: int) -> dict:
+    def _authorized_request(self, provider: dict, url: str, transport, max_redirects: int) -> dict:
+        provider_id = provider["id"]
         current_url = url
         for _ in range(max_redirects + 1):
             credential = self.credentials.read_for_worker(provider_id, current_url)
@@ -159,7 +178,12 @@ class ProviderService:
             if not location:
                 raise ProviderNetworkError("provider redirect missing Location")
             try:
-                current_url = self.follow_provider_redirect(provider_id, current_url, location)
+                current_url = self.follow_provider_redirect(
+                    provider_id,
+                    current_url,
+                    location,
+                    provider.get("network_profile", "internet"),
+                )
             except CredentialOriginMismatch as exc:
                 raise ProviderNetworkError(str(exc)) from exc
         raise ProviderNetworkError("provider redirect limit exceeded")
@@ -195,6 +219,31 @@ class ProviderService:
             "models": provider.get("models") or [],
             "credential": self.credentials.public_status(provider["id"]),
         }
+
+    def _validate_provider_config(self, provider: dict) -> str:
+        return validate_provider_base_url(
+            provider.get("base_url", ""),
+            provider.get("network_profile") or "internet",
+            resolver=self.resolver,
+        )
+
+    def _refreshed_model_ids(self, provider_id: str, remote_models: list[str]) -> list[str]:
+        if provider_id == "1xm":
+            return list(EXPECTED_1XM_MODELS)
+        return remote_models
+
+    def _model_infos_for_refresh(self, provider_id: str, model_ids: list[str], remote_models: set[str]) -> list[dict]:
+        if provider_id == "1xm":
+            return [
+                {
+                    "id": model_id,
+                    "supports_tools": True,
+                    "verified": True,
+                    "available": model_id in remote_models,
+                }
+                for model_id in EXPECTED_1XM_MODELS
+            ]
+        return [{"id": model_id, "supports_tools": "unknown"} for model_id in model_ids]
 
     def _seed_1xm(self) -> dict:
         return {

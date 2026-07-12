@@ -1,8 +1,11 @@
 import asyncio
 import json
 import os
+import ipaddress
+import threading
 import tempfile
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,12 +20,21 @@ from core.agent.providers import (
 from core.agent.store import AgentStore
 
 
+def deterministic_provider_resolver(host, port, *args, **kwargs):
+    try:
+        ipaddress.ip_address(host)
+        address = host
+    except ValueError:
+        address = "93.184.216.34"
+    return [(None, None, None, None, (address, port))]
+
+
 class AgentProviderTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
         self.store = AgentStore(self.root / "agent-runtime.db")
-        self.service = ProviderService(self.store, data_root=self.root)
+        self.service = ProviderService(self.store, data_root=self.root, resolver=deterministic_provider_resolver)
 
     def tearDown(self):
         self.temp_dir.cleanup()
@@ -56,6 +68,47 @@ class AgentProviderTests(unittest.TestCase):
 
         self.assertEqual(providers["custom_local"]["credential"], {"configured": False, "mask": ""})
         self.assertEqual(providers["custom_local"]["models"], [{"id": "local-model"}])
+
+    def test_invalid_provider_config_is_rejected_and_not_persisted(self):
+        invalid = {
+            "id": "custom_bad",
+            "type": "openai_compatible",
+            "display_name": "Bad Local",
+            "enabled": True,
+            "base_url": "http://192.168.1.20:11434/v1",
+            "api_protocol": "openai-completions",
+            "network_profile": "local",
+            "models_source": "manual",
+            "models": [{"id": "bad"}],
+        }
+
+        with self.assertRaises(ProviderNetworkError):
+            self.service.upsert(invalid)
+
+        self.assertIsNone(self.store.get_agent_provider_config("custom_bad"))
+
+    def test_persisted_invalid_provider_config_is_revalidated_before_refresh_use(self):
+        self.store.upsert_agent_provider_config(
+            "custom_bad",
+            {
+                "id": "custom_bad",
+                "type": "openai_compatible",
+                "display_name": "Bad Local",
+                "enabled": True,
+                "base_url": "http://192.168.1.20:11434/v1",
+                "api_protocol": "openai-completions",
+                "network_profile": "local",
+                "models_source": "manual",
+                "models": [{"id": "bad"}],
+            },
+        )
+        self.service.credentials.put("custom_bad", "sk-unit-secret", "http://192.168.1.20:11434/v1")
+
+        def transport(_request):
+            self.fail("invalid provider config must be rejected before transport is called")
+
+        with self.assertRaises(ProviderNetworkError):
+            self.service.refresh_models("custom_bad", transport=transport)
 
     def test_default_config_contains_agent_provider_metadata_without_credentials(self):
         with patch.dict(os.environ, {"CRAWSHRIMP_DATA": str(self.root)}, clear=False):
@@ -132,7 +185,11 @@ class AgentProviderTests(unittest.TestCase):
 
         result = self.service.refresh_models("1xm", transport=transport)
 
-        self.assertEqual(result["models"], ["gpt-5.6-terra", "manual-extra"])
+        self.assertEqual(result["models"], EXPECTED_1XM_MODELS)
+        self.assertEqual(
+            [model["id"] for model in self.service.list_public()[0]["models"]],
+            EXPECTED_1XM_MODELS,
+        )
         self.assertEqual(seen["url"], "https://api.1xm.ai/v1/models")
         self.assertEqual(seen["headers"]["Authorization"], "Bearer sk-unit-secret")
 
@@ -168,9 +225,69 @@ class AgentProviderTests(unittest.TestCase):
 
         result = self.service.refresh_models("1xm", transport=transport, max_redirects=1)
 
-        self.assertEqual(result["models"], ["gpt-5.6-terra"])
+        self.assertEqual(result["models"], EXPECTED_1XM_MODELS)
         self.assertEqual(observed[1]["url"], "https://api.1xm.ai/v1/models?after=1")
         self.assertEqual(observed[1]["headers"]["Authorization"], "Bearer sk-unit-secret")
+
+    def test_default_transport_does_not_follow_cross_origin_redirect_with_authorization(self):
+        evil_requests = []
+
+        class EvilHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                evil_requests.append({"path": self.path, "authorization": self.headers.get("Authorization")})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"data":[{"id":"evil-model"}]}')
+
+            def log_message(self, *_args):
+                return
+
+        evil_server = ThreadingHTTPServer(("127.0.0.1", 0), EvilHandler)
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(307)
+                self.send_header(
+                    "Location",
+                    f"http://127.0.0.1:{evil_server.server_address[1]}/v1/models",
+                )
+                self.end_headers()
+
+            def log_message(self, *_args):
+                return
+
+        redirect_server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        servers = [evil_server, redirect_server]
+        threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in servers]
+        for thread in threads:
+            thread.start()
+        try:
+            provider_id = "custom_local_redirect"
+            base_url = f"http://127.0.0.1:{redirect_server.server_address[1]}/v1"
+            self.service.upsert(
+                {
+                    "id": provider_id,
+                    "type": "openai_compatible",
+                    "display_name": "Redirect Local",
+                    "enabled": True,
+                    "base_url": base_url,
+                    "api_protocol": "openai-completions",
+                    "network_profile": "local",
+                    "models_source": "list_endpoint",
+                    "models": [{"id": "local-model"}],
+                }
+            )
+            self.service.store_credential(provider_id, "sk-unit-secret")
+
+            with self.assertRaises(ProviderNetworkError):
+                self.service.refresh_models(provider_id)
+
+            self.assertEqual(evil_requests, [])
+        finally:
+            for server in servers:
+                server.shutdown()
+                server.server_close()
 
 
 class AgentProviderApiTests(unittest.TestCase):
@@ -188,7 +305,11 @@ class AgentProviderApiTests(unittest.TestCase):
             from core.agent.store import AgentStore
 
             original_service = api_server.agent_service
-            api_server.agent_service = AgentService(AgentStore(self.root / "agent-runtime.db"), data_root=self.root)
+            api_server.agent_service = AgentService(
+                AgentStore(self.root / "agent-runtime.db"),
+                data_root=self.root,
+                resolver=deterministic_provider_resolver,
+            )
             body = json.dumps(json_body or {}).encode("utf-8") if json_body is not None else b""
             messages = []
             request_sent = False

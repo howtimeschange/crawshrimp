@@ -1,4 +1,5 @@
 import os
+import ipaddress
 import stat
 import tempfile
 import unittest
@@ -12,6 +13,15 @@ from core.agent.credential_store import (
 )
 from core.agent.providers import ProviderService
 from core.agent.store import AgentStore
+
+
+def deterministic_provider_resolver(host, port, *args, **kwargs):
+    try:
+        ipaddress.ip_address(host)
+        address = host
+    except ValueError:
+        address = "93.184.216.34"
+    return [(None, None, None, None, (address, port))]
 
 
 class AgentCredentialStoreTests(unittest.TestCase):
@@ -62,7 +72,7 @@ class AgentCredentialStoreTests(unittest.TestCase):
             normalize_origin("https://user:pass@api.1xm.ai/v1")
 
     def test_redirect_never_carries_authorization_to_a_new_origin(self):
-        service = ProviderService(self.store, data_root=self.root)
+        service = ProviderService(self.store, data_root=self.root, resolver=deterministic_provider_resolver)
         service.store_credential("1xm", "sk-unit-secret")
 
         with self.assertRaises(CredentialOriginMismatch):
