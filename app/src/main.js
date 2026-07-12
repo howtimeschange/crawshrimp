@@ -3,7 +3,7 @@
 // Prevent child processes from accidentally inheriting ELECTRON_RUN_AS_NODE
 delete process.env.ELECTRON_RUN_AS_NODE
 
-const { app, BrowserWindow, Menu, ipcMain, shell, dialog, session } = require('electron')
+const { app, BrowserWindow, Menu, ipcMain, shell, dialog, session, MessageChannelMain } = require('electron')
 const { Notification } = require('electron')
 const { autoUpdater } = require('electron-updater')
 const path   = require('path')
@@ -33,6 +33,7 @@ const { evaluateUpdatePlatform, resolveTestFeedUrl } = require('./updatePlatform
 const { createAgentWorkerSupervisor } = require('./agentWorkerSupervisor')
 const { buildAgentWorkerEnv } = require('./agentWorkerProcess')
 const { buildPublicDesktopStatus } = require('./desktopStatus')
+const { BrowserMediaManager } = require('./browserMediaManager')
 const APP_METADATA = require('../package.json')
 
 const DEFAULT_API_PORT = parseInt(process.env.CRAWSHRIMP_PORT || '18765')
@@ -1225,6 +1226,14 @@ function mainApiCall(method, urlPath, body = null, options = {}) {
   })
 }
 
+const browserMediaManager = new BrowserMediaManager({
+  fetchMediaBootstrap: bindingId => mainApiCall('POST', `/browser/bindings/${encodeURIComponent(bindingId)}/media-bootstrap`, {}, {
+    ensureReady: false,
+    timeoutMs: 5000,
+  }),
+  isTrustedSender: senderFrame => isTrustedRendererUrl(senderFrame?.url || ''),
+})
+
 function normalizeUpdaterApiError(error) {
   const status = Number(error?.status || error?.statusCode || error?.response?.status || 0) || undefined
   const responseData = error?.response?.data || error?.response || null
@@ -1941,6 +1950,7 @@ async function confirmQuitWithActiveTasks(tasks = [], state = {}) {
 }
 
 async function stopManagedChromeForQuit() {
+  await browserMediaManager.stopAll()
   const result = await stopManagedChromeFromState({
     stateFile: getManagedChromeStateFile(),
     expectedProfileDir: getManagedChromeProfileDir(),
@@ -1956,6 +1966,24 @@ async function stopManagedChromeForQuit() {
     sendStatus('chrome', false)
   }
   return result
+}
+
+function attachBrowserWatchLifetimeCleanup(subscriptionId, webContents) {
+  if (!subscriptionId || !webContents) return
+  let cleaned = false
+  const cleanup = () => {
+    if (cleaned) return
+    cleaned = true
+    webContents.off?.('render-process-gone', cleanup)
+    webContents.off?.('destroyed', cleanup)
+    webContents.off?.('did-navigate', cleanup)
+    webContents.off?.('did-frame-navigate', cleanup)
+    void browserMediaManager.forceStopWatch(subscriptionId)
+  }
+  webContents.once?.('render-process-gone', cleanup)
+  webContents.once?.('destroyed', cleanup)
+  webContents.once?.('did-navigate', cleanup)
+  webContents.once?.('did-frame-navigate', cleanup)
 }
 
 async function restoreWindowAfterQuitCanceled() {
@@ -2108,6 +2136,7 @@ configureSingleInstance({
         clearTimeout(scheduledUpdateCheck)
         scheduledUpdateCheck = null
       }
+      void browserMediaManager.stopAll()
       updateCoordinator.dispose()
       updateService.dispose()
     })
@@ -2163,6 +2192,35 @@ secureHandle('update:install', async () => updateCoordinator.requestInstall())
 
 secureHandle('launch-chrome', async (_, customPath) => launchChrome(customPath || ''))
 secureHandle('check-chrome', async () => ({ ok: (await probeChromeCdp()).ok }))
+
+secureHandle('browser:start-watch', async (event, bindingId) => {
+  const { port1, port2 } = new MessageChannelMain()
+  const subscription = await browserMediaManager.startWatch(bindingId, port1, event.senderFrame)
+  try {
+    attachBrowserWatchLifetimeCleanup(subscription.id, event.sender)
+    event.senderFrame.postMessage('browser:watch-port', { subscriptionId: subscription.id }, [port2])
+  } catch (error) {
+    await browserMediaManager.forceStopWatch(subscription.id)
+    throw error
+  }
+  return {
+    subscriptionId: subscription.id,
+    browser_binding_id: subscription.bindingId,
+  }
+})
+
+secureHandle('browser:stop-watch', async (event, subscriptionId) => {
+  return browserMediaManager.stopWatch(subscriptionId, event.senderFrame)
+})
+
+secureHandle('browser:open-real-window', async (_, bindingId) => {
+  const safeBindingId = assertShortText(bindingId, 'bindingId', 160)
+  await mainApiCall('POST', `/browser/bindings/${encodeURIComponent(safeBindingId)}/media-bootstrap`, {}, {
+    ensureReady: false,
+    timeoutMs: 5000,
+  })
+  return launchChrome('')
+})
 
 secureHandle('get-chrome-tabs', async () => {
   try { return await apiCall('GET', '/settings/chrome-tabs') } catch { return [] }
