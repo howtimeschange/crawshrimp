@@ -82,6 +82,22 @@ class AgentApprovalTests(unittest.TestCase):
         with self.assertRaises(ApprovalExpired):
             self.approvals.consume(expired["approval_id"], self.invocation(tool_call_id="call-expired"))
 
+    def test_pending_ticket_pauses_until_allow_once_decision(self):
+        ticket = self.approvals.issue(self.invocation(tool_call_id="call-pending"), expires_in=60)
+
+        with self.assertRaises(ApprovalNotUsable) as raised:
+            self.approvals.consume(ticket["approval_id"], self.invocation(tool_call_id="call-pending"))
+        persisted = self.store.get_approval(ticket["approval_id"])
+
+        self.assertEqual(str(raised.exception), "pending")
+        self.assertEqual(persisted["state"], "pending")
+        self.assertIsNone(persisted["consumed_at"])
+
+        self.approvals.decide(ticket["approval_id"], "allow_once")
+        consumed = self.approvals.consume(ticket["approval_id"], self.invocation(tool_call_id="call-pending"))
+
+        self.assertEqual(consumed["state"], "consumed")
+
     def test_consumed_ticket_cannot_be_reapproved(self):
         ticket = self.approvals.issue(self.invocation(tool_call_id="call-resurrect"), expires_in=60)
         self.approvals.decide(ticket["approval_id"], "allow_once")

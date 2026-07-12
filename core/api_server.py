@@ -36,6 +36,7 @@ from pydantic import BaseModel
 
 from core import runtime_paths
 from core.agent.approvals import (
+    ApprovalService,
     ApprovalAlreadyConsumed,
     ApprovalBindingMismatch,
     ApprovalExpired,
@@ -6196,7 +6197,7 @@ def list_agent_events(turn_id: str, after: int = 0):
 @app.post("/agent/approvals")
 def issue_agent_approval(req: AgentApprovalIssueRequest):
     try:
-        return _get_agent_service().issue_approval(req.invocation, req.expires_in, req.scope)
+        return ApprovalService(_get_agent_service().store).issue(req.invocation, req.expires_in, req.scope)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
 
@@ -6204,7 +6205,7 @@ def issue_agent_approval(req: AgentApprovalIssueRequest):
 @app.post("/agent/approvals/{approval_id}/decision")
 def decide_agent_approval(approval_id: str, req: AgentApprovalDecisionRequest):
     try:
-        return _get_agent_service().decide_approval(approval_id, req.decision)
+        return ApprovalService(_get_agent_service().store).decide(approval_id, req.decision)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent approval not found") from exc
     except ValueError as exc:
@@ -6214,7 +6215,7 @@ def decide_agent_approval(approval_id: str, req: AgentApprovalDecisionRequest):
 @app.post("/agent/approvals/{approval_id}/consume")
 def consume_agent_approval(approval_id: str, req: AgentApprovalConsumeRequest):
     try:
-        return _get_agent_service().consume_approval(approval_id, req.invocation)
+        return ApprovalService(_get_agent_service().store).consume(approval_id, req.invocation)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent approval not found") from exc
     except ApprovalBindingMismatch as exc:

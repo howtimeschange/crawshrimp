@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from core.agent.approvals import ApprovalService
 from core.agent.models import ModelRef
 from core.agent.providers import ProviderService
 from core.agent.store import AgentStore
@@ -16,7 +15,6 @@ class AgentService:
             self.providers = ProviderService(store, data_root or runtime_paths.data_root())
         else:
             self.providers = ProviderService(store, data_root or runtime_paths.data_root(), resolver=resolver)
-        self.approvals = ApprovalService(store)
 
     def close(self) -> None:
         self.store.close()
@@ -50,12 +48,3 @@ class AgentService:
 
     def test_provider(self, provider_id: str) -> dict:
         return self.providers.test_provider(provider_id)
-
-    def issue_approval(self, invocation, expires_in: int, scope: str = "tool_call") -> dict:
-        return self.approvals.issue(invocation, expires_in, scope)
-
-    def decide_approval(self, approval_id: str, decision: str) -> dict:
-        return self.approvals.decide(approval_id, decision)
-
-    def consume_approval(self, approval_id: str, invocation) -> dict:
-        return self.approvals.consume(approval_id, invocation)

@@ -36,16 +36,21 @@ class AgentPolicyTests(unittest.TestCase):
 
         self.assertEqual(risk, Risk(effect_level="local_read", egress_level="metadata"))
 
-    def test_provider_switch_rechecks_business_detail_egress(self):
-        grant = self.policy.authorize_egress("turn-1", "1xm", "business_detail", row_count=50)
-        self.assertTrue(grant.allowed)
-        self.assertFalse(grant.requires_approval)
+    def test_business_detail_requires_approval_and_provider_switch_rechecks_egress(self):
+        detail = self.policy.authorize_egress("turn-1", "1xm", "business_detail", row_count=50)
+        self.assertFalse(detail.allowed)
+        self.assertTrue(detail.requires_approval)
+        self.assertIsNone(self.store.last_egress_provider("turn-1"))
 
+        metadata = self.policy.authorize_egress("turn-1", "1xm", "metadata", row_count=50)
+        self.assertTrue(metadata.allowed)
+        self.assertFalse(metadata.requires_approval)
+        self.assertEqual(self.store.last_egress_provider("turn-1"), "1xm")
         switched = self.policy.authorize_egress("turn-1", "custom_proxy", "business_detail", row_count=50)
 
         self.assertFalse(switched.allowed)
         self.assertTrue(switched.requires_approval)
-        self.assertNotEqual(grant.provider_id, switched.provider_id)
+        self.assertNotEqual(metadata.provider_id, switched.provider_id)
 
     def test_sensitive_and_oversized_business_detail_are_blocked(self):
         sensitive = self.policy.authorize_egress("turn-1", "1xm", "sensitive_forbidden", row_count=1)
