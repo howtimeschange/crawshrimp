@@ -124,6 +124,37 @@ class AgentRuntimeBridge:
         raise ValueError("scripts.control action must be pause, resume, or stop")
 
 
+def _resolve_existing_agent_output_path(path: str) -> Path | None:
+    try:
+        target = Path(str(path or "")).expanduser().resolve(strict=True)
+    except Exception:
+        return None
+    return target if target.is_file() else None
+
+
+def _is_agent_data_output_path(path: str) -> bool:
+    target = _resolve_existing_agent_output_path(path)
+    if target is None:
+        return False
+    if data_sink.is_output_file_path(str(target)):
+        return True
+
+    try:
+        instances = data_sink.list_task_instances(status_group="", limit=500)
+    except Exception:
+        return False
+    for instance in instances:
+        try:
+            detail = data_sink.get_task_instance_detail(instance.get("instance_uid") or "")
+        except Exception:
+            continue
+        for artifact in detail.get("artifacts", []):
+            candidate = _resolve_existing_agent_output_path(str(artifact.get("path") or ""))
+            if candidate == target:
+                return True
+    return False
+
+
 def _get_agent_service() -> AgentService:
     global agent_service
     if agent_service is None:
@@ -133,7 +164,7 @@ def _get_agent_service() -> AgentService:
                     AgentStore(runtime_paths.data_root() / "agent-runtime.db"),
                     runtime_bridge=AgentRuntimeBridge(),
                     table_reader=_read_local_excel,
-                    output_path_checker=data_sink.is_output_file_path,
+                    output_path_checker=_is_agent_data_output_path,
                 )
     return agent_service
 

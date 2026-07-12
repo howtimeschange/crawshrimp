@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from openpyxl import Workbook
 
+from core import api_server, data_sink
 from core.api_server import _read_local_excel
 from core.agent.capabilities.data import DataCapabilities
 from core.agent.models import ModelRef
@@ -381,6 +382,11 @@ class AgentC1DataTests(unittest.TestCase):
         wb.save(path)
         return path
 
+    def _csv_path(self) -> Path:
+        path = self.root / "output.csv"
+        path.write_text("sku,sales\nA,10\nB,20\n", encoding="utf-8")
+        return path
+
     def test_excel_reader_helper_supports_headers_rows_and_limit_for_registered_output(self):
         path = self._workbook_path()
         data = DataCapabilities(
@@ -437,6 +443,51 @@ class AgentC1DataTests(unittest.TestCase):
         unregistered.write_bytes(path.read_bytes())
         with self.assertRaises(PermissionError):
             data.summarize_output(self.session["session_id"], self.turn["turn_id"], str(unregistered), provider_id="1xm")
+
+    def test_task_instance_artifact_paths_listed_by_c1_are_registered_for_preview_and_summary(self):
+        xlsx_path = self._workbook_path()
+        csv_path = self._csv_path()
+        runtime_root = self.root / "runtime"
+        with patch("core.runtime_paths.data_root", return_value=runtime_root):
+            data_sink.init_db()
+            instance = data_sink.create_task_instance("temu", "goods_data", "artifact-only", {})
+            data_sink.add_task_instance_artifact(instance["instance_uid"], "excel", "xlsx output", str(xlsx_path))
+            data_sink.add_task_instance_artifact(instance["instance_uid"], "csv", "csv output", str(csv_path))
+
+            self.assertFalse(data_sink.is_output_file_path(str(xlsx_path)))
+            self.assertFalse(data_sink.is_output_file_path(str(csv_path)))
+
+            policy = RecordingPolicy(allowed=True)
+            data = DataCapabilities(
+                self.store,
+                table_reader=_read_local_excel,
+                output_path_checker=api_server._is_agent_data_output_path,
+                policy=policy,
+            )
+
+            listed_paths = {item["path"] for item in data.list_outputs(self.session["session_id"])["outputs"]}
+            preview = data.preview_table(
+                self.session["session_id"],
+                self.turn["turn_id"],
+                str(xlsx_path),
+                provider_id="1xm",
+                max_rows=1,
+            )
+            summary = data.summarize_output(
+                self.session["session_id"],
+                self.turn["turn_id"],
+                str(csv_path),
+                provider_id="1xm",
+            )
+
+            unregistered = self.root / "unregistered.csv"
+            unregistered.write_text("sku,sales\nZ,99\n", encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                data.summarize_output(self.session["session_id"], self.turn["turn_id"], str(unregistered), provider_id="1xm")
+
+        self.assertEqual(listed_paths, {str(xlsx_path), str(csv_path)})
+        self.assertEqual(preview["rows"], [{"sku": "A", "sales": "10"}])
+        self.assertEqual(summary["fields"], ["sales", "sku"])
 
 
 if __name__ == "__main__":
