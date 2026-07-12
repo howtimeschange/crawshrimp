@@ -179,6 +179,23 @@ install_requirements_cross() {
     -r "$REQUIREMENTS_FILE"
 }
 
+clean_dependency_target() {
+  local key="$1"
+  local dest="$2"
+  local site_packages
+
+  site_packages="$(target_site_packages "$key" "$dest")" || {
+    echo "[error] Unsupported Python target for dependency cleanup: $key"
+    exit 1
+  }
+  if [ -z "$site_packages" ] || [ "$site_packages" = "/" ] || [ "$site_packages" = "$dest" ]; then
+    echo "[error] Refusing unsafe dependency cleanup target for $key: $site_packages" >&2
+    exit 1
+  fi
+  rm -rf "$site_packages"
+  mkdir -p "$site_packages"
+}
+
 install_requirements() {
   local key="$1"
   local dest="$2"
@@ -202,6 +219,7 @@ install_requirements() {
   fi
 
   if ! "$py_bin" -V >/dev/null 2>&1; then
+    clean_dependency_target "$key" "$dest"
     install_requirements_cross "$key" "$dest"
     cp "$REQUIREMENTS_FILE" "$marker"
     echo "[ok] $key requirements installed"
@@ -217,6 +235,7 @@ install_requirements() {
     --no-warn-script-location \
     -r "$REQUIREMENTS_FILE"; then
     echo "[warn] Native dependency install failed for $key; retrying with cross-install"
+    clean_dependency_target "$key" "$dest"
     install_requirements_cross "$key" "$dest"
   fi
 

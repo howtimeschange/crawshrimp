@@ -4,6 +4,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
+const { requirePackagedAppAsar } = require('./after-pack')
 
 const PI_VERSION = '0.80.6'
 const REQUIRED_NOTICE_TERMS = [
@@ -105,6 +106,35 @@ function assertAsarConfig(appRoot = process.cwd()) {
   return true
 }
 
+function findPackagedResourceDirs(appRoot = process.cwd()) {
+  const distRoot = path.join(appRoot, 'dist')
+  if (!fs.existsSync(distRoot)) return []
+  const resources = []
+  for (const entry of fs.readdirSync(distRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const packageRoot = path.join(distRoot, entry.name)
+    const windowsResources = path.join(packageRoot, 'resources')
+    if (fs.existsSync(path.join(windowsResources, 'app.asar'))) {
+      resources.push(windowsResources)
+    }
+    for (const child of fs.readdirSync(packageRoot, { withFileTypes: true })) {
+      if (!child.isDirectory() || !child.name.endsWith('.app')) continue
+      const macResources = path.join(packageRoot, child.name, 'Contents', 'Resources')
+      if (fs.existsSync(path.join(macResources, 'app.asar'))) {
+        resources.push(macResources)
+      }
+    }
+  }
+  return resources
+}
+
+function assertPackagedAsarArtifacts(appRoot = process.cwd()) {
+  for (const resourcesPath of findPackagedResourceDirs(appRoot)) {
+    requirePackagedAppAsar(resourcesPath)
+  }
+  return true
+}
+
 function assertForbiddenToolSurface(appRoot = process.cwd()) {
   const files = [
     path.join(appRoot, 'agent-worker', 'src', 'runtimeAdapter.mjs'),
@@ -167,6 +197,7 @@ function runAll(appRoot = process.cwd(), options = {}) {
     ['secret-scan', () => scanSecrets(appRoot)],
     ['forbidden-tool-scan', () => assertForbiddenToolSurface(appRoot)],
     ['asar-config', () => assertAsarConfig(appRoot)],
+    ['packaged-asar-artifacts', () => assertPackagedAsarArtifacts(appRoot)],
     ['size-budgets', () => assertBudgets(appRoot)],
   ]
   if (options.selfTest !== false) checks.push(['cjs-self-test', () => assertCjsSelfTest(appRoot)])
@@ -197,7 +228,9 @@ module.exports = {
   assertCjsSelfTest,
   assertForbiddenToolSurface,
   assertLicenseNotices,
+  assertPackagedAsarArtifacts,
   assertPiDependencies,
+  findPackagedResourceDirs,
   runAll,
   scanRendererBundle,
   scanSecrets,

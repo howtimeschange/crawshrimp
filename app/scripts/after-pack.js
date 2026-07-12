@@ -15,6 +15,7 @@
 
 const fs   = require('fs')
 const path = require('path')
+const asar = require('@electron/asar')
 
 const REQUIRED_BACKEND_IMPORTS = [
   'fastapi',
@@ -31,6 +32,24 @@ const REQUIRED_BACKEND_IMPORTS = [
   'PIL',
   'fitz',
   'cryptography',
+]
+
+const REQUIRED_ASAR_ENTRIES = [
+  'src/main.js',
+  'package.json',
+  'THIRD_PARTY_NOTICES.txt',
+  'dist/renderer',
+  'dist/agent-worker/index.cjs',
+]
+
+const FORBIDDEN_ASAR_ENTRIES = [
+  'python',
+  'python-dist',
+  'python-scripts',
+  'core',
+  'adapters',
+  'agent-master.key',
+  'encrypted_blob',
 ]
 
 function getPythonExecutable(srcPython, srcKey = '') {
@@ -118,6 +137,25 @@ function requirePackagedAppAsar(resourcesPath) {
   if (fs.existsSync(unpackedPythonScripts)) {
     throw new Error('[after-pack] python-scripts must remain in Resources/python-scripts, not app.asar.unpacked')
   }
+  let entries
+  try {
+    entries = asar.listPackage(asarPath).map(normalizeAsarEntry)
+  } catch (error) {
+    throw new Error(`[after-pack] packaged app.asar cannot be inspected: ${error.message}`)
+  }
+  const entrySet = new Set(entries)
+  const missing = REQUIRED_ASAR_ENTRIES.filter(required => !entrySet.has(required))
+  if (missing.length) {
+    throw new Error(`[after-pack] packaged app.asar missing required entries: ${missing.join(', ')}`)
+  }
+  const forbidden = entries.filter(entry => FORBIDDEN_ASAR_ENTRIES.some(term => entry === term || entry.startsWith(`${term}/`)))
+  if (forbidden.length) {
+    throw new Error(`[after-pack] ${forbidden[0]} must not be packaged inside app.asar`)
+  }
+}
+
+function normalizeAsarEntry(entry) {
+  return String(entry || '').replace(/^\/+/, '').replace(/\\/g, '/')
 }
 
 async function afterPack(context) {
@@ -190,3 +228,5 @@ exports.requirePackagedAppAsar = requirePackagedAppAsar
 exports.requirePythonBundle = requirePythonBundle
 exports.requirePythonScriptsBundle = requirePythonScriptsBundle
 exports.REQUIRED_BACKEND_IMPORTS = REQUIRED_BACKEND_IMPORTS
+exports.REQUIRED_ASAR_ENTRIES = REQUIRED_ASAR_ENTRIES
+exports.FORBIDDEN_ASAR_ENTRIES = FORBIDDEN_ASAR_ENTRIES

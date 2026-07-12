@@ -3,8 +3,13 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const asar = require('@electron/asar')
 
 const { requirePackagedAppAsar, requirePythonBundle, requirePythonScriptsBundle } = require('./after-pack')
+
+async function createAsarPackage(sourceDir, asarPath) {
+  await asar.createPackage(sourceDir, asarPath)
+}
 
 test('requirePythonBundle rejects missing bundled Python source', () => {
   const missing = path.join(__dirname, '..', '.missing-python-dist', 'win-x64')
@@ -114,6 +119,54 @@ test('requirePackagedAppAsar rejects Python scripts packed inside app.asar', () 
     assert.throws(
       () => requirePackagedAppAsar(tmp),
       /python-scripts must remain in Resources/
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('requirePackagedAppAsar rejects ASAR missing release-critical entries', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-resources-'))
+
+  try {
+    const source = path.join(tmp, 'source')
+    fs.mkdirSync(path.join(source, 'src'), { recursive: true })
+    fs.mkdirSync(path.join(source, 'dist', 'renderer'), { recursive: true })
+    fs.writeFileSync(path.join(source, 'src', 'main.js'), '')
+    fs.writeFileSync(path.join(source, 'package.json'), '{}')
+    fs.writeFileSync(path.join(source, 'THIRD_PARTY_NOTICES.txt'), '')
+    fs.writeFileSync(path.join(source, 'dist', 'renderer', 'index.html'), '')
+    await createAsarPackage(source, path.join(tmp, 'app.asar'))
+
+    assert.throws(
+      () => requirePackagedAppAsar(tmp),
+      /dist\/agent-worker\/index\.cjs/
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('requirePackagedAppAsar rejects Python scripts packed in real ASAR contents', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-resources-'))
+
+  try {
+    const source = path.join(tmp, 'source')
+    fs.mkdirSync(path.join(source, 'src'), { recursive: true })
+    fs.mkdirSync(path.join(source, 'dist', 'renderer'), { recursive: true })
+    fs.mkdirSync(path.join(source, 'dist', 'agent-worker'), { recursive: true })
+    fs.mkdirSync(path.join(source, 'python-scripts', 'core'), { recursive: true })
+    fs.writeFileSync(path.join(source, 'src', 'main.js'), '')
+    fs.writeFileSync(path.join(source, 'package.json'), '{}')
+    fs.writeFileSync(path.join(source, 'THIRD_PARTY_NOTICES.txt'), '')
+    fs.writeFileSync(path.join(source, 'dist', 'renderer', 'index.html'), '')
+    fs.writeFileSync(path.join(source, 'dist', 'agent-worker', 'index.cjs'), '')
+    fs.writeFileSync(path.join(source, 'python-scripts', 'core', 'api_server.py'), '')
+    await createAsarPackage(source, path.join(tmp, 'app.asar'))
+
+    assert.throws(
+      () => requirePackagedAppAsar(tmp),
+      /must not be packaged inside app\.asar/
     )
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

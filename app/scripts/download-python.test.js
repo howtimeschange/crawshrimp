@@ -535,6 +535,8 @@ if [ "$1" = "-m" ] && [ "$2" = "pip" ] && [ "$3" = "--version" ]; then
   exit 0
 fi
 if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then
+  mkdir -p "\${FAKE_SITE_PACKAGES}/dirty_native"
+  echo contaminated > "\${FAKE_SITE_PACKAGES}/dirty_native/MARKER"
   echo "native pip cannot build cryptography" >&2
   exit 1
 fi
@@ -580,6 +582,7 @@ exit 0
         PATH: `${fakeBinDir}${path.delimiter}${process.env.PATH}`,
         PYTHON_TARGETS: 'mac-x64',
         PYTHON: path.join(fakeBinDir, 'python3'),
+        FAKE_SITE_PACKAGES: sitePackages,
       },
       encoding: 'utf8',
     })
@@ -588,6 +591,7 @@ exit 0
     assert.match(result.stdout, /Native dependency install failed for mac-x64/)
     assert.match(result.stdout, /Cross-installing backend requirements into mac-x64/)
     assert.ok(fs.existsSync(path.join(sitePackages, 'cryptography', 'MARKER')))
+    assert.equal(fs.existsSync(path.join(sitePackages, 'dirty_native')), false)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

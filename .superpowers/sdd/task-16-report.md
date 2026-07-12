@@ -84,3 +84,19 @@ Implemented deterministic Agent + Browser Workspace build/security gates:
   - `node --test tests/browser-screencast-ipc.test.js tests/browser-workspace-ui.test.js tests/agent-browser-security.test.js`: PASS, `# tests 16`, `# pass 16`.
 
 External blockers remain unchanged: real Windows x64 acceptance NOT RUN/BLOCKED, 30-minute CPU/RSS/frames/drops and installer/update/SQLite acceptance NOT RUN/BLOCKED, and macOS notarization NOT RUN/BLOCKED.
+
+## Task 16 Quality Review Important Fixes
+
+- Fixed Important 1: `afterPack` now inspects the real `resources/app.asar` with `@electron/asar`, requires `src/main.js`, `package.json`, `THIRD_PARTY_NOTICES.txt`, `dist/renderer`, and `dist/agent-worker/index.cjs`, and rejects Python/backend/adapter/sensitive entries inside ASAR. `agent-build-gates.js` now also runs the same ASAR artifact inspection whenever packaged `dist/*/resources/app.asar` outputs are present.
+- Fixed Important 2: `download-python.sh` now removes and recreates the target `site-packages` before cross-install fallback, so native pip partial output cannot be overlaid and then marked successful.
+- RED evidence:
+  - `cd app && node --test scripts/after-pack.test.js`: failed 2 tests because missing worker bundle and packaged `python-scripts` inside a real ASAR were not rejected.
+  - `cd app && node --test scripts/download-python.test.js`: failed the native fallback test because `dirty_native` remained after cross-install.
+  - `cd app && node --test scripts/agent-build-gates.test.js`: failed because `assertPackagedAsarArtifacts` did not exist.
+- GREEN evidence:
+  - `cd app && node --test scripts/after-pack.test.js scripts/agent-build-gates.test.js scripts/download-python.test.js`: PASS, `# tests 22`, `# pass 22`.
+  - `cd app && node scripts/agent-build-gates.js`: PASS, including `packaged-asar-artifacts` and `cjs-self-test`.
+  - `cd app && node scripts/build-agent-worker.mjs && node dist/agent-worker/index.cjs --self-test`: PASS, worker bundle `157273 bytes`, self-test protocol `agent-worker.v1`.
+  - Directed ASAR readback with `@electron/asar`: PASS for `app/dist/mac-arm64/抓虾.app/Contents/Resources/app.asar` and `app/dist/mac/抓虾.app/Contents/Resources/app.asar`, each with `entries=44155`.
+
+External blockers remain unchanged: real Windows x64 acceptance NOT RUN/BLOCKED, 30-minute CPU/RSS/frames/drops and installer/update/SQLite acceptance NOT RUN/BLOCKED, and macOS notarization NOT RUN/BLOCKED.

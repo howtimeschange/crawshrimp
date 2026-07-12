@@ -3,6 +3,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const asar = require('@electron/asar')
 
 const {
   BUDGETS,
@@ -10,6 +11,7 @@ const {
   assertBudgets,
   assertForbiddenToolSurface,
   assertLicenseNotices,
+  assertPackagedAsarArtifacts,
   assertPiDependencies,
   scanRendererBundle,
   scanSecrets,
@@ -85,6 +87,30 @@ test('ASAR config is explicit and keeps Python resources unpacked outside app.as
   fs.writeFileSync(path.join(root, 'build.yml'), 'asarUnpack:\n  - "**/*"\n')
   assert.throws(() => assertAsarConfig(root), /asar must be explicitly enabled/)
 }))
+
+test('packaged ASAR artifact gate inspects real app.asar contents when present', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-build-gates-asar-'))
+
+  try {
+    const resources = path.join(root, 'dist', 'mac-arm64', '抓虾.app', 'Contents', 'Resources')
+    const source = path.join(root, 'asar-source')
+    fs.mkdirSync(path.join(resources), { recursive: true })
+    fs.mkdirSync(path.join(source, 'src'), { recursive: true })
+    fs.mkdirSync(path.join(source, 'dist', 'renderer'), { recursive: true })
+    fs.writeFileSync(path.join(source, 'src', 'main.js'), '')
+    fs.writeFileSync(path.join(source, 'package.json'), '{}')
+    fs.writeFileSync(path.join(source, 'THIRD_PARTY_NOTICES.txt'), '')
+    fs.writeFileSync(path.join(source, 'dist', 'renderer', 'index.html'), '')
+    await asar.createPackage(source, path.join(resources, 'app.asar'))
+
+    assert.throws(
+      () => assertPackagedAsarArtifacts(root),
+      /dist\/agent-worker\/index\.cjs/
+    )
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
 
 test('forbidden tool scan requires denylist coverage without importing pi-coding-agent', () => withFixture(root => {
   assert.doesNotThrow(() => assertForbiddenToolSurface(root))
