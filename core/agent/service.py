@@ -6,11 +6,14 @@ from uuid import uuid4
 
 from core.agent.capabilities.chrome import ChromeCapabilities
 from core.agent.capabilities.data import DataCapabilities
+from core.agent.capabilities.author import AuthorCapabilities
+from core.agent.capabilities.browser import BrowserCapabilities
+from core.agent.capabilities.knowledge import KnowledgeCapabilities
 from core.agent.capabilities.scripts import CapabilityBindingError, ScriptCapabilities
 from core.agent.models import ModelRef
 from core.agent.providers import ProviderService
 from core.agent.store import AgentStore
-from core.agent.tool_registry import canonical_id_for_wire, execution_tool_ids
+from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire
 from core import runtime_paths
 
 
@@ -23,11 +26,13 @@ class AgentService:
         runtime_bridge=None,
         table_reader=None,
         output_path_checker=None,
+        development_zone: bool = False,
     ):
         self.store = store
         self.runtime_bridge = runtime_bridge
         self.table_reader = table_reader
         self.output_path_checker = output_path_checker
+        self.development_zone = bool(development_zone)
         self.process_generation = f"gateway-{uuid4().hex}"
         self.owner = f"pid:{os.getpid()}"
         self.store.recover_stale_tool_calls(self.process_generation)
@@ -78,7 +83,9 @@ class AgentService:
         idempotency_key: str,
     ) -> dict:
         canonical = canonical_id_for_wire(wire_name)
-        if canonical not in execution_tool_ids():
+        turn = self.store.get_turn(turn_id)
+        allowed = {tool.canonical_id for tool in build_tool_specs(turn["mode"], development_zone=self.development_zone)}
+        if canonical not in allowed:
             raise ValueError(f"unsupported agent tool: {wire_name}")
 
         call, should_dispatch = self.store.begin_tool_call(
@@ -102,7 +109,6 @@ class AgentService:
             return replay
 
         try:
-            turn = self.store.get_turn(turn_id)
             session_id = turn["session_id"]
             output = await self._dispatch_c1_tool(canonical, session_id, turn_id, tool_call_id, args or {})
             stored = self.store.complete_tool_call(tool_call_id, output)
@@ -163,6 +169,33 @@ class AgentService:
                 args.get("output_ref", ""),
                 args.get("provider_id") or self.store.get_turn(turn_id)["model_ref"]["provider_id"],
             )
+        if canonical == "browser.observe":
+            return await BrowserCapabilities().observe_async(
+                session_id,
+                current_tab_id=args.get("current_tab_id", ""),
+                adapter_id=args.get("adapter_id", ""),
+                task_id=args.get("task_id", ""),
+                entry_url=args.get("entry_url", ""),
+            )
+        if canonical == "knowledge.search":
+            return KnowledgeCapabilities().search(
+                args.get("query", ""),
+                adapter_id=args.get("adapter_id", ""),
+                task_id=args.get("task_id", ""),
+                url=args.get("url", ""),
+                limit=args.get("limit", 8),
+            )
+        if canonical == "author.draft_adapter":
+            return self._author_capabilities().draft_adapter(session_id, args.get("files") or {})
+        if canonical == "author.validate_adapter":
+            return self._author_capabilities().validate_adapter(session_id, args.get("artifact_ref", ""))
+        if canonical == "author.install_adapter":
+            return self._author_capabilities().install_adapter(
+                session_id,
+                args.get("artifact_ref", ""),
+                args.get("approved_hash", ""),
+                install_mode=args.get("install_mode", "copy"),
+            )
         raise CapabilityBindingError(f"unimplemented C1 tool: {canonical}")
 
     def _data_capabilities(self) -> DataCapabilities:
@@ -171,3 +204,6 @@ class AgentService:
             table_reader=self.table_reader,
             output_path_checker=self.output_path_checker,
         )
+
+    def _author_capabilities(self) -> AuthorCapabilities:
+        return AuthorCapabilities(self.store, runtime_paths.data_root())

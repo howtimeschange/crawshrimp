@@ -713,6 +713,31 @@ class AgentStore:
                 "expires_at": row["expires_at"],
             }
 
+    def resolve_capability_ref(self, capability_ref: str, session_id: str, kind: str | None = None) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_capability_refs WHERE capability_ref=?",
+                (capability_ref,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(capability_ref)
+        if row["session_id"] != session_id:
+            raise PermissionError("capability ref binding mismatch")
+        if kind is not None and row["kind"] != kind:
+            raise PermissionError("capability ref binding mismatch")
+        if row["consumed_at"]:
+            raise PermissionError("capability ref already consumed")
+        if _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
+            raise TimeoutError("capability ref expired")
+        return {
+            "capability_ref": row["capability_ref"],
+            "session_id": row["session_id"],
+            "kind": row["kind"],
+            "catalog_revision": row["catalog_revision"],
+            "payload": _json_loads(row["payload_json"]),
+            "expires_at": row["expires_at"],
+        }
+
     def save_output_ref(
         self,
         session_id: str,

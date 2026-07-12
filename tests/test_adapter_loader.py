@@ -345,6 +345,19 @@ class AdapterLoaderTests(unittest.TestCase):
 
             self.assertFalse((Path(self.tmpdir.name) / "evil").exists())
 
+    def test_install_from_dir_copy_rejects_source_symlink_entries(self):
+        with unittest.mock.patch.dict(os.environ, self.env, clear=False):
+            src_root = Path(self.tmpdir.name) / "src"
+            adapter_dir = _write_adapter(src_root, adapter_id="symlink-adapter")
+            outside = Path(self.tmpdir.name) / "outside.js"
+            outside.write_text("bad", encoding="utf-8")
+            (adapter_dir / "linked.js").symlink_to(outside)
+
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                adapter_loader.install_from_dir(str(adapter_dir), install_mode="copy")
+
+            self.assertFalse((Path(self.tmpdir.name) / "adapters" / "symlink-adapter").exists())
+
     def test_resolve_adapter_relative_file_rejects_escape(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             adapter_dir = Path(tmpdir) / "adapter"

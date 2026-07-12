@@ -123,6 +123,27 @@ def _read_manifest_file(manifest_path: Path) -> AdapterManifest:
     return AdapterManifest(**data)
 
 
+def read_manifest_for_validation(manifest_path: Path) -> AdapterManifest:
+    return _read_manifest_file(Path(manifest_path))
+
+
+def _assert_copy_source_has_no_links(source_dir: Path) -> None:
+    base = source_dir.resolve()
+    for path in sorted(base.rglob("*"), key=lambda item: item.relative_to(base).as_posix()):
+        relative = path.relative_to(base).as_posix()
+        if path.is_symlink():
+            raise ValueError(f"adapter copy source contains symlink: {relative}")
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise ValueError(f"adapter copy source contains non-regular file: {relative}")
+        try:
+            if path.stat().st_nlink > 1:
+                raise ValueError(f"adapter copy source contains hardlink: {relative}")
+        except AttributeError:
+            pass
+
+
 def resolve_adapter_relative_file(
     adapter_dir: Path,
     relative_path: str,
@@ -343,6 +364,7 @@ def install_from_dir(source_dir: str, install_mode: str = "copy", preserve_exist
     if install_mode == "link":
         dest.symlink_to(src, target_is_directory=True)
     else:
+        _assert_copy_source_has_no_links(src)
         shutil.copytree(src, dest)
     metadata = {
         "adapter_id": m.id,
