@@ -121,10 +121,13 @@ test('agent composer supports attachment tray states', () => {
   assert.match(attachments, /20 MB/)
 })
 
-test('browser statusbar remains one line with priority ellipsis', () => {
+test('browser statusbar remains one line with user-facing live copy and priority ellipsis', async () => {
+  const { browserMediaStatusLabel } = await import('../app/src/renderer/utils/browserViewport.js')
   const viewport = read('app/src/renderer/components/BrowserViewport.vue')
 
-  assert.match(viewport, /直播中 · Screencast/)
+  assert.equal(browserMediaStatusLabel('live'), '直播中 · 浏览器画面')
+  assert.doesNotMatch(browserMediaStatusLabel('live'), /CDP|Screencast|webSocket|target/i)
+  assert.doesNotMatch(viewport, />[^<]*(?:CDP|Screencast|webSocket|target)[^<]*</i)
   assert.match(viewport, /white-space:\s*nowrap/)
   assert.match(viewport, /text-overflow:\s*ellipsis/)
   assert.match(viewport, /browser-statusbar[\s\S]*height:\s*42px/)
@@ -174,34 +177,43 @@ test('task runner shares the browser workspace binding surface without private m
   assert.doesNotMatch(`${app}\n${runner}`, /target_id|webSocketDebuggerUrl|cdp_base_url|target_ws_url/i)
 })
 
-test('browser panel collapse preserves the last expanded split width', () => {
+test('browser panel collapse preserves the last expanded split width', async () => {
+  const { nextExpandedLeftPanePercent } = await import('../app/src/renderer/utils/browserWorkspaceState.js')
   const app = read('app/src/renderer/App.vue')
 
-  assert.match(app, /const browserLeftPanePercent = ref\(/)
+  let savedPercent = nextExpandedLeftPanePercent(41, 49, { expanded: true, narrow: false })
+  savedPercent = nextExpandedLeftPanePercent(savedPercent, 32, { expanded: false, narrow: false })
+  savedPercent = nextExpandedLeftPanePercent(savedPercent, 35, { expanded: true, narrow: true })
+
+  assert.equal(savedPercent, 49)
+  assert.match(app, /nextExpandedLeftPanePercent/)
   assert.match(app, /@left-pane-percent-change="onBrowserLeftPanePercentChange"/)
-  assert.match(app, /leftPanePercent:\s*browserLeftPanePercent\.value/)
-  const toggleBody = app.match(/function toggleBrowserPanel\(\) \{[\s\S]*?\n}/)?.[0] || ''
-  assert.doesNotMatch(toggleBody, /leftPanePercent:\s*browserWorkspacePrefs\.leftPanePercent/)
 })
 
-test('approval card uses one in-flight decision state for all actions', () => {
+test('approval card uses one in-flight decision state for all actions', async () => {
+  const { createApprovalDecisionState } = await import('../app/src/renderer/utils/approvalDecisionState.js')
   const approval = read('app/src/renderer/components/AgentApprovalCard.vue')
+  const decisions = []
+  const state = createApprovalDecisionState({ setTimeout: () => 1, clearTimeout: () => {} })
 
-  assert.match(approval, /const decisionPending = ref\(false\)/)
-  assert.match(approval, /async function decideApproval\(/)
-  assert.match(approval, /if\s*\(\s*decisionPending\.value\s*\)\s*return/)
-  assert.match(approval, /finally\s*\{[\s\S]*decisionPending\.value\s*=\s*false/)
+  assert.equal(state.run('allow_once', decision => decisions.push(decision), { approvalId: 'ap-1' }), true)
+  assert.equal(state.run('reject', decision => decisions.push(decision), { approvalId: 'ap-1' }), false)
+  assert.deepEqual(decisions, ['allow_once'])
+  assert.match(approval, /createApprovalDecisionState/)
   assert.equal((approval.match(/:disabled="approvalAllowActionDisabled"/g) || []).length, 2)
   assert.match(approval, /:disabled="decisionPending"/)
   assert.doesNotMatch(approval, /\$emit\('decide'/)
 })
 
-test('browser preview errors are translated without CDP engineering terms', () => {
+test('browser preview errors are translated without CDP engineering terms', async () => {
+  const { browserPreviewErrorCopy } = await import('../app/src/renderer/utils/browserViewport.js')
   const viewport = read('app/src/renderer/components/BrowserViewport.vue')
+  const copy = browserPreviewErrorCopy('CDP target failed for ws://127.0.0.1/private')
 
-  assert.match(viewport, /function browserPreviewErrorCopy\(/)
-  assert.match(viewport, /浏览器预览暂时不可用/)
-  const overlayBody = viewport.match(/const overlayState = computed\(\(\) => \{[\s\S]*?\n}\)/)?.[0] || ''
-  assert.match(overlayBody, /browserPreviewErrorCopy/)
-  assert.doesNotMatch(overlayBody, /CDP|Screencast|webSocket|target/i)
+  assert.match(copy, /浏览器预览暂时不可用/)
+  assert.match(copy, /重试/)
+  assert.match(copy, /真实 Chrome/)
+  assert.doesNotMatch(copy, /CDP|Screencast|webSocket|ws:|target|private|127\.0\.0\.1/i)
+  assert.match(viewport, /browserPreviewErrorCopy/)
+  assert.match(viewport, /copy:\s*browserPreviewErrorCopy\(props\.watchState\.error\)/)
 })

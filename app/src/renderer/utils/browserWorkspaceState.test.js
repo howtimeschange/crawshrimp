@@ -6,6 +6,7 @@ import {
   focusBinding,
   loadBrowserWorkspacePreferences,
   normalizeBrowserBindings,
+  nextExpandedLeftPanePercent,
   setBrowserPanelExpanded,
   shouldWatchFocusedBinding,
   stateWithRuns,
@@ -59,6 +60,21 @@ test('left pane preference is clamped to the approved browser workspace range', 
   assert.equal(updateLeftPanePercent(stateWithRuns('bb-a'), 20).leftPanePercent, 32)
   assert.equal(updateLeftPanePercent(stateWithRuns('bb-a'), 60).leftPanePercent, 55)
   assert.equal(updateLeftPanePercent(stateWithRuns('bb-a'), 44).leftPanePercent, 44)
+})
+
+test('expanded split preference ignores collapsed and narrow layout updates until reopened', () => {
+  let savedPercent = 42
+
+  savedPercent = nextExpandedLeftPanePercent(savedPercent, 47, { expanded: true, narrow: false })
+  assert.equal(savedPercent, 47)
+
+  savedPercent = nextExpandedLeftPanePercent(savedPercent, 32, { expanded: false, narrow: false })
+  assert.equal(savedPercent, 47)
+
+  savedPercent = nextExpandedLeftPanePercent(savedPercent, 34, { expanded: true, narrow: true })
+  assert.equal(savedPercent, 47)
+
+  assert.equal(nextExpandedLeftPanePercent(savedPercent, savedPercent, { expanded: true, narrow: false }), 47)
 })
 
 test('stale async watch starts cannot overwrite a newer active binding', () => {

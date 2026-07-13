@@ -75,7 +75,11 @@
 
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { createBrowserFrameRenderer } from '../utils/browserViewport.js'
+import {
+  browserMediaStatusLabel,
+  browserPreviewErrorCopy,
+  createBrowserFrameRenderer,
+} from '../utils/browserViewport.js'
 
 const props = defineProps({
   binding: { type: Object, default: null },
@@ -95,7 +99,7 @@ const metadata = computed(() => props.lastFrame?.metadata || {})
 const displayTitle = computed(() => props.binding?.pageTitle || metadata.value.title || props.binding?.title || '浏览器预览')
 const displayUrl = computed(() => props.binding?.url || metadata.value.url || '等待浏览器页面')
 const isLive = computed(() => props.watchState?.status === 'live' || devFixture.value)
-const mediaLabel = computed(() => isLive.value ? '直播中 · Screencast' : mediaStatusLabel(props.watchState?.status))
+const mediaLabel = computed(() => browserMediaStatusLabel(isLive.value ? 'live' : props.watchState?.status))
 const taskLabel = computed(() => props.binding?.status === 'awaiting_approval' ? '已暂停 · 等待确认' : '')
 const latencyLabel = computed(() => {
   const value = props.binding?.latencyMs ?? props.binding?.latency_ms ?? metadata.value.latency_ms ?? metadata.value.latencyMs
@@ -151,21 +155,6 @@ async function renderFrame() {
   }
 }
 
-function mediaStatusLabel(status) {
-  if (status === 'starting') return '连接中'
-  if (status === 'reconnecting') return '重连中'
-  if (status === 'error') return '预览错误'
-  return '未直播'
-}
-
-function browserPreviewErrorCopy(error) {
-  const message = String(error || '').trim()
-  if (!message) return '浏览器预览暂时不可用，请重试。'
-  if (/cdp|screencast|websocket|target|debugger|127\.0\.0\.1|localhost|ws:|wss:/i.test(message)) {
-    return '浏览器预览暂时不可用，请重试或在真实 Chrome 中打开。'
-  }
-  return message
-}
 </script>
 
 <style scoped>

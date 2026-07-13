@@ -209,7 +209,7 @@ import SidebarUpdateFooter from './components/SidebarUpdateFooter.vue'
 import { buildScriptGroups } from './utils/scriptGroups'
 import { buildTaskOverviewProgress, isTaskLiveActive, resolveTaskProgressConfig } from './utils/taskProgress'
 import { readSidebarCollapsed, writeSidebarCollapsed } from './utils/sidebarState.js'
-import { loadBrowserWorkspacePreferences, saveBrowserWorkspacePreferences } from './utils/browserWorkspaceState.js'
+import { loadBrowserWorkspacePreferences, nextExpandedLeftPanePercent, saveBrowserWorkspacePreferences } from './utils/browserWorkspaceState.js'
 import { createUpdateActionRunner } from './utils/updateActions.js'
 
 const currentView = ref('agent')
@@ -360,7 +360,10 @@ function onBrowserPanelExpandedChange(expanded) {
 }
 
 function onBrowserLeftPanePercentChange(percent) {
-  browserLeftPanePercent.value = percent
+  browserLeftPanePercent.value = nextExpandedLeftPanePercent(browserLeftPanePercent.value, percent, {
+    expanded: browserPanelExpanded.value,
+    narrow: narrowBrowserWorkspace.value,
+  })
 }
 
 function onAgentBrowserBindingsChange(bindings = []) {

@@ -38,6 +38,7 @@
 
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { createApprovalDecisionState } from '../utils/approvalDecisionState.js'
 
 const props = defineProps({
   approval: { type: Object, required: true },
@@ -47,7 +48,11 @@ const emit = defineEmits(['decide'])
 const evidenceImageUrl = ref('')
 const decisionPending = ref(false)
 let evidenceLoadToken = 0
-let decisionResetTimer = null
+const approvalDecisionState = createApprovalDecisionState({
+  onPendingChange: pending => {
+    decisionPending.value = pending
+  },
+})
 
 const evidence = computed(() => {
   const candidate = props.approval?.evidence || props.approval?.approval_evidence || null
@@ -80,17 +85,9 @@ function setEvidenceImageFromPayload(payload) {
 }
 
 async function decideApproval(decision) {
-  if (decisionPending.value) return
-  decisionPending.value = true
-  try {
-    emit('decide', decision)
-  } finally {
-    if (!props.approval?.approval_id) decisionPending.value = false
-    clearTimeout(decisionResetTimer)
-    decisionResetTimer = setTimeout(() => {
-      decisionPending.value = false
-    }, 8000)
-  }
+  approvalDecisionState.run(decision, nextDecision => emit('decide', nextDecision), {
+    approvalId: props.approval?.approval_id,
+  })
 }
 
 watch(
@@ -109,15 +106,13 @@ watch(
 watch(
   () => props.approval?.approval_id,
   () => {
-    decisionPending.value = false
-    clearTimeout(decisionResetTimer)
-    decisionResetTimer = null
+    approvalDecisionState.resetForApprovalChange()
   },
 )
 
 onBeforeUnmount(() => {
   evidenceLoadToken += 1
-  clearTimeout(decisionResetTimer)
+  approvalDecisionState.dispose()
   revokeEvidenceImageUrl()
 })
 </script>

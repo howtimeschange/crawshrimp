@@ -203,6 +203,23 @@ export function createBrowserWatchPortBuffer({ ttlMs = 3000, now = () => Date.no
   }
 }
 
+export function browserMediaStatusLabel(status) {
+  if (status === 'live') return '直播中 · 浏览器画面'
+  if (status === 'starting') return '连接中'
+  if (status === 'reconnecting') return '重连中'
+  if (status === 'error') return '预览错误'
+  return '未直播'
+}
+
+export function browserPreviewErrorCopy(error) {
+  const message = String(error || '').trim()
+  if (!message) return '浏览器预览暂时不可用，请重试。'
+  if (/cdp|screencast|websocket|target|targetid|debugger|private|127\.0\.0\.1|localhost|ws:|wss:/i.test(message)) {
+    return '浏览器预览暂时不可用，请重试或在真实 Chrome 中打开。'
+  }
+  return message
+}
+
 export async function drawJpegFrame(canvas, arrayBuffer, metadata = {}, options = {}) {
   if (!canvas || !arrayBuffer) return null
   const bitmap = await createImageBitmap(new Blob([arrayBuffer], { type: 'image/jpeg' }))

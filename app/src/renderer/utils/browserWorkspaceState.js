@@ -40,6 +40,11 @@ export function updateLeftPanePercent(state, percent) {
   return { ...state, leftPanePercent: clampLeftPanePercent(percent) }
 }
 
+export function nextExpandedLeftPanePercent(currentPercent, nextPercent, options = {}) {
+  if (options.expanded === false || options.narrow === true) return clampLeftPanePercent(currentPercent)
+  return clampLeftPanePercent(nextPercent)
+}
+
 export function shouldWatchFocusedBinding(state) {
   if (!state?.browserPanelExpanded || !state.focusedBindingId) return false
   const binding = (state.bindings || []).find(item => publicBindingId(item) === state.focusedBindingId)

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 
 import {
   acceptBrowserWatchFrame,
+  browserMediaStatusLabel,
+  browserPreviewErrorCopy,
   computeContainRect,
   createBrowserFrameRenderer,
   createBrowserWatchPortBuffer,
@@ -267,4 +269,22 @@ test('browser watch port buffer keeps early ports until claimed and closes expir
   now += 21
   assert.equal(buffer.claim('sub-expired'), null)
   assert.deepEqual(closed, ['replay', 'expired'])
+})
+
+test('browser preview status and error copy never exposes transport internals', () => {
+  assert.equal(browserMediaStatusLabel('live'), '直播中 · 浏览器画面')
+
+  for (const raw of [
+    'CDP target t-1 disconnected from ws://127.0.0.1:9222/devtools/page/private',
+    'Screencast frame failed for target_ws_url=wss://localhost/devtools/page/abc',
+    'private debugger targetId leaked in raw details',
+  ]) {
+    const copy = browserPreviewErrorCopy(raw)
+    assert.equal(copy, '浏览器预览暂时不可用，请重试或在真实 Chrome 中打开。')
+    assert.doesNotMatch(copy, /CDP|Screencast|webSocket|ws:|wss:|target|debugger|private|127\.0\.0\.1|localhost/i)
+    assert.match(copy, /重试/)
+    assert.match(copy, /真实 Chrome/)
+  }
+
+  assert.equal(browserPreviewErrorCopy('登录已过期，请刷新页面。'), '登录已过期，请刷新页面。')
 })
