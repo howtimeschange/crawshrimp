@@ -1,0 +1,272 @@
+# Agent Browser Workspace 分支改动总结与审查交接
+
+## 1. 当前快照
+
+- 工作区：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
+- 分支：`codex/agent-browser-workspace`
+- 当前 HEAD：`b6f1b8ab2a7521c91a35b25db973db6c8d1a848c`
+- 已合入的最新 `origin/main`：`95d549527891c377f1d82444c1f22d8736021baa`
+- main 合并提交：`4bb4d507da0347af893ff9a6c09eae0424b0bba7`
+- 审查范围：`origin/main..HEAD`，106 commits、170 files、约 `+41,588/-431`
+- 完整 diff 包：`.superpowers/sdd/review-95d54952..b6f1b8ab.diff`
+- 当前状态：未 push、未创建 PR、未回合 main。
+
+两个目录是隔离运行数据，不属于代码，任何 reviewer 或修复 agent 都不得 stage、删除或 `git clean`：
+
+- `.crawshrimp-dev-agent-browser/`
+- `.electron-user-data-agent-browser/`
+
+## 2. 这次交付解决了什么
+
+本分支把原先分散在脚本、适配器、Chrome CDP 和 Electron 页面中的能力，组合成一个受 Gateway 控制的「智能体 + Browser Workspace」产品面：模型负责规划和工具循环，Gateway 负责状态、权限、审批、审计和真实副作用，Electron Main 负责敏感 IPC 与浏览器媒体通道，Renderer 只拿安全的公开 DTO。
+
+```text
+Renderer Agent UI
+    | cloneable public DTO / safe IPC
+Electron Main
+    | Agent API + main-only media bootstrap
+Python Gateway
+    | session / turn / event / approval / binding authority
+Pi Worker ---- short-lived turn token + selected provider only
+    |
+Guarded capabilities ---- scripts / browser / chrome / data / authoring
+    |
+Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
+```
+
+主要产品结果：
+
+- 新增智能体会话、消息流、审批卡片、模式与供应商/模型选择。
+- 新增最多两个并行任务的 BrowserBinding，并把每个 Run 强绑定到自己的 CDP target 与 generation。
+- 新增只读 CDP Screencast 工作台、任务切换、收起/展开和精确目标真窗口接管。
+- 新增安全附件：PNG/JPEG/WebP/PDF/TXT/MD/CSV/XLSX、预览、限制、发送后清空。
+- 修复用户看到的 provider credential Fake-IP 报错与 Electron `An object could not be cloned.`。
+- 把模型供应商选择移到输入框 footer，并在收起/窄窗口下保持底部居中的 Codex 式 composer rail。
+- 增加 Worker、ASAR、secret、forbidden-tool、license、签名与更新 drain 门槛。
+
+## 3. 问题、根因、修复与代码落点
+
+### 3.1 Agent Runtime 没有统一权威状态
+
+**问题**：原有任务/脚本能力没有统一的 session、turn、event、checkpoint、approval 和 recovery 模型，模型循环容易和真实副作用各自维护状态。
+
+**解决**：新增 SQLite 事务存储和 `AgentService` 门面；Gateway 成为会话、事件序列、审批、prepared intent、终态和恢复的唯一权威。Worker 只执行模型/工具循环，不直接持久化业务状态。
+
+**改动点**：
+
+- `core/agent/store.py`：SQLite schema、事务、幂等事件、turn/token/approval/prepared intent/attachment 持久化。
+- `core/agent/service.py`：turn orchestration、审批状态机、恢复、终态清理、Worker bootstrap。
+- `core/agent/models.py`、`core/agent/approvals.py`、`core/api_server.py`：模型与 HTTP API。
+- `tests/test_agent_store.py`、`tests/test_agent_api.py`、`tests/test_agent_approval_orchestration.py`。
+
+### 3.2 保存模型 Key 报 `internet provider resolved to forbidden address: 198.18.1.10`
+
+**问题**：macOS 本机透明代理/Fake-IP 环境会把 provider 域名解析到 `198.18.0.0/15`。旧路径先按目标 DNS 做 SSRF 拒绝，导致合法 provider 的保存、测试和模型刷新失败。
+
+**根因**：目标直连与显式本机 HTTP 代理没有区分；Worker 的真实 fetch 路径也没有统一复用 Gateway 选定的受控网络 route。
+
+**解决**：
+
+- 如果系统提供合法的 loopback HTTP proxy，Gateway 先验证代理本身并返回 `proxy` route，不再用本机 Fake-IP 结果误判目标直连。
+- 直连仍执行 scheme、origin、DNS、私网/回环/保留地址、redirect 和 credential-origin 防护。
+- Python provider 客户端使用 HTTP CONNECT 后在 tunnel 内对 provider 做 TLS。
+- Worker 使用受验证的 direct/proxy route；Gateway API fetch 始终使用 unrouted backing fetch，避免被 provider origin guard 误拦。
+- 使用 `AsyncLocalStorage` 隔离重叠 turn 的 provider fetch route，避免并发串 provider。
+
+**改动点**：
+
+- `core/agent/provider_network.py`、`core/agent/providers.py`。
+- `app/agent-worker/src/providerFetch.mjs`、`gatewayClient.mjs`、`providerRegistry.mjs`、`index.mjs`。
+- `app/src/main.js`：把可用的系统 proxy 环境安全传给后端。
+- `tests/test_agent_provider_network.py`、`tests/test_agent_providers.py`、`app/agent-worker/src/providerFetch.test.mjs`。
+
+### 3.3 发送消息报 `An object could not be cloned.`
+
+**问题**：Electron IPC 曾把后端原始对象、运行时私有字段或不可 structured-clone 的值直接返回 Renderer，消息发送/状态读取会在 IPC 边界失败；同一问题还可能泄漏 token、target/generation 或 CDP 信息。
+
+**解决**：所有 public status、launch result、workbench event、approval、binding 和 attachment 响应都通过显式 allowlist 转换为普通 JSON DTO；后端事件继续作为权威来源，Renderer 不保存或回写私有运行时对象。
+
+**改动点**：
+
+- `app/src/desktopStatus.js`、`app/src/main.js`、`app/src/preload.js`。
+- `app/src/renderer/utils/agentWorkbenchState.js`、`browserWorkspaceState.js`。
+- `core/agent/service.py`、`core/api_server.py` 的公开 DTO 路径。
+- `tests/agent-browser-security.test.js`、`tests/agent-workbench-navigation.test.js`、App IPC/状态 reducer 测试。
+
+### 3.4 Provider 凭证和配置边界不完整
+
+**问题**：API key 可能通过 bootstrap、日志、错误或错误 origin 被暴露；custom provider 更新可能覆盖已有兼容配置；真实 worker provider 流量与 Gateway 校验路线可能不一致。
+
+**解决**：
+
+- AES-GCM 本地凭证存储，origin 作为 AAD；拒绝不安全 master key 和 symlink key 文件。
+- public provider DTO 只返回 mask/status，不返回 key。
+- Worker 每个 turn 只得到当前 provider 的短期内存凭证与受控 route。
+- custom provider 更新合并保留 compat；保存、刷新、测试统一重新验证 origin/network。
+- provider 与 Gateway fetch 路由分离，并对错误/诊断做 key redaction。
+
+**改动点**：
+
+- `core/agent/credential_store.py`、`provider_network.py`、`providers.py`。
+- `app/agent-worker/src/runtimeAdapter.mjs`、`providerFetch.mjs`、`gatewayClient.mjs`。
+- `app/src/renderer/views/SettingsPage.vue`、`app/src/main.js`。
+- `tests/test_agent_credentials.py`、`tests/test_agent_providers.py`、Worker provider tests。
+
+### 3.5 模型不应获得通用 shell/文件权限
+
+**问题**：把完整 coding-agent 工具面交给模型会绕过抓虾已有的 adapters/scripts 权限边界。
+
+**解决**：新增 capability registry 与双轴 policy，只开放受约束的 `scripts.search/inspect/claim/run`、browser observe、chrome、data 和隔离 adapter authoring；禁止 `pi-coding-agent`、shell、bash、通用 read/write/file tools。
+
+**改动点**：
+
+- `core/agent/tool_registry.py`、`policy.py`。
+- `core/agent/capabilities/scripts.py`、`browser.py`、`chrome.py`、`data.py`、`knowledge.py`、`author.py`。
+- `app/scripts/agent-build-gates.js` 的 forbidden-tool/secret/dependency gates。
+- `tests/test_agent_c1_tools.py`、`tests/test_agent_author_tools.py`、`tests/test_agent_policy.py`。
+
+### 3.6 审批、prepared intent 与真实副作用可能脱节
+
+**问题**：allow-once/allow-session、拒绝、过期、Abort、Worker 崩溃、Gateway 重启与重复消费之间曾存在竞态；截图证据和执行目标可能不是同一 browser generation。
+
+**解决**：审批票据绑定 nonce、参数 hash、session/turn、BrowserBinding、runtime generation、target generation 和 evidence；prepared intent 使用事务状态机、单次 claim、幂等终态和恢复；L2 在审批前暂停，精确允许后才 dispatch。
+
+**改动点**：
+
+- `core/agent/approvals.py`、`service.py`、`store.py`。
+- `core/browser_workspace/service.py` 的 exact-target screenshot/ownership 校验。
+- `app/src/renderer/components/AgentApprovalCard.vue`。
+- `tests/test_agent_approvals.py`、`test_agent_approval_orchestration.py`、`test_agent_approval_screenshot.py`。
+
+### 3.7 Browser 任务会串 tab、串目标或错误接管
+
+**问题**：只依赖 focused tab 或 `tab_id` 不能支持两个并行任务；Chrome restart、popup、cancel、cleanup 和 foreground 操作可能影响另一个 Run。
+
+**解决**：引入持久化 `BrowserBinding` 和 owner-scoped target ownership；所有 observe、JS、截图、foreground、Screencast、open-real-window 都要求 binding + runtime/target generation；全局最多 2 个 Run，同域写锁和 owner-aware foreground lock；旧 generation 失效并 fail-closed。
+
+**改动点**：
+
+- `core/browser_workspace/store.py`、`service.py`、`concurrency.py`、`models.py`。
+- `core/browser_session.py`、`core/cdp_bridge.py`、`core/js_runner.py`、`core/data_sink.py`。
+- `tests/test_browser_binding_store.py`、`test_browser_concurrency.py`、`test_browser_run_binding.py`、`test_js_runner_binding_ownership.py`。
+
+### 3.8 Screencast/IPC 生命周期存在竞态
+
+**问题**：start/stop/switch/collapse/reopen、慢消费者、晚到帧、窗口销毁和真窗口接管可能留下重复 pump、黑屏、孤儿 socket 或跨任务帧。
+
+**解决**：Electron Main 独占 CDP media bootstrap，通过 `MessageChannelMain` 传帧；`BrowserMediaManager` 维护单 active pump、启动租约、senderFrame ownership 和 stopAll；帧队列上限为 1 且逐帧 ACK；UI collapse 只停止媒体，不改变 Run/Binding；open-real-window 使用精确 binding lease 并先安全暂停/聚焦。
+
+**改动点**：
+
+- `app/src/browserMediaManager.js`、`screencastPump.js`、`main.js`、`preload.js`。
+- `app/src/renderer/views/BrowserWorkspace.vue`、`components/BrowserViewport.vue`、`BrowserSessionStrip.vue`。
+- `app/src/renderer/utils/browserViewport.js`、`browserWorkspaceState.js`。
+- `app/src/browserMediaManager.test.js`、`screencastPump.test.js`、`tests/browser-screencast-ipc.test.js`。
+
+### 3.9 智能体布局不符合 Codex 式收起/窄窗口体验
+
+**问题**：浏览器面板收起或窗口变窄后，聊天区和输入框没有保持底部居中；模型供应商选择在顶部，分散输入工作流。
+
+**解决**：
+
+- expanded 默认 Agent/Browser 约 40/60；collapsed/narrow 时聊天 rail 与 composer 使用居中底部布局，桌面 collapsed rail 最大宽度 `860px`。
+- browser collapse 是 display-only，不暂停任务、不消费审批、不改变 binding；reopen 恢复当前 binding 和 split 状态。
+- 模式与 provider/model 选择器放入 `AgentComposer` footer。
+
+**改动点**：
+
+- `app/src/renderer/views/AgentWorkbench.vue`、`BrowserWorkspace.vue`。
+- `app/src/renderer/components/AgentComposer.vue`、`BrowserPanelToggle.vue`、`AgentThread.vue`、`AgentTaskStrip.vue`。
+- `app/src/renderer/utils/agentComposerModels.js`、`agentWorkbenchState.js`、`browserWorkspaceState.js`。
+- `tests/browser-workspace-ui.test.js`、`tests/agent-workbench-navigation.test.js`、App component/utils tests。
+
+### 3.10 对话窗口缺少附件与 Codex 式预览
+
+**问题**：没有受控文件选择、预览、大小/数量/类型限制、生命周期清理和 Worker 安全读取引用。
+
+**解决**：Main 使用原生 dialog；Gateway 在隔离目录安全 staging，拒绝 symlink/非普通文件/内容与扩展不符，限制最多 10 个、单文件 20MiB；Renderer 只拿预览 DTO；Worker 只拿 turn-scoped opaque id 与 inspect endpoint，没有绝对路径和通用文件 reader；发送成功后清空选择。
+
+**改动点**：
+
+- `core/agent/attachments.py`、`pdf_extract_worker.py`、`store.py`、`service.py`。
+- `app/src/agentAttachmentsMain.js`、`main.js`、`preload.js`。
+- `app/src/renderer/components/AgentAttachmentTray.vue`、`AgentComposer.vue`。
+- `app/src/renderer/utils/agentAttachments.js`。
+- `tests/test_agent_attachments.py`、`app/src/agentAttachmentsMain.test.js`、attachment UI tests。
+
+### 3.11 打包、签名、更新和供应链门槛不足
+
+**问题**：Worker/ASAR/Python 资源、依赖 pin、secret scan、禁止工具、notice、codesign timestamp 重试和 active BrowserBinding update drain 缺乏可执行门槛。
+
+**解决**：增加可重复的 build gates、Worker CJS self-test、ASAR/extraResources 校验、精确依赖 pin、secret/forbidden-tool scan、notice smoke gate、active binding update blockers；mac signing 对明确 timestamp 瞬时故障有限重试，`signIgnore` 仅跳过纯数据资源。
+
+**改动点**：
+
+- `app/scripts/agent-build-gates.js`、`build-agent-worker.mjs`、`after-pack.js`、`run-electron-builder.js`、`download-python.sh`。
+- `app/build.yml`、`app/THIRD_PARTY_NOTICES.txt`、`.github/workflows/build-desktop.yml`。
+- `core/api_server.py` 的 install readiness/update drain。
+- `app/scripts/*.test.js`、`tests/desktop-macos-signing-notarization.test.js`、`tests/test_api_task_lifecycle.py`。
+
+### 3.12 合入 main 后的兼容与最终流式回复
+
+**问题**：`main@95d54952` 带来更新调度、macOS titlebar、设置页 key 状态和桌面启动测试，与功能分支在 4 个文件发生冲突；后续还发现 Worker startup recovery、assistant stream delta 持久化和重叠 provider route 问题。
+
+**解决**：冲突合并同时保留双方语义；补齐 Worker startup recovery、assistant `message_delta` 持久化；最终用 `AsyncLocalStorage` 与 unrouted Gateway fetch 关闭并发 provider 路由问题。
+
+**改动点**：
+
+- 合并冲突：`app/src/main.js`、`app/src/renderer/App.vue`、`app/src/renderer/views/SettingsPage.vue`、`tests/desktop-backend-startup.test.js`。
+- 后续修复：`app/src/agentWorkerSupervisor.js`、`app/agent-worker/src/providerFetch.mjs`、`gatewayClient.mjs`、`index.mjs`、`core/agent/providers.py`。
+- 提交：`4bb4d507`、`a0f9b011`、`0461f037`、`1dd2ba89`。
+
+## 4. 当前 fresh 验证证据
+
+在 `HEAD=b6f1b8ab`、`origin/main=95d54952` 上重新执行：
+
+- Python：`811` passed，`1` skipped。
+- 根目录 Node：`864/864` passed。
+- Electron App：`381/381` passed。
+- `npm audit --omit=dev`：`0 vulnerabilities`。
+- Vite production build：PASS（保留已知大 chunk warning）。
+- Agent Worker build + `agent-worker.v1` self-test：PASS。
+- Agent build gates：dependency、license notice、secret、forbidden tool、ASAR、packaged artifacts、size budgets、CJS self-test 全部 PASS。
+- `git diff --check "$(git merge-base origin/main HEAD)"..HEAD`：PASS。
+- 最新 main 包含关系：`git merge-base --is-ancestor origin/main HEAD` exit `0`。
+- main sync 独立 reviewer：`0 Critical / 0 Important / 0 Minor`。
+
+真实 Electron 验收已经覆盖 provider 保存/刷新、`gpt-5.6-terra` 流式回复、附件矩阵、expanded/collapsed/narrow 布局、精确目标接管与 macOS 30 分钟 Screencast/CPU/RSS。详细证据见：
+
+- `docs/superpowers/verification/2026-07-12-agent-browser-workspace.md`
+- `.superpowers/sdd/clean-room-remediation-live-acceptance.md`
+- `.superpowers/sdd/final-review-fix-report.md`
+
+## 5. 尚未完成且不得误报的 G2 门槛
+
+以下不是当前 source/G1 code review 可以替代的项目：
+
+- 真实 Windows x64 首装、启动、中文路径、端口占用和企业安全软件验收。
+- 真实 Windows installer/update drain/覆盖安装/SQLite migration。
+- Windows 30 分钟 CPU/RSS/Screencast 性能。
+- macOS notarization 与发布产物 readback。
+
+因此当前可以审查和判断 G1/source merge readiness，但不能只凭本机测试宣称 desktop release/G2 完成。
+
+## 6. 下一轮 reviewer 必须重点检查
+
+1. Public Renderer DTO 是否仍可能包含 key、token、绝对路径、CDP websocket、target/generation。
+2. Provider direct/proxy route、redirect、origin、AsyncLocalStorage 并发与 Gateway unrouted fetch 是否有绕过。
+3. Prepared intent、allow-session、重复决策、崩溃/取消/恢复是否恰好一个终态。
+4. BrowserBinding ownership、popup/child target、Chrome restart、两任务并发、foreground/cleanup 是否串任务。
+5. Screencast start/stop/switch/collapse/reopen/open-real-window 是否存在迟到帧、孤儿 pump/socket 或错误 target。
+6. Attachment staging 是否有 symlink/TOCTOU/path leak/类型伪装/跨 turn 复用。
+7. UI 是否满足底部居中 composer、footer provider selector、预览、收起不影响任务语义。
+8. build gates 是否检查真实产物而非只检查源码字符串；notice 只可称 smoke gate。
+9. 合并 `main` 的四个冲突文件是否同时保留 update/titlebar/key 状态与 Agent/Browser 行为。
+
+## 7. 审查与修复规则
+
+- 审查阶段只读，不切 HEAD、不 stage、不修改、不清理运行目录、不 push/PR。
+- 每条 finding 必须给出 `file:line`、触发场景、影响、现有测试为何没挡住、最小修法和回归测试。
+- 外部 reviewer 的结论必须由 Codex 对照源码和可复现实验核验，不能直接采信。
+- 有效 Critical/Important 必须先写失败回归测试，再做最小修复，然后独立复审。
+- G1 与 G2 必须分开给 verdict。
