@@ -127,4 +127,4 @@ Result:
 - `app/scripts/after-pack.test.js`: resource-path regression now targets `requireAgentWorkerResource`.
 - `app/scripts/agent-build-gates.test.js`: fixture uses the valid FileSet; added invalid glob-in-`from` regression.
 
-Fix commit SHA: TBD
+Fix commit SHA: eb5dc8ea (`fix(agent): align worker extraResource fileset`)
