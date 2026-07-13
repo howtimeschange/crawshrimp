@@ -420,3 +420,11 @@ contextBridge.exposeInMainWorld('cs', {
   offLog:   ()   => ipcRenderer.removeAllListeners('log'),
   offStatus:()   => ipcRenderer.removeAllListeners('status'),
 })
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports.__test = {
+    apiBase,
+    rememberApiConnectionFromStatus,
+    apiCall,
+  }
+}

@@ -2,6 +2,8 @@
 
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const vm = require('node:vm')
 
 const {
   normalizeLocalApiBase,
@@ -14,6 +16,13 @@ test('normalizeLocalApiBase accepts only explicit-port loopback HTTP origins', (
   assert.equal(normalizeLocalApiBase('http://127.0.0.1:18765', FALLBACK), 'http://127.0.0.1:18765')
   assert.equal(normalizeLocalApiBase('http://localhost:18765', FALLBACK), 'http://localhost:18765')
   assert.equal(normalizeLocalApiBase('http://[::1]:18765', FALLBACK), 'http://[::1]:18765')
+})
+
+test('normalizeLocalApiBase accepts explicit default port while rejecting an omitted port', () => {
+  assert.equal(normalizeLocalApiBase('http://127.0.0.1:80', FALLBACK), 'http://127.0.0.1')
+  assert.equal(normalizeLocalApiBase('http://localhost:80', FALLBACK), 'http://localhost')
+  assert.equal(normalizeLocalApiBase('http://[::1]:80', FALLBACK), 'http://[::1]')
+  assert.equal(normalizeLocalApiBase('http://127.0.0.1', FALLBACK), FALLBACK)
 })
 
 test('normalizeLocalApiBase rejects unsafe bases and returns the safe fallback', () => {
@@ -55,6 +64,9 @@ test('buildLocalApiUrl rejects absolute, scheme-relative, and backslash request 
   const rejected = [
     'http://evil.test/agent/providers',
     'https://evil.test/agent/providers',
+    'ftp://evil.test/agent/providers',
+    'data:text/plain,secret',
+    'mailto:ops@example.test',
     '//evil.test/agent/providers',
     '\\\\evil.test\\agent',
     '/agent\\providers',
@@ -67,4 +79,147 @@ test('buildLocalApiUrl rejects absolute, scheme-relative, and backslash request 
       requestPath,
     )
   }
+})
+
+function createLocalStorage(initial = {}) {
+  const values = new Map(Object.entries(initial))
+  const writes = []
+  const removals = []
+  return {
+    values,
+    writes,
+    removals,
+    api: {
+      getItem: key => values.get(key) || '',
+      setItem: (key, value) => {
+        writes.push([key, String(value)])
+        values.set(key, String(value))
+      },
+      removeItem: key => {
+        removals.push(key)
+        values.delete(key)
+      },
+    },
+  }
+}
+
+function loadPreloadHarness(options = {}) {
+  const source = fs.readFileSync('app/src/preload.js', 'utf8')
+  const exposed = { value: null }
+  const invokes = []
+  const fetches = []
+  const storage = createLocalStorage(options.storage)
+  const ipcResponses = options.ipcResponses || {}
+  const security = options.security || { normalizeLocalApiBase, buildLocalApiUrl }
+
+  const sandbox = {
+    require: specifier => {
+      if (specifier === 'electron') {
+        return {
+          contextBridge: {
+            exposeInMainWorld: (_key, value) => {
+              exposed.value = value
+            },
+          },
+          ipcRenderer: {
+            invoke: async (channel, ...args) => {
+              invokes.push({ channel, args })
+              if (Object.prototype.hasOwnProperty.call(ipcResponses, channel)) {
+                const response = ipcResponses[channel]
+                return typeof response === 'function' ? response(...args) : response
+              }
+              throw new Error(`Error invoking remote method '${channel}': Error: No handler registered for '${channel}'`)
+            },
+            on: () => {},
+            removeListener: () => {},
+            removeAllListeners: () => {},
+          },
+        }
+      }
+      if (specifier === './preloadApiSecurity') return security
+      throw new Error(`unexpected require: ${specifier}`)
+    },
+    window: {
+      location: { search: options.search || '' },
+      localStorage: storage.api,
+    },
+    URL,
+    URLSearchParams,
+    fetch: async (url, requestOptions) => {
+      fetches.push({ url, options: requestOptions })
+      return {
+        ok: true,
+        headers: { get: () => 'application/json' },
+        json: async () => ({ ok: true }),
+        text: async () => '{"ok":true}',
+      }
+    },
+    module: { exports: {} },
+    exports: {},
+  }
+
+  vm.runInNewContext(source, sandbox, { filename: 'app/src/preload.js' })
+  assert.ok(exposed.value)
+  return { cs: exposed.value, moduleExports: sandbox.module.exports, storage, invokes, fetches }
+}
+
+test('preload ignores unsafe query API bases without storing them', () => {
+  const harness = loadPreloadHarness({
+    search: '?api_base=http%3A%2F%2Fevil.test%3A18765',
+  })
+
+  assert.equal(harness.cs.getApiBase(), FALLBACK)
+  assert.equal(harness.storage.values.has('crawshrimp.apiBase'), false)
+  assert.deepEqual(harness.storage.writes, [])
+})
+
+test('preload removes unsafe stored API bases immediately', () => {
+  const harness = loadPreloadHarness({
+    storage: { 'crawshrimp.apiBase': 'http://evil.test:18765' },
+  })
+
+  assert.equal(harness.cs.getApiBase(), FALLBACK)
+  assert.equal(harness.storage.values.has('crawshrimp.apiBase'), false)
+  assert.deepEqual(harness.storage.removals, ['crawshrimp.apiBase'])
+})
+
+test('preload stores normalized safe query and status bases with query precedence', async () => {
+  const queryHarness = loadPreloadHarness({
+    search: '?api_base=http%3A%2F%2Flocalhost%3A18765%2F',
+    storage: { 'crawshrimp.apiBase': 'http://127.0.0.1:18765' },
+  })
+
+  assert.equal(queryHarness.cs.getApiBase(), 'http://localhost:18765')
+  assert.equal(queryHarness.storage.values.get('crawshrimp.apiBase'), 'http://localhost:18765')
+
+  const statusHarness = loadPreloadHarness({
+    ipcResponses: {
+      'get-status': { apiBase: 'http://[::1]:18765/' },
+      'get-api-token': '',
+    },
+  })
+
+  await statusHarness.cs.getStatus()
+  assert.equal(statusHarness.storage.values.get('crawshrimp.apiBase'), 'http://[::1]:18765')
+})
+
+test('preload rejects unsafe request paths before token lookup, body serialization, or fetch', async () => {
+  const harness = loadPreloadHarness()
+  let serialized = false
+
+  await assert.rejects(
+    () => harness.moduleExports.__test.apiCall('POST', 'ftp://evil.test/agent/providers', {
+      api_key: {
+        toJSON: () => {
+          serialized = true
+          return 'should-not-serialize'
+        },
+      },
+    }),
+    /local API request path/i,
+  )
+
+  assert.equal(serialized, false)
+  assert.equal(harness.invokes.some(invoke => invoke.channel === 'get-api-token'), false)
+  assert.equal(harness.fetches.length, 0)
 })
