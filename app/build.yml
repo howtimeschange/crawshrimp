@@ -73,8 +73,10 @@ files:
 
 extraResources:
   # Agent Worker runtime entry consumed by packaged Electron Main.
-  - from: "dist/agent-worker/**/*"
+  - from: "dist/agent-worker"
     to: agent-worker
+    filter:
+      - "index.cjs"
   # Python scripts (core/ + adapters/)
   - from: "../core"
     to: python-scripts/core

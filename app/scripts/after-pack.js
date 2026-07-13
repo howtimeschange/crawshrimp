@@ -40,7 +40,6 @@ const REQUIRED_ASAR_ENTRIES = [
   'package.json',
   'THIRD_PARTY_NOTICES.txt',
   'dist/renderer',
-  'dist/agent-worker/index.cjs',
 ]
 
 const FORBIDDEN_ASAR_ENTRIES = [
@@ -153,7 +152,6 @@ function requirePackagedAppAsar(resourcesPath) {
   if (forbidden.length) {
     throw new Error(`[after-pack] ${forbidden[0]} must not be packaged inside app.asar`)
   }
-  requireAgentWorkerResource(resourcesPath)
 }
 
 function requireAgentWorkerResource(resourcesPath, options = {}) {

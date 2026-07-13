@@ -48,8 +48,10 @@ function withFixture(callback) {
     fs.writeFileSync(path.join(root, 'build.yml'), [
       'asar: true',
       'extraResources:',
-      '  - from: "dist/agent-worker/**/*"',
+      '  - from: "dist/agent-worker"',
       '    to: agent-worker',
+      '    filter:',
+      '      - "index.cjs"',
       '  - from: "../core"',
       '    to: python-scripts/core',
       'asarUnpack:',
@@ -105,6 +107,24 @@ test('ASAR config is explicit and keeps Python resources unpacked outside app.as
   assert.throws(() => assertAsarConfig(root), /asar must be explicitly enabled/)
 }))
 
+test('ASAR config rejects glob-in-from for agent worker extraResource', () => withFixture(root => {
+  fs.writeFileSync(path.join(root, 'build.yml'), [
+    'asar: true',
+    'extraResources:',
+    '  - from: "dist/agent-worker/**/*"',
+    '    to: agent-worker',
+    '  - from: "../core"',
+    '    to: python-scripts/core',
+    'asarUnpack:',
+    '  - "**/*.node"',
+  ].join('\n'))
+
+  assert.throws(
+    () => assertAsarConfig(root),
+    /agent worker extraResource must use from: dist\/agent-worker/
+  )
+}))
+
 test('packaged ASAR artifact gate inspects real app.asar contents when present', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-build-gates-asar-'))
 
@@ -113,16 +133,14 @@ test('packaged ASAR artifact gate inspects real app.asar contents when present',
     const source = path.join(root, 'asar-source')
     fs.mkdirSync(path.join(resources), { recursive: true })
     fs.mkdirSync(path.join(source, 'src'), { recursive: true })
-    fs.mkdirSync(path.join(source, 'dist', 'renderer'), { recursive: true })
     fs.writeFileSync(path.join(source, 'src', 'main.js'), '')
     fs.writeFileSync(path.join(source, 'package.json'), '{}')
     fs.writeFileSync(path.join(source, 'THIRD_PARTY_NOTICES.txt'), '')
-    fs.writeFileSync(path.join(source, 'dist', 'renderer', 'index.html'), '')
     await asar.createPackage(source, path.join(resources, 'app.asar'))
 
     assert.throws(
       () => assertPackagedAsarArtifacts(root),
-      /dist\/agent-worker\/index\.cjs/
+      /dist\/renderer/
     )
   } finally {
     fs.rmSync(root, { recursive: true, force: true })

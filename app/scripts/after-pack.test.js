@@ -149,30 +149,28 @@ test('requirePackagedAppAsar rejects ASAR missing release-critical entries', asy
   try {
     const source = path.join(tmp, 'source')
     fs.mkdirSync(path.join(source, 'src'), { recursive: true })
-    fs.mkdirSync(path.join(source, 'dist', 'renderer'), { recursive: true })
     fs.writeFileSync(path.join(source, 'src', 'main.js'), '')
     fs.writeFileSync(path.join(source, 'package.json'), '{}')
     fs.writeFileSync(path.join(source, 'THIRD_PARTY_NOTICES.txt'), '')
-    fs.writeFileSync(path.join(source, 'dist', 'renderer', 'index.html'), '')
     await createAsarPackage(source, path.join(tmp, 'app.asar'))
 
     assert.throws(
       () => requirePackagedAppAsar(tmp),
-      /dist\/agent-worker\/index\.cjs/
+      /dist\/renderer/
     )
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
 
-test('requirePackagedAppAsar rejects ASAR-only agent worker missing runtime resource entry', async () => {
+test('requireAgentWorkerResource rejects ASAR-only agent worker missing runtime resource entry', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-resources-'))
 
   try {
     await createResourcesWithAgentWorkerAsar(tmp)
 
     assert.throws(
-      () => requirePackagedAppAsar(tmp),
+      () => requireAgentWorkerResource(tmp),
       /\[after-pack\] packaged Agent Worker runtime resource missing: .*agent-worker[/\\]index\.cjs/
     )
   } finally {

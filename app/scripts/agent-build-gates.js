@@ -114,10 +114,60 @@ function assertAsarConfig(appRoot = process.cwd()) {
   if (!/extraResources:[\s\S]*to:\s*python-scripts/m.test(buildYml)) {
     throw new Error('python scripts must remain extraResources outside app.asar')
   }
-  if (!/extraResources:[\s\S]*from:\s*["']?dist\/agent-worker\/\*\*\/\*["']?[\s\S]*to:\s*["']?agent-worker["']?/m.test(buildYml)) {
+  const agentWorkerResource = findAgentWorkerExtraResource(buildYml)
+  if (!agentWorkerResource) {
     throw new Error('agent worker must be packaged as Resources/agent-worker for packaged Main spawn')
   }
+  if (agentWorkerResource.from !== 'dist/agent-worker') {
+    throw new Error('agent worker extraResource must use from: dist/agent-worker')
+  }
+  if (agentWorkerResource.to !== 'agent-worker') {
+    throw new Error('agent worker extraResource must use to: agent-worker')
+  }
+  if (!agentWorkerResource.filter.includes('index.cjs')) {
+    throw new Error('agent worker extraResource filter must include index.cjs')
+  }
   return true
+}
+
+function findAgentWorkerExtraResource(buildYml) {
+  const body = getTopLevelYamlBlock(buildYml, 'extraResources')
+  if (!body) return null
+  const itemMatches = body.matchAll(/^\s*-\s+from:\s*(?<from>.+?)\s*\n(?<rest>(?:^\s{4,}.+\n?)*)/gm)
+  for (const match of itemMatches) {
+    const rest = match.groups.rest || ''
+    const toMatch = /^\s{4}to:\s*(?<to>.+?)\s*$/m.exec(rest)
+    const filterMatch = /^\s{4}filter:\s*\n(?<items>(?:^\s{6}-\s*.+\n?)*)/m.exec(rest)
+    const resource = {
+      from: cleanYamlScalar(match.groups.from),
+      to: cleanYamlScalar(toMatch && toMatch.groups.to),
+      filter: [],
+    }
+    if (filterMatch) {
+      resource.filter = Array.from(filterMatch.groups.items.matchAll(/^\s{6}-\s*(?<item>.+?)\s*$/gm), item => cleanYamlScalar(item.groups.item))
+    }
+    if (resource.to === 'agent-worker' || resource.from.startsWith('dist/agent-worker')) {
+      return resource
+    }
+  }
+  return null
+}
+
+function getTopLevelYamlBlock(buildYml, key) {
+  const lines = String(buildYml).split(/\r?\n/)
+  const start = lines.findIndex(line => line === `${key}:`)
+  if (start === -1) return ''
+  const body = []
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (/^[A-Za-z][\w-]*:\s*$/.test(line)) break
+    body.push(line)
+  }
+  return `${body.join('\n')}\n`
+}
+
+function cleanYamlScalar(value = '') {
+  return String(value).trim().replace(/^['"]|['"]$/g, '')
 }
 
 function findPackagedResourceDirs(appRoot = process.cwd()) {
