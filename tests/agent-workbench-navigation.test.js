@@ -55,9 +55,24 @@ test('Agent workbench does not inject demo events by default and preserves appro
   assert.doesNotMatch(source, /decision === 'reject' \? 'reject' : 'allow_once'/)
   assert.match(source, /decideApproval\(approval\.approval_id,\s*safeDecision\)/)
   assert.doesNotMatch(source, /decideApproval\(approval\.approval_id,\s*decision\)/)
-  assert.match(source, /applyTurnQueued\(state,\s*sessionId,\s*turn\)/)
+  assert.match(source, /applyTurnQueued\(state,\s*sessionId,\s*turn(?:,\s*content)?\)/)
   assert.match(main, /\['allow_once', 'allow_session', 'reject'\]/)
   assert.match(main, /decision must be allow_once, allow_session, or reject/)
+})
+
+test('Agent workbench projects accepted user content only after startTurn resolves', () => {
+  const source = read('app/src/renderer/views/AgentWorkbench.vue')
+  const submitTurn = source.match(/async function submitTurn\(payload = \{\}\) \{[\s\S]*?\n}\n\nasync function pollEvents/)?.[0] || ''
+  const catchBlock = submitTurn.match(/} catch \(error\) \{[\s\S]*?connection\.error = error\?\.message \|\| '启动智能体失败'[\s\S]*?\n  \}/)?.[0] || ''
+
+  assert.match(submitTurn, /const content = String\(payload\.content \?\? draft\.value\)\.trim\(\)/)
+  assert.match(submitTurn, /const turn = await window\.cs\.agent\.startTurn\(sessionId,\s*buildStartTurnDto\(state,\s*content,\s*attachmentIds\)\)/)
+  assert.match(submitTurn, /ObjectAssign\(state,\s*applyTurnQueued\(state,\s*sessionId,\s*turn,\s*content\)\)/)
+  assert.ok(
+    submitTurn.indexOf('await window.cs.agent.startTurn') < submitTurn.indexOf('applyTurnQueued(state, sessionId, turn, content)'),
+    'accepted user message must be projected only after startTurn resolves',
+  )
+  assert.doesNotMatch(catchBlock, /applyTurnQueued/)
 })
 
 test('Agent workbench sends cloneable DTOs and uses local approval events without backend sequence numbers', () => {

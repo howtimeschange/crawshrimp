@@ -114,12 +114,24 @@ export function updateAgentModel(state, model = {}) {
   }
 }
 
-export function applyTurnQueued(state, sessionId, turn = {}) {
+export function applyTurnQueued(state, sessionId, turn = {}, userContent) {
   const safeSessionId = String(sessionId || state?.selectedSessionId || '').trim() || 'local-agent-session'
   const sessions = { ...(state.sessions || {}) }
   const current = cloneSession(sessions[safeSessionId] || createSessionState(safeSessionId))
   current.turnId = String(turn.turn_id || turn.turnId || current.turnId || '')
   current.runStatus = String(turn.status || turn.state || 'queued')
+  const text = String(userContent || '').trim()
+  if (text && current.turnId) {
+    const id = `user-${current.turnId}`
+    if (!current.messages.some(message => message.id === id)) {
+      current.messages.push({
+        id,
+        role: 'user',
+        text,
+        sequence: 0,
+      })
+    }
+  }
   sessions[safeSessionId] = current
   return projectSelectedState({
     ...state,

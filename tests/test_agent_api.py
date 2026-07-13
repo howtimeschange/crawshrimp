@@ -188,6 +188,39 @@ class AgentWorkerApiTests(unittest.TestCase):
         for retained in ("target-raw-python", "target-camel-python", "runtime-generation-python", "sk-python-token", "credential-python"):
             self.assertIn(retained, serialized_stored)
 
+    def test_public_message_delta_keeps_live_stream_fields_without_worker_token(self):
+        token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-live-message")["token"]
+        headers = [(b"x-crawshrimp-worker-token", token.encode("utf-8")), (b"content-type", b"application/json")]
+        event = {
+            "event_id": "assistant-turn-live-delta-1",
+            "idempotency_key": "idem-assistant-turn-live-delta-1",
+            "type": "message_delta",
+            "payload": {
+                "message_id": "assistant-turn-live",
+                "role": "assistant",
+                "delta": "LIVE-IPC-OK",
+                "token": "must-not-cross",
+            },
+        }
+
+        appended = self._api_request("POST", f"/agent/worker/turns/{self.turn['turn_id']}/events", event, headers=headers)
+        listed = self._api_request("GET", f"/agent/turns/{self.turn['turn_id']}/events")
+
+        self.assertEqual(appended[0], 200)
+        self.assertEqual(listed[0], 200)
+        public_event = next(item for item in listed[1]["events"] if item["event_id"] == "assistant-turn-live-delta-1")
+        self.assertEqual(
+            public_event["payload"],
+            {
+                "message_id": "assistant-turn-live",
+                "role": "assistant",
+                "delta": "LIVE-IPC-OK",
+            },
+        )
+        serialized_public = json.dumps(public_event, ensure_ascii=False)
+        self.assertNotIn("token", serialized_public)
+        self.assertNotIn("must-not-cross", serialized_public)
+
     def test_public_unknown_event_drops_evidence_hashes_without_mutating_audit_event(self):
         token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-unknown-poison")["token"]
         headers = [(b"x-crawshrimp-worker-token", token.encode("utf-8")), (b"content-type", b"application/json")]

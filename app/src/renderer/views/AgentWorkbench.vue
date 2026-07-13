@@ -200,7 +200,7 @@ async function submitTurn(payload = {}) {
   try {
     const sessionId = await ensureSession()
     const turn = await window.cs.agent.startTurn(sessionId, buildStartTurnDto(state, content, attachmentIds))
-    ObjectAssign(state, applyTurnQueued(state, sessionId, turn))
+    ObjectAssign(state, applyTurnQueued(state, sessionId, turn, content))
     draft.value = ''
     composerRef.value?.clearAttachments()
     state.composer.submitting = false

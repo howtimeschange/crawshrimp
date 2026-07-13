@@ -137,6 +137,20 @@ test('queued turn update projects selected session busy state before polling eve
   assert.equal(next.runStatus, 'queued')
 })
 
+test('queued turn update projects one accepted user message after start succeeds', () => {
+  const state = selectAgentSession(emptyAgentWorkbenchState(), 'session-a')
+
+  let next = applyTurnQueued(state, 'session-a', { turn_id: 'turn-a', status: 'queued' }, '只回复：LIVE-IPC-OK')
+  next = applyTurnQueued(next, 'session-a', { turn_id: 'turn-a', status: 'queued' }, '只回复：LIVE-IPC-OK')
+
+  assert.deepEqual(next.sessions['session-a'].messages, [{
+    id: 'user-turn-a',
+    role: 'user',
+    text: '只回复：LIVE-IPC-OK',
+    sequence: 0,
+  }])
+})
+
 test('start turn DTO is structured-cloneable and only carries allowed primitive fields', () => {
   const reactiveLikeState = {
     mode: 'auto',

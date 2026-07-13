@@ -179,3 +179,40 @@ test('main approval protection fetches evidence bytes from public API approval e
   }
   assert.doesNotThrow(() => structuredClone(result))
 })
+
+test('main protection keeps production message delta stream clone-safe through reducer', async () => {
+  const { emptyAgentWorkbenchState, reduceAgentEvents } = await import('./renderer/utils/agentWorkbenchState.js')
+  const protectAgentEventsForRenderer = createProtectAgentEventsForRenderer({
+    readApprovalEvidenceForApproval: async () => null,
+  })
+  const event = {
+    event_id: 'assistant-turn-live-delta-1',
+    type: 'message_delta',
+    payload: {
+      message_id: 'assistant-turn-live',
+      role: 'assistant',
+      delta: 'LIVE-IPC-OK',
+      token: 'must-not-cross',
+    },
+  }
+
+  const protectedEvents = await protectAgentEventsForRenderer([event])
+  const state = reduceAgentEvents(emptyAgentWorkbenchState(), protectedEvents)
+
+  assert.deepEqual(protectedEvents, [{
+    event_id: 'assistant-turn-live-delta-1',
+    type: 'message_delta',
+    payload: {
+      message_id: 'assistant-turn-live',
+      role: 'assistant',
+      delta: 'LIVE-IPC-OK',
+    },
+  }])
+  assert.deepEqual(state.messages, [{
+    id: 'assistant-turn-live',
+    role: 'assistant',
+    text: 'LIVE-IPC-OK',
+    sequence: 0,
+  }])
+  assert.doesNotThrow(() => structuredClone(protectedEvents))
+})

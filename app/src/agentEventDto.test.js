@@ -430,3 +430,26 @@ test('event list normalization accepts array and envelope forms', () => {
     cursor: 3,
   })
 })
+
+test('message delta events preserve public stream fields while dropping worker token', () => {
+  const event = {
+    event_id: 'assistant-turn-live-delta-1',
+    type: 'message_delta',
+    payload: {
+      message_id: 'assistant-turn-live',
+      role: 'assistant',
+      delta: 'LIVE-IPC-OK',
+      token: 'must-not-cross',
+    },
+  }
+
+  assert.deepEqual(normalizeAgentEventForRenderer(event), {
+    event_id: 'assistant-turn-live-delta-1',
+    type: 'message_delta',
+    payload: {
+      message_id: 'assistant-turn-live',
+      role: 'assistant',
+      delta: 'LIVE-IPC-OK',
+    },
+  })
+})
