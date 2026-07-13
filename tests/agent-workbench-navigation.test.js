@@ -71,6 +71,8 @@ test('Agent workbench approval decisions capture the original session and poll t
   assert.match(source, /buildLocalApprovalDecisionEvent\(approval\.approval_id,\s*safeDecision,\s*\{ sessionId: approvalSessionId,\s*turnId: approvalTurnId \}\)/)
   assert.match(source, /await pollEvents\(\{ sessionId: approvalSessionId,\s*turnId: approvalTurnId \}\)/)
   assert.match(source, /async function pollEvents\(target = \{\}\)/)
+  assert.match(source, /routeAgentEventsForTurn\(events,\s*\{ sessionId,\s*turnId \}\)/)
+  assert.doesNotMatch(source, /reduceAgentEvents\(state,\s*events\)/)
 })
 
 test('Provider settings expose agent provider panel without raw image-key fallback', () => {

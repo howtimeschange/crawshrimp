@@ -8,6 +8,7 @@ import {
   currentTurnCursor,
   emptyAgentWorkbenchState,
   reduceAgentEvents,
+  routeAgentEventsForTurn,
   selectAgentSession,
 } from './agentWorkbenchState.js'
 
@@ -292,4 +293,54 @@ test('authoritative terminal run statuses clear binding while nonterminal status
     ])
     assert.equal(state.sessions[`session-${status}`].browser_binding_id, `bb-${status}`, `${status} should keep binding`)
   }
+})
+
+test('targeted backend events without session id are routed to the requested session', () => {
+  let state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-a'), [
+    {
+      sequence: 5,
+      session_id: 'session-a',
+      turn_id: 'turn-a',
+      type: 'approval_required',
+      payload: { approval_id: 'ap-a', browser_binding_id: 'bb-a' },
+    },
+  ])
+  state = selectAgentSession(state, 'session-b')
+  state = reduceAgentEvents(state, [
+    {
+      sequence: 1,
+      session_id: 'session-b',
+      turn_id: 'turn-b',
+      type: 'approval_required',
+      payload: { approval_id: 'ap-b', browser_binding_id: 'bb-b' },
+    },
+  ])
+
+  const routed = routeAgentEventsForTurn([
+    { sequence: 6, turn_id: 'turn-a', type: 'turn_status', payload: { status: 'running' } },
+  ], { sessionId: 'session-a', turnId: 'turn-a' })
+  state = reduceAgentEvents(state, routed)
+
+  assert.equal(state.selectedSessionId, 'session-b')
+  assert.equal(state.sessions['session-a'].runStatus, 'running')
+  assert.equal(state.sessions['session-a'].lastSequence, 6)
+  assert.equal(state.sessions['session-b'].pendingApproval.approval_id, 'ap-b')
+  assert.equal(state.sessions['session-b'].runStatus, 'idle')
+  assert.equal(state.sessions['session-b'].lastSequence, 1)
+  assert.equal(currentTurnCursor(state), 1)
+})
+
+test('targeted backend event routing rejects mismatched turn or session ids', () => {
+  assert.throws(
+    () => routeAgentEventsForTurn([
+      { sequence: 6, turn_id: 'turn-other', type: 'turn_status', payload: { status: 'running' } },
+    ], { sessionId: 'session-a', turnId: 'turn-a' }),
+    /agent event turn mismatch/
+  )
+  assert.throws(
+    () => routeAgentEventsForTurn([
+      { sequence: 6, session_id: 'session-b', turn_id: 'turn-a', type: 'turn_status', payload: { status: 'running' } },
+    ], { sessionId: 'session-a', turnId: 'turn-a' }),
+    /agent event session mismatch/
+  )
 })

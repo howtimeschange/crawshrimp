@@ -101,6 +101,7 @@ import {
   buildStartTurnDto,
   emptyAgentWorkbenchState,
   reduceAgentEvents,
+  routeAgentEventsForTurn,
   selectAgentSession,
   updateAgentModel,
   currentTurnCursor,
@@ -251,7 +252,7 @@ async function pollEvents(target = {}) {
   try {
     const payload = await window.cs.agent.listEvents(turnId, currentTurnCursor(state, { sessionId, turnId }))
     const events = Array.isArray(payload) ? payload : (payload.events || [])
-    ObjectAssign(state, reduceAgentEvents(state, events))
+    ObjectAssign(state, reduceAgentEvents(state, routeAgentEventsForTurn(events, { sessionId, turnId })))
     connection.reconnecting = false
   } catch (error) {
     connection.reconnecting = true

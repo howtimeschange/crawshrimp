@@ -65,6 +65,24 @@ export function buildLocalApprovalDecisionEvent(approvalId, decision, target = {
   }
 }
 
+export function routeAgentEventsForTurn(events = [], target = {}) {
+  const sessionId = String(target.sessionId || target.session_id || '').trim()
+  const turnId = String(target.turnId || target.turn_id || '').trim()
+  if (!sessionId || !turnId) return Array.isArray(events) ? events : []
+  return (Array.isArray(events) ? events : []).map((event = {}) => {
+    const eventTurnId = String(event.turn_id || event.turnId || '').trim()
+    if (eventTurnId && eventTurnId !== turnId) {
+      throw new Error(`agent event turn mismatch: expected ${turnId}, got ${eventTurnId}`)
+    }
+    const eventSessionId = String(event.session_id || event.sessionId || '').trim()
+    if (eventSessionId && eventSessionId !== sessionId) {
+      throw new Error(`agent event session mismatch: expected ${sessionId}, got ${eventSessionId}`)
+    }
+    if (eventSessionId) return event
+    return { ...event, session_id: sessionId }
+  })
+}
+
 export function selectAgentSession(state, sessionId) {
   const safeSessionId = String(sessionId || '').trim() || 'local-agent-session'
   const sessions = { ...(state.sessions || {}) }
