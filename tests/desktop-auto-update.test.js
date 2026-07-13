@@ -25,13 +25,16 @@ test('desktop updater dependency and state service are restored', () => {
   const preload = readRepoFile('app/src/preload.js')
 
   assert.equal(packageJson.dependencies['electron-updater'], '6.8.9')
+  assert.equal(packageJson.crawshrimpUpdateFeedUrl, 'https://updates.crawshrimp.com/')
   assert.equal(fs.existsSync(updateServicePath), true)
   assert.match(updateService, /autoDownload = false/)
   assert.match(updateService, /autoInstallOnAppQuit = false/)
   assert.match(main, /require\('electron-updater'\)/)
+  assert.match(main, /resolveUpdateFeedUrl/)
+  assert.match(main, /configuredFeedUrl: APP_METADATA\.crawshrimpUpdateFeedUrl/)
   assert.match(main, /createUpdateService/)
   assert.match(main, /createUpdateInstallCoordinator/)
-  assert.match(main, /15000/)
+  assert.match(main, /createUpdateCheckScheduler/)
   assert.match(main, /update:get-status/)
   assert.match(main, /update:check/)
   assert.match(main, /update:download/)
@@ -42,6 +45,22 @@ test('desktop updater dependency and state service are restored', () => {
   assert.match(preload, /installUpdate/)
   assert.match(preload, /onUpdateStatus/)
   assert.doesNotMatch(preload, /setFeedURL/)
+})
+
+test('desktop schedules resilient automatic update checks and visible availability notifications', () => {
+  const main = readRepoFile('app/src/main.js')
+  const startup = main.slice(main.indexOf('app.whenReady().then(async () => {'), main.indexOf("app.on('window-all-closed'"))
+
+  assert.match(main, /createUpdateCheckScheduler/)
+  assert.match(main, /notifyUpdateAvailable/)
+  assert.match(main, /browser-window-focus/)
+  assert.match(main, /powerMonitor\.on\('resume'/)
+  assert.match(main, /updateCheckScheduler\.onAppFocus\(\)/)
+  assert.match(main, /updateCheckScheduler\.dispose\(\)/)
+  assert.ok(
+    startup.indexOf('scheduleInitialUpdateCheck()') < startup.indexOf('await ensureDesktopServicesStarted()'),
+    'automatic update scheduling does not wait for backend startup'
+  )
 })
 
 test('desktop packages the supported Electron 43.1.0 runtime', () => {
@@ -62,7 +81,7 @@ test('desktop CI uses the Node floor required by Electron 43', () => {
   const workflow = readRepoFile('.github/workflows/build-desktop.yml')
   const nodeSetupVersions = workflow.match(/node-version:\s*["']?22\.12\.0["']?/g) || []
 
-  assert.equal(nodeSetupVersions.length, 2)
+  assert.equal(nodeSetupVersions.length, 3)
 })
 
 test('manual update check after download refreshes readiness but returns updater status shape', () => {
@@ -83,7 +102,7 @@ test('update install recovery resets lifecycle state before restarting desktop s
   const main = readRepoFile('app/src/main.js')
   const coordinatorOptions = main.slice(
     main.indexOf('const updateCoordinator = createUpdateInstallCoordinator'),
-    main.indexOf('let scheduledUpdateCheck = null'),
+    main.indexOf('const updateCheckScheduler = createUpdateCheckScheduler'),
   )
 
   assert.match(lifecycle, /recoverFromUpdateInstallFailure/)
@@ -170,6 +189,19 @@ test('renderer shell wires the collapsible update footer without remounting cont
   assert.match(contentTemplate, /<TaskRunner/)
   assert.doesNotMatch(contentTemplate, /sidebarCollapsed/)
   assert.doesNotMatch(app, /currentVersion:\s*['"][0-9]+\.[0-9]+\.[0-9]+/)
+})
+
+test('titlebar reserves the macOS window-control area only on macOS', () => {
+  const app = readRepoFile('app/src/renderer/App.vue')
+
+  assert.match(app, /const isMacTitlebar = \/mac\//)
+  assert.match(app, /'titlebar-macos': isMacTitlebar/)
+  assert.match(cssRule(app, '.titlebar'), /padding:\s*0 20px 0 12px/)
+  assert.match(cssRule(app, '.titlebar-macos .titlebar'), /padding-left:\s*88px/)
+  assert.match(cssRule(app, '.sidebar-collapsed .titlebar'), /padding-left:\s*0/)
+  assert.match(cssRule(app, '.titlebar-macos.sidebar-collapsed .titlebar'), /padding-left:\s*88px/)
+  assert.match(cssRule(app, '.sidebar-collapsed .brand'), /margin-left:\s*0/)
+  assert.match(cssRule(app, '.titlebar-macos.sidebar-collapsed .brand'), /margin-left:\s*-32px/)
 })
 
 test('collapsed primary navigation exposes immediate hover and keyboard tooltips', () => {
@@ -273,53 +305,79 @@ test('desktop workflow validates update metadata before upload and formal public
   assert.match(workflow, /node app\/scripts\/validate-update-artifacts\.js release-assets --formal-release --version "\$\{APP_VERSION\}"/)
 })
 
-test('desktop workflow keeps rolling release manual installer only', () => {
+test('desktop workflow mirrors verified updater artifacts to Cloudflare R2 before GitHub publication', () => {
+  const workflow = readRepoFile('.github/workflows/build-desktop.yml')
+  const r2JobStart = workflow.indexOf('publish-cloudflare-r2:')
+  const versionJobStart = workflow.indexOf('publish-version-release:')
+  const r2Job = workflow.slice(r2JobStart, versionJobStart)
+  const versionJob = workflow.slice(versionJobStart)
+
+  assert.ok(r2JobStart !== -1, 'Cloudflare R2 publication job is present')
+  assert.match(r2Job, /needs: build/)
+  assert.match(r2Job, /CLOUDFLARE_API_TOKEN: \$\{\{ secrets\.CLOUDFLARE_R2_API_TOKEN \}\}/)
+  assert.match(r2Job, /CLOUDFLARE_ACCOUNT_ID: \$\{\{ secrets\.CLOUDFLARE_ACCOUNT_ID \}\}/)
+  assert.match(r2Job, /CLOUDFLARE_R2_BUCKET: crawshrimp-desktop-updates/)
+  assert.match(r2Job, /r2 object put/)
+  assert.match(r2Job, /public, max-age=31536000, immutable/)
+  assert.match(r2Job, /no-cache, max-age=0, must-revalidate/)
+  assert.match(r2Job, /find release-assets\/macos -type f/)
+  assert.match(r2Job, /find release-assets\/windows -type f/)
+  assert.doesNotMatch(r2Job, /find release-assets -type f/)
+  assert.match(r2Job, /latest-mac\.yml/)
+  assert.match(r2Job, /latest\.yml/)
+  assert.match(versionJob, /needs: \[build, publish-cloudflare-r2\]/)
+})
+
+test('desktop workflow keeps GitHub updater bridge assets for pre-R2 clients', () => {
   const workflow = readRepoFile('.github/workflows/build-desktop.yml')
   const rollingStep = workflow.slice(
     workflow.indexOf('name: Publish rolling release'),
-    workflow.indexOf('publish-version-release:'),
+    workflow.indexOf('publish-cloudflare-r2:'),
   )
 
-  assert.match(rollingStep, /manual_assets=\(/)
+  assert.match(rollingStep, /bridge_assets=\(/)
   assert.match(rollingStep, /release-assets\/macos\/\*\.dmg/)
+  assert.match(rollingStep, /release-assets\/macos\/\*\.zip/)
+  assert.match(rollingStep, /release-assets\/macos\/\*\.zip\.blockmap/)
+  assert.match(rollingStep, /release-assets\/macos\/latest-mac\.yml/)
   assert.match(rollingStep, /release-assets\/windows\/\*\.exe/)
-  assert.match(rollingStep, /gh release create desktop-latest[\s\S]*"\$\{manual_assets\[@\]\}"[\s\S]*--latest=false/)
-  assert.doesNotMatch(rollingStep, /release-assets\/macos\/\*\s*\\/)
-  assert.doesNotMatch(rollingStep, /release-assets\/windows\/\*\s*\\/)
-  assert.doesNotMatch(rollingStep, /latest\*\.yml/)
-  assert.doesNotMatch(rollingStep, /\*\.zip/)
-  assert.doesNotMatch(rollingStep, /\*\.blockmap/)
+  assert.match(rollingStep, /release-assets\/windows\/\*\.exe\.blockmap/)
+  assert.match(rollingStep, /release-assets\/windows\/latest\.yml/)
+  assert.match(rollingStep, /gh release create desktop-latest[\s\S]*"\$\{bridge_assets\[@\]\}"[\s\S]*--latest=false/)
 })
 
-test('desktop workflow validates manual installer assets before rolling release mutation', () => {
+test('desktop workflow validates GitHub updater bridge assets before rolling release mutation', () => {
   const workflow = readRepoFile('.github/workflows/build-desktop.yml')
   const rollingJob = workflow.slice(
     workflow.indexOf('publish-release:'),
-    workflow.indexOf('publish-version-release:'),
+    workflow.indexOf('publish-cloudflare-r2:'),
   )
-  const validateIndex = rollingJob.indexOf('name: Validate manual installer assets')
+  const validateIndex = rollingJob.indexOf('name: Validate GitHub updater bridge assets')
   const publishIndex = rollingJob.indexOf('name: Publish rolling release')
 
-  assert.ok(validateIndex !== -1, 'manual installer validation step is present')
-  assert.ok(validateIndex < publishIndex, 'manual installers are validated before rolling release mutation')
-  assert.match(rollingJob, /expected-manual-assets\.txt/)
+  assert.ok(validateIndex !== -1, 'GitHub updater bridge validation step is present')
+  assert.ok(validateIndex < publishIndex, 'bridge assets are validated before rolling release mutation')
+  assert.match(rollingJob, /expected-bridge-assets\.txt/)
   assert.match(rollingJob, /crawshrimp-v\$\{APP_VERSION\}-mac-arm64\.dmg/)
   assert.match(rollingJob, /crawshrimp-v\$\{APP_VERSION\}-mac-x64\.dmg/)
   assert.match(rollingJob, /crawshrimp-v\$\{APP_VERSION\}-win-x64\.exe/)
+  assert.match(rollingJob, /crawshrimp-v\$\{APP_VERSION\}-win-x64\.exe\.blockmap/)
+  assert.match(rollingJob, /latest-mac\.yml/)
+  assert.match(rollingJob, /latest\.yml/)
 })
 
 test('desktop workflow updates desktop-latest in place and verifies its moved tag without delete-first mutation', () => {
   const workflow = readRepoFile('.github/workflows/build-desktop.yml')
   const rollingJob = workflow.slice(
     workflow.indexOf('publish-release:'),
-    workflow.indexOf('publish-version-release:'),
+    workflow.indexOf('publish-cloudflare-r2:'),
   )
   const versionReleaseDependencyIndex = rollingJob.indexOf('needs: publish-version-release')
-  const manualValidationIndex = rollingJob.indexOf('name: Validate manual installer assets')
+  const bridgeValidationIndex = rollingJob.indexOf('name: Validate GitHub updater bridge assets')
   const publishIndex = rollingJob.indexOf('name: Publish rolling release')
   const existingReleaseUploadIndex = rollingJob.indexOf('gh release upload desktop-latest')
   const newReleaseCreateIndex = rollingJob.indexOf('gh release create desktop-latest')
-  const finalAssetValidationIndex = rollingJob.indexOf('Unexpected desktop-latest manual asset set')
+  const finalAssetValidationIndex = rollingJob.indexOf('Unexpected desktop-latest GitHub updater bridge asset set')
   const tagMovementIndex = rollingJob.indexOf('git push --force origin "${GITHUB_SHA}:refs/tags/desktop-latest"')
   const tagReadbackIndex = rollingJob.indexOf('git ls-remote --refs origin refs/tags/desktop-latest')
 
@@ -327,10 +385,10 @@ test('desktop workflow updates desktop-latest in place and verifies its moved ta
   assert.match(rollingJob, /gh release upload desktop-latest[\s\S]*--clobber/)
   assert.match(rollingJob, /gh release create desktop-latest[\s\S]*--target "\$\{GITHUB_SHA\}"[\s\S]*--latest=false/)
   assert.match(rollingJob, /gh release view desktop-latest --json assets/)
-  assert.match(rollingJob, /Unexpected desktop-latest manual asset set/)
+  assert.match(rollingJob, /Unexpected desktop-latest GitHub updater bridge asset set/)
   assert.ok(versionReleaseDependencyIndex !== -1, 'rolling publication waits for version release success')
-  assert.ok(versionReleaseDependencyIndex < manualValidationIndex, 'version release succeeds before manual asset preflight')
-  assert.ok(manualValidationIndex < publishIndex, 'manual assets are prevalidated before rolling mutation')
+  assert.ok(versionReleaseDependencyIndex < bridgeValidationIndex, 'version release succeeds before bridge asset preflight')
+  assert.ok(bridgeValidationIndex < publishIndex, 'bridge assets are prevalidated before rolling mutation')
   assert.ok(existingReleaseUploadIndex < finalAssetValidationIndex, 'existing release updates converge on final asset verification')
   assert.ok(newReleaseCreateIndex < finalAssetValidationIndex, 'new release creation converges on final asset verification')
   assert.ok(finalAssetValidationIndex < tagMovementIndex, 'rolling assets are verified before moving the tag')
@@ -348,7 +406,7 @@ test('desktop workflow gates rolling release mutation on exact stable tag and pa
   const workflow = readRepoFile('.github/workflows/build-desktop.yml')
   const rollingJob = workflow.slice(
     workflow.indexOf('publish-release:'),
-    workflow.indexOf('publish-version-release:'),
+    workflow.indexOf('publish-cloudflare-r2:'),
   )
   const gateIndex = rollingJob.indexOf('name: Validate release tag and package version')
   const publishIndex = rollingJob.indexOf('name: Publish rolling release')
@@ -418,6 +476,8 @@ test('desktop update release checklist captures required acceptance evidence wit
 test('README documents desktop update install semantics and footer decisions', () => {
   const readme = readRepoFile('README.md')
 
+  assert.match(readme, /updates\.crawshrimp\.com/)
+  assert.match(readme, /Cloudflare R2/)
   assert.match(readme, /bridge 版本/)
   assert.match(readme, /不需要卸载旧版/)
   assert.match(readme, /Windows 使用 NSIS 在原安装路径就地更新/)
@@ -430,7 +490,7 @@ test('README documents desktop update install semantics and footer decisions', (
   assert.match(readme, /侧边栏底部默认只显示当前版本/)
   assert.match(readme, /只有检测到可用更新时才显示 `更新`/)
   assert.match(readme, /具体脚本视图后，侧边栏保持展开/)
-  assert.match(readme, /desktop-latest` 只用于手动 QA\/bridge 安装包/)
-  assert.match(readme, /应用内稳定更新只读取正式 `vX\.Y\.Z` Release/)
+  assert.match(readme, /desktop-latest` 用于手动 QA\/bridge 安装包/)
+  assert.match(readme, /优先读取 `https:\/\/updates\.crawshrimp\.com\/` 的 Cloudflare R2 元数据，失败时自动回退 GitHub/)
   assert.doesNotMatch(readme, /应用内自动更新当前保持关闭/)
 })
