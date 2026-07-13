@@ -2417,14 +2417,14 @@ async function refreshDynamicParamPatches() {
       dynamicParamProbeError.value = ''
       return
     }
-    const currentTabId = await resolveCurrentTabId(probeParams)
-    if (mode === 'current' && !currentTabId) {
+    const currentTabRef = await resolveCurrentTabRef(probeParams)
+    if (mode === 'current' && !currentTabRef) {
       dynamicParamPatches.value = {}
       dynamicParamProbeError.value = ''
       return
     }
     const res = await window.cs.probeTaskParams(props.adapterId, task.task_id, probeParams, {
-      current_tab_id: currentTabId,
+      current_tab_ref: currentTabRef,
     })
     if (requestToken !== dynamicParamProbeToken) return
     if (!res?.ok) throw new Error(extractProbeErrorMessage(res) || '页面筛选项探测失败')
@@ -2564,15 +2564,21 @@ async function saveInstanceDraftParamsNow(targetUid = String(props.instanceUid |
   }
 }
 
-async function resolveCurrentTabId(params) {
-  let currentTabId = ''
+function isBrowserDevCurrentTabUnsupportedError(error) {
+  return Boolean(error?.devBridge) && String(error?.message || '').includes('浏览器开发模式不支持当前 Chrome 标签页模式')
+}
+
+async function resolveCurrentTabRef(params) {
+  let currentTabRef = ''
   if (String(params.mode || '').trim().toLowerCase() === 'current') {
     try {
       const tab = await window.cs.getCurrentChromeTab?.()
-      if (tab?.id) currentTabId = String(tab.id)
-    } catch {}
+      if (tab?.tab_ref) currentTabRef = String(tab.tab_ref)
+    } catch (error) {
+      if (isBrowserDevCurrentTabUnsupportedError(error)) throw error
+    }
   }
-  return currentTabId
+  return currentTabRef
 }
 
 function resetRunUi() {
@@ -2653,17 +2659,17 @@ async function stopCurrentTask() {
 }
 
 async function startTaskRun(params, pendingMessage) {
-  const currentTabId = await resolveCurrentTabId(params)
+  const currentTabRef = await resolveCurrentTabRef(params)
   let r
   if (props.instanceUid) {
     await window.cs.updateTaskInstance(props.instanceUid, { params })
     r = await window.cs.runTaskInstance(props.instanceUid, {
       params,
-      current_tab_id: currentTabId,
+      current_tab_ref: currentTabRef,
     })
   } else {
     r = await window.cs.runTask(props.adapterId, props.task.task_id, params, {
-      current_tab_id: currentTabId,
+      current_tab_ref: currentTabRef,
     })
   }
   if (!r.ok) throw new Error(r.message || JSON.stringify(r))

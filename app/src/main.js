@@ -36,6 +36,7 @@ const { buildAgentWorkerEnv } = require('./agentWorkerProcess')
 const { buildPublicDesktopStatus, buildPublicLaunchChromeResult } = require('./desktopStatus')
 const { BrowserMediaManager, resolveTargetWebSocket } = require('./browserMediaManager')
 const { createCdpSession } = require('./screencastPump')
+const { createOpaqueTabRefStore } = require('./opaqueTabRefs')
 const {
   protectAgentAttachmentSelectionForRenderer,
 } = require('./agentAttachmentsMain')
@@ -68,6 +69,8 @@ let preferredCrawshrimpDataDir = ''
 let desktopServicesStartupPromise = null
 let dataDirRecoveryInfo = { recovered: false, from: '', to: '', errors: [] }
 let mainToken = ''
+const currentTabRefs = createOpaqueTabRefStore({ oneShot: true })
+const currentTabRefCleanupOwners = new WeakSet()
 
 function normalizePathForIdentity(rawPath = '') {
   const resolved = path.resolve(String(rawPath || ''))
@@ -209,6 +212,22 @@ async function resolveCurrentChromeTab() {
   }
 
   return null
+}
+
+function tabRefOwnerFromEvent(event) {
+  return event?.sender
+}
+
+function resolveCurrentTabRefForBackend(event, options = {}) {
+  return currentTabRefs.resolveOption(tabRefOwnerFromEvent(event), options || {})
+}
+
+function attachCurrentTabRefOwnerCleanup(owner) {
+  if (!owner || currentTabRefCleanupOwners.has(owner)) return
+  currentTabRefCleanupOwners.add(owner)
+  const cleanup = () => currentTabRefs.purgeOwner(owner)
+  owner.once?.('destroyed', cleanup)
+  owner.once?.('render-process-gone', cleanup)
 }
 
 // ── Path helpers ──────────────────────────────────────────────────────────────
@@ -824,7 +843,10 @@ function createWindow() {
     mainWindow.loadFile(getRendererIndexPath())
   }
 
-  mainWindow.on('closed', () => { mainWindow = null })
+  mainWindow.on('closed', () => {
+    currentTabRefs.purgeOwner(mainWindow?.webContents)
+    mainWindow = null
+  })
 }
 
 // ── FastAPI backend ────────────────────────────────────────────────────────────
@@ -2415,9 +2437,13 @@ secureHandle('browser:open-real-window', async (event, bindingId) => {
 secureHandle('get-chrome-tabs', async () => {
   try { return await apiCall('GET', '/settings/chrome-tabs') } catch { return [] }
 })
-secureHandle('get-current-chrome-tab', async () => {
+secureHandle('get-current-chrome-tab', async (event) => {
   try {
-    return await resolveCurrentChromeTab()
+    const tab = await resolveCurrentChromeTab()
+    if (!tab) return null
+    const owner = tabRefOwnerFromEvent(event)
+    attachCurrentTabRefOwnerCleanup(owner)
+    return currentTabRefs.issue(owner, tab)
   } catch {
     return null
   }
@@ -2586,8 +2612,11 @@ secureHandle('get-task-instance', async (_, instanceUid) =>
   apiCall('GET', `/task-instances/${encodeURIComponent(String(instanceUid || ''))}`))
 secureHandle('update-task-instance', async (_, instanceUid, payload) =>
   apiCall('PATCH', `/task-instances/${encodeURIComponent(String(instanceUid || ''))}`, payload || {}))
-secureHandle('run-task-instance', async (_, instanceUid, options = {}) =>
-  apiCall('POST', `/task-instances/${encodeURIComponent(String(instanceUid || ''))}/run`, options || {}))
+secureHandle('run-task-instance', async (event, instanceUid, options = {}) =>
+  apiCall('POST', `/task-instances/${encodeURIComponent(String(instanceUid || ''))}/run`, {
+    ...(options || {}),
+    current_tab_id: resolveCurrentTabRefForBackend(event, options),
+  }))
 secureHandle('list-task-schedules', async (_, query = {}) =>
   apiCall('GET', `/task-schedules?${new URLSearchParams(query || {})}`))
 secureHandle('create-task-schedule', async (_, payload) =>
@@ -2626,15 +2655,15 @@ secureHandle('create-ai-image-asset', async (_, payload) =>
   apiCall('POST', '/ai-image/assets', payload || {}))
 secureHandle('create-ai-image-canvas', async (_, payload) =>
   apiCall('POST', '/ai-image/canvases', payload || {}))
-secureHandle('probe-task-params', async (_, aid, tid, params, options) =>
+secureHandle('probe-task-params', async (event, aid, tid, params, options) =>
   apiCall('POST', `/tasks/${aid}/${tid}/params/probe`, {
     params: params || {},
-    current_tab_id: options?.current_tab_id || '',
+    current_tab_id: resolveCurrentTabRefForBackend(event, options),
   }))
-secureHandle('run-task', async (_, aid, tid, params, options) =>
+secureHandle('run-task', async (event, aid, tid, params, options) =>
   apiCall('POST', `/tasks/${aid}/${tid}/run`, {
     params: params || {},
-    current_tab_id: options?.current_tab_id || '',
+    current_tab_id: resolveCurrentTabRefForBackend(event, options),
   }))
 secureHandle('pause-task', async (_, aid, tid, instanceUid = '') => {
   const uid = String(instanceUid || '').trim()

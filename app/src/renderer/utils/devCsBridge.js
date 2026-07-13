@@ -4,6 +4,7 @@ const API_BASE_STORAGE_KEY = 'crawshrimp.apiBase'
 const LOCAL_PROMPT_LIBRARY_STORAGE_KEY = 'crawshrimp.localPromptLibraries.v1'
 const TOKEN_QUERY_KEYS = ['crawshrimp_token', 'api_token', 'token']
 const API_BASE_QUERY_KEYS = ['crawshrimp_api_base', 'api_base']
+const UNSUPPORTED_CURRENT_TAB_MESSAGE = '浏览器开发模式不支持当前 Chrome 标签页模式；请使用 Electron 应用壳，或切换为新标签页模式。'
 let discoveredApiBase = ''
 let apiTokenCache = ''
 
@@ -67,6 +68,14 @@ function apiToken() {
 
 function devModeError(message) {
   return Object.assign(new Error(message), { devBridge: true })
+}
+
+function isCurrentTabMode(params = {}) {
+  return String(params?.mode || '').trim().toLowerCase() === 'current'
+}
+
+function assertCurrentTabModeSupported(params = {}) {
+  if (isCurrentTabMode(params)) throw devModeError(UNSUPPORTED_CURRENT_TAB_MESSAGE)
 }
 
 async function parseResponse(response) {
@@ -302,8 +311,7 @@ export function createDevCsBridge() {
     launchChrome: async () => ({ ok: false, error: '浏览器开发模式不负责启动 Chrome，请使用 Electron 开发壳' }),
     checkChrome: async () => ({ ok: Boolean((await apiCall('GET', '/health'))?.chrome) }),
     getCurrentChromeTab: async () => {
-      const tabs = await apiCall('GET', '/settings/chrome-tabs')
-      return Array.isArray(tabs) ? (tabs[0] || null) : null
+      throw devModeError(UNSUPPORTED_CURRENT_TAB_MESSAGE)
     },
     agent: Object.freeze({
       createSession: (payload = {}) => apiCall('POST', '/agent/sessions', payload || {}),
@@ -334,7 +342,10 @@ export function createDevCsBridge() {
     createTaskInstance: (payload) => apiCall('POST', '/task-instances', payload || {}),
     getTaskInstance: (uid) => apiCall('GET', `/task-instances/${encodePathPart(uid)}`),
     updateTaskInstance: (uid, payload) => apiCall('PATCH', `/task-instances/${encodePathPart(uid)}`, payload || {}),
-    runTaskInstance: (uid, options = {}) => apiCall('POST', `/task-instances/${encodePathPart(uid)}/run`, options || {}),
+    runTaskInstance: async (uid, options = {}) => {
+      assertCurrentTabModeSupported(options?.params || {})
+      return apiCall('POST', `/task-instances/${encodePathPart(uid)}/run`, options || {})
+    },
     listTaskSchedules: (query = {}) => apiCall('GET', `/task-schedules?${queryString(query)}`),
     createTaskSchedule: (payload) => apiCall('POST', '/task-schedules', payload || {}),
     getTaskSchedule: (uid) => apiCall('GET', `/task-schedules/${encodePathPart(uid)}`),
@@ -355,14 +366,18 @@ export function createDevCsBridge() {
     createAiImageAsset: (payload) => apiCall('POST', '/ai-image/assets', payload || {}),
     createAiImageCanvas: (payload) => apiCall('POST', '/ai-image/canvases', payload || {}),
 
-    probeTaskParams: (aid, tid, params, options = {}) => apiCall('POST', `/tasks/${encodePathPart(aid)}/${encodePathPart(tid)}/params/probe`, {
-      params: params || {},
-      current_tab_id: options.current_tab_id || '',
-    }),
-    runTask: (aid, tid, params, options = {}) => apiCall('POST', `/tasks/${encodePathPart(aid)}/${encodePathPart(tid)}/run`, {
-      params: params || {},
-      current_tab_id: options.current_tab_id || '',
-    }),
+    probeTaskParams: async (aid, tid, params) => {
+      assertCurrentTabModeSupported(params || {})
+      return apiCall('POST', `/tasks/${encodePathPart(aid)}/${encodePathPart(tid)}/params/probe`, {
+        params: params || {},
+      })
+    },
+    runTask: async (aid, tid, params) => {
+      assertCurrentTabModeSupported(params || {})
+      return apiCall('POST', `/tasks/${encodePathPart(aid)}/${encodePathPart(tid)}/run`, {
+        params: params || {},
+      })
+    },
     pauseTask: (aid, tid, instanceUid = '') => {
       const uid = String(instanceUid || '').trim()
       return uid

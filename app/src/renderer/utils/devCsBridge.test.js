@@ -1,9 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createDevCsBridge } from './devCsBridge.js'
 
-const source = fs.readFileSync('src/renderer/utils/devCsBridge.js', 'utf8')
-const rendererEntry = fs.readFileSync('src/renderer/main.js', 'utf8')
+const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
+const source = fs.readFileSync(path.join(appRoot, 'src/renderer/utils/devCsBridge.js'), 'utf8')
+const rendererEntry = fs.readFileSync(path.join(appRoot, 'src/renderer/main.js'), 'utf8')
+const taskRunnerSource = fs.readFileSync(path.join(appRoot, 'src/renderer/views/TaskRunner.vue'), 'utf8')
+const unsupportedCurrentTabMessage = '浏览器开发模式不支持当前 Chrome 标签页模式；请使用 Electron 应用壳，或切换为新标签页模式。'
 
 test('dev browser bridge installs only when preload bridge is missing', () => {
   assert.match(source, /window\.cs \|\| !isLocalRenderer\(\)/)
@@ -46,4 +52,28 @@ test('dev browser bridge exposes disabled no-op desktop updater methods', () => 
   assert.match(source, /downloadUpdate: async \(\) => disabledUpdateStatus\(\)/)
   assert.match(source, /installUpdate: async \(\) => \(\{ ok: false, error: '浏览器开发模式不能安装桌面更新。' \}\)/)
   assert.match(source, /onUpdateStatus: \(\) => \(\) => \{\}/)
+})
+
+test('dev browser bridge fails current-tab probe and run explicitly', async () => {
+  const bridge = createDevCsBridge()
+
+  await assert.rejects(
+    () => bridge.getCurrentChromeTab(),
+    error => error?.devBridge === true && error.message === unsupportedCurrentTabMessage,
+  )
+  await assert.rejects(
+    () => bridge.probeTaskParams('temu', 'goods', { mode: 'current' }, { current_tab_ref: 'tabref_public' }),
+    error => error?.devBridge === true && error.message === unsupportedCurrentTabMessage,
+  )
+  await assert.rejects(
+    () => bridge.runTask('temu', 'goods', { mode: 'current' }, { current_tab_ref: 'tabref_public' }),
+    error => error?.devBridge === true && error.message === unsupportedCurrentTabMessage,
+  )
+})
+
+test('TaskRunner propagates browser-dev current-tab errors for probe and run paths', () => {
+  assert.match(taskRunnerSource, /function isBrowserDevCurrentTabUnsupportedError/)
+  assert.match(taskRunnerSource, /if \(isBrowserDevCurrentTabUnsupportedError\(error\)\) throw error/)
+  assert.match(taskRunnerSource, /const currentTabRef = await resolveCurrentTabRef\(probeParams\)/)
+  assert.match(taskRunnerSource, /const currentTabRef = await resolveCurrentTabRef\(params\)/)
 })

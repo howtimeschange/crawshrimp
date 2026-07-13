@@ -22,6 +22,12 @@ test('renderer bundle contains no CDP websocket or provider secret fields', () =
   }
 })
 
+test('renderer bundle no longer carries raw current Chrome target identifiers', () => {
+  for (const forbidden of ['current_tab_id', 'currentTabId']) {
+    assert.equal(scanRendererBundle(appRoot, forbidden), false, `renderer bundle leaked ${forbidden}`)
+  }
+})
+
 test('agent worker excludes generic coding-agent and shell/file tool imports', () => {
   assert.doesNotThrow(() => assertForbiddenToolSurface(appRoot))
 })

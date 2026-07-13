@@ -18,6 +18,7 @@ from core.agent.store import AgentStore
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire
 from core.agent.capabilities.scripts import CapabilityBindingError, ScriptCapabilities
 from core.agent.capabilities import scripts as scripts_module
+from core.agent.capabilities.chrome import ChromeCapabilities
 from core.models import AdapterManifest, TaskDefinition
 
 
@@ -78,6 +79,34 @@ class AgentC1ToolTests(unittest.TestCase):
         for canonical_id in EXPECTED_C1_IDS:
             with self.subTest(canonical_id=canonical_id):
                 self.assertEqual(canonical_id_for_wire(canonical_id.replace(".", "_")), canonical_id)
+
+    def test_chrome_list_tabs_exposes_no_target_or_cdp_selector_values(self):
+        with patch("core.agent.capabilities.chrome.get_bridge") as get_bridge:
+            get_bridge.return_value.get_tabs.return_value = [
+                {
+                    "id": "target-raw-secret",
+                    "type": "page",
+                    "title": "Seller Center",
+                    "url": "https://seller.example.test/orders",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/target-raw-secret",
+                }
+            ]
+
+            result = ChromeCapabilities().list_tabs(self.session_a["session_id"])
+
+        self.assertEqual(result, {
+            "tabs": [
+                {
+                    "type": "page",
+                    "title": "Seller Center",
+                    "url": "https://seller.example.test/orders",
+                }
+            ]
+        })
+        serialized = json.dumps(result, ensure_ascii=False)
+        self.assertNotIn("target-raw-secret", serialized)
+        self.assertNotIn("webSocketDebuggerUrl", serialized)
+        self.assertNotIn("9222", serialized)
 
     def test_run_requires_capability_ref_from_same_session(self):
         scripts = ScriptCapabilities(

@@ -15,7 +15,6 @@ class ChromeCapabilities:
         for tab in tabs:
             visible.append(
                 {
-                    "id": str(tab.get("id") or ""),
                     "type": str(tab.get("type") or ""),
                     "title": str(tab.get("title") or ""),
                     "url": str(tab.get("url") or ""),
