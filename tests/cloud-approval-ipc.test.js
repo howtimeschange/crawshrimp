@@ -1,10 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import vm from 'node:vm'
 
 const ROOT = path.resolve(import.meta.dirname, '..')
+const nodeRequire = createRequire(import.meta.url)
+const preloadApiSecurity = nodeRequire(path.join(ROOT, 'app/src/preloadApiSecurity.js'))
 
 function read(relPath) {
   return fs.readFileSync(path.join(ROOT, relPath), 'utf8')
@@ -75,6 +78,7 @@ test('preload fails closed when cloud prompt IPC handlers and token IPC are miss
 
   const sandbox = {
     require: (specifier) => {
+      if (specifier === './preloadApiSecurity') return preloadApiSecurity
       assert.equal(specifier, 'electron')
       return {
         contextBridge: {
