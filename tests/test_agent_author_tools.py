@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from fastapi import HTTPException
+
 from core import adapter_loader, runtime_paths
 from core.agent.capabilities import browser as browser_module
 from core.agent.capabilities.browser import BrowserBindingRequired, BrowserCapabilities
@@ -319,6 +321,9 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.store.close)
         self.addCleanup(self._clear_loader_state)
         self._clear_loader_state()
+        from core import api_server
+
+        self.api_server = api_server
         self.service = AgentService(self.store, data_root=self.root, development_zone=True)
         self.session = self.service.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         self.turn = self.service.create_turn(
@@ -377,17 +382,15 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
         return task, approval
 
     async def _decide_through_product_route(self, approval_id: str, decision: str):
-        from core import api_server
-
-        original = api_server.agent_service
-        api_server.agent_service = self.service
+        original = self.api_server.agent_service
+        self.api_server.agent_service = self.service
         try:
-            return await api_server.decide_agent_approval(
+            return await self.api_server.decide_agent_approval(
                 approval_id,
-                api_server.AgentApprovalDecisionRequest(decision=decision),
+                self.api_server.AgentApprovalDecisionRequest(decision=decision),
             )
         finally:
-            api_server.agent_service = original
+            self.api_server.agent_service = original
 
     def _runtime_adapter_dir(self, adapter_id: str) -> Path:
         return self.root / "adapters" / adapter_id
@@ -525,8 +528,6 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
             call_id="call-install-product-session-policy",
             idem="idem-install-product-session-policy",
         )
-
-        from fastapi import HTTPException
 
         with self.assertRaises(HTTPException) as ctx:
             await self._decide_through_product_route(approval["approval_id"], "allow_session")

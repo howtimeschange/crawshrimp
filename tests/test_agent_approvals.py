@@ -553,7 +553,28 @@ class AgentApprovalTests(unittest.TestCase):
         )
 
         self.assertEqual(status, 200)
-        self.assertEqual(body["state"], "approved")
+        self.assertEqual(
+            body,
+            {
+                "approval_id": ticket["approval_id"],
+                "state": "approved",
+                "decision": "allow_session",
+                "turn_id": self.turn["turn_id"],
+                "tool_call_id": "call-http-session",
+                "canonical_tool": "browser.observe",
+                "scope": "tool_call",
+            },
+        )
+        for private_field in (
+            "args_hash",
+            "artifact_hash",
+            "nonce",
+            "browser_generation",
+            "browser_binding_id",
+            "runtime_generation",
+            "target_generation",
+        ):
+            self.assertNotIn(private_field, body)
 
 
 if __name__ == "__main__":

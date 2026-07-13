@@ -963,6 +963,7 @@ class AgentService:
             "turn_id": approval.get("turn_id", ""),
             "tool_call_id": approval.get("tool_call_id", ""),
             "canonical_tool": approval.get("canonical_tool", ""),
+            "scope": approval.get("scope", ""),
         }
 
     def _prepared_session_grant_identity(self, intent: dict, approval: dict) -> dict:
@@ -1068,7 +1069,8 @@ class AgentService:
         if intent is None:
             ticket = self.store.get_approval(approval_id)
             if ticket["canonical_tool"] != "author.install_adapter":
-                return ApprovalService(self.store).decide(approval_id, normalized)
+                decided = ApprovalService(self.store).decide(approval_id, normalized)
+                return self._public_approval_decision_payload(decided, normalized)
             if normalized == "allow_session":
                 raise ValueError("adapter installation approvals can only be allowed once")
             if normalized == "reject":
