@@ -134,8 +134,12 @@ test('Preload task center fallback stays compatible with Electron sandbox', () =
   assert.doesNotMatch(preload, /require\('https?'\)/)
   assert.match(preload, /fetch\(buildUrl/)
   assert.match(preload, /rememberApiConnectionFromStatus/)
-  assert.match(preload, /delete publicStatus\.apiToken/)
-  assert.match(main, /apiToken:\s*getApiToken\(\)/)
+  assert.doesNotMatch(preload, /TOKEN_STORAGE_KEY/)
+  assert.doesNotMatch(preload, /localStorage\?\.setItem\(.*apiToken/)
+  assert.match(preload, /let apiTokenCache = ''/)
+  assert.match(preload, /const statusToken = String\(await ipcRenderer\.invoke\('get-api-token'\)/)
+  assert.doesNotMatch(main, /apiToken:\s*getApiToken\(\)/)
+  assert.match(main, /secureHandle\('get-api-token', async \(\) => getApiToken\(\)\)/)
 })
 
 test('TaskRunner reads output files from task instance artifacts in instance mode', () => {

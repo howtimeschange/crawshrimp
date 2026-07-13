@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 
 const { buildPublicDesktopStatus } = require('./desktopStatus')
 
-test('buildPublicDesktopStatus includes renderer API token but never Main token', () => {
+test('buildPublicDesktopStatus excludes all tokens from renderer status', () => {
   const status = buildPublicDesktopStatus({
     backendAvailability: { compatible: true, reachable: true },
     backendState: 'ready',
@@ -21,8 +21,9 @@ test('buildPublicDesktopStatus includes renderer API token but never Main token'
   })
   const serialized = JSON.stringify(status)
 
-  assert.equal(status.apiToken, 'renderer-api-token')
+  assert.equal(status.apiToken, undefined)
   assert.equal(status.mainToken, undefined)
+  assert.doesNotMatch(serialized, /renderer-api-token/)
   assert.doesNotMatch(serialized, /main-secret-token/)
 })
 
@@ -94,6 +95,7 @@ test('buildPublicDesktopStatus returns only renderer-safe status fields', () => 
     'pythonBin',
     '"dataDir"',
     'cdpPort',
+    'renderer-api-token',
   ]) {
     assert.doesNotMatch(serialized, new RegExp(forbidden.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   }

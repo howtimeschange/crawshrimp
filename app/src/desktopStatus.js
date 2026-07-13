@@ -43,7 +43,6 @@ function buildPublicDesktopStatus(input = {}) {
     chromeDiagnostic: buildPublicDiagnostic(input.chromeDiagnostic || {}),
     apiPort: input.apiPort,
     apiBase,
-    apiToken: input.apiToken,
     dataDirRecovery: buildPublicRecovery(input.dataDirRecovery || {}),
     dev: Boolean(input.dev),
   }

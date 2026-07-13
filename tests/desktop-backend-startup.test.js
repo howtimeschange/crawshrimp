@@ -150,7 +150,7 @@ test('desktop exposes structured backend diagnostics and one-click recovery', ()
   assert.match(main, /apiDiagnostic: backendController\.getDiagnostics\(\)/)
   assert.match(main, /dataDirRecovery: \{ \.\.\.dataDirRecoveryInfo \}/)
   assert.match(restartBlock, /apiBase: `http:\/\/127\.0\.0\.1:\$\{apiPort\}`/)
-  assert.match(restartBlock, /apiToken: getApiToken\(\)/)
+  assert.doesNotMatch(restartBlock, /apiToken: getApiToken\(\)/)
   assert.match(preload, /restartBackend:\s*\(\) => ipcRenderer\.invoke\('restart-backend'\)/)
   assert.match(preload, /openDiagnosticLog:\s*\(\) => ipcRenderer\.invoke\('open-diagnostic-log'\)/)
 })
@@ -178,6 +178,14 @@ test('desktop classifies CDP health and refuses to spawn into an unknown occupie
   assert.match(main, /probeCdp: \(\) => probeChromeCdp\(\)/)
   assert.match(main, /if \(recovery\.action === 'blocked'\)/)
   assert.match(main, /Chrome stderr:/)
+})
+
+test('desktop launch-chrome IPC returns only public browser status', () => {
+  const main = readRepoFile('app/src/main.js')
+
+  assert.match(main, /function buildPublicLaunchChromeResult\(result = \{\}\)/)
+  assert.match(main, /secureHandle\('launch-chrome', async \(_, customPath\) => buildPublicLaunchChromeResult\(await launchChrome\(customPath \|\| ''\)\)\)/)
+  assert.doesNotMatch(main, /secureHandle\('launch-chrome', async \(_, customPath\) => launchChrome\(customPath \|\| ''\)\)/)
 })
 
 test('desktop renderer exposes backend repair and structured runtime diagnostics', () => {

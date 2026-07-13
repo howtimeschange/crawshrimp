@@ -1199,6 +1199,22 @@ async function performLaunchChrome(customPath = '') {
 
 const launchChrome = createSingleFlightRecovery(performLaunchChrome)
 
+function buildPublicLaunchChromeResult(result = {}) {
+  const publicResult = {
+    ok: Boolean(result?.ok),
+    code: result?.code ? String(result.code) : '',
+    msg: result?.msg ? String(result.msg) : '',
+  }
+  const diagnostic = result?.diagnostic || null
+  if (diagnostic && typeof diagnostic === 'object') {
+    publicResult.diagnostic = {}
+    for (const key of ['ok', 'kind', 'message']) {
+      if (diagnostic[key] !== undefined && diagnostic[key] !== null) publicResult.diagnostic[key] = diagnostic[key]
+    }
+  }
+  return publicResult
+}
+
 // ── HTTP helper (call FastAPI) ─────────────────────────────────────────────────
 
 function apiCall(method, urlPath, body = null, options = {}) {
@@ -1818,7 +1834,6 @@ const restartBackend = createSingleFlightRecovery(async () => {
       chromeDiagnostic: lastChromeDiagnostic,
       apiPort,
       apiBase: `http://127.0.0.1:${apiPort}`,
-      apiToken: getApiToken(),
       dataDirRecovery: { ...dataDirRecoveryInfo },
       dev: IS_DEV,
     }),
@@ -2160,7 +2175,6 @@ async function getDesktopStatus() {
     chromeAvailable,
     chromeDiagnostic: lastChromeDiagnostic,
     apiPort,
-    apiToken: getApiToken(),
     cdpPort: CDP_PORT,
     pythonBin: getPythonBin(),
     dataDir: getCrawshrimpDataDir(),
@@ -2194,7 +2208,8 @@ secureHandle('update:download', async () => {
 })
 secureHandle('update:install', async () => updateCoordinator.requestInstall())
 
-secureHandle('launch-chrome', async (_, customPath) => launchChrome(customPath || ''))
+secureHandle('get-api-token', async () => getApiToken())
+secureHandle('launch-chrome', async (_, customPath) => buildPublicLaunchChromeResult(await launchChrome(customPath || '')))
 secureHandle('check-chrome', async () => ({ ok: (await probeChromeCdp()).ok }))
 
 secureHandle('browser:start-watch', async (event, bindingId) => {

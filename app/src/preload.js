@@ -2,11 +2,11 @@
 const { contextBridge, ipcRenderer } = require('electron')
 
 const DEFAULT_API_BASE = 'http://127.0.0.1:18765'
-const TOKEN_STORAGE_KEY = 'crawshrimp.apiToken'
 const API_BASE_STORAGE_KEY = 'crawshrimp.apiBase'
 const LOCAL_PROMPT_LIBRARY_FALLBACK_STORAGE_KEY = 'crawshrimp.localPromptLibraries.fallback.v1'
-const TOKEN_QUERY_KEYS = ['crawshrimp_token', 'api_token', 'token']
 const API_BASE_QUERY_KEYS = ['crawshrimp_api_base', 'api_base']
+
+let apiTokenCache = ''
 
 function readQueryValue(keys = []) {
   try {
@@ -46,21 +46,19 @@ function apiBase() {
 function rememberApiConnectionFromStatus(status) {
   const port = Number(status?.apiPort || 0)
   const statusBase = String(status?.apiBase || (port ? `http://127.0.0.1:${port}` : '')).trim()
-  const statusToken = String(status?.apiToken || '').trim()
   if (statusBase) writeStorageValue(API_BASE_STORAGE_KEY, statusBase)
-  if (statusToken) writeStorageValue(TOKEN_STORAGE_KEY, statusToken)
-  const publicStatus = { ...(status || {}) }
-  delete publicStatus.apiToken
-  return publicStatus
+  return ipcRenderer.invoke('get-api-token').then(token => {
+    const statusToken = String(token || '').trim()
+    if (statusToken) apiTokenCache = statusToken
+    return { ...(status || {}) }
+  })
 }
 
-function apiToken() {
-  const queryToken = readQueryValue(TOKEN_QUERY_KEYS)
-  if (queryToken) {
-    writeStorageValue(TOKEN_STORAGE_KEY, queryToken)
-    return queryToken
-  }
-  return readStorageValue(TOKEN_STORAGE_KEY)
+async function apiToken() {
+  if (apiTokenCache) return apiTokenCache
+  const statusToken = String(await ipcRenderer.invoke('get-api-token') || '').trim()
+  if (statusToken) apiTokenCache = statusToken
+  return apiTokenCache
 }
 
 function buildUrl(requestPath) {
@@ -81,7 +79,7 @@ async function parseResponse(response) {
 
 async function apiCall(method, requestPath, body) {
   const headers = { Accept: 'application/json' }
-  const token = apiToken()
+  const token = await apiToken()
   if (token) headers['X-Crawshrimp-Token'] = token
   const options = { method, headers }
   if (body !== undefined && body !== null) {
