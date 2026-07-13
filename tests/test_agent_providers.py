@@ -14,9 +14,11 @@ from core.agent.providers import (
     DEFAULT_1XM_BASE_URL,
     DEFAULT_AGENT_MODEL_REF,
     EXPECTED_1XM_MODELS,
+    ProviderDisabledError,
     ProviderNetworkError,
     ProviderService,
     _default_proxy_connection_factory,
+    _provider_endpoint,
     validate_provider_base_url,
 )
 from core.agent.store import AgentStore
@@ -156,6 +158,55 @@ class AgentProviderTests(unittest.TestCase):
         })
         self.assertEqual(seen["url"], "http://127.0.0.1:11434/v1/models")
         self.assertEqual(seen["headers"]["Authorization"], "Bearer sk-custom-secret")
+
+    def test_runtime_provider_for_worker_rejects_disabled_selected_provider_without_fallback(self):
+        provider_id = "custom_disabled"
+        self.service.upsert(
+            {
+                "id": provider_id,
+                "type": "openai_compatible",
+                "display_name": "Disabled Runtime",
+                "enabled": True,
+                "base_url": "https://disabled.example.test/v1",
+                "api_protocol": "openai-completions",
+                "network_profile": "internet",
+                "compat": {"tool_choice_style": "openai_nested"},
+                "models_source": "manual",
+                "models": [{"id": "disabled-model"}],
+            }
+        )
+        self.service.store_credential(provider_id, "sk-disabled-secret")
+        self.service.upsert({"id": provider_id, "enabled": False})
+
+        with self.assertRaisesRegex(ProviderDisabledError, "disabled"):
+            self.service.runtime_provider_for_worker(provider_id, "disabled-model")
+
+        self.assertEqual(self.service.default_model_ref()["provider_id"], "1xm")
+
+    def test_copy_image_key_to_disabled_provider_rejects_before_source_config_read(self):
+        provider_id = "custom_disabled_copy"
+        self.service.upsert(
+            {
+                "id": provider_id,
+                "type": "openai_compatible",
+                "display_name": "Disabled Copy",
+                "enabled": True,
+                "base_url": "https://disabled-copy.example.test/v1",
+                "api_protocol": "openai-completions",
+                "network_profile": "internet",
+                "models_source": "manual",
+                "models": [{"id": "disabled-model"}],
+            }
+        )
+        self.service.upsert({"id": provider_id, "enabled": False})
+        self.service.resolver = lambda *_args, **_kwargs: self.fail("disabled copy must not resolve provider network")
+
+        with patch.object(self.service, "_load_config_for_copy", side_effect=AssertionError("disabled copy must not read source config")):
+            with patch.object(self.service.credentials, "put", side_effect=AssertionError("disabled copy must not store credential")):
+                with self.assertRaisesRegex(ProviderDisabledError, "disabled"):
+                    self.service.copy_image_key_to_credential(provider_id, "ai.1xm.gpt_image_2k_key")
+
+        self.assertIsNone(self.store.get_agent_credential(provider_id))
 
     def test_invalid_provider_config_is_rejected_and_not_persisted(self):
         invalid = {
@@ -521,6 +572,51 @@ class AgentProviderTests(unittest.TestCase):
             conn.tunnels,
             [{"host": "api.example.test", "port": 443, "headers": {"Host": "api.example.test"}}],
         )
+
+    def test_proxy_route_brackets_loopback_ipv6_and_preserves_ipv4(self):
+        ipv6_endpoint = _provider_endpoint(
+            "https://api.example.test/v1",
+            "internet",
+            resolver=lambda host, port, *_args, **_kwargs: [
+                (socket.AF_INET6 if host == "::1" else socket.AF_INET, socket.SOCK_STREAM, None, "", (host if host == "::1" else "93.184.216.34", port)),
+            ],
+            environ={"HTTPS_PROXY": "http://[::1]:29758"},
+        )
+
+        self.assertEqual(ipv6_endpoint["route"].mode, "proxy")
+        self.assertEqual(ipv6_endpoint["route"].proxy_url, "http://[::1]:29758")
+        self.assertEqual(ipv6_endpoint["route"].proxy_origin, "http://[::1]:29758")
+
+        ipv4_endpoint = _provider_endpoint(
+            "https://api.example.test/v1",
+            "internet",
+            resolver=lambda host, port, *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, None, "", (host if host == "127.0.0.1" else "93.184.216.34", port)),
+            ],
+            environ={"HTTPS_PROXY": "http://127.0.0.1:29758"},
+        )
+
+        self.assertEqual(ipv4_endpoint["route"].proxy_url, "http://127.0.0.1:29758")
+        self.assertEqual(ipv4_endpoint["route"].proxy_origin, "http://127.0.0.1:29758")
+
+    def test_proxy_route_rejects_non_loopback_ipv6_and_proxy_credentials(self):
+        with self.assertRaises(ProviderNetworkError):
+            _provider_endpoint(
+                "https://api.example.test/v1",
+                "internet",
+                resolver=lambda host, port, *_args, **_kwargs: [
+                    (socket.AF_INET6, socket.SOCK_STREAM, None, "", ("2001:db8::1", port)),
+                ],
+                environ={"HTTPS_PROXY": "http://[2001:db8::1]:29758"},
+            )
+
+        with self.assertRaises(ProviderNetworkError):
+            _provider_endpoint(
+                "https://api.example.test/v1",
+                "internet",
+                resolver=lambda *_args, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, None, "", ("127.0.0.1", 29758))],
+                environ={"HTTPS_PROXY": "http://user:pass@127.0.0.1:29758"},
+            )
 
 
 class AgentProviderApiTests(unittest.TestCase):

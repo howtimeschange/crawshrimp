@@ -7,15 +7,22 @@ import { adaptProviderPayload, validateBootstrap, createWorkerRuntime } from '..
 import { configureProviders } from '../src/providerRegistry.mjs'
 import { MESSAGE_TYPES, PROTOCOL_VERSION } from '../src/protocol.mjs'
 
-test('1xm payload adapter flattens only a named nested tool choice', () => {
-  assert.deepEqual(adaptProviderPayload('1xm', {
+test('payload adapter flattens tool choice only when provider compat requests flat names', () => {
+  const onexm = { id: '1xm', compat: { tool_choice_style: 'flat_name' } }
+  const customFlat = { id: 'custom-flat', compat: { tool_choice_style: 'flat_name' } }
+  const customNested = { id: 'custom-nested', compat: { tool_choice_style: 'openai_nested' } }
+
+  assert.deepEqual(adaptProviderPayload(onexm, {
     tool_choice: { type: 'function', function: { name: 'scripts_search' } },
   }).tool_choice, { type: 'function', name: 'scripts_search' })
 
-  assert.deepEqual(adaptProviderPayload('1xm', { tool_choice: 'auto' }), { tool_choice: 'auto' })
-  assert.deepEqual(adaptProviderPayload('1xm', { tool_choice: 'none' }), { tool_choice: 'none' })
+  assert.deepEqual(adaptProviderPayload(onexm, { tool_choice: 'auto' }), { tool_choice: 'auto' })
+  assert.deepEqual(adaptProviderPayload(onexm, { tool_choice: 'none' }), { tool_choice: 'none' })
+  assert.deepEqual(adaptProviderPayload(customFlat, {
+    tool_choice: { type: 'function', function: { name: 'scripts_search' } },
+  }).tool_choice, { type: 'function', name: 'scripts_search' })
   assert.deepEqual(
-    adaptProviderPayload('custom-openai-compatible', {
+    adaptProviderPayload(customNested, {
       tool_choice: { type: 'function', function: { name: 'scripts_search' } },
     }).tool_choice,
     { type: 'function', function: { name: 'scripts_search' } },

@@ -16,6 +16,7 @@ warnings.filterwarnings(
 )
 
 from core.agent.models import ModelRef
+from core.agent.providers import ProviderDisabledError
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
 
@@ -902,6 +903,97 @@ class AgentWorkerApiTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "credential origin mismatch"):
             self.service.worker_bootstrap(turn["turn_id"], token)
+
+    def test_disabled_selected_provider_bootstrap_does_not_enter_running_or_touch_runtime_material(self):
+        self.service.upsert_provider(
+            {
+                "id": "custom_disabled_bootstrap",
+                "type": "openai_compatible",
+                "display_name": "Disabled Bootstrap",
+                "enabled": True,
+                "base_url": "https://disabled-bootstrap.example.test/v1",
+                "api_protocol": "openai-completions",
+                "network_profile": "internet",
+                "models_source": "manual",
+                "models": [{"id": "disabled-model"}],
+            }
+        )
+        self.service.store_credential("custom_disabled_bootstrap", "sk-disabled-bootstrap")
+        self.service.upsert_provider({"id": "custom_disabled_bootstrap", "enabled": False})
+        session = self.service.create_session("auto", ModelRef(provider_id="custom_disabled_bootstrap", model_id="disabled-model"))
+        turn = self.service.create_turn(session["session_id"], "inspect disabled", "auto", session["model_ref"])
+        token = self.service.issue_worker_token(turn["turn_id"], process_id="worker-disabled")["token"]
+        self.service.providers.resolver = lambda *_args, **_kwargs: self.fail("disabled bootstrap must not resolve provider network")
+
+        with patch.object(self.service.providers.credentials, "read_for_worker", side_effect=AssertionError("disabled bootstrap must not read credential")):
+            with self.assertRaisesRegex(ProviderDisabledError, "disabled"):
+                self.service.worker_bootstrap(turn["turn_id"], token)
+
+        self.assertEqual(self.store.get_turn(turn["turn_id"])["status"], "queued")
+
+        with self.assertRaisesRegex(Exception, "already consumed"):
+            self.service.worker_bootstrap(turn["turn_id"], token)
+
+        self.assertEqual(self.store.get_turn(turn["turn_id"])["status"], "queued")
+
+    def test_disabled_selected_provider_bootstrap_api_returns_controlled_conflict(self):
+        self.service.upsert_provider(
+            {
+                "id": "custom_disabled_api",
+                "type": "openai_compatible",
+                "display_name": "Disabled API",
+                "enabled": True,
+                "base_url": "https://disabled-api.example.test/v1",
+                "api_protocol": "openai-completions",
+                "network_profile": "internet",
+                "models_source": "manual",
+                "models": [{"id": "disabled-model"}],
+            }
+        )
+        self.service.store_credential("custom_disabled_api", "sk-disabled-api")
+        self.service.upsert_provider({"id": "custom_disabled_api", "enabled": False})
+        session = self.service.create_session("auto", ModelRef(provider_id="custom_disabled_api", model_id="disabled-model"))
+        turn = self.service.create_turn(session["session_id"], "inspect disabled api", "auto", session["model_ref"])
+        token = self.service.issue_worker_token(turn["turn_id"], process_id="worker-disabled-api")["token"]
+        headers = [(b"x-crawshrimp-worker-token", token.encode("utf-8")), (b"content-type", b"application/json")]
+
+        response = self._api_request("POST", f"/agent/worker/turns/{turn['turn_id']}/bootstrap", {}, headers=headers)
+
+        self.assertEqual(response[0], 409)
+        self.assertIn("disabled", json.dumps(response[1], ensure_ascii=False).lower())
+        self.assertNotIn("sk-disabled-api", json.dumps(response[1], ensure_ascii=False))
+        self.assertEqual(self.store.get_turn(turn["turn_id"])["status"], "queued")
+
+    def test_disabled_provider_api_paths_return_controlled_conflict_without_credentials_or_network(self):
+        self.service.upsert_provider(
+            {
+                "id": "custom_disabled_paths",
+                "type": "openai_compatible",
+                "display_name": "Disabled Paths",
+                "enabled": True,
+                "base_url": "https://disabled-paths.example.test/v1",
+                "api_protocol": "openai-completions",
+                "network_profile": "internet",
+                "models_source": "manual",
+                "models": [{"id": "disabled-model"}],
+            }
+        )
+        self.service.upsert_provider({"id": "custom_disabled_paths", "enabled": False})
+        self.service.providers.resolver = lambda *_args, **_kwargs: self.fail("disabled provider path must not resolve provider network")
+
+        with patch.object(self.service.providers, "_load_config_for_copy", side_effect=AssertionError("disabled provider path must not read source config")):
+            credential = self._api_request("POST", "/agent/providers/custom_disabled_paths/credentials", {"api_key": "sk-disabled-paths"})
+            copy_key = self._api_request("POST", "/agent/providers/custom_disabled_paths/copy-image-key", {"source_key": "ai.1xm.gpt_image_2k_key"})
+            refresh = self._api_request("POST", "/agent/providers/custom_disabled_paths/refresh-models", {})
+            test_result = self._api_request("POST", "/agent/providers/custom_disabled_paths/test", {})
+
+        for status, body in [credential, copy_key, refresh, test_result]:
+            self.assertEqual(status, 409)
+            serialized = json.dumps(body, ensure_ascii=False).lower()
+            self.assertIn("disabled", serialized)
+            self.assertNotIn("sk-disabled-paths", serialized)
+
+        self.assertIsNone(self.store.get_agent_credential("custom_disabled_paths"))
 
     def test_abort_and_worker_crash_terminal_transitions_are_single_winner(self):
         token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]

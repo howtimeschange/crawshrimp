@@ -183,16 +183,16 @@ class AgentService:
         turn = self.store.get_turn(turn_id)
         if turn["status"] not in ACTIVE_WORKER_TURN_STATUSES:
             raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
+        provider_id = turn["model_ref"]["provider_id"]
+        runtime_provider = self.providers.runtime_provider_for_worker(provider_id, turn["model_ref"]["model_id"])
+        provider = runtime_provider["provider"]
+        selected_credential = runtime_provider["selected_credential"]
         if turn["status"] == "queued":
             turn = self.store.transition_turn(turn_id, {"queued"}, "running", {
                 **turn.get("checkpoint", {}),
                 "worker_process_id": binding["process_id"],
             })
         tools = build_tool_specs(turn["mode"], development_zone=self.development_zone)
-        provider_id = turn["model_ref"]["provider_id"]
-        runtime_provider = self.providers.runtime_provider_for_worker(provider_id, turn["model_ref"]["model_id"])
-        provider = runtime_provider["provider"]
-        selected_credential = runtime_provider["selected_credential"]
         return {
             "turnId": turn["turn_id"],
             "turn": {

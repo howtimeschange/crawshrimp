@@ -54,7 +54,7 @@ from core.agent.capabilities.scripts import (
     task_execution_fingerprint,
 )
 from core.agent.models import AgentStateConflict, ModelRef, ToolInvocation
-from core.agent.providers import ProviderNetworkError, UnknownProviderError
+from core.agent.providers import ProviderDisabledError, ProviderNetworkError, UnknownProviderError
 from core.agent.service import AgentService
 from core.agent.store import AgentIdempotencyConflict, AgentStore, AgentToolCallInProgress
 from core.config import load_config, patch_config, save_config
@@ -6941,6 +6941,8 @@ def bootstrap_agent_worker_turn(turn_id: str, request: Request):
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
     except (PermissionError, TimeoutError) as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except ProviderDisabledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except AgentStateConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -7141,6 +7143,8 @@ def save_agent_provider_credential(provider_id: str, req: AgentCredentialRequest
         return _get_agent_service().store_credential(provider_id, req.api_key)
     except UnknownProviderError as exc:
         raise HTTPException(status_code=404, detail="agent provider not found") from exc
+    except ProviderDisabledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProviderNetworkError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -7151,6 +7155,8 @@ def copy_image_key_to_agent_provider_credential(provider_id: str, req: AgentImag
         return _get_agent_service().copy_image_key_to_credential(provider_id, req.source_key)
     except UnknownProviderError as exc:
         raise HTTPException(status_code=404, detail="agent provider not found") from exc
+    except ProviderDisabledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -7161,6 +7167,8 @@ def refresh_agent_provider_models(provider_id: str):
         return _get_agent_service().refresh_models(provider_id)
     except UnknownProviderError as exc:
         raise HTTPException(status_code=404, detail="agent provider not found") from exc
+    except ProviderDisabledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProviderNetworkError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -7171,6 +7179,8 @@ def test_agent_provider(provider_id: str):
         return _get_agent_service().test_provider(provider_id)
     except UnknownProviderError as exc:
         raise HTTPException(status_code=404, detail="agent provider not found") from exc
+    except ProviderDisabledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProviderNetworkError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 

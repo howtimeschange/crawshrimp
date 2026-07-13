@@ -122,8 +122,9 @@ function validateAttachmentRef(ref = {}, turnId = '') {
   }
 }
 
-export function adaptProviderPayload(providerId, payload) {
-  if (providerId !== '1xm') return payload
+export function adaptProviderPayload(provider, payload) {
+  const compat = provider?.compat || {}
+  if (compat.tool_choice_style !== 'flat_name') return payload
   const choice = payload?.tool_choice
   if (!choice || typeof choice !== 'object' || !choice.function?.name) return payload
   return { ...payload, tool_choice: { type: choice.type, name: choice.function.name } }

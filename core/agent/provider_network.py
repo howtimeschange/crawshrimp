@@ -139,11 +139,18 @@ def _validate_loopback_proxy(proxy_url: str, resolver=socket.getaddrinfo) -> str
     for address in addresses:
         if not ipaddress.ip_address(address).is_loopback:
             raise ProviderNetworkError("provider proxy must resolve to loopback")
-    return normalize_origin(f"http://{host}:{port}")
+    return normalize_origin(f"http://{_url_host(host)}:{port}")
 
 
 def _redacted_proxy_url(proxy_url: str) -> str:
     parsed = urlparse(proxy_url)
     host = parsed.hostname or ""
     port = parsed.port or 80
-    return f"http://{host}:{port}"
+    return f"http://{_url_host(host)}:{port}"
+
+
+def _url_host(host: str) -> str:
+    value = str(host or "").strip()
+    if value.startswith("[") and value.endswith("]"):
+        return value
+    return f"[{value}]" if ":" in value else value

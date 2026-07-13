@@ -51,7 +51,7 @@ function makeProviderFromModels(configuredModels, bootstrap) {
       for await (const event of configuredModels.streamSimple(model, context, {
         signal,
         tools,
-        onPayload: (payload) => adaptProviderPayload(model.provider, payload),
+        onPayload: (payload) => adaptProviderPayload(model, payload),
       })) {
         yield event
       }

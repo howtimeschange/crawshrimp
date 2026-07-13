@@ -30,6 +30,10 @@ class UnknownProviderError(KeyError):
     pass
 
 
+class ProviderDisabledError(RuntimeError):
+    pass
+
+
 def _is_forbidden_internet_ip(address: str) -> bool:
     return is_forbidden_internet_ip(address)
 
@@ -167,6 +171,8 @@ class ProviderService:
         return self._public_provider(merged)
 
     def copy_image_key_to_credential(self, provider_id: str, source_key: str) -> dict:
+        provider = self._provider_config(provider_id)
+        self._ensure_provider_enabled(provider)
         key_path = str(source_key or "").strip()
         if key_path not in {
             "ai.1xm.gpt_image_2k_key",
@@ -195,6 +201,7 @@ class ProviderService:
 
     def store_credential(self, provider_id: str, api_key: str) -> dict:
         provider = self._provider_config(provider_id)
+        self._ensure_provider_enabled(provider)
         self._validate_provider_config(provider)
         return self.credentials.put(provider_id, api_key, provider["base_url"])
 
@@ -203,6 +210,7 @@ class ProviderService:
 
     def runtime_provider_for_worker(self, provider_id: str, model_id: str) -> dict:
         provider = self._provider_config(provider_id)
+        self._ensure_provider_enabled(provider)
         self._validate_provider_config(provider)
         runtime = {
             "id": provider["id"],
@@ -233,6 +241,7 @@ class ProviderService:
 
     def refresh_models(self, provider_id: str, transport=None, max_redirects: int = 1) -> dict:
         provider = self._provider_config(provider_id)
+        self._ensure_provider_enabled(provider)
         url = provider["base_url"].rstrip("/") + "/models"
         response = self._authorized_request(provider, url, transport or _default_transport, max_redirects)
         payload = response.get("json") or {}
@@ -332,6 +341,10 @@ class ProviderService:
             resolver=self.resolver,
             environ=self.environ,
         )
+
+    def _ensure_provider_enabled(self, provider: dict) -> None:
+        if provider.get("enabled") is False:
+            raise ProviderDisabledError(f"provider {provider.get('id') or ''} is disabled")
 
     def _refreshed_model_ids(self, provider_id: str, remote_models: list[str]) -> list[str]:
         if provider_id == "1xm":
