@@ -46,6 +46,7 @@ from core.agent.approvals import (
     ApprovalStateConflict,
 )
 from core.agent.attachments import AttachmentValidationError
+from core.agent.event_dto import public_agent_events
 from core.agent.capabilities.scripts import (
     CapabilityBindingError,
     TaskExecutionSnapshot,
@@ -6883,7 +6884,7 @@ def get_agent_turn(turn_id: str):
 @app.get("/agent/turns/{turn_id}/events")
 def list_agent_events(turn_id: str, after: int = 0):
     try:
-        return {"events": _get_agent_service().list_events(turn_id, after)}
+        return {"events": public_agent_events(_get_agent_service().list_events(turn_id, after))}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
     except AgentStateConflict as exc:
@@ -7074,7 +7075,8 @@ async def execute_agent_tool(req: AgentToolExecuteRequest):
 @app.post("/agent/approvals")
 def issue_agent_approval(req: AgentApprovalIssueRequest):
     try:
-        return ApprovalService(_get_agent_service().store).issue(req.invocation, req.expires_in, req.scope)
+        approvals = ApprovalService(_get_agent_service().store)
+        return approvals.public_ticket(approvals.issue(req.invocation, req.expires_in, req.scope))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
 

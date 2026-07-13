@@ -58,6 +58,21 @@ class ApprovalService:
         }
         return self.store.create_approval(ticket)
 
+    def public_ticket(self, ticket: dict) -> dict:
+        return {
+            "approval_id": str(ticket.get("approval_id") or ""),
+            "state": str(ticket.get("state") or ""),
+            "session_id": str(ticket.get("session_id") or ""),
+            "turn_id": str(ticket.get("turn_id") or ""),
+            "tool_call_id": str(ticket.get("tool_call_id") or ""),
+            "tool_name": str(ticket.get("tool_name") or ""),
+            "canonical_tool": str(ticket.get("canonical_tool") or ""),
+            "risk_effect_level": str(ticket.get("risk_effect_level") or ""),
+            "risk_egress_level": str(ticket.get("risk_egress_level") or ""),
+            "scope": str(ticket.get("scope") or ""),
+            "expires_at": str(ticket.get("expires_at") or ""),
+        }
+
     def decide(self, approval_id: str, decision: str) -> dict:
         normalized = str(decision or "").strip()
         if normalized in {"allow_once", "allow_session"}:

@@ -33,6 +33,7 @@ const { createUpdateCheckScheduler } = require('./updateCheckScheduler')
 const { evaluateUpdatePlatform, resolveUpdateFeedUrl } = require('./updatePlatform')
 const { createAgentWorkerSupervisor } = require('./agentWorkerSupervisor')
 const { buildAgentWorkerEnv } = require('./agentWorkerProcess')
+const { createProtectAgentEventsForRenderer } = require('./agentEventsMain')
 const { buildPublicDesktopStatus, buildPublicLaunchChromeResult } = require('./desktopStatus')
 const { BrowserMediaManager, resolveTargetWebSocket } = require('./browserMediaManager')
 const { createCdpSession } = require('./screencastPump')
@@ -1346,51 +1347,7 @@ function readApprovalEvidenceForApproval(approvalId, sessionId) {
   return readBackendBytes(`/agent/approvals/${encodeURIComponent(safeApprovalId)}/evidence?${query}`)
 }
 
-async function protectApprovalEvidencePayload(payload = {}) {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload
-  const next = { ...payload }
-  delete next.evidence_url
-  delete next.safe_evidence_url
-  const approvalId = String(next.approval_id || '').trim()
-  const sessionId = String(next.session_id || '').trim()
-  delete next.session_id
-  if (approvalId && sessionId) {
-    try {
-      const evidence = await readApprovalEvidenceForApproval(approvalId, sessionId)
-      next.evidence = {
-        artifact_hash: next.evidence_hash || next.artifact_hash || '',
-        mime: evidence.mime,
-        bytes: evidence.bytes,
-        url: next.url || '',
-        captured_at: next.captured_at || '',
-      }
-    } catch {
-      next.evidence_unavailable = true
-      next.evidence = {
-        artifact_hash: next.evidence_hash || next.artifact_hash || '',
-        evidence_unavailable: true,
-        message: '审批证据截图不可用，请拒绝后重试。',
-        url: next.url || '',
-        captured_at: next.captured_at || '',
-      }
-    }
-  }
-  return next
-}
-
-async function protectAgentEventsForRenderer(events = []) {
-  const source = Array.isArray(events) ? events : (Array.isArray(events?.events) ? events.events : null)
-  if (!source) return events
-  const protectedEvents = await Promise.all(source.map(async event => {
-    if (String(event?.type || '') !== 'approval_required') return event
-    return {
-      ...event,
-      payload: await protectApprovalEvidencePayload(event.payload || {}),
-    }
-  }))
-  if (Array.isArray(events)) return protectedEvents
-  return { ...events, events: protectedEvents }
-}
+const protectAgentEventsForRenderer = createProtectAgentEventsForRenderer({ readApprovalEvidenceForApproval })
 
 const browserMediaManager = new BrowserMediaManager({
   fetchMediaBootstrap: bindingId => mainApiCall('POST', `/browser/bindings/${encodeURIComponent(bindingId)}/media-bootstrap`, {}, {
@@ -2376,7 +2333,7 @@ secureHandle('open-diagnostic-log', async () => {
   const logPath = getDesktopLogPath()
   if (fs.existsSync(logPath)) shell.showItemInFolder(logPath)
   else await shell.openPath(path.dirname(logPath))
-  return { ok: true, path: logPath }
+  return { ok: true }
 })
 
 secureHandle('update:get-status', async () => updateService.getStatus())

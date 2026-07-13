@@ -117,6 +117,282 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.assertEqual(first[1]["sequence"], second[1]["sequence"])
         self.assertEqual(len([e for e in self.store.list_events(self.turn["turn_id"], 0) if e["event_id"] == "evt-1"]), 1)
 
+    def test_public_event_api_normalizes_worker_payload_without_mutating_audit_event(self):
+        token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-poison")["token"]
+        headers = [(b"x-crawshrimp-worker-token", token.encode("utf-8")), (b"content-type", b"application/json")]
+        event = {
+            "event_id": "evt-public-poison",
+            "idempotency_key": "idem-public-poison",
+            "type": "tool_call",
+            "payload": {
+                "text": "Reading product details",
+                "status": "running",
+                "progress": {"current": 2, "total": 4, "label": "products"},
+                "tool_call_id": "tool-call-public",
+                "tool_name": "browser.observe",
+                "canonical_tool": "browser_observe",
+                "product": {"id": "SKU-001", "title": "Public product title"},
+                "nested": {
+                    "target_id": "target-raw-python",
+                    "targetId": "target-camel-python",
+                    "runtime_generation": "runtime-generation-python",
+                    "runtimeGeneration": "runtime-generation-camel-python",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/python-private",
+                    "authToken": "sk-python-token",
+                    "secretPath": "/Users/xingyicheng/.crawlshrimp/private-python.txt",
+                    "credentials": {"apiKey": "credential-python"},
+                },
+            },
+        }
+
+        appended = self._api_request("POST", f"/agent/worker/turns/{self.turn['turn_id']}/events", event, headers=headers)
+        listed = self._api_request("GET", f"/agent/turns/{self.turn['turn_id']}/events")
+
+        self.assertEqual(appended[0], 200)
+        self.assertEqual(listed[0], 200)
+        public_event = next(item for item in listed[1]["events"] if item["event_id"] == "evt-public-poison")
+        self.assertEqual(public_event["payload"]["text"], "Reading product details")
+        self.assertEqual(public_event["payload"]["status"], "running")
+        self.assertEqual(public_event["payload"]["progress"], {"current": 2, "total": 4, "label": "products"})
+        self.assertEqual(public_event["payload"]["tool_call_id"], "tool-call-public")
+        self.assertEqual(public_event["payload"]["tool_name"], "browser.observe")
+        self.assertEqual(public_event["payload"]["canonical_tool"], "browser_observe")
+        self.assertEqual(public_event["payload"]["product"], {"id": "SKU-001", "title": "Public product title"})
+        serialized_public = json.dumps(public_event, ensure_ascii=False)
+        for forbidden in (
+            "nested",
+            "target_id",
+            "targetId",
+            "target-raw-python",
+            "target-camel-python",
+            "runtime_generation",
+            "runtimeGeneration",
+            "runtime-generation-python",
+            "runtime-generation-camel-python",
+            "webSocketDebuggerUrl",
+            "page/python-private",
+            "authToken",
+            "sk-python-token",
+            "secretPath",
+            "private-python.txt",
+            "credentials",
+            "apiKey",
+            "credential-python",
+        ):
+            self.assertNotIn(forbidden, serialized_public)
+
+        stored_event = next(item for item in self.store.list_events(self.turn["turn_id"], 0) if item["event_id"] == "evt-public-poison")
+        serialized_stored = json.dumps(stored_event, ensure_ascii=False)
+        for retained in ("target-raw-python", "target-camel-python", "runtime-generation-python", "sk-python-token", "credential-python"):
+            self.assertIn(retained, serialized_stored)
+
+    def test_public_unknown_event_drops_evidence_hashes_without_mutating_audit_event(self):
+        token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-unknown-poison")["token"]
+        headers = [(b"x-crawshrimp-worker-token", token.encode("utf-8")), (b"content-type", b"application/json")]
+        event = {
+            "event_id": "evt-unknown-evidence-poison",
+            "idempotency_key": "idem-unknown-evidence-poison",
+            "type": "vendor_custom",
+            "payload": {
+                "text": "Vendor status",
+                "status": "working",
+                "product": {"id": "SKU-003", "title": "Public product"},
+                "evidence_hash": "sha256:unknown-evidence-private",
+                "artifact_hash": "sha256:unknown-artifact-private",
+                "evidenceHashValue": "sha256:unknown-evidencehashvalue-private",
+                "artifactHashValue": "sha256:unknown-artifacthashvalue-private",
+                "nested": {
+                    "message": "Nested public copy",
+                    "evidence_hash": "sha256:nested-unknown-evidence-private",
+                    "artifact_hash": "sha256:nested-unknown-artifact-private",
+                    "evidence_hash_ref": "sha256:nested-evidence-hash-ref-private",
+                    "ArtifactHashRef": "sha256:nested-artifact-hash-ref-private",
+                },
+                "evidence": {
+                    "mime": "image/png",
+                    "url": "https://seller.example.test/public-evidence",
+                    "evidence_hash": "sha256:evidence-object-private",
+                    "artifact_hash": "sha256:evidence-object-artifact-private",
+                    "evidenceHashRef": "sha256:evidence-object-hash-ref-private",
+                    "artifact_hash_ref": "sha256:evidence-object-artifact-ref-private",
+                },
+            },
+        }
+
+        appended = self._api_request("POST", f"/agent/worker/turns/{self.turn['turn_id']}/events", event, headers=headers)
+        listed = self._api_request("GET", f"/agent/turns/{self.turn['turn_id']}/events")
+
+        self.assertEqual(appended[0], 200)
+        self.assertEqual(listed[0], 200)
+        public_event = next(item for item in listed[1]["events"] if item["event_id"] == "evt-unknown-evidence-poison")
+        payload = public_event["payload"]
+        self.assertEqual(payload["text"], "Vendor status")
+        self.assertEqual(payload["status"], "working")
+        self.assertEqual(payload["product"], {"id": "SKU-003", "title": "Public product"})
+        self.assertEqual(payload["nested"], {"message": "Nested public copy"})
+        self.assertEqual(payload["evidence"], {"mime": "image/png", "url": "https://seller.example.test/public-evidence"})
+        serialized_public = json.dumps(public_event, ensure_ascii=False)
+        for forbidden in (
+            "evidence_hash",
+            "artifact_hash",
+            "unknown-evidence-private",
+            "unknown-artifact-private",
+            "evidenceHashValue",
+            "artifactHashValue",
+            "unknown-evidencehashvalue-private",
+            "unknown-artifacthashvalue-private",
+            "nested-unknown-evidence-private",
+            "nested-unknown-artifact-private",
+            "evidence_hash_ref",
+            "ArtifactHashRef",
+            "nested-evidence-hash-ref-private",
+            "nested-artifact-hash-ref-private",
+            "evidence-object-private",
+            "evidence-object-artifact-private",
+            "evidenceHashRef",
+            "artifact_hash_ref",
+            "evidence-object-hash-ref-private",
+            "evidence-object-artifact-ref-private",
+        ):
+            self.assertNotIn(forbidden, serialized_public)
+
+        stored_event = next(item for item in self.store.list_events(self.turn["turn_id"], 0) if item["event_id"] == "evt-unknown-evidence-poison")
+        serialized_stored = json.dumps(stored_event, ensure_ascii=False)
+        for retained in (
+            "unknown-evidence-private",
+            "unknown-artifact-private",
+            "unknown-evidencehashvalue-private",
+            "unknown-artifacthashvalue-private",
+            "nested-unknown-evidence-private",
+            "nested-unknown-artifact-private",
+            "nested-evidence-hash-ref-private",
+            "nested-artifact-hash-ref-private",
+            "evidence-object-private",
+            "evidence-object-artifact-private",
+            "evidence-object-hash-ref-private",
+            "evidence-object-artifact-ref-private",
+        ):
+            self.assertIn(retained, serialized_stored)
+
+    def test_public_approval_event_keeps_evidence_fetch_fields_without_private_material(self):
+        token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-approval")["token"]
+        headers = [(b"x-crawshrimp-worker-token", token.encode("utf-8")), (b"content-type", b"application/json")]
+        event = {
+            "event_id": "evt-approval-public",
+            "idempotency_key": "idem-approval-public",
+            "type": "approval_required",
+            "payload": {
+                "approval_id": "approval-public-1",
+                "session_id": self.session["session_id"],
+                "canonical_tool": "scripts.run",
+                "adapter_label": "Temu",
+                "task_label": "Goods Data",
+                "title": "Confirm goods data extraction",
+                "description": "Read the current goods data report.",
+                "summary": "Public approval copy",
+                "scope": "tool_call",
+                "url": "https://seller.example.test/item/1",
+                "captured_at": "2026-07-14T03:45:00+08:00",
+                "evidence": {
+                    "mime": "image/png",
+                    "bytes": [9, 8, 7],
+                    "url": "https://seller.example.test/item/1",
+                    "captured_at": "2026-07-14T03:45:00+08:00",
+                    "message": "Screenshot captured.",
+                    "evidence_unavailable": False,
+                    "artifact_hash": "sha256:nested-artifact-private",
+                    "evidence_hash": "sha256:nested-evidence-private",
+                    "evidence_url": "/agent/approval-evidence/nested-private.png",
+                    "path": "/Users/xingyicheng/.crawlshrimp/nested-evidence.png",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/nested-private",
+                    "browser_binding_id": "bb-nested-private",
+                    "target_id": "target-nested-private",
+                    "runtime_generation": "runtime-nested-private",
+                    "target_generation": 18,
+                    "nonce": "nested-nonce-private",
+                    "authToken": "sk-nested-token",
+                    "credentials": {"apiKey": "nested-api-key-private"},
+                },
+                "risk": {"effect_level": "remote_read", "egress_level": "business_detail"},
+                "browser_binding_id": "bb-private",
+                "evidence_hash": "sha256:evidence-private",
+                "evidence_url": "/agent/approval-evidence/private.png",
+                "runtime_generation": "runtime-private",
+                "target_generation": 17,
+                "target_id": "target-private",
+                "nonce": "nonce-private",
+                "task_execution_fingerprint": "fingerprint-private",
+            },
+        }
+
+        appended = self._api_request("POST", f"/agent/worker/turns/{self.turn['turn_id']}/events", event, headers=headers)
+        listed = self._api_request("GET", f"/agent/turns/{self.turn['turn_id']}/events")
+
+        self.assertEqual(appended[0], 200)
+        self.assertEqual(listed[0], 200)
+        public_event = next(item for item in listed[1]["events"] if item["event_id"] == "evt-approval-public")
+        payload = public_event["payload"]
+        self.assertEqual(public_event["session_id"], self.session["session_id"])
+        self.assertEqual(payload["approval_id"], "approval-public-1")
+        self.assertEqual(payload["session_id"], self.session["session_id"])
+        self.assertEqual(payload["canonical_tool"], "scripts.run")
+        self.assertEqual(payload["adapter_label"], "Temu")
+        self.assertEqual(payload["task_label"], "Goods Data")
+        self.assertEqual(payload["title"], "Confirm goods data extraction")
+        self.assertEqual(payload["description"], "Read the current goods data report.")
+        self.assertEqual(payload["summary"], "Public approval copy")
+        self.assertEqual(payload["scope"], "tool_call")
+        self.assertEqual(payload["url"], "https://seller.example.test/item/1")
+        self.assertEqual(payload["captured_at"], "2026-07-14T03:45:00+08:00")
+        self.assertEqual(
+            payload["evidence"],
+            {
+                "mime": "image/png",
+                "bytes": [9, 8, 7],
+                "url": "https://seller.example.test/item/1",
+                "captured_at": "2026-07-14T03:45:00+08:00",
+                "message": "Screenshot captured.",
+                "evidence_unavailable": False,
+            },
+        )
+        self.assertEqual(payload["risk"], {"effect_level": "remote_read", "egress_level": "business_detail"})
+        serialized_public = json.dumps(public_event, ensure_ascii=False)
+        for forbidden in (
+            "browser_binding_id",
+            "bb-private",
+            "evidence_hash",
+            "evidence-private",
+            "evidence_url",
+            "approval-evidence/private",
+            "runtime_generation",
+            "runtime-private",
+            "target_generation",
+            "target_id",
+            "target-private",
+            "nonce",
+            "nonce-private",
+            "task_execution_fingerprint",
+            "fingerprint-private",
+            "artifact_hash",
+            "nested-artifact-private",
+            "nested-evidence-private",
+            "nested-private.png",
+            "nested-evidence.png",
+            "nested-private",
+            "bb-nested-private",
+            "target-nested-private",
+            "runtime-nested-private",
+            "nested-nonce-private",
+            "sk-nested-token",
+            "nested-api-key-private",
+        ):
+            self.assertNotIn(forbidden, serialized_public)
+
+        stored_event = next(item for item in self.store.list_events(self.turn["turn_id"], 0) if item["event_id"] == "evt-approval-public")
+        serialized_stored = json.dumps(stored_event, ensure_ascii=False)
+        for retained in ("nested-artifact-private", "nested-evidence-private", "nested-private.png", "sk-nested-token"):
+            self.assertIn(retained, serialized_stored)
+
     def test_worker_token_cannot_call_public_agent_api_and_api_token_cannot_call_worker_api(self):
         token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]
 
@@ -133,6 +409,67 @@ class AgentWorkerApiTests(unittest.TestCase):
 
         self.assertEqual(public_with_worker[0], 401)
         self.assertEqual(worker_with_public[0], 401)
+
+    def test_generic_approval_issue_returns_public_ticket_without_private_binding_or_evidence(self):
+        payload = {
+            "invocation": {
+                "session_id": self.session["session_id"],
+                "turn_id": self.turn["turn_id"],
+                "tool_call_id": "tool-call-private",
+                "tool_name": "browser.observe",
+                "canonical_tool": "browser_observe",
+                "schema_version": 1,
+                "args": {"url": "https://example.test/product/1"},
+                "artifact_hash": "artifact-private",
+                "evidence_hash": "evidence-private",
+                "risk": {"effect_level": "remote_read", "egress_level": "business_detail"},
+                "browser_generation": "browser-gen-private",
+                "browser_binding_id": "binding-private",
+                "runtime_generation": "runtime-private",
+                "target_generation": 17,
+                "task_execution_fingerprint": "fingerprint-private",
+                "approval_scope": "tool_call",
+                "approval_nonce": "nonce-private",
+            },
+            "expires_in": 300,
+            "scope": "tool_call",
+        }
+
+        issued = self._api_request("POST", "/agent/approvals", payload)
+
+        self.assertEqual(issued[0], 200)
+        serialized = json.dumps(issued[1], ensure_ascii=False)
+        self.assertEqual(issued[1]["approval_id"], self.store.get_approval(issued[1]["approval_id"])["approval_id"])
+        self.assertEqual(issued[1]["state"], "pending")
+        self.assertEqual(issued[1]["session_id"], self.session["session_id"])
+        self.assertEqual(issued[1]["turn_id"], self.turn["turn_id"])
+        self.assertEqual(issued[1]["tool_call_id"], "tool-call-private")
+        for forbidden in (
+            "nonce",
+            "nonce-private",
+            "browser_generation",
+            "browser-gen-private",
+            "browser_binding_id",
+            "binding-private",
+            "runtime_generation",
+            "runtime-private",
+            "target_generation",
+            "evidence_hash",
+            "evidence-private",
+            "artifact_hash",
+            "artifact-private",
+            "task_execution_fingerprint",
+            "fingerprint-private",
+        ):
+            self.assertNotIn(forbidden, serialized)
+
+        stored = self.store.get_approval(issued[1]["approval_id"])
+        self.assertTrue(stored["nonce"])
+        self.assertNotEqual(stored["nonce"], issued[1].get("nonce", ""))
+        self.assertEqual(stored["browser_binding_id"], "binding-private")
+        self.assertEqual(stored["runtime_generation"], "runtime-private")
+        self.assertEqual(stored["target_generation"], 17)
+        self.assertEqual(stored["evidence_hash"], "evidence-private")
 
     def test_worker_token_is_stored_as_digest_and_rejects_expired_or_wrong_scope(self):
         issued = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")

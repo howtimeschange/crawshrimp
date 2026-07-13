@@ -1,0 +1,317 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+
+const {
+  normalizeAgentEventsForRenderer,
+  normalizeAgentEventForRenderer,
+} = require('./agentEventDto')
+
+function assertNoForbiddenPublicFields(value) {
+  const serialized = JSON.stringify(value)
+  for (const forbidden of [
+    'target_id',
+    'runtime_generation',
+    'target_generation',
+    'webSocketDebuggerUrl',
+    'browser_ws_url',
+    'path',
+    'api_key',
+    'apiKey',
+    'credential',
+    'token',
+    'secret',
+    'nonce',
+  ]) {
+    assert.doesNotMatch(serialized, new RegExp(forbidden, 'i'))
+  }
+  for (const poison of [
+    'target-raw-1',
+    'runtime-gen-1',
+    'ws://127.0.0.1:9222/devtools/page/private',
+    '/Users/xingyicheng/.crawlshrimp/private.txt',
+    'sk-private-token',
+    'credential-private',
+  ]) {
+    assert.doesNotMatch(serialized, new RegExp(poison.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  }
+}
+
+test('known renderer events preserve public text status progress and tool fields while dropping nested poison', () => {
+  const source = {
+    event_id: 'evt-known',
+    sequence: 7,
+    session_id: 'session-public',
+    turn_id: 'turn-public',
+    type: 'tool_call',
+    payload: {
+      text: 'Reading product details',
+      message: 'tool started',
+      status: 'running',
+      progress: { current: 2, total: 5, label: 'products' },
+      tool_call_id: 'tool-call-1',
+      tool_name: 'browser.observe',
+      canonical_tool: 'browser_observe',
+      browser_binding_id: 'binding-public-opaque',
+      product: { id: 'SKU-001', title: 'Public product title' },
+      nested: {
+        target_id: 'target-raw-1',
+        browser_binding_id: 'binding-private-1',
+        runtime_generation: 'runtime-gen-1',
+        webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/private',
+        credentials: { api_key: 'sk-private-token' },
+        path: '/Users/xingyicheng/.crawlshrimp/private.txt',
+      },
+    },
+  }
+
+  const result = normalizeAgentEventForRenderer(source)
+
+  assert.deepEqual(result, {
+    event_id: 'evt-known',
+    sequence: 7,
+    session_id: 'session-public',
+    turn_id: 'turn-public',
+    type: 'tool_call',
+    payload: {
+      text: 'Reading product details',
+      message: 'tool started',
+      status: 'running',
+      progress: { current: 2, total: 5, label: 'products' },
+      tool_call_id: 'tool-call-1',
+      tool_name: 'browser.observe',
+      canonical_tool: 'browser_observe',
+      browser_binding_id: 'binding-public-opaque',
+      product: { id: 'SKU-001', title: 'Public product title' },
+    },
+  })
+  assertNoForbiddenPublicFields(result)
+})
+
+test('unknown renderer events recursively remove forbidden and non cloneable fields without throwing', () => {
+  const cyclic = { label: 'cyclic-public' }
+  cyclic.self = cyclic
+  const source = {
+    event_id: 'evt-unknown',
+    sequence: 8,
+    session_id: 'session-public',
+    turn_id: 'turn-public',
+    type: 'vendor_custom',
+    payload: {
+      text: 'Vendor status',
+      status: 'working',
+      product: { id: 'SKU-003', title: 'Public product' },
+      count: 3n,
+      error: new Error('public failure'),
+      evidence_hash: 'sha256:unknown-evidence-private',
+      artifact_hash: 'sha256:unknown-artifact-private',
+      evidenceHashValue: 'sha256:unknown-evidencehashvalue-private',
+      artifactHashValue: 'sha256:unknown-artifacthashvalue-private',
+      bytes: Buffer.from('private-buffer'),
+      typed: new Uint8Array([1, 2, 3]),
+      created_at: new Date('2026-07-14T00:00:00Z'),
+      fn: () => 'not cloneable',
+      missing: undefined,
+      cyclic,
+      items: [
+        { title: 'Public row', target_generation: 42, token: 'sk-private-token' },
+        { progress: { current: 1, total: 2 }, credentialRef: 'credential-private' },
+      ],
+      evidence: {
+        mime: 'image/png',
+        url: 'https://seller.example.test/public-evidence',
+        evidence_hash: 'sha256:evidence-object-private',
+        artifact_hash: 'sha256:evidence-object-artifact-private',
+        evidenceHashRef: 'sha256:evidence-object-hash-ref-private',
+        artifact_hash_ref: 'sha256:evidence-object-artifact-ref-private',
+      },
+      meta: {
+        message: 'Nested public copy',
+        evidence_hash: 'sha256:nested-unknown-evidence-private',
+        artifact_hash: 'sha256:nested-unknown-artifact-private',
+        evidence_hash_ref: 'sha256:nested-evidence-hash-ref-private',
+        ArtifactHashRef: 'sha256:nested-artifact-hash-ref-private',
+        path: '/Users/xingyicheng/.crawlshrimp/private.txt',
+        target_id: 'target-raw-1',
+      },
+    },
+  }
+  Object.defineProperty(source.payload, 'getterSecret', {
+    enumerable: true,
+    get() {
+      throw new Error('getter should not be invoked')
+    },
+  })
+
+  const result = normalizeAgentEventForRenderer(source)
+
+  assert.equal(result.payload.text, 'Vendor status')
+  assert.equal(result.payload.status, 'working')
+  assert.deepEqual(result.payload.product, { id: 'SKU-003', title: 'Public product' })
+  assert.equal(result.payload.evidence_hash, undefined)
+  assert.equal(result.payload.artifact_hash, undefined)
+  assert.deepEqual(result.payload.evidence, { mime: 'image/png', url: 'https://seller.example.test/public-evidence' })
+  assert.deepEqual(result.payload.meta, { message: 'Nested public copy' })
+  assert.equal(result.payload.count, '3')
+  assert.equal(result.payload.error.message, 'public failure')
+  assert.equal(result.payload.created_at, '2026-07-14T00:00:00.000Z')
+  assert.deepEqual(result.payload.items, [
+    { title: 'Public row' },
+    { progress: { current: 1, total: 2 } },
+  ])
+  assert.equal(result.payload.fn, undefined)
+  assert.equal(result.payload.missing, undefined)
+  assert.equal(result.payload.bytes, undefined)
+  assert.equal(result.payload.typed, undefined)
+  assert.equal(result.payload.cyclic.self, '[Circular]')
+  for (const poison of [
+    'unknown-evidence-private',
+    'unknown-artifact-private',
+    'unknown-evidencehashvalue-private',
+    'unknown-artifacthashvalue-private',
+    'nested-unknown-evidence-private',
+    'nested-unknown-artifact-private',
+    'nested-evidence-hash-ref-private',
+    'nested-artifact-hash-ref-private',
+    'evidence-object-private',
+    'evidence-object-artifact-private',
+    'evidence-object-hash-ref-private',
+    'evidence-object-artifact-ref-private',
+  ]) {
+    assert.doesNotMatch(JSON.stringify(result), new RegExp(poison.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'))
+  }
+  assertNoForbiddenPublicFields(result)
+  assert.doesNotThrow(() => structuredClone(result))
+})
+
+test('unknown renderer events remove camelCase and mixed private key variants', () => {
+  const result = normalizeAgentEventForRenderer({
+    event_id: 'evt-camel-poison',
+    sequence: 9,
+    type: 'vendor_custom',
+    payload: {
+      text: 'Vendor status',
+      status: 'working',
+      publicTokenCount: 3,
+      authToken: 'sk-camel-token',
+      targetId: 'target-camel-private',
+      runtimeGeneration: 'runtime-generation-camel-private',
+      targetGeneration: 99,
+      browserGeneration: 'browser-generation-camel-private',
+      secretPath: '/Users/xingyicheng/.crawlshrimp/secret-camel.txt',
+      cdpEndpoint: 'http://127.0.0.1:9222/json/version',
+      web_socket_debugger_url: 'ws://127.0.0.1:9222/devtools/page/camel-private',
+      nested: {
+        ApiKey: 'sk-mixed-api-key',
+        credentialRef: 'credential-private',
+        sessionNonce: 'nonce-private',
+        productPathLabel: 'should-redact-path-bearing-key',
+        publicProductId: 'SKU-002',
+      },
+    },
+  })
+
+  assert.equal(result.payload.text, 'Vendor status')
+  assert.equal(result.payload.status, 'working')
+  assert.equal(result.payload.publicTokenCount, 3)
+  assert.deepEqual(result.payload.nested, { publicProductId: 'SKU-002' })
+  for (const poison of [
+    'authToken',
+    'sk-camel-token',
+    'targetId',
+    'target-camel-private',
+    'runtimeGeneration',
+    'runtime-generation-camel-private',
+    'targetGeneration',
+    'browserGeneration',
+    'browser-generation-camel-private',
+    'secretPath',
+    'secret-camel.txt',
+    'cdpEndpoint',
+    'web_socket_debugger_url',
+    'camel-private',
+    'ApiKey',
+    'sk-mixed-api-key',
+    'credentialRef',
+    'credential-private',
+    'sessionNonce',
+    'nonce-private',
+    'productPathLabel',
+    'should-redact-path-bearing-key',
+  ]) {
+    assert.doesNotMatch(JSON.stringify(result), new RegExp(poison.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'))
+  }
+})
+
+test('approval events keep screenshot evidence bytes while removing private evidence fields', () => {
+  const result = normalizeAgentEventForRenderer({
+    event_id: 'evt-approval',
+    type: 'approval_required',
+    payload: {
+      approval_id: 'approval-1',
+      title: 'Confirm action',
+      evidence: {
+        mime: 'image/png',
+        bytes: new Uint8Array([1, 2, 3]),
+        url: 'https://example.test/public',
+        captured_at: '2026-07-14T03:45:00+08:00',
+        message: 'Screenshot captured',
+        evidence_unavailable: false,
+        artifact_hash: 'sha256:nested-artifact-private',
+        evidence_hash: 'sha256:nested-evidence-private',
+        evidence_url: '/agent/approval-evidence/nested-private.png',
+        path: '/Users/xingyicheng/.crawlshrimp/evidence.png',
+        webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/private',
+        browser_binding_id: 'bb-nested-private',
+        target_id: 'target-nested-private',
+        runtime_generation: 'runtime-nested-private',
+        target_generation: 18,
+        nonce: 'nested-nonce-private',
+        authToken: 'sk-nested-token',
+        credentials: { apiKey: 'nested-api-key-private' },
+      },
+    },
+  })
+
+  assert.equal(result.payload.evidence.mime, 'image/png')
+  assert.deepEqual([...result.payload.evidence.bytes], [1, 2, 3])
+  assert.equal(result.payload.evidence.url, 'https://example.test/public')
+  assert.equal(result.payload.evidence.captured_at, '2026-07-14T03:45:00+08:00')
+  assert.equal(result.payload.evidence.message, 'Screenshot captured')
+  assert.equal(result.payload.evidence.evidence_unavailable, false)
+  assert.equal(result.payload.evidence.artifact_hash, undefined)
+  assert.equal(result.payload.evidence.evidence_hash, undefined)
+  assert.equal(result.payload.evidence.evidence_url, undefined)
+  assert.equal(result.payload.evidence.path, undefined)
+  assert.equal(result.payload.evidence.webSocketDebuggerUrl, undefined)
+  for (const poison of [
+    'nested-artifact-private',
+    'nested-evidence-private',
+    'nested-private.png',
+    'bb-nested-private',
+    'target-nested-private',
+    'runtime-nested-private',
+    'nested-nonce-private',
+    'sk-nested-token',
+    'nested-api-key-private',
+  ]) {
+    assert.doesNotMatch(JSON.stringify(result), new RegExp(poison.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'))
+  }
+  assertNoForbiddenPublicFields(result)
+  assert.doesNotThrow(() => structuredClone(result))
+})
+
+test('event list normalization accepts array and envelope forms', () => {
+  const event = {
+    event_id: 'evt-envelope',
+    type: 'message_delta',
+    payload: { text: 'hello', token: 'sk-private-token' },
+  }
+
+  assert.deepEqual(normalizeAgentEventsForRenderer([event]), [
+    { event_id: 'evt-envelope', type: 'message_delta', payload: { text: 'hello' } },
+  ])
+  assert.deepEqual(normalizeAgentEventsForRenderer({ events: [event], cursor: 3 }), {
+    events: [{ event_id: 'evt-envelope', type: 'message_delta', payload: { text: 'hello' } }],
+    cursor: 3,
+  })
+})

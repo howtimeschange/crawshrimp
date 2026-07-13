@@ -70,6 +70,23 @@ test('Agent workbench sends cloneable DTOs and uses local approval events withou
   assert.doesNotMatch(source, /sequence:\s*\(state\.lastSequence\s*\|\|\s*0\)\s*\+\s*1/)
 })
 
+test('Main IPC normalizes agent events and diagnostic result DTOs before returning to renderer', () => {
+  const main = read('app/src/main.js')
+  const dto = read('app/src/agentEventDto.js')
+  const mainDto = read('app/src/agentEventsMain.js')
+  const diagnosticHandler = main.match(/secureHandle\('open-diagnostic-log'[\s\S]*?\n}\)/)?.[0] || ''
+
+  assert.match(dto, /function normalizeAgentEventForRenderer/)
+  assert.match(dto, /FORBIDDEN_PUBLIC_KEY_PATTERN/)
+  assert.match(dto, /structuredClone/)
+  assert.match(main, /createProtectAgentEventsForRenderer/)
+  assert.match(main, /protectAgentEventsForRenderer\(events\)/)
+  assert.match(mainDto, /normalizeAgentEventsForRenderer/)
+  assert.match(mainDto, /return normalizeAgentEventsForRenderer\(events\)/)
+  assert.match(diagnosticHandler, /return \{ ok: true \}/)
+  assert.doesNotMatch(diagnosticHandler, /path:\s*logPath/)
+})
+
 test('Agent workbench resets composer submitted attachment guard when startTurn fails', () => {
   const workbench = read('app/src/renderer/views/AgentWorkbench.vue')
   const composer = read('app/src/renderer/components/AgentComposer.vue')
@@ -126,6 +143,7 @@ test('Approval evidence is loaded through preload bytes instead of naked localho
   const card = read('app/src/renderer/components/AgentApprovalCard.vue')
   const preload = read('app/src/preload.js')
   const main = read('app/src/main.js')
+  const mainDto = read('app/src/agentEventsMain.js')
 
   assert.match(card, /currentEvidence\?\.bytes/)
   assert.match(card, /evidenceUnavailable/)
@@ -141,13 +159,15 @@ test('Approval evidence is loaded through preload bytes instead of naked localho
   assert.doesNotMatch(preload, /readApprovalEvidence|agent:read-approval-evidence/)
   assert.doesNotMatch(main, /secureHandle\('agent:read-approval-evidence'/)
   assert.match(main, /protectAgentEventsForRenderer\(events\)/)
-  assert.match(main, /Array\.isArray\(events\?\.events\)/)
-  assert.match(main, /delete next\.evidence_url/)
-  assert.match(main, /delete next\.safe_evidence_url/)
-  assert.match(main, /delete next\.session_id/)
-  assert.match(main, /evidence_unavailable:\s*true/)
   assert.match(main, /function readApprovalEvidenceForApproval\(approvalId, sessionId\)/)
   assert.match(main, /\/agent\/approvals\/\$\{encodeURIComponent\(safeApprovalId\)\}\/evidence/)
   assert.match(main, /\[MAIN_TOKEN_HEADER\]: getMainToken\(\)/)
+  assert.match(mainDto, /Array\.isArray\(events\?\.events\)/)
+  assert.match(mainDto, /delete next\.evidence_url/)
+  assert.match(mainDto, /delete next\.safe_evidence_url/)
+  assert.match(mainDto, /delete next\.session_id/)
+  assert.match(mainDto, /delete next\.browser_binding_id/)
+  assert.match(mainDto, /delete next\.evidence_hash/)
+  assert.match(mainDto, /evidence_unavailable:\s*true/)
   assert.doesNotMatch(preload, /artifact_path|target_id|runtime_generation|target_generation|webSocketDebuggerUrl|browser_ws_url/)
 })

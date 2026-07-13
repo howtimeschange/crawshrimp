@@ -480,17 +480,20 @@ class AgentApprovalTests(unittest.TestCase):
                     scope="current_tab",
                 )
             )
+            stored_ticket = self.store.get_approval(issued["approval_id"])
             decided = asyncio.run(api_server.decide_agent_approval(
                 issued["approval_id"],
                 api_server.AgentApprovalDecisionRequest(decision="allow_once"),
             ))
             consumed = api_server.consume_agent_approval(
                 issued["approval_id"],
-                api_server.AgentApprovalConsumeRequest(invocation=self.approved_invocation(issued)),
+                api_server.AgentApprovalConsumeRequest(invocation=self.approved_invocation(stored_ticket)),
             )
         finally:
             api_server.agent_service = original_service
 
+        self.assertNotIn("nonce", issued)
+        self.assertNotIn("browser_generation", issued)
         self.assertEqual(decided["state"], "approved")
         self.assertEqual(consumed["state"], "consumed")
 
