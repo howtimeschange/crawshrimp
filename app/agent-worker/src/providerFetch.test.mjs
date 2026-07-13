@@ -5,7 +5,7 @@ import { test } from 'node:test'
 
 import { configureProviders } from './providerRegistry.mjs'
 import { GatewayClient } from './gatewayClient.mjs'
-import { installProviderFetch, redactSecret } from './providerFetch.mjs'
+import { installProviderFetch, redactSecret, withProviderFetch } from './providerFetch.mjs'
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -165,6 +165,101 @@ test('installProviderFetch rejects non-provider loopback origins instead of broa
     await assert.rejects(() => fetch('http://[::1]:18765/agent-worker/tools/call'), /provider egress target origin mismatch/)
   } finally {
     restore()
+  }
+})
+
+test('withProviderFetch keeps overlapping async provider routes isolated and restores global fetch', async () => {
+  const originalFetch = globalThis.fetch
+  const release = new Map()
+  const calls = []
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(input)
+    calls.push({ origin: url.origin, dispatcher: init.dispatcher?.constructor?.name })
+    await new Promise(resolve => release.set(url.origin, resolve))
+    return new Response(JSON.stringify({ origin: url.origin }), { headers: { 'content-type': 'application/json' } })
+  }
+  const fetchBeforeContexts = globalThis.fetch
+
+  const firstOrigin = 'https://first-provider.example.test'
+  const secondOrigin = 'https://second-provider.example.test'
+  const first = withProviderFetch({
+    mode: 'direct',
+    target_origin: firstOrigin,
+    addresses: ['93.184.216.34'],
+  }, async () => {
+    await assert.rejects(() => fetch(`${secondOrigin}/v1/models`), /provider egress target origin mismatch/)
+    const response = await fetch(`${firstOrigin}/v1/models`)
+    return response.json()
+  })
+  const second = withProviderFetch({
+    mode: 'direct',
+    target_origin: secondOrigin,
+    addresses: ['93.184.216.35'],
+  }, async () => {
+    await assert.rejects(() => fetch(`${firstOrigin}/v1/models`), /provider egress target origin mismatch/)
+    const response = await fetch(`${secondOrigin}/v1/models`)
+    return response.json()
+  })
+
+  try {
+    while (release.size < 2) await new Promise(resolve => setImmediate(resolve))
+    release.get(secondOrigin)()
+    assert.deepEqual(await second, { origin: secondOrigin })
+    assert.notEqual(globalThis.fetch, fetchBeforeContexts)
+    release.get(firstOrigin)()
+    assert.deepEqual(await first, { origin: firstOrigin })
+    assert.equal(globalThis.fetch, fetchBeforeContexts)
+    assert.deepEqual(calls.map(call => call.origin).sort(), [firstOrigin, secondOrigin])
+    assert.deepEqual(calls.map(call => call.dispatcher), ['Agent', 'Agent'])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('GatewayClient constructed during provider context keeps gateway fetch unrouted across overlaps', async () => {
+  const originalFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(input)
+    calls.push({ origin: url.origin, path: url.pathname, dispatcher: init.dispatcher?.constructor?.name })
+    if (url.origin === 'http://127.0.0.1:18765') {
+      return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return new Response(JSON.stringify({ origin: url.origin }), { headers: { 'content-type': 'application/json' } })
+  }
+  const fetchBeforeContexts = globalThis.fetch
+
+  const firstOrigin = 'https://first-provider.example.test'
+  const secondOrigin = 'https://second-provider.example.test'
+  try {
+    await withProviderFetch({
+      mode: 'direct',
+      target_origin: firstOrigin,
+      addresses: ['93.184.216.34'],
+    }, async () => {
+      const gateway = new GatewayClient({ baseUrl: 'http://127.0.0.1:18765', workerToken: 'worker-fake-token' })
+      await withProviderFetch({
+        mode: 'direct',
+        target_origin: secondOrigin,
+        addresses: ['93.184.216.35'],
+      }, async () => {
+        assert.deepEqual(await gateway.emit({ type: 'message_delta' }), { ok: true })
+        assert.deepEqual(await gateway.callTool({ id: 'tool-1', name: 'scripts_search', arguments: {} }), { ok: true })
+        await assert.rejects(() => fetch('http://127.0.0.1:18765/agent-worker/events'), /provider egress target origin mismatch/)
+        const providerResponse = await fetch(`${secondOrigin}/v1/models`)
+        assert.deepEqual(await providerResponse.json(), { origin: secondOrigin })
+      })
+    })
+
+    assert.equal(globalThis.fetch, fetchBeforeContexts)
+    assert.deepEqual(calls.map(call => `${call.origin}${call.path}`), [
+      'http://127.0.0.1:18765/agent-worker/events',
+      'http://127.0.0.1:18765/agent-worker/tools/call',
+      `${secondOrigin}/v1/models`,
+    ])
+    assert.equal(calls[2].dispatcher, 'Agent')
+  } finally {
+    globalThis.fetch = originalFetch
   }
 })
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { GatewayClient } from './gatewayClient.mjs'
 import { MAX_MESSAGE_BYTES, MESSAGE_TYPES, makeHello, encodeMessage, parseMessage } from './protocol.mjs'
-import { installProviderFetch, redactSecret } from './providerFetch.mjs'
+import { getUnroutedFetch, redactSecret, withProviderFetch } from './providerFetch.mjs'
 import { configureProviders } from './providerRegistry.mjs'
 import { adaptProviderPayload, createWorkerRuntime, validateBootstrap } from './runtimeAdapter.mjs'
 
@@ -69,8 +69,9 @@ export async function startTurn({ turnId, messages = [], gateway: gatewayConfig 
   const turnGateway = new GatewayClient({
     baseUrl: gatewayConfig.baseUrl || process.env.AGENT_WORKER_GATEWAY_URL,
     workerToken: gatewayConfig.workerToken,
+    fetchImpl: getUnroutedFetch(),
   })
-  const state = { controller, runtime: undefined, aborted: false, gateway: turnGateway, knownSecrets: [], restoreProviderFetch: undefined }
+  const state = { controller, runtime: undefined, aborted: false, gateway: turnGateway, knownSecrets: [] }
   activeTurns.set(turnId, state)
 
   try {
@@ -82,7 +83,6 @@ export async function startTurn({ turnId, messages = [], gateway: gatewayConfig 
     if (state.aborted || controller.signal.aborted) return await settleAborted(turnId)
 
     const testProvider = makeTestProvider(bootstrap)
-    if (!testProvider) state.restoreProviderFetch = installProviderFetch(bootstrap.provider.networkRoute)
     const configuredModels = testProvider ? undefined : configureProviders([{ ...bootstrap.provider, credential: bootstrap.selectedCredential }])
     const provider = testProvider || makeProviderFromModels(configuredModels, bootstrap)
     const runtime = createWorkerRuntime({ bootstrap, provider, gateway: turnGateway })
@@ -90,7 +90,8 @@ export async function startTurn({ turnId, messages = [], gateway: gatewayConfig 
     await writeMessage(makeHello({ tools: bootstrap.tools }))
     if (state.aborted || controller.signal.aborted) return await settleAborted(turnId)
 
-    const result = await runtime.startTurn({ turnId, messages })
+    const runTurn = () => runtime.startTurn({ turnId, messages })
+    const result = testProvider ? await runTurn() : await withProviderFetch(bootstrap.provider.networkRoute, runTurn)
     await writeMessage({ type: MESSAGE_TYPES.TURN_SETTLED, ...result })
     return result
   } catch (error) {
@@ -99,7 +100,6 @@ export async function startTurn({ turnId, messages = [], gateway: gatewayConfig 
     }
     throw new Error(publicErrorMessage(error, state.knownSecrets))
   } finally {
-    state.restoreProviderFetch?.()
     activeTurns.delete(turnId)
   }
 }

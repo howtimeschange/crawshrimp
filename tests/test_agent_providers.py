@@ -16,6 +16,7 @@ from core.agent.providers import (
     EXPECTED_1XM_MODELS,
     ProviderNetworkError,
     ProviderService,
+    _default_proxy_connection_factory,
     validate_provider_base_url,
 )
 from core.agent.store import AgentStore
@@ -486,6 +487,40 @@ class AgentProviderTests(unittest.TestCase):
             for server in servers:
                 server.shutdown()
                 server.server_close()
+
+    def test_proxy_connection_factory_uses_https_connection_with_http_proxy_tunnel(self):
+        constructed = []
+
+        class FakeHTTPSConnection:
+            def __init__(self, host, port=None, timeout=None):
+                self.host = host
+                self.port = port
+                self.timeout = timeout
+                self.tunnels = []
+                constructed.append(self)
+
+            def set_tunnel(self, host, port=None, headers=None):
+                self.tunnels.append({"host": host, "port": port, "headers": dict(headers or {})})
+
+        endpoint = {
+            "host": "api.example.test",
+            "port": 443,
+            "host_header": "api.example.test",
+        }
+        with patch("core.agent.providers.http.client.HTTPSConnection", FakeHTTPSConnection), patch(
+            "core.agent.providers.http.client.HTTPConnection",
+            side_effect=AssertionError("HTTPS provider over HTTP proxy must use HTTPSConnection"),
+        ):
+            conn = _default_proxy_connection_factory("http://127.0.0.1:29758", 10, endpoint)
+
+        self.assertIs(conn, constructed[0])
+        self.assertEqual(conn.host, "127.0.0.1")
+        self.assertEqual(conn.port, 29758)
+        self.assertEqual(conn.timeout, 10)
+        self.assertEqual(
+            conn.tunnels,
+            [{"host": "api.example.test", "port": 443, "headers": {"Host": "api.example.test"}}],
+        )
 
 
 class AgentProviderApiTests(unittest.TestCase):

@@ -1,7 +1,12 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { Agent, ProxyAgent } from 'undici'
 import redaction from '../../src/secretRedaction.js'
 
 const { redactSecret } = redaction
+const providerFetchStorage = new AsyncLocalStorage()
+let installedContextFetch
+let installedOriginalFetch
+let activeProviderContexts = 0
 
 function normalizeOrigin(value, name = 'origin') {
   const parsed = new URL(String(value || ''))
@@ -69,17 +74,16 @@ function locationFor(response) {
   return response.headers.get('location') || ''
 }
 
-export function installProviderFetch(route, options = {}) {
+function makeProviderFetch(route, options = {}) {
   const targetOrigin = normalizeOrigin(route?.target_origin, 'target_origin')
   const mode = String(route?.mode || 'direct')
   if (mode !== 'direct' && mode !== 'proxy') throw new Error(`unsupported provider route mode: ${mode}`)
   const dispatcher = buildDispatcher({ ...route, mode, target_origin: targetOrigin })
-  const previousGlobalFetch = globalThis.fetch
-  const backingFetch = options.fetch || previousGlobalFetch
+  const backingFetch = options.fetch
   if (typeof backingFetch !== 'function') throw new Error('global fetch is unavailable')
   const onRequest = typeof options.onRequest === 'function' ? options.onRequest : undefined
 
-  const controlledFetch = async (input, init = {}) => {
+  return async (input, init = {}) => {
     let url = new URL(input?.url || input)
     if (url.origin !== targetOrigin) {
       throw new Error(`provider egress target origin mismatch: ${url.origin}`)
@@ -102,10 +106,54 @@ export function installProviderFetch(route, options = {}) {
     }
     throw new Error('provider redirect limit exceeded')
   }
+}
+
+export function installProviderFetch(route, options = {}) {
+  const previousGlobalFetch = globalThis.fetch
+  const backingFetch = options.fetch || previousGlobalFetch
+  const controlledFetch = makeProviderFetch(route, { ...options, fetch: backingFetch })
 
   globalThis.fetch = controlledFetch
   return () => {
     if (globalThis.fetch === controlledFetch) globalThis.fetch = previousGlobalFetch
+  }
+}
+
+export function getUnroutedFetch() {
+  return installedContextFetch && globalThis.fetch === installedContextFetch
+    ? installedOriginalFetch
+    : globalThis.fetch
+}
+
+function ensureContextFetchInstalled(backingFetch) {
+  if (installedContextFetch) return
+  installedOriginalFetch = backingFetch
+  installedContextFetch = async (input, init = {}) => {
+    const context = providerFetchStorage.getStore()
+    if (!context) return installedOriginalFetch(input, init)
+    return context.fetch(input, init)
+  }
+  globalThis.fetch = installedContextFetch
+}
+
+function restoreContextFetchIfIdle() {
+  if (activeProviderContexts > 0 || !installedContextFetch) return
+  if (globalThis.fetch === installedContextFetch) globalThis.fetch = installedOriginalFetch
+  installedContextFetch = undefined
+  installedOriginalFetch = undefined
+}
+
+export async function withProviderFetch(route, callback, options = {}) {
+  if (typeof callback !== 'function') throw new Error('provider fetch callback is required')
+  const backingFetch = options.fetch || installedOriginalFetch || globalThis.fetch
+  const fetch = makeProviderFetch(route, { ...options, fetch: backingFetch })
+  ensureContextFetchInstalled(backingFetch)
+  activeProviderContexts += 1
+  try {
+    return await providerFetchStorage.run({ fetch }, callback)
+  } finally {
+    activeProviderContexts -= 1
+    restoreContextFetchIfIdle()
   }
 }
 

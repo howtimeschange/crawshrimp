@@ -88,7 +88,11 @@ def _default_connection_factory(scheme: str, connect_host: str, port: int, timeo
 
 def _default_proxy_connection_factory(proxy_url: str, timeout: float, endpoint: dict):
     parsed = urlparse(proxy_url)
-    conn = http.client.HTTPSConnection(parsed.hostname or "", port=parsed.port or 80, timeout=timeout)
+    if parsed.scheme.lower() != "http" or not parsed.hostname:
+        raise ProviderNetworkError("provider proxy must be an HTTP proxy URL")
+    # HTTPSConnection sends CONNECT to the HTTP proxy first, then wraps the
+    # established tunnel with TLS for the provider host.
+    conn = http.client.HTTPSConnection(parsed.hostname, port=parsed.port or 80, timeout=timeout)
     conn.set_tunnel(endpoint["host"], endpoint["port"], headers={"Host": endpoint["host_header"]})
     return conn
 

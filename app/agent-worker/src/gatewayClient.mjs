@@ -1,3 +1,5 @@
+import { getUnroutedFetch } from './providerFetch.mjs'
+
 const DEFAULT_TIMEOUT_MS = 30000
 const DEFAULT_TOOL_TIMEOUT_MS = 30 * 60 * 1000
 
@@ -23,7 +25,7 @@ export class GatewayClient {
   constructor({
     baseUrl,
     workerToken,
-    fetchImpl = globalThis.fetch,
+    fetchImpl = getUnroutedFetch(),
     timeoutMs = DEFAULT_TIMEOUT_MS,
     toolTimeoutMs = DEFAULT_TOOL_TIMEOUT_MS,
   }) {
