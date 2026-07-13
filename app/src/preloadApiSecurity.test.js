@@ -6,20 +6,24 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-const {
-  normalizeLocalApiBase,
-  buildLocalApiUrl,
-} = require('./preloadApiSecurity')
-
 const FALLBACK = 'http://127.0.0.1:18765'
 
+test('preload stays self-contained for the Electron renderer sandbox', () => {
+  const source = fs.readFileSync(path.join(__dirname, 'preload.js'), 'utf8')
+  assert.doesNotMatch(source, /require\(['"]\.\//)
+})
+
 test('normalizeLocalApiBase accepts only explicit-port loopback HTTP origins', () => {
+  const { normalizeLocalApiBase } = preloadSecurityHooks()
+
   assert.equal(normalizeLocalApiBase('http://127.0.0.1:18765', FALLBACK), 'http://127.0.0.1:18765')
   assert.equal(normalizeLocalApiBase('http://localhost:18765', FALLBACK), 'http://localhost:18765')
   assert.equal(normalizeLocalApiBase('http://[::1]:18765', FALLBACK), 'http://[::1]:18765')
 })
 
 test('normalizeLocalApiBase accepts explicit default port while rejecting an omitted port', () => {
+  const { normalizeLocalApiBase } = preloadSecurityHooks()
+
   assert.equal(normalizeLocalApiBase('http://127.0.0.1:80', FALLBACK), 'http://127.0.0.1')
   assert.equal(normalizeLocalApiBase('http://localhost:80', FALLBACK), 'http://localhost')
   assert.equal(normalizeLocalApiBase('http://[::1]:80', FALLBACK), 'http://[::1]')
@@ -27,6 +31,8 @@ test('normalizeLocalApiBase accepts explicit default port while rejecting an omi
 })
 
 test('normalizeLocalApiBase rejects unsafe bases and returns the safe fallback', () => {
+  const { normalizeLocalApiBase } = preloadSecurityHooks()
+
   const rejected = [
     'https://127.0.0.1:18765',
     'http://example.test:18765',
@@ -46,11 +52,15 @@ test('normalizeLocalApiBase rejects unsafe bases and returns the safe fallback',
 })
 
 test('normalizeLocalApiBase normalizes an already safe fallback', () => {
+  const { normalizeLocalApiBase } = preloadSecurityHooks()
+
   assert.equal(normalizeLocalApiBase('', 'http://localhost:18765/'), 'http://localhost:18765')
   assert.equal(normalizeLocalApiBase('http://evil.test:18765', 'http://[::1]:18765/'), 'http://[::1]:18765')
 })
 
 test('buildLocalApiUrl joins safe bases with normal relative API paths and query strings', () => {
+  const { buildLocalApiUrl } = preloadSecurityHooks()
+
   assert.equal(
     buildLocalApiUrl('http://127.0.0.1:18765', '/agent/providers?active=1'),
     'http://127.0.0.1:18765/agent/providers?active=1',
@@ -62,6 +72,8 @@ test('buildLocalApiUrl joins safe bases with normal relative API paths and query
 })
 
 test('buildLocalApiUrl rejects absolute, scheme-relative, and backslash request paths', () => {
+  const { buildLocalApiUrl } = preloadSecurityHooks()
+
   const rejected = [
     'http://evil.test/agent/providers',
     'https://evil.test/agent/providers',
@@ -111,7 +123,6 @@ function loadPreloadHarness(options = {}) {
   const fetches = []
   const storage = createLocalStorage(options.storage)
   const ipcResponses = options.ipcResponses || {}
-  const security = options.security || { normalizeLocalApiBase, buildLocalApiUrl }
 
   const sandbox = {
     require: specifier => {
@@ -137,7 +148,6 @@ function loadPreloadHarness(options = {}) {
           },
         }
       }
-      if (specifier === './preloadApiSecurity') return security
       throw new Error(`unexpected require: ${specifier}`)
     },
     window: {
@@ -163,6 +173,13 @@ function loadPreloadHarness(options = {}) {
   vm.runInNewContext(source, sandbox, { filename: 'app/src/preload.js' })
   assert.ok(exposed.value)
   return { cs: exposed.value, moduleExports: sandbox.module.exports, storage, invokes, fetches }
+}
+
+function preloadSecurityHooks() {
+  const harness = loadPreloadHarness({
+    env: { CRAWSHRIMP_PRELOAD_TEST: '1' },
+  })
+  return harness.moduleExports.__test
 }
 
 test('preload does not expose internal test hooks in production evaluation', () => {
