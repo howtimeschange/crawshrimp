@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import http.client
-import ipaddress
 import json
 import socket
 import ssl
@@ -9,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 from core.agent.credential_store import AgentCredentialStore, CredentialOriginMismatch, normalize_origin
+from core.agent.provider_network import ProviderNetworkError, is_forbidden_internet_ip, resolve_provider_route
 from core.agent.store import AgentStore
 from core.config import DEFAULT_CONFIG, _deep_merge, _expand_dotted_keys, load_config
 
@@ -26,61 +26,19 @@ EXPECTED_1XM_MODELS = [
 DEFAULT_AGENT_MODEL_REF = {"provider_id": "1xm", "model_id": "gpt-5.6-terra"}
 
 
-class ProviderNetworkError(RuntimeError):
-    pass
-
-
 class UnknownProviderError(KeyError):
     pass
 
 
 def _is_forbidden_internet_ip(address: str) -> bool:
-    ip = ipaddress.ip_address(address)
-    return (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_unspecified
-        or ip.is_reserved
-    )
+    return is_forbidden_internet_ip(address)
 
 
-def _provider_endpoint(url: str, network_profile: str, resolver=socket.getaddrinfo) -> dict:
+def _provider_endpoint(url: str, network_profile: str, resolver=socket.getaddrinfo, environ: dict | None = None) -> dict:
     parsed = urlparse(str(url or "").strip())
-    if parsed.username or parsed.password:
-        raise ProviderNetworkError("provider base_url must not include userinfo")
-    if not parsed.scheme or not parsed.hostname:
-        raise ProviderNetworkError("provider base_url must include scheme and hostname")
+    route = resolve_provider_route(url, network_profile, environ or {}, resolver=resolver)
     scheme = parsed.scheme.lower()
-    profile = str(network_profile or "internet")
-    if profile == "internet" and scheme != "https":
-        raise ProviderNetworkError("internet provider base_url must use HTTPS")
-    if profile == "local" and scheme not in {"http", "https"}:
-        raise ProviderNetworkError("local provider base_url must use HTTP or HTTPS")
-    if profile not in {"internet", "local"}:
-        raise ProviderNetworkError(f"unsupported provider network profile: {profile}")
-
     port = parsed.port or (443 if scheme == "https" else 80)
-    try:
-        resolved = resolver(parsed.hostname, port, type=socket.SOCK_STREAM)
-    except TypeError:
-        resolved = resolver(parsed.hostname, port)
-    except OSError as exc:
-        raise ProviderNetworkError(f"provider host resolution failed: {parsed.hostname}") from exc
-    addresses = []
-    for item in resolved:
-        address = item[4][0]
-        if address not in addresses:
-            addresses.append(address)
-    if not addresses:
-        raise ProviderNetworkError("provider host did not resolve")
-    for address in addresses:
-        ip = ipaddress.ip_address(address)
-        if profile == "internet" and _is_forbidden_internet_ip(address):
-            raise ProviderNetworkError(f"internet provider resolved to forbidden address: {address}")
-        if profile == "local" and not ip.is_loopback:
-            raise ProviderNetworkError(f"local provider must resolve to loopback: {address}")
     host = parsed.hostname.lower()
     return {
         "origin": normalize_origin(url),
@@ -89,12 +47,13 @@ def _provider_endpoint(url: str, network_profile: str, resolver=socket.getaddrin
         "port": port,
         "host_header": _host_header(host, port, scheme),
         "path": _request_path(parsed),
-        "addresses": addresses,
+        "addresses": route.addresses,
+        "route": route,
     }
 
 
-def validate_provider_base_url(url: str, network_profile: str, resolver=socket.getaddrinfo) -> str:
-    return _provider_endpoint(url, network_profile, resolver=resolver)["origin"]
+def validate_provider_base_url(url: str, network_profile: str, resolver=socket.getaddrinfo, environ: dict | None = None) -> str:
+    return _provider_endpoint(url, network_profile, resolver=resolver, environ=environ)["origin"]
 
 
 def _request_path(parsed) -> str:
@@ -127,11 +86,31 @@ def _default_connection_factory(scheme: str, connect_host: str, port: int, timeo
     return http.client.HTTPConnection(connect_host, port=port, timeout=timeout)
 
 
+def _default_proxy_connection_factory(proxy_url: str, timeout: float, endpoint: dict):
+    parsed = urlparse(proxy_url)
+    conn = http.client.HTTPSConnection(parsed.hostname or "", port=parsed.port or 80, timeout=timeout)
+    conn.set_tunnel(endpoint["host"], endpoint["port"], headers={"Host": endpoint["host_header"]})
+    return conn
+
+
 def _default_transport(request: dict) -> dict:
     endpoint = request["endpoint"]
+    route = endpoint["route"]
     timeout = request.get("timeout", 10)
     headers = dict(request.get("headers") or {})
     headers["Host"] = endpoint["host_header"]
+    if route.mode == "proxy":
+        conn = None
+        try:
+            conn = _default_proxy_connection_factory(route.proxy_url, timeout, endpoint)
+            conn.request(request.get("method") or "GET", endpoint["path"], body=None, headers=headers)
+            response = conn.getresponse()
+            raw = response.read(1024 * 1024)
+            data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+            return {"status": response.status, "headers": dict(response.getheaders()), "json": data}
+        finally:
+            if conn is not None:
+                conn.close()
     factory = request.get("connection_factory") or _default_connection_factory
     last_error = None
     for address in endpoint["addresses"]:
@@ -153,11 +132,12 @@ def _default_transport(request: dict) -> dict:
 
 
 class ProviderService:
-    def __init__(self, store: AgentStore, data_root: str | Path, resolver=socket.getaddrinfo, connection_factory=None):
+    def __init__(self, store: AgentStore, data_root: str | Path, resolver=socket.getaddrinfo, connection_factory=None, environ: dict | None = None):
         self.store = store
         self.data_root = Path(data_root)
         self.resolver = resolver
         self.connection_factory = connection_factory
+        self.environ = dict(environ or {})
         self.credentials = AgentCredentialStore(store, self.data_root)
 
     def default_model_ref(self) -> dict:
@@ -231,6 +211,12 @@ class ProviderService:
             "compat": provider.get("compat") or {},
             "models": provider.get("models") or [],
         }
+        runtime["networkRoute"] = resolve_provider_route(
+            provider["base_url"],
+            provider.get("network_profile", "internet"),
+            self.environ,
+            resolver=self.resolver,
+        ).to_public_dict()
         credential = self.credentials.read_for_worker(provider_id, provider["base_url"])
         selected_credential = {
             "id": f"credential-{provider_id}",
@@ -274,6 +260,7 @@ class ProviderService:
                 current_url,
                 provider.get("network_profile", "internet"),
                 resolver=self.resolver,
+                environ=self.environ,
             )
             credential = self.credentials.read_for_worker(provider_id, current_url)
             response = transport(
@@ -281,6 +268,7 @@ class ProviderService:
                     "method": "GET",
                     "url": current_url,
                     "endpoint": endpoint,
+                    "route": endpoint["route"].to_public_dict(),
                     "headers": {"Authorization": f"Bearer {credential}"},
                     "timeout": 10,
                     "connection_factory": self.connection_factory,
@@ -295,12 +283,7 @@ class ProviderService:
             if not location:
                 raise ProviderNetworkError("provider redirect missing Location")
             try:
-                current_url = self.follow_provider_redirect(
-                    provider_id,
-                    current_url,
-                    location,
-                    provider.get("network_profile", "internet"),
-                )
+                current_url = self.follow_provider_redirect(provider_id, current_url, location)
             except CredentialOriginMismatch as exc:
                 raise ProviderNetworkError(str(exc)) from exc
         raise ProviderNetworkError("provider redirect limit exceeded")
@@ -343,6 +326,7 @@ class ProviderService:
             provider.get("base_url", ""),
             provider.get("network_profile") or "internet",
             resolver=self.resolver,
+            environ=self.environ,
         )
 
     def _refreshed_model_ids(self, provider_id: str, remote_models: list[str]) -> list[str]:

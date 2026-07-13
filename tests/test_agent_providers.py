@@ -300,6 +300,8 @@ class AgentProviderTests(unittest.TestCase):
         )
         self.assertEqual(seen["url"], "https://api.1xm.ai/v1/models")
         self.assertEqual(seen["headers"]["Authorization"], "Bearer sk-unit-secret")
+        self.assertEqual(seen["route"]["target_origin"], "https://api.1xm.ai")
+        self.assertEqual(seen["route"]["mode"], "direct")
 
     def test_cross_origin_redirect_is_rejected_before_authorization_is_constructed(self):
         self.service.store_credential("1xm", "sk-unit-secret")
@@ -319,6 +321,7 @@ class AgentProviderTests(unittest.TestCase):
             self.service.refresh_models("1xm", transport=transport)
 
         self.assertEqual(observed[0]["headers"]["Authorization"], "Bearer sk-unit-secret")
+        self.assertEqual(observed[0]["route"]["target_origin"], "https://api.1xm.ai")
         self.assertEqual(len(observed), 1)
 
     def test_same_origin_redirect_is_followed_once_with_authorization(self):
@@ -569,6 +572,35 @@ class AgentProviderApiTests(unittest.TestCase):
         serialized = json.dumps(body, ensure_ascii=False)
         self.assertIn("sk-…cret", serialized)
         self.assertNotIn("sk-unit-secret", serialized)
+
+    def test_provider_config_api_update_preserves_omitted_compat(self):
+        status_code, body = self._api_request(
+            "POST",
+            "/agent/providers",
+            {
+                "id": "custom_api",
+                "type": "openai_compatible",
+                "display_name": "Custom API",
+                "enabled": True,
+                "base_url": "https://api.example.test/v1",
+                "api_protocol": "openai-completions",
+                "network_profile": "internet",
+                "compat": {"tool_choice_style": "flat_name"},
+                "models_source": "manual",
+                "models": [{"id": "model-a"}],
+            },
+        )
+        self.assertEqual(status_code, 200)
+        self.assertEqual(body["compat"], {"tool_choice_style": "flat_name"})
+
+        status_code, body = self._api_request(
+            "POST",
+            "/agent/providers",
+            {"id": "custom_api", "display_name": "Renamed API", "base_url": "https://api.example.test/v1"},
+        )
+        self.assertEqual(status_code, 200)
+        self.assertEqual(body["display_name"], "Renamed API")
+        self.assertEqual(body["compat"], {"tool_choice_style": "flat_name"})
 
 
 if __name__ == "__main__":

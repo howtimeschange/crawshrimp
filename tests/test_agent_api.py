@@ -192,6 +192,12 @@ class AgentWorkerApiTests(unittest.TestCase):
                 "compat": {"tool_choice_style": "flat_name"},
                 "models": bootstrap["provider"]["models"],
                 "credentialRef": "credential-1xm",
+                "networkRoute": {
+                    "mode": "direct",
+                    "proxy_url": "",
+                    "proxy_origin": "",
+                    "target_origin": "https://api.1xm.ai",
+                },
             },
         )
         self.assertEqual(

@@ -407,6 +407,7 @@ def _get_agent_service() -> AgentService:
                     runtime_bridge=AgentRuntimeBridge(),
                     table_reader=_read_local_excel,
                     output_path_checker=_is_agent_data_output_path,
+                    provider_environ=os.environ,
                 )
     return agent_service
 
@@ -6998,7 +6999,7 @@ def list_agent_providers():
 @app.post("/agent/providers")
 def save_agent_provider_config(req: AgentProviderConfigRequest):
     try:
-        return _get_agent_service().upsert_provider(_model_payload(req))
+        return _get_agent_service().upsert_provider(_model_payload(req, exclude_unset=True))
     except ProviderNetworkError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:

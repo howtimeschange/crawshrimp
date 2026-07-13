@@ -425,6 +425,36 @@ function getBackendLaunchArgs() {
   return ['-m', 'core.api_server']
 }
 
+function detectMacSystemProxyEnv(baseEnv = process.env) {
+  if (process.platform !== 'darwin') return {}
+  if (baseEnv.HTTPS_PROXY || baseEnv.https_proxy || baseEnv.HTTP_PROXY || baseEnv.http_proxy) return {}
+  try {
+    const output = execFileSync('/usr/sbin/scutil', ['--proxy'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 1000,
+    })
+    const parsed = {}
+    for (const line of output.split(/\r?\n/)) {
+      const match = line.match(/^\s*([A-Za-z0-9]+)\s*:\s*(.*?)\s*$/)
+      if (match) parsed[match[1]] = match[2]
+    }
+    const next = {}
+    if (parsed.HTTPEnable === '1' && parsed.HTTPProxy) {
+      next.HTTP_PROXY = `http://${parsed.HTTPProxy}:${parsed.HTTPPort || '80'}`
+    }
+    if (parsed.HTTPSEnable === '1' && parsed.HTTPSProxy) {
+      next.HTTPS_PROXY = `http://${parsed.HTTPSProxy}:${parsed.HTTPSPort || '80'}`
+    }
+    if (next.HTTP_PROXY || next.HTTPS_PROXY) {
+      next.CRAWSHRIMP_PROVIDER_PROXY_SOURCE = 'macos-system'
+    }
+    return next
+  } catch {
+    return {}
+  }
+}
+
 function candidateTemplatePaths(srcPath = '') {
   const raw = String(srcPath || '').trim()
   if (!raw) return []
@@ -841,6 +871,7 @@ function spawnBackendProcess() {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       ...process.env,
+      ...detectMacSystemProxyEnv(process.env),
       PYTHONIOENCODING: 'utf-8',
       PYTHONUTF8: '1',
       CRAWSHRIMP_PORT: String(apiPort),

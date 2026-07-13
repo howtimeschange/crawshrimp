@@ -1,0 +1,73 @@
+import unittest
+import ipaddress
+
+from core.agent.provider_network import ProviderNetworkError, resolve_provider_route
+
+
+def resolver_for(mapping):
+    def resolve(host, port, *args, **kwargs):
+        try:
+            address = str(ipaddress.ip_address(host))
+        except ValueError:
+            address = mapping[host]
+        return [(None, None, None, None, (address, port))]
+
+    return resolve
+
+
+class AgentProviderNetworkRouteTests(unittest.TestCase):
+    def test_direct_fake_ip_resolution_is_rejected_for_internet_profile(self):
+        with self.assertRaisesRegex(ProviderNetworkError, "forbidden address"):
+            resolve_provider_route(
+                "https://api.1xm.ai/v1",
+                "internet",
+                {},
+                resolver=resolver_for({"api.1xm.ai": "198.18.1.10"}),
+            )
+
+    def test_loopback_https_proxy_allows_public_hostname_with_fake_ip_dns(self):
+        route = resolve_provider_route(
+            "https://api.1xm.ai/v1",
+            "internet",
+            {"HTTPS_PROXY": "http://127.0.0.1:29758"},
+            resolver=resolver_for({"api.1xm.ai": "198.18.1.10"}),
+        )
+
+        self.assertEqual(route.mode, "proxy")
+        self.assertEqual(route.proxy_url, "http://127.0.0.1:29758")
+        self.assertEqual(route.proxy_origin, "http://127.0.0.1:29758")
+        self.assertEqual(route.target_origin, "https://api.1xm.ai")
+        self.assertEqual(route.addresses, ["198.18.1.10"])
+
+    def test_private_literal_target_is_rejected_even_with_loopback_proxy(self):
+        for url in ["https://192.168.1.20/v1", "https://127.0.0.1/v1", "https://169.254.169.254/v1"]:
+            with self.subTest(url=url), self.assertRaisesRegex(ProviderNetworkError, "literal"):
+                resolve_provider_route(
+                    url,
+                    "internet",
+                    {"HTTPS_PROXY": "http://127.0.0.1:29758"},
+                    resolver=resolver_for({}),
+                )
+
+    def test_remote_proxy_is_rejected_for_internet_profile(self):
+        with self.assertRaisesRegex(ProviderNetworkError, "proxy"):
+            resolve_provider_route(
+                "https://api.1xm.ai/v1",
+                "internet",
+                {"HTTPS_PROXY": "http://proxy.example.test:8080"},
+                resolver=resolver_for({"api.1xm.ai": "198.18.1.10", "proxy.example.test": "203.0.113.9"}),
+            )
+
+    def test_cross_origin_redirect_target_is_rejected_with_proxy_route(self):
+        with self.assertRaisesRegex(ProviderNetworkError, "redirect"):
+            resolve_provider_route(
+                "https://evil.example.test/v1/models",
+                "internet",
+                {"HTTPS_PROXY": "http://127.0.0.1:29758"},
+                resolver=resolver_for({"evil.example.test": "198.18.1.11"}),
+                expected_origin="https://api.1xm.ai",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

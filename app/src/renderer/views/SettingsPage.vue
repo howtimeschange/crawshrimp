@@ -1044,6 +1044,7 @@ function agentProviderConfigPayload() {
     base_url: agentProviderForm.base_url || '',
     api_protocol: existing.api_protocol || 'openai-completions',
     network_profile: agentProviderForm.network_profile || 'internet',
+    compat: existing.compat || {},
     models_source: existing.models_source || 'list_endpoint',
     models: selectedAgentProviderModels.value,
   }

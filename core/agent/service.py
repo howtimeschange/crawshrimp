@@ -46,6 +46,7 @@ class AgentService:
         table_reader=None,
         output_path_checker=None,
         development_zone: bool = False,
+        provider_environ: dict | None = None,
     ):
         self.store = store
         self.runtime_bridge = runtime_bridge
@@ -59,9 +60,9 @@ class AgentService:
         self._approval_waiters: dict[str, asyncio.Future] = {}
         self.store.recover_stale_tool_calls(self.process_generation)
         if resolver is None:
-            self.providers = ProviderService(store, self.data_root)
+            self.providers = ProviderService(store, self.data_root, environ=provider_environ)
         else:
-            self.providers = ProviderService(store, self.data_root, resolver=resolver)
+            self.providers = ProviderService(store, self.data_root, resolver=resolver, environ=provider_environ)
 
     def close(self) -> None:
         self.store.close()

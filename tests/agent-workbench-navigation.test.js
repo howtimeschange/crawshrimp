@@ -73,6 +73,8 @@ test('Provider settings expose agent provider panel without raw image-key fallba
   assert.match(devBridge, /listProviders:/)
   assert.match(devBridge, /copyImageKeyToProviderCredential:/)
   assert.match(main, /agent:copy-image-key-to-provider-credential/)
+  assert.match(main, /detectMacSystemProxyEnv/)
+  assert.match(main, /CRAWSHRIMP_PROVIDER_PROXY_SOURCE/)
 })
 
 test('Approval evidence is loaded through preload bytes instead of naked localhost URLs', () => {
