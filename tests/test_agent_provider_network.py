@@ -25,19 +25,40 @@ class AgentProviderNetworkRouteTests(unittest.TestCase):
                 resolver=resolver_for({"api.1xm.ai": "198.18.1.10"}),
             )
 
-    def test_loopback_https_proxy_allows_public_hostname_with_fake_ip_dns(self):
+    def test_loopback_https_proxy_does_not_resolve_target_hostname_locally(self):
+        calls = []
+
+        def proxy_only_resolver(host, port, *args, **kwargs):
+            calls.append((host, port))
+            if host == "127.0.0.1":
+                return [(None, None, None, None, ("127.0.0.1", port))]
+            raise AssertionError(f"proxy route must not resolve target host locally: {host}")
+
         route = resolve_provider_route(
             "https://api.1xm.ai/v1",
             "internet",
             {"HTTPS_PROXY": "http://127.0.0.1:29758"},
-            resolver=resolver_for({"api.1xm.ai": "198.18.1.10"}),
+            resolver=proxy_only_resolver,
         )
 
         self.assertEqual(route.mode, "proxy")
         self.assertEqual(route.proxy_url, "http://127.0.0.1:29758")
         self.assertEqual(route.proxy_origin, "http://127.0.0.1:29758")
         self.assertEqual(route.target_origin, "https://api.1xm.ai")
-        self.assertEqual(route.addresses, ["198.18.1.10"])
+        self.assertEqual(route.addresses, [])
+        self.assertEqual(calls, [("127.0.0.1", 29758)])
+
+    def test_proxy_route_works_when_only_proxy_endpoint_has_local_dns(self):
+        route = resolve_provider_route(
+            "https://unresolvable-by-local-dns.example/v1",
+            "internet",
+            {"HTTPS_PROXY": "http://127.0.0.1:29758"},
+            resolver=resolver_for({}),
+        )
+
+        self.assertEqual(route.mode, "proxy")
+        self.assertEqual(route.addresses, [])
+        self.assertEqual(route.target_origin, "https://unresolvable-by-local-dns.example")
 
     def test_private_literal_target_is_rejected_even_with_loopback_proxy(self):
         for url in ["https://192.168.1.20/v1", "https://127.0.0.1/v1", "https://169.254.169.254/v1"]:

@@ -24,3 +24,23 @@ GREEN:
 
 Concerns:
 - Task 3 only supplies Worker bootstrap route metadata; it does not change Worker real model traffic to consume that metadata. That is intentionally left for Task 4.
+
+Review Fix:
+- Addressed High finding: proxy route no longer performs local DNS resolution for the provider target hostname.
+- Added RED coverage where the resolver succeeds for `127.0.0.1` but raises on `api.1xm.ai`; route resolution now succeeds and records only the proxy endpoint lookup.
+- Added proxy-only DNS coverage where the target hostname is locally unresolvable but still accepted for CONNECT through the validated loopback proxy.
+- Direct route still resolves locally and rejects `198.18.0.0/15` / private / loopback / link-local addresses.
+- Proxy route now returns `addresses=[]`; CONNECT transport continues to tunnel to `endpoint["host"]:endpoint["port"]` so the proxy resolves the target.
+
+Review Fix RED:
+- `PYTHONPATH=. python3 -m unittest tests.test_agent_provider_network -v` failed before the fix because proxy mode called the resolver for `api.1xm.ai` and for a locally unresolvable target.
+
+Review Fix GREEN:
+- `PYTHONPATH=. python3 -m unittest tests.test_agent_provider_network -v` passed.
+- `PYTHONPATH=. python3 -m unittest tests.test_agent_provider_network tests.test_agent_providers tests.test_agent_api tests.test_agent_credentials -v` passed.
+- `node --test tests/agent-workbench-navigation.test.js` passed.
+- `HTTPS_PROXY=http://127.0.0.1:29758 curl -sS -o /dev/null -w '%{http_code}\n' https://api.1xm.ai/v1/models` returned `401`.
+- `git diff --check` passed.
+
+Review Fix Self-review:
+- `rg` showed target `resolve_addresses(host, port)` remains only in local/direct branches; proxy mode only resolves the proxy endpoint in `_validate_loopback_proxy`.

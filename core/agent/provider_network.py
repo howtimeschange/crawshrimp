@@ -96,8 +96,7 @@ def resolve_provider_route(
     proxy_url = _proxy_url_for_scheme(scheme, environ if environ is not None else os.environ)
     if proxy_url:
         proxy_origin = _validate_loopback_proxy(proxy_url, resolver=resolver)
-        addresses = resolve_addresses(host, port, resolver=resolver)
-        return ProviderNetworkRoute("proxy", _redacted_proxy_url(proxy_url), proxy_origin, origin, addresses)
+        return ProviderNetworkRoute("proxy", _redacted_proxy_url(proxy_url), proxy_origin, origin, [])
 
     addresses = resolve_addresses(host, port, resolver=resolver)
     for address in addresses:
