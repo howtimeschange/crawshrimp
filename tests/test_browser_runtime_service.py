@@ -86,7 +86,7 @@ class BrowserRuntimeServiceTests(unittest.TestCase):
         serialized = json.dumps(public, ensure_ascii=False)
 
         self.assertEqual(public["browser_binding_id"], binding.binding_id)
-        self.assertEqual(public["run_uid"], "run-1")
+        self.assertNotIn("run_uid", public)
         self.assertNotIn("target_id", public)
         self.assertNotIn("pid", serialized)
         self.assertNotIn("chrome-profile", serialized)
@@ -366,6 +366,75 @@ class BrowserRuntimeApiTests(unittest.TestCase):
 
         self.assertEqual(status, 200)
         self.assertEqual(body["runtime_id"], "managed-chrome-9222")
+
+    def test_binding_allocate_and_release_routes_require_main_token(self):
+        env = {"CRAWSHRIMP_API_TOKEN": "unit-api-token", "CRAWSHRIMP_MAIN_TOKEN": "unit-main-token"}
+        binding_body = {
+            "runtime_id": "managed-chrome-9222",
+            "runtime_generation": "g1",
+            "target_id": "target-1",
+            "run_uid": "run-1",
+            "instance_uid": "instance-1",
+            "adapter_id": "adapter-1",
+            "task_id": "task-1",
+            "site_scope": "https://example.test",
+            "url": "https://example.test/page",
+            "title": "Example",
+            "main": True,
+            "owner": "owner-1",
+        }
+        with patch("core.runtime_paths.data_root", return_value=self.root), \
+                patch("core.browser_workspace.service.ProcessIdentityVerifier.verify", return_value=None), \
+                patch.dict(os.environ, env, clear=False):
+            data_sink.init_db()
+            ensure = self._api_request(
+                "POST",
+                "/browser/runtime/ensure",
+                self.identity_body(),
+                self.headers(api=True, main=True),
+            )
+            missing_allocate = self._api_request("POST", "/browser/bindings", binding_body)
+            renderer_allocate = self._api_request(
+                "POST",
+                "/browser/bindings",
+                {**binding_body, "target_id": "target-renderer", "run_uid": "run-renderer", "owner": "owner-renderer"},
+                self.headers(api=True),
+            )
+            ok_allocate = self._api_request(
+                "POST",
+                "/browser/bindings",
+                {**binding_body, "target_id": "target-main", "run_uid": "run-main"},
+                self.headers(api=True, main=True),
+            )
+            binding_id = ok_allocate[1]["browser_binding_id"]
+            renderer_release = self._api_request(
+                "POST",
+                f"/browser/bindings/{binding_id}/release",
+                {"owner": "owner-1"},
+                self.headers(api=True),
+            )
+            wrong_owner = self._api_request(
+                "POST",
+                f"/browser/bindings/{binding_id}/release",
+                {"owner": "owner-2"},
+                self.headers(api=True, main=True),
+            )
+            ok_release = self._api_request(
+                "POST",
+                f"/browser/bindings/{binding_id}/release",
+                {"owner": "owner-1"},
+                self.headers(api=True, main=True),
+            )
+
+        self.assertEqual(ensure[0], 200)
+        self.assertEqual(missing_allocate[0], 401)
+        self.assertEqual(renderer_allocate[0], 403)
+        self.assertEqual(ok_allocate[0], 200)
+        self.assertNotIn("run_uid", ok_allocate[1])
+        self.assertEqual(renderer_release[0], 403)
+        self.assertEqual(wrong_owner[0], 409)
+        self.assertEqual(ok_release[0], 200)
+        self.assertEqual(ok_release[1]["state"], "released")
 
     def test_media_bootstrap_rejects_renderer_api_token_without_main_token(self):
         env = {"CRAWSHRIMP_API_TOKEN": "unit-api-token", "CRAWSHRIMP_MAIN_TOKEN": "unit-main-token"}

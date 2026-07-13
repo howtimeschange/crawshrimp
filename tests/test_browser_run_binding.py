@@ -148,6 +148,48 @@ class BrowserRunBindingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.active_main_for_run("run_dispatch_fail"))
         self.assertEqual(data_sink.get_run(run_id)["status"], "error")
 
+    async def test_terminal_cleanup_releases_binding_and_closes_only_owned_child_targets(self):
+        from core import api_server
+
+        owned = self.service.allocate_binding_request(
+            run_uid="run_owned_cleanup",
+            target_id="target-owned-cleanup",
+            adapter_id="temu",
+            task_id="goods_data",
+            site_scope="temu-seller",
+            owner="run_owned_cleanup",
+        )
+        other = self.service.allocate_binding_request(
+            run_uid="run_other_cleanup",
+            target_id="target-other-cleanup",
+            adapter_id="temu",
+            task_id="goods_data",
+            site_scope="temu-seller",
+            owner="run_other_cleanup",
+        )
+        self.store.register_child_target(owned.binding_id, "popup-owned-cleanup", "popup")
+        self.store.register_child_target(other.binding_id, "popup-other-cleanup", "popup")
+        closed_targets = []
+
+        async def close_target(target_id):
+            closed_targets.append(target_id)
+
+        original_workspace = api_server.browser_workspace
+        try:
+            api_server.browser_workspace = self.service
+            with patch("core.api_server._close_browser_workspace_target", new=close_target):
+                await api_server._cleanup_browser_run_resources(
+                    binding_id=owned.binding_id,
+                    run_uid="run_owned_cleanup",
+                )
+        finally:
+            api_server.browser_workspace = original_workspace
+
+        self.assertEqual(closed_targets, ["popup-owned-cleanup"])
+        self.assertEqual(self.store.get_binding(owned.binding_id)["state"], "released")
+        self.assertEqual(self.store.get_binding(other.binding_id)["state"], "bound")
+        self.assertEqual(self.store.list_children(other.binding_id)[0]["target_id"], "popup-other-cleanup")
+
     async def test_start_task_run_returns_run_and_binding_after_bound(self):
         from core import api_server
 

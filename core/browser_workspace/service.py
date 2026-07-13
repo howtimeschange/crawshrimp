@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import asyncio
+import logging
 import os
 import subprocess
 import sqlite3
@@ -13,7 +14,9 @@ from urllib.parse import urlparse
 
 from core import data_sink, runtime_paths
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
-from core.browser_workspace.store import ACTIVE_STATES, BrowserBindingStore
+from core.browser_workspace.store import ACTIVE_STATES, BrowserBindingStore, BrowserTargetOwnershipConflict
+
+logger = logging.getLogger(__name__)
 
 
 class BrowserWorkspaceError(RuntimeError):
@@ -165,6 +168,8 @@ class BrowserRuntimeService:
             raise RunAlreadyBound("run_uid already has an active main browser binding")
         try:
             return BrowserBinding.from_row(self.store.insert_binding(request))
+        except BrowserTargetOwnershipConflict as exc:
+            raise TargetAlreadyBound("target already has an active browser binding") from exc
         except sqlite3.IntegrityError as exc:
             raise self._binding_integrity_error(exc) from exc
 
@@ -401,6 +406,26 @@ class BrowserRuntimeService:
         if row.get("owner_mismatch"):
             raise BindingNotOwned("browser binding owner mismatch")
         return BrowserBinding.from_row(row)
+
+    async def release_binding_resources(self, binding_id: str, owner: str, close_target=None) -> BrowserBinding:
+        binding = self.release_binding(binding_id, owner)
+        if close_target is None:
+            return binding
+        for child in self.list_children(binding_id):
+            target_id = str((child or {}).get("target_id") or "").strip()
+            if not target_id:
+                continue
+            claimed = self.claim_for_close(binding_id, target_id)
+            if not claimed:
+                continue
+            try:
+                result = close_target(target_id)
+                if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
+                    await result
+                self.mark_closed(binding_id, target_id)
+            except BaseException:
+                logger.debug("browser child target close skipped for %s", target_id, exc_info=True)
+        return binding
 
     def invalidate_generation(self, runtime_id: str, old_generation: str) -> int:
         return self.store.invalidate_generation(runtime_id, old_generation)

@@ -106,6 +106,20 @@ class BrowserBindingStoreTests(unittest.TestCase):
         with self.assertRaises(BrowserChildTargetConflict):
             self.store.register_child_target(second.binding_id, "popup-1", "popup")
 
+    def test_child_target_cannot_reuse_active_primary_target(self):
+        first = self.service.allocate_binding(self.request(run_uid="r1", target_id="main-1"))
+        second = self.service.allocate_binding(self.request(run_uid="r2", target_id="main-2"))
+
+        with self.assertRaises(BrowserChildTargetConflict):
+            self.store.register_child_target(second.binding_id, first.target_id, "popup")
+
+    def test_primary_target_cannot_reuse_active_child_target(self):
+        first = self.service.allocate_binding(self.request(run_uid="r1", target_id="main-1"))
+        self.store.register_child_target(first.binding_id, "popup-1", "popup")
+
+        with self.assertRaises(TargetAlreadyBound):
+            self.service.allocate_binding(self.request(run_uid="r2", target_id="popup-1"))
+
     def test_closed_child_target_can_be_registered_to_new_owner(self):
         first = self.service.allocate_binding(self.request(run_uid="r1", target_id="main-1"))
         second = self.service.allocate_binding(self.request(run_uid="r2", target_id="main-2"))

@@ -17,6 +17,10 @@ class BrowserChildTargetConflict(RuntimeError):
     pass
 
 
+class BrowserTargetOwnershipConflict(RuntimeError):
+    pass
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -100,6 +104,21 @@ class BrowserBindingStore:
         binding_id = f"bb_{uuid.uuid4().hex}"
         now = utc_now()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conflict = conn.execute(
+                """
+                SELECT binding_id
+                FROM browser_child_targets
+                WHERE target_id = ?
+                  AND state IN ('open','closing')
+                LIMIT 1
+                """,
+                (request.target_id,),
+            ).fetchone()
+            if conflict:
+                raise BrowserTargetOwnershipConflict(
+                    f"browser target already owned by another binding: {request.target_id}"
+                )
             conn.execute(
                 """
                 INSERT INTO browser_bindings (
@@ -269,7 +288,21 @@ class BrowserBindingStore:
         safe_kind = str(kind or "page").strip() or "page"
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conflict = conn.execute(
+            primary_conflict = conn.execute(
+                """
+                SELECT binding_id
+                FROM browser_bindings
+                WHERE target_id = ?
+                  AND state IN ('allocating','bound','paused','human_controlled')
+                LIMIT 1
+                """,
+                (target_id,),
+            ).fetchone()
+            if primary_conflict:
+                raise BrowserChildTargetConflict(
+                    f"browser target already owned by another binding: {target_id}"
+                )
+            child_conflict = conn.execute(
                 """
                 SELECT binding_id
                 FROM browser_child_targets
@@ -280,7 +313,7 @@ class BrowserBindingStore:
                 """,
                 (target_id, binding_id),
             ).fetchone()
-            if conflict:
+            if child_conflict:
                 raise BrowserChildTargetConflict(
                     f"browser child target already owned by another binding: {target_id}"
                 )
@@ -349,7 +382,6 @@ class BrowserBindingStore:
         return {
             "browser_binding_id": row["binding_id"],
             "binding_id": row["binding_id"],
-            "run_uid": row["run_uid"],
             "instance_uid": row["instance_uid"],
             "adapter_id": row["adapter_id"],
             "task_id": row["task_id"],

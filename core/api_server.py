@@ -494,7 +494,7 @@ def _add_local_cors_headers(request: Request, response: JSONResponse) -> JSONRes
     if origin and ("*" in allowed or origin in allowed):
         response.headers["Access-Control-Allow-Origin"] = "*" if "*" in allowed else origin
         response.headers["Vary"] = "Origin"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Crawshrimp-Token"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Crawshrimp-Token, X-Crawshrimp-Main-Token"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
     return response
 
@@ -5610,7 +5610,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_cors_origins(),
     allow_methods=["*"],
-    allow_headers=["Content-Type", "X-Crawshrimp-Token"],
+    allow_headers=["Content-Type", "X-Crawshrimp-Token", "X-Crawshrimp-Main-Token"],
 )
 
 
@@ -5756,7 +5756,7 @@ def ensure_browser_runtime(req: ManagedRuntimeIdentity, _: None = Depends(requir
 
 
 @app.post("/browser/bindings")
-def allocate_browser_binding(req: BrowserBindingRequest):
+def allocate_browser_binding(req: BrowserBindingRequest, _: None = Depends(require_main_token)):
     try:
         binding = browser_workspace.allocate_binding(req)
         return browser_workspace.get_public_binding(binding.binding_id)
@@ -5773,7 +5773,7 @@ def get_browser_binding(binding_id: str):
 
 
 @app.post("/browser/bindings/{binding_id}/release")
-def release_browser_binding(binding_id: str, req: BrowserBindingReleaseRequest):
+def release_browser_binding(binding_id: str, req: BrowserBindingReleaseRequest, _: None = Depends(require_main_token)):
     try:
         binding = browser_workspace.release_binding(binding_id, req.owner)
         return browser_workspace.get_public_binding(binding.binding_id)
@@ -8148,7 +8148,11 @@ async def _cleanup_browser_run_resources(
                 logger.debug("browser concurrency lease release skipped for %s", run_uid, exc_info=True)
         if binding_id and run_uid:
             try:
-                browser_workspace.release_binding(binding_id, run_uid)
+                release_resources = getattr(browser_workspace, "release_binding_resources", None)
+                if release_resources is not None:
+                    await release_resources(binding_id, run_uid, _close_browser_workspace_target)
+                else:
+                    browser_workspace.release_binding(binding_id, run_uid)
             except BaseException:
                 logger.debug("browser binding release skipped for %s", binding_id, exc_info=True)
         if runtime_operation_token:
