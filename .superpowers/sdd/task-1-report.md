@@ -46,7 +46,7 @@ Note: the first GREEN attempt failed only at `node scripts/agent-build-gates.js`
 
 ## Commit
 
-Commit SHA: TBD
+Commit SHA: 1377f81e (implementation commit: `fix(agent): package worker at runtime resource path`)
 
 ## Self-Check
 
