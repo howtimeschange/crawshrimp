@@ -1,5 +1,9 @@
 'use strict'
 const { contextBridge, ipcRenderer } = require('electron')
+const {
+  normalizeLocalApiBase,
+  buildLocalApiUrl,
+} = require('./preloadApiSecurity')
 
 const DEFAULT_API_BASE = 'http://127.0.0.1:18765'
 const API_BASE_STORAGE_KEY = 'crawshrimp.apiBase'
@@ -33,20 +37,35 @@ function writeStorageValue(key, value) {
   } catch {}
 }
 
+function removeStorageValue(key) {
+  try {
+    window.localStorage?.removeItem(key)
+  } catch {}
+}
+
 function apiBase() {
   const queryBase = readQueryValue(API_BASE_QUERY_KEYS)
   if (queryBase) {
-    writeStorageValue(API_BASE_STORAGE_KEY, queryBase)
-    return queryBase.replace(/\/+$/, '')
+    const safeQueryBase = normalizeLocalApiBase(queryBase)
+    if (safeQueryBase) {
+      writeStorageValue(API_BASE_STORAGE_KEY, safeQueryBase)
+      return safeQueryBase
+    }
   }
   const storedBase = readStorageValue(API_BASE_STORAGE_KEY)
-  return String(storedBase || DEFAULT_API_BASE).replace(/\/+$/, '')
+  if (storedBase) {
+    const safeStoredBase = normalizeLocalApiBase(storedBase)
+    if (safeStoredBase) return safeStoredBase
+    removeStorageValue(API_BASE_STORAGE_KEY)
+  }
+  return normalizeLocalApiBase(DEFAULT_API_BASE)
 }
 
 function rememberApiConnectionFromStatus(status) {
   const port = Number(status?.apiPort || 0)
   const statusBase = String(status?.apiBase || (port ? `http://127.0.0.1:${port}` : '')).trim()
-  if (statusBase) writeStorageValue(API_BASE_STORAGE_KEY, statusBase)
+  const safeStatusBase = normalizeLocalApiBase(statusBase)
+  if (safeStatusBase) writeStorageValue(API_BASE_STORAGE_KEY, safeStatusBase)
   return ipcRenderer.invoke('get-api-token').then(token => {
     const statusToken = String(token || '').trim()
     if (statusToken) apiTokenCache = statusToken
@@ -61,12 +80,6 @@ async function apiToken() {
   return apiTokenCache
 }
 
-function buildUrl(requestPath) {
-  const value = String(requestPath || '')
-  if (/^https?:\/\//i.test(value)) return value
-  return `${apiBase()}${value.startsWith('/') ? '' : '/'}${value}`
-}
-
 async function parseResponse(response) {
   const contentType = String(response.headers?.get?.('content-type') || '')
   if (contentType.includes('application/json')) {
@@ -78,6 +91,7 @@ async function parseResponse(response) {
 }
 
 async function apiCall(method, requestPath, body) {
+  const url = buildLocalApiUrl(apiBase(), requestPath)
   const headers = { Accept: 'application/json' }
   const token = await apiToken()
   if (token) headers['X-Crawshrimp-Token'] = token
@@ -86,7 +100,7 @@ async function apiCall(method, requestPath, body) {
     headers['Content-Type'] = 'application/json'
     options.body = JSON.stringify(body)
   }
-  const response = await fetch(buildUrl(requestPath), options)
+  const response = await fetch(url, options)
   const payload = await parseResponse(response)
   if (!response.ok) {
     const detail = payload?.detail || payload?.error || payload?.message || String(payload || response.statusText || '请求失败')
