@@ -6,16 +6,15 @@
 
 - Worktree：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 - Branch：`codex/agent-browser-workspace`
-- 当前记录 HEAD：`b6f1b8ab2a7521c91a35b25db973db6c8d1a848c`
+- 实现与修复基线 HEAD：`e465772f885b3e760b68873cc31b46108a7ca9f3`（交接文档提交后 HEAD 会前移，必须现场重取）
 - 当前记录 `origin/main`：`95d549527891c377f1d82444c1f22d8736021baa`
-- 完整审查包：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace/.superpowers/sdd/review-95d54952..b6f1b8ab.diff`
+- 完整审查包：使用 controller 在 dispatch 时提供的最新绝对路径；如果路径或 HEAD 不一致，运行 Superpowers `review-package "$BASE" HEAD` 重新生成，不得使用旧的 `b6f1b8ab` 包。
 - 改动总结：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace/docs/superpowers/reviews/2026-07-13-agent-browser-workspace-change-summary.md`
 
 先重新执行并记录：
 
 ```bash
 cd /Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace
-git fetch origin main --prune
 BASE=$(git merge-base origin/main HEAD)
 git rev-parse HEAD origin/main "$BASE"
 git status --short --branch --untracked-files=no
@@ -41,6 +40,7 @@ git diff --check "$BASE"..HEAD
 - `docs/superpowers/reviews/2026-07-13-agent-browser-workspace-change-summary.md`
 - `docs/superpowers/plans/2026-07-12-agent-browser-workspace.md`
 - `docs/superpowers/plans/2026-07-13-agent-browser-workspace-clean-room-remediation.md`
+- `docs/superpowers/plans/2026-07-13-agent-browser-workspace-dual-review-remediation.md`
 - `docs/superpowers/specs/2026-07-12-crawshrimp-agent-runtime-design.md`
 - `docs/superpowers/specs/2026-07-12-crawshrimp-browser-workspace-design.md`
 - `docs/superpowers/specs/2026-07-12-agent-browser-workspace-ui-brief.md`
@@ -64,6 +64,7 @@ git diff --check "$BASE"..HEAD
 - allow-once/allow-session/reject/expire/cancel/crash/restart/重复决策是否事务化且恰好一个终态。
 - approval/evidence 是否绑定 args hash、nonce、session/turn、binding、runtime/target generation。
 - session grant 是否会跨错误 session、provider、evidence 或不可逆操作复用。
+- `author.install_adapter` 是否只信任服务端计算的 descriptor/hash，真实等待人类 `allow_once`，批准后立即复验；`allow_session`、reject、expire、cancel、interrupt、late allow、重复调用是否均 fail-closed/no-overwrite。
 
 ### C. BrowserBinding、CDP、并发、Screencast
 
@@ -80,6 +81,7 @@ git diff --check "$BASE"..HEAD
 - public status/event/approval/binding/attachment 是否采用 allowlist。
 - 不得泄露 key、token、绝对路径、CDP websocket、target id、runtime/target generation、PID/profile 等私有字段。
 - preload 是否只暴露产品级安全 API，不能暴露任意 CDP/media bootstrap。
+- unknown event 与 approval hydration 是否在保留安全业务字段时递归剥离 snake/camel/mixed private key，并保持 structured-clone safe。
 
 ### E. 附件与 UI 产品语义
 
@@ -97,6 +99,7 @@ git diff --check "$BASE"..HEAD
 - Pi/Worker 依赖 pin、ASAR、extraResources、secret scan、forbidden tool、notice、size/self-test gate 是否检查真实产物。
 - codesign timestamp retry 是否只针对明确瞬时错误；`signIgnore` 不得漏签可执行/native 文件。
 - update drain 是否真实覆盖 active/paused/human-controlled BrowserBinding。
+- packaged Worker 是否同时存在于 Main 真正 spawn 的 `Resources/agent-worker/index.cjs`，且 Worker 子进程环境为 allowlist 而非继承应用/provider/proxy secrets。
 
 ## 审查方法
 
@@ -122,7 +125,9 @@ node dist/agent-worker/index.cjs --self-test
 node scripts/agent-build-gates.js
 ```
 
-当前预期：Python `811` passed / `1` skipped，Root Node `864/864`，App `381/381`，audit `0`，Vite/Worker/build gates PASS。结果不同必须报告，不得自行掩盖。
+当前预期：Python `851` passed / `1` skipped，Root Node `868/868`，App `405/405`，audit `0`，Vite/Worker/build gates、fresh packaged Worker self-test 与 macOS strict codesign PASS。结果不同必须报告，不得自行掩盖。
+
+当前实现基线的 fresh Electron 五项人工回归在 prompt 更新时因 Mac 锁屏待补。旧验收可以作历史参考，但不得作为当前 HEAD 的 fresh UI 通过证据；如审查发生在解锁与补测之后，以 controller 的最新验收报告为准。
 
 ## 报告格式
 

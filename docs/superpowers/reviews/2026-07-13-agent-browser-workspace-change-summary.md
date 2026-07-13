@@ -4,12 +4,12 @@
 
 - 工作区：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 - 分支：`codex/agent-browser-workspace`
-- 当前 HEAD：`b6f1b8ab2a7521c91a35b25db973db6c8d1a848c`
+- 实现与修复基线 HEAD：`e465772f885b3e760b68873cc31b46108a7ca9f3`（本总结提交后 HEAD 会前移，reviewer 必须现场执行 `git rev-parse HEAD`）
 - 已合入的最新 `origin/main`：`95d549527891c377f1d82444c1f22d8736021baa`
 - main 合并提交：`4bb4d507da0347af893ff9a6c09eae0424b0bba7`
-- 审查范围：`origin/main..HEAD`，106 commits、170 files、约 `+41,588/-431`
-- 完整 diff 包：`.superpowers/sdd/review-95d54952..b6f1b8ab.diff`
-- 当前状态：未 push、未创建 PR、未回合 main。
+- 实现基线审查范围：`origin/main..e465772f`，123 commits、190 files、约 `+48,356/-650`
+- 完整 diff 包：在最终总结提交后，从实际 `BASE=$(git merge-base origin/main HEAD)` 到实际 `HEAD` 重新生成；不得使用旧的 `b6f1b8ab` 包。
+- 当前状态：未 push、未创建 PR、未回合 main。2026-07-13 重新 fetch 后 `origin/main` 仍为 `95d54952` 且已是分支祖先，因此同步为 no-op，没有制造空 merge commit。
 
 两个目录是隔离运行数据，不属于代码，任何 reviewer 或修复 agent 都不得 stage、删除或 `git clean`：
 
@@ -43,6 +43,7 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 - 修复用户看到的 provider credential Fake-IP 报错与 Electron `An object could not be cloned.`。
 - 把模型供应商选择移到输入框 footer，并在收起/窄窗口下保持底部居中的 Codex 式 composer rail。
 - 增加 Worker、ASAR、secret、forbidden-tool、license、签名与更新 drain 门槛。
+- Adapter 安装现在必须经过服务端 hash 绑定的人类 `allow_once` 审批；取消、打断、拒绝、过期和重复调用均 fail-closed。
 
 ## 3. 问题、根因、修复与代码落点
 
@@ -219,22 +220,47 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 - 后续修复：`app/src/agentWorkerSupervisor.js`、`app/agent-worker/src/providerFetch.mjs`、`gatewayClient.mjs`、`index.mjs`、`core/agent/providers.py`。
 - 提交：`4bb4d507`、`a0f9b011`、`0461f037`、`1dd2ba89`。
 
+### 3.13 双审后补强：真实产物、DTO、审批与测试隔离
+
+**问题**：Codex 与 Grok 的独立全分支审查继续识别出九组高风险边界：Worker 虽在 ASAR 中但不在 Main 的真实 spawn 路径；子进程继承过宽环境；真窗口接管错误依赖 Screencast；审批没有冻结脚本字节；未发送附件长期残留；公开 target id 和事件 payload 可能泄漏或不可 clone；provider IPv6/disabled/compat 边缘不一致；Adapter 安装信任模型传入 hash 且不等待人类；测试模块遗留 install guard 状态造成顺序假红。
+
+**解决**：
+
+- Worker 同时打进 `Resources/agent-worker/index.cjs`，afterPack 与 packaged gate 从 Main 的真实路径运行 self-test；子进程环境改为跨平台执行变量 allowlist。
+- 真窗口接管由可信 sender + Gateway binding 授权，即使没有活跃媒体订阅也可安全 handoff。
+- 脚本审批绑定并冻结 manifest、task/probe/auth 字节；session grant 使用精确执行快照身份。
+- staged attachment 增加 session/id 限定删除、24h/100-row 有界 GC 和 submit 失败清理。
+- Renderer 只拿 sender-scoped、TTL、one-shot、容量有界的 `tabref_`；Agent/API/Renderer public DTO 统一做 clone-safe allowlist/denylist 规范化，内部 audit 保留原始 payload。
+- Provider 修复 IPv6 proxy bracket、compat-driven tool choice 与 disabled provider 的 bootstrap/save/copy/refresh/test fail-closed，disabled 路径不读凭证、不解析网络。
+- `author.install_adapter` 由服务端生成验证 descriptor/hash，创建 `local_write/local_only` 审批并等待 `allow_once`；批准后再次验证精确 hash，copy-only/no-overwrite。`allow_session` 被后端拒绝，product cancel/interrupt 会终结 ticket/waiter，late allow 不能产生副作用。
+- `TaskInstanceRunApiTests` 每例隔离并恢复原始 `runtime_install_guard`，关闭稳定复现的跨模块状态污染，不改变生产 readiness 语义。
+
+**改动点**：
+
+- 打包与进程：`app/build.yml`、`app/scripts/after-pack.js`、`app/scripts/agent-build-gates.js`、`app/src/agentWorkerProcess.js`。
+- Browser/DTO：`app/src/browserMediaManager.js`、`app/src/opaqueTabRefs.js`、`app/src/agentEventDto.js`、`app/src/main.js`、`core/agent/capabilities/chrome.py`、`core/api_server.py`。
+- 审批与附件：`core/agent/service.py`、`store.py`、`approvals.py`、`attachments.py`、`capabilities/author.py`、`app/src/renderer/components/AgentApprovalCard.vue`、`AgentComposer.vue`。
+- Provider：`core/agent/provider_network.py`、`providers.py`、`app/agent-worker/src/runtimeAdapter.mjs`、`index.mjs`。
+- 关键回归：`tests/test_agent_author_tools.py`、`test_agent_approval_orchestration.py`、`test_agent_attachments.py`、`test_agent_providers.py`、`test_task_instance_run_api.py` 及对应 App/Node 测试。
+- 提交范围：`1377f81e..e465772f`；任务级最终复审均为 `0 Critical / 0 Important`。
+
 ## 4. 当前 fresh 验证证据
 
-在 `HEAD=b6f1b8ab`、`origin/main=95d54952` 上重新执行：
+在 `HEAD=e465772f`、`origin/main=95d54952` 上重新执行：
 
-- Python：`811` passed，`1` skipped。
-- 根目录 Node：`864/864` passed。
-- Electron App：`381/381` passed。
+- Python：`851` passed，`1` skipped。
+- 根目录 Node：`868/868` passed。
+- Electron App：`405/405` passed。
 - `npm audit --omit=dev`：`0 vulnerabilities`。
 - Vite production build：PASS（保留已知大 chunk warning）。
 - Agent Worker build + `agent-worker.v1` self-test：PASS。
 - Agent build gates：dependency、license notice、secret、forbidden tool、ASAR、packaged artifacts、size budgets、CJS self-test 全部 PASS。
+- fresh macOS arm64 directory package：PASS；真实 `抓虾.app/Contents/Resources/agent-worker/index.cjs` self-test 返回 `agent-worker.v1`；`codesign --verify --deep --strict` PASS。
 - `git diff --check "$(git merge-base origin/main HEAD)"..HEAD`：PASS。
 - 最新 main 包含关系：`git merge-base --is-ancestor origin/main HEAD` exit `0`。
-- main sync 独立 reviewer：`0 Critical / 0 Important / 0 Minor`。
+- tracked 工作区 clean；仅 `.crawshrimp-dev-agent-browser/` 与 `.electron-user-data-agent-browser/` 两个受保护运行目录未跟踪。
 
-真实 Electron 验收已经覆盖 provider 保存/刷新、`gpt-5.6-terra` 流式回复、附件矩阵、expanded/collapsed/narrow 布局、精确目标接管与 macOS 30 分钟 Screencast/CPU/RSS。详细证据见：
+较早基线的真实 Electron 验收覆盖过 provider 保存/刷新、流式回复、附件矩阵、expanded/collapsed/narrow 布局、精确目标接管与 macOS 30 分钟 Screencast/CPU/RSS。当前 `e465772f` 的五项人工回归（Key 保存、消息 structured clone、窄窗 composer、footer selector、附件预览/删除）在生成本总结时仍因 Mac 锁屏待补；不得把旧证据冒充当前 HEAD 的 fresh UI 证据。历史证据见：
 
 - `docs/superpowers/verification/2026-07-12-agent-browser-workspace.md`
 - `.superpowers/sdd/clean-room-remediation-live-acceptance.md`
@@ -262,6 +288,7 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 7. UI 是否满足底部居中 composer、footer provider selector、预览、收起不影响任务语义。
 8. build gates 是否检查真实产物而非只检查源码字符串；notice 只可称 smoke gate。
 9. 合并 `main` 的四个冲突文件是否同时保留 update/titlebar/key 状态与 Agent/Browser 行为。
+10. `author.install_adapter` 是否只接受服务端 descriptor/hash，等待人类 `allow_once`，并在 reject/expire/cancel/interrupt/late allow/重复调用下保持零副作用。
 
 ## 7. 审查与修复规则
 
