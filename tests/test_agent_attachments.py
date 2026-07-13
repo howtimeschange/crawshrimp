@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from core.agent.attachments import AttachmentService, AttachmentValidationError
+from core.agent.attachments import AttachmentService, AttachmentValidationError, MAX_ATTACHMENT_BYTES
 from core.agent.models import ModelRef
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
@@ -180,6 +180,64 @@ class AgentAttachmentTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.service.stage_paths(self.session["session_id"], [good])
 
+        staged_files = list((self.root / "agent-attachments").rglob("*"))
+        self.assertFalse([path for path in staged_files if path.is_file()])
+
+    def test_copy_uses_actual_bytes_when_file_grows_after_validation(self):
+        growing = self.write_file("growing.txt", b"a")
+        original_validate = self.service._validate_source
+
+        def validate_then_grow(path):
+            item = original_validate(path)
+            with Path(path).open("ab") as handle:
+                handle.write(b"b" * 2047)
+            return item
+
+        with patch.object(self.service, "_validate_source", side_effect=validate_then_grow):
+            staged = self.service.stage_paths(self.session["session_id"], [growing])[0]
+
+        record = self.store.get_attachment(staged["attachment_id"])
+        destination = self.service._resolve_relative(record["relative_path"])
+        self.assertEqual(record["size"], 2048)
+        self.assertEqual(destination.stat().st_size, 2048)
+        self.assertEqual(staged["size"], 2048)
+
+    def test_copy_rejects_growth_over_max_and_rolls_back_rows_and_files(self):
+        growing = self.write_file("too-big.txt", b"a")
+        original_validate = self.service._validate_source
+
+        def validate_then_grow_past_limit(path):
+            item = original_validate(path)
+            with Path(path).open("ab") as handle:
+                handle.truncate(MAX_ATTACHMENT_BYTES + 1)
+            return item
+
+        with patch.object(self.service, "_validate_source", side_effect=validate_then_grow_past_limit):
+            with self.assertRaises(AttachmentValidationError):
+                self.service.stage_paths(self.session["session_id"], [growing])
+
+        self.assertEqual(self.store.list_session_attachments(self.session["session_id"]), [])
+        staged_files = list((self.root / "agent-attachments").rglob("*"))
+        self.assertFalse([path for path in staged_files if path.is_file()])
+
+    def test_copy_io_error_rolls_back_partial_temp_file(self):
+        large = self.write_file("large.txt", b"a" * (2 * 1024 * 1024 + 1))
+        real_read = os.read
+        copy_reads = 0
+
+        def flaky_read(fd, size):
+            nonlocal copy_reads
+            if size == 1024 * 1024:
+                copy_reads += 1
+                if copy_reads == 2:
+                    raise OSError("copy failed")
+            return real_read(fd, size)
+
+        with patch("core.agent.attachments.os.read", side_effect=flaky_read):
+            with self.assertRaises(OSError):
+                self.service.stage_paths(self.session["session_id"], [large])
+
+        self.assertEqual(self.store.list_session_attachments(self.session["session_id"]), [])
         staged_files = list((self.root / "agent-attachments").rglob("*"))
         self.assertFalse([path for path in staged_files if path.is_file()])
 

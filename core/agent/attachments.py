@@ -106,6 +106,8 @@ class _ValidatedSource:
     source: Path
     fd: int
     size: int
+    st_dev: int
+    st_ino: int
     suffix: str
     media_type: str
     sanitized_name: str
@@ -190,6 +192,8 @@ class AttachmentService:
                 source=source,
                 fd=fd,
                 size=int(opened.st_size),
+                st_dev=int(opened.st_dev),
+                st_ino=int(opened.st_ino),
                 suffix=suffix,
                 media_type=media_type,
                 sanitized_name=sanitize_basename(source.name),
@@ -206,23 +210,38 @@ class AttachmentService:
         destination.parent.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256()
         tmp_path = None
-        with NamedTemporaryFile("wb", delete=False, dir=str(destination.parent), prefix=f".{attachment_id}.") as tmp:
-            tmp_path = Path(tmp.name)
-            os.lseek(item.fd, 0, os.SEEK_SET)
-            while True:
-                chunk = os.read(item.fd, 1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                tmp.write(chunk)
+        actual_bytes = 0
         try:
+            with NamedTemporaryFile("wb", delete=False, dir=str(destination.parent), prefix=f".{attachment_id}.") as tmp:
+                tmp_path = Path(tmp.name)
+                os.lseek(item.fd, 0, os.SEEK_SET)
+                while True:
+                    chunk = os.read(item.fd, 1024 * 1024)
+                    if not chunk:
+                        break
+                    next_size = actual_bytes + len(chunk)
+                    if next_size > MAX_ATTACHMENT_BYTES:
+                        raise AttachmentValidationError("attachment exceeds 20MiB while staging")
+                    digest.update(chunk)
+                    tmp.write(chunk)
+                    actual_bytes = next_size
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            post_source = os.fstat(item.fd)
+            if int(post_source.st_dev) != item.st_dev or int(post_source.st_ino) != item.st_ino:
+                raise AttachmentValidationError("attachment changed identity while staging")
+            if int(post_source.st_size) > MAX_ATTACHMENT_BYTES:
+                raise AttachmentValidationError("attachment exceeds 20MiB while staging")
             os.replace(tmp_path, destination)
+            dest_stat = destination.stat()
+            if int(dest_stat.st_size) != actual_bytes:
+                raise AttachmentValidationError("staged attachment size mismatch")
             record = self.store.create_attachment(
                 attachment_id=attachment_id,
                 session_id=session_id,
                 sanitized_name=item.sanitized_name,
                 media_type=item.media_type,
-                size=item.size,
+                size=actual_bytes,
                 sha256=digest.hexdigest(),
                 relative_path=relative_path,
             )

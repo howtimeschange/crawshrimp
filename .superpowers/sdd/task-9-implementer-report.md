@@ -37,3 +37,13 @@ Review Fix 2026-07-13:
 Review Fix Tests:
 - PYTHONPATH=. python3 -m unittest tests.test_agent_store tests.test_agent_attachments tests.test_agent_api -v
 - node --test app/agent-worker/src/runtimeAdapter.test.mjs app/agent-worker/src/providerFetch.test.mjs tests/agent-workbench-navigation.test.js
+
+Review Fix2 2026-07-13:
+- Copy now counts actual bytes from the opened source fd and persists actual copied size.
+- Copy aborts immediately if actual bytes exceed MAX_ATTACHMENT_BYTES and rolls back batch DB rows/files.
+- Temp files are fsynced before atomic rename; destination stat must match actual copied bytes before DB insert.
+- Source fd identity is checked after copy; post-copy source size over 20MiB is rejected.
+- Added regression tests for validation-after-growth size mismatch, over-limit growth rollback, and copy I/O rollback.
+
+Review Fix2 Tests:
+- PYTHONPATH=. python3 -m unittest tests.test_agent_attachments -v
