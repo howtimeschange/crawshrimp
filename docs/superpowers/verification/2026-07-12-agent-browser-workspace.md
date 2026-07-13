@@ -3,6 +3,8 @@
 Worktree: `/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 Branch: `codex/agent-browser-workspace`
 Base observed before work: `7ded89760af6d46c51c229065b2409011b4a8d63`
+Code HEAD verified before this documentation update: `0461f037ec22541157e0e841068a40ccb0fb840b`
+Latest incorporated `main`: `95d549527891c377f1d82444c1f22d8736021baa` via merge commit `4bb4d507da0347af893ff9a6c09eae0424b0bba7`.
 Machine: macOS local runner, Asia/Shanghai.
 
 ## G1 Integration Gates
@@ -12,18 +14,22 @@ Status: pending final controller whole-branch review. The gates below are local 
 - PASS: `cd app && npm audit --omit=dev`
   - Output: `found 0 vulnerabilities`
 - PASS: `cd app && node scripts/build-agent-worker.mjs && node dist/agent-worker/index.cjs --self-test`
-  - Output: `Built dist/agent-worker/index.cjs (157273 bytes)`
+  - Final Task 12 output: `Built dist/agent-worker/index.cjs (678518 bytes)`
   - Output: `{"type":"hello","protocolVersion":"agent-worker.v1","tools":["scripts_search"]}`
 - PASS: `cd app && node scripts/agent-build-gates.js`
-  - Output: PASS `pi-dependencies`, `license-notices`, `secret-scan`, `forbidden-tool-scan`, `asar-config`, `size-budgets`, `cjs-self-test`
+  - Final Task 12 output: PASS `pi-dependencies`, `license-notices`, `secret-scan`, `forbidden-tool-scan`, `asar-config`, `packaged-asar-artifacts`, `size-budgets`, `cjs-self-test`
 - PASS: `cd app && node --test src/agentWorkerSupervisor.test.js agent-worker/test/runtimeAdapter.test.mjs`
   - Result: `# tests 24`, `# pass 24`, `# fail 0`
 - PASS: `PYTHONPATH=. python3 -m unittest tests.test_agent_providers tests.test_agent_credentials tests.test_agent_api tests.test_agent_c1_tools tests.test_agent_approvals -v`
   - Result: `Ran 74 tests in 1.469s`, `OK`
 - PASS: `PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py' -v`
-  - Fresh Task 12 readback: `Ran 808 tests in 43.530s`, `OK (skipped=1)`
+  - Final Task 12 readback on `0461f037`: `Ran 810 tests in 42.853s`, `OK (skipped=1)`
 - PASS: `node --test tests/*.test.js`
-  - Fresh Task 12 readback: `# tests 858`, `# pass 858`, `# fail 0`
+  - Final Task 12 readback on `0461f037`: `# tests 864`, `# pass 864`, `# fail 0`
+- PASS: `cd app && npm test && npm run vite:build`
+  - Final Task 12 readback on `0461f037`: `# tests 381`, `# pass 381`, `# fail 0`; Vite build completed in `768ms`.
+- PASS: `git diff --check "$(git merge-base main HEAD)"..HEAD`
+  - Final Task 12 readback: no output, exit `0`.
 
 ## G2 Browser Workspace And Packaging Gates
 
@@ -56,7 +62,7 @@ Status: pending final controller whole-branch review. The gates below are local 
   - Result: `Ran 745 tests in 40.836s`, `OK (skipped=1)`
 - PASS: `node --test tests/*.test.js`
   - Supersedes earlier failing evidence: the previous `841/849` result is no longer current.
-  - Later Task 12 rerun result: `# tests 858`, `# pass 858`, `# fail 0`, `# duration_ms 43159.190917`
+  - Final Task 12 rerun result: `# tests 864`, `# pass 864`, `# fail 0`, `# duration_ms 43277.192375`
   - Earlier stale source-contract failures fixed:
     - `App registers intelligent agent as the first top-level route and renders the workbench`
     - `Agent workbench source declares auto mode and two-level provider model controls`
@@ -71,9 +77,26 @@ Status: pending final controller whole-branch review. The gates below are local 
 
 - macOS local package/signing acceptance: PASS for local artifact production and local codesign verification on this macOS machine. Notarization was NOT RUN/BLOCKED because notarization options were not generated.
 - Windows x64 real-machine acceptance: NOT RUN/BLOCKED. No real Windows x64 machine/OS build was available in this execution. This is a desktop release blocker.
-- 30-minute CPU/RSS/frames/drops: NOT RUN/BLOCKED. No 30-minute platform acceptance run was executed. This remains a desktop release blocker.
+- 30-minute local macOS CPU/RSS/frames capture: PASS.
+  - Screencast: `179934` frames, `179934` ACKs, queue peak `1`, reload recovered, second client evaluate `2`, slow-consumer path exercised, RSS monotonic growth `false`, exit `0`.
+  - Bash CPU/RSS capture: `61/61` samples at `30s` intervals covering Vite, backend, Electron Main/Renderer/Helper, Managed Chrome Main/Renderer/Helper, and Agent Worker.
+  - Aggregate sampled RSS first/last/peak: `1987680 / 2072144 / 2648224 KiB`; aggregate CPU average/peak sum: `22.68% / 51.10%`.
+  - Ignored evidence: `.superpowers/sdd/perf/task12-final-bash-runtime-20260713T134454Z.csv` and `.superpowers/sdd/clean-room-remediation-live-acceptance.md`.
+  - Real Windows x64 30-minute performance remains NOT RUN/BLOCKED and is still part of G2.
 - Installer launch/update drain/SQLite migration on real Windows: NOT RUN/BLOCKED. This is a desktop release blocker.
-- Browser handoff live acceptance: NOT RUN/BLOCKED. Port `9222` is currently owned by Chrome PID `74955` from `/Users/xingyicheng/Documents/crawshrimp/.worktrees/desktop-auto-update/.crawshrimp-runtime/chrome-profile`, not by this worktree; it was not stopped.
+- Browser handoff live acceptance: PASS on the current worktree-owned managed Chrome.
+  - A real `temu/goods_data` task produced a real BrowserBinding; Electron watch started, `open-real-window` returned success, backend status reached `paused`, and the active Chrome target matched the exact binding target.
+  - Unauthorized binding watch was rejected and cleanup readback reached `stopped`.
+  - Ignored evidence: `app/.superpowers/sdd/acceptance/task12-real-exact-handoff-20260713T140636Z.json`.
+
+## Task 12 Live Electron Acceptance
+
+- Provider test/model refresh: PASS for `1xm`; test returned `ok: true` and refresh returned the seven verified models without exposing a credential. Evidence: `app/.superpowers/sdd/acceptance/task12-provider-ipc-20260713T1238Z.json`.
+- Real provider stream: PASS for `1xm / gpt-5.6-terra`; turn `turn-4393c74587d4473d8c8182331470c070` emitted five `message_delta` events that reconstructed `LIVE-STREAM-OK`, then completed. The scan found no clone error, Fake-IP rejection, credential-origin mismatch, constructor error, IPC timeout, or key-like material. Evidence: `app/.superpowers/sdd/acceptance/task12-live-turn-post-stream-fix-20260713T132625Z.json`.
+- Attachment matrix: PASS for PNG/JPEG/WebP/PDF/TXT/MD/CSV/XLSX, mixed valid/invalid selection, 10-file maximum, `>20MiB` rejection, and clearing staged UI after send. Public/Renderer scans found no key-like material, absolute workspace path, CDP WebSocket, or target/generation ID.
+- Layout matrix: PASS for expanded 40/60, collapse/reopen, narrow view, bottom composer, two footer selectors, and an `860px` centered collapsed conversation rail.
+- Browser exact-target handoff: PASS as recorded above.
+- Browser-plugin rendered QA: page identity `抓虾`, meaningful fixture DOM, no framework overlay, no console warning/error, collapse/reopen interaction, collapsed composer `860px`, and narrow composer `748px` at `860x760`.
 
 ## Task 16 Local Gate Fixes
 
@@ -119,4 +142,4 @@ Status: pending final controller whole-branch review. The gates below are local 
   - `cd app && npm audit --omit=dev && node scripts/build-agent-worker.mjs && node dist/agent-worker/index.cjs --self-test && node --test scripts/download-python.test.js scripts/agent-build-gates.test.js && node scripts/agent-build-gates.js`: PASS, `found 0 vulnerabilities`, worker self-test protocol `agent-worker.v1`, script tests `# pass 11`, build gates PASS.
   - `node --test tests/browser-screencast-ipc.test.js tests/browser-workspace-ui.test.js tests/agent-browser-security.test.js`: PASS, `# tests 16`, `# pass 16`.
 
-External blockers remain unchanged: real Windows x64 acceptance NOT RUN/BLOCKED, 30-minute CPU/RSS/frames/drops and installer/update/SQLite acceptance NOT RUN/BLOCKED, and macOS notarization NOT RUN/BLOCKED.
+External G2 blockers remain: real Windows x64 startup/browser/performance/installer/update/SQLite-migration acceptance is NOT RUN/BLOCKED, and macOS notarization is NOT RUN/BLOCKED. Local macOS 30-minute CPU/RSS/Screencast evidence is complete but does not substitute for those platform gates.
