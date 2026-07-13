@@ -107,6 +107,55 @@ class AgentProviderTests(unittest.TestCase):
         self.assertEqual(providers["custom_local"]["credential"], {"configured": False, "mask": ""})
         self.assertEqual(providers["custom_local"]["models"], [{"id": "local-model"}])
 
+    def test_custom_provider_update_overlays_submitted_runtime_fields_and_keeps_omitted_fields(self):
+        provider_id = "custom_runtime"
+        self.service.upsert(
+            {
+                "id": provider_id,
+                "type": "openai_compatible",
+                "display_name": "Custom Runtime",
+                "enabled": True,
+                "base_url": "https://old.example.test/v1",
+                "api_protocol": "openai-completions",
+                "network_profile": "internet",
+                "compat": {"tool_choice_style": "old_nested", "stream": "sse"},
+                "models_source": "manual",
+                "models": [{"id": "old-model", "supports_tools": False}],
+            }
+        )
+
+        updated = self.service.upsert(
+            {
+                "id": provider_id,
+                "base_url": "http://127.0.0.1:11434/v1",
+                "network_profile": "local",
+                "compat": {"tool_choice_style": "flat_name"},
+                "models": [{"id": "new-model", "supports_tools": True}],
+            }
+        )
+
+        self.assertEqual(updated["base_url"], "http://127.0.0.1:11434/v1")
+        self.assertEqual(updated["network_profile"], "local")
+        self.assertEqual(updated["compat"], {"tool_choice_style": "flat_name"})
+        self.assertEqual(updated["models"], [{"id": "new-model", "supports_tools": True}])
+        self.assertEqual(updated["display_name"], "Custom Runtime")
+        self.assertEqual(updated["api_protocol"], "openai-completions")
+
+        stored = self.store.get_agent_provider_config(provider_id)["config"]
+        self.assertEqual(stored["base_url"], "http://127.0.0.1:11434/v1")
+        self.assertEqual(stored["network_profile"], "local")
+        self.assertEqual(stored["compat"], {"tool_choice_style": "flat_name"})
+        self.assertEqual(stored["models"], [{"id": "new-model", "supports_tools": True}])
+
+        seen = {}
+        self.service.store_credential(provider_id, "sk-custom-secret")
+        self.service.refresh_models(provider_id, transport=lambda request: seen.update(request) or {
+            "status": 200,
+            "json": {"data": [{"id": "runtime-model"}]},
+        })
+        self.assertEqual(seen["url"], "http://127.0.0.1:11434/v1/models")
+        self.assertEqual(seen["headers"]["Authorization"], "Bearer sk-custom-secret")
+
     def test_invalid_provider_config_is_rejected_and_not_persisted(self):
         invalid = {
             "id": "custom_bad",

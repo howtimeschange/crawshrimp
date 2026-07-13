@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import ipaddress
 import sqlite3
 import tempfile
 import unittest
@@ -12,12 +13,21 @@ from core.agent.service import AgentService
 from core.agent.store import AgentStore
 
 
+def deterministic_provider_resolver(host, port, *args, **kwargs):
+    try:
+        ipaddress.ip_address(host)
+        address = host
+    except ValueError:
+        address = "93.184.216.34"
+    return [(None, None, None, None, (address, port))]
+
+
 class AgentWorkerApiTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
         self.store = AgentStore(self.root / "agent-runtime.db")
-        self.service = AgentService(self.store, data_root=self.root)
+        self.service = AgentService(self.store, data_root=self.root, resolver=deterministic_provider_resolver)
         self.session = self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         self.turn = self.service.create_turn(
             self.session["session_id"],
@@ -25,6 +35,7 @@ class AgentWorkerApiTests(unittest.TestCase):
             "auto",
             self.session["model_ref"],
         )
+        self.service.store_credential("1xm", "sk-worker-token")
 
     def tearDown(self):
         self.service.close()
@@ -161,6 +172,122 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.assertEqual(first[1]["turn"]["turn_id"], self.turn["turn_id"])
         self.assertLessEqual(len(first[1]["tools"]), 15)
         self.assertNotIn("secret", json.dumps(first[1], ensure_ascii=False).lower())
+
+    def test_bootstrap_includes_only_selected_provider_runtime_config_and_plaintext_credential(self):
+        self.service.store_credential("1xm", "sk-onexm-secret")
+        token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]
+
+        bootstrap = self.service.worker_bootstrap(self.turn["turn_id"], token)
+
+        self.assertEqual(
+            bootstrap["provider"],
+            {
+                "id": "1xm",
+                "type": "openai_compatible",
+                "name": "1XM",
+                "model": "gpt-5.6-terra",
+                "baseUrl": "https://api.1xm.ai/v1",
+                "apiProtocol": "openai-completions",
+                "networkProfile": "internet",
+                "compat": {"tool_choice_style": "flat_name"},
+                "models": bootstrap["provider"]["models"],
+                "credentialRef": "credential-1xm",
+            },
+        )
+        self.assertEqual(
+            bootstrap["credentials"],
+            [{
+                "id": "credential-1xm",
+                "provider_id": "1xm",
+                "origin": "https://api.1xm.ai",
+                "apiKey": "sk-onexm-secret",
+            }],
+        )
+        self.assertEqual(bootstrap["selected_credential"]["apiKey"], "sk-onexm-secret")
+        self.assertNotIn("sk-onexm-secret", json.dumps(self.service.list_providers_public(), ensure_ascii=False))
+        self.assertNotIn("sk-onexm-secret", (self.root / "agent-runtime.db").read_bytes().decode("latin-1", errors="ignore"))
+
+    def test_bootstrap_provider_switch_does_not_cross_credentials_and_origin_mismatch_fails_closed(self):
+        self.session = self.service.create_session("auto", ModelRef(provider_id="custom_runtime", model_id="custom-model"))
+        self.turn = self.service.create_turn(
+            self.session["session_id"],
+            "inspect custom",
+            "auto",
+            self.session["model_ref"],
+        )
+        self.service.upsert_provider(
+            {
+                "id": "custom_runtime",
+                "type": "openai_compatible",
+                "display_name": "Custom Runtime",
+                "enabled": True,
+                "base_url": "https://custom.example.test/v1",
+                "api_protocol": "openai-completions",
+                "network_profile": "internet",
+                "compat": {"tool_choice_style": "openai_nested"},
+                "models_source": "manual",
+                "models": [{"id": "custom-model", "supports_tools": True}],
+            }
+        )
+        self.service.store_credential("1xm", "sk-onexm-secret")
+        self.service.store_credential("custom_runtime", "sk-custom-secret")
+        token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-custom")["token"]
+
+        bootstrap = self.service.worker_bootstrap(self.turn["turn_id"], token)
+
+        self.assertEqual(bootstrap["provider"]["id"], "custom_runtime")
+        self.assertEqual(bootstrap["provider"]["baseUrl"], "https://custom.example.test/v1")
+        self.assertEqual(bootstrap["provider"]["compat"], {"tool_choice_style": "openai_nested"})
+        self.assertEqual(bootstrap["credentials"][0]["apiKey"], "sk-custom-secret")
+        serialized = json.dumps(bootstrap, ensure_ascii=False)
+        self.assertNotIn("sk-onexm-secret", serialized)
+
+        self.service.upsert_provider(
+            {
+                "id": "custom_mismatch",
+                "type": "openai_compatible",
+                "display_name": "Custom Mismatch",
+                "enabled": True,
+                "base_url": "https://runtime.example.test/v1",
+                "api_protocol": "openai-completions",
+                "network_profile": "internet",
+                "models_source": "manual",
+                "models": [{"id": "mismatch-model"}],
+            }
+        )
+        self.service.providers.credentials.put("custom_mismatch", "sk-mismatch-secret", "https://stored.example.test/v1")
+        mismatch_session = self.service.create_session("auto", ModelRef(provider_id="custom_mismatch", model_id="mismatch-model"))
+        mismatch_turn = self.service.create_turn(
+            mismatch_session["session_id"],
+            "inspect mismatch",
+            "auto",
+            mismatch_session["model_ref"],
+        )
+        mismatch_token = self.service.issue_worker_token(mismatch_turn["turn_id"], process_id="worker-mismatch")["token"]
+
+        with self.assertRaisesRegex(RuntimeError, "credential origin mismatch"):
+            self.service.worker_bootstrap(mismatch_turn["turn_id"], mismatch_token)
+
+    def test_bootstrap_without_selected_provider_credential_fails_closed(self):
+        self.service.upsert_provider(
+            {
+                "id": "custom_nocred",
+                "type": "openai_compatible",
+                "display_name": "No Credential",
+                "enabled": True,
+                "base_url": "https://nocred.example.test/v1",
+                "api_protocol": "openai-completions",
+                "network_profile": "internet",
+                "models_source": "manual",
+                "models": [{"id": "nocred-model"}],
+            }
+        )
+        session = self.service.create_session("auto", ModelRef(provider_id="custom_nocred", model_id="nocred-model"))
+        turn = self.service.create_turn(session["session_id"], "inspect nocred", "auto", session["model_ref"])
+        token = self.service.issue_worker_token(turn["turn_id"], process_id="worker-nocred")["token"]
+
+        with self.assertRaisesRegex(RuntimeError, "credential origin mismatch"):
+            self.service.worker_bootstrap(turn["turn_id"], token)
 
     def test_abort_and_worker_crash_terminal_transitions_are_single_winner(self):
         token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]

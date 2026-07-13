@@ -81,6 +81,65 @@ test('configureProviders refuses credentials that do not match credentialRef', (
   }]), /credentialRef/i)
 })
 
+test('configureProviders consumes the Gateway bootstrap runtime config and selected credential only', async () => {
+  const onexm = validateBootstrap({
+    provider: {
+      id: '1xm',
+      type: 'openai_compatible',
+      name: '1XM',
+      model: 'gpt-5.6-terra',
+      baseUrl: 'https://api.1xm.ai/v1',
+      apiProtocol: 'openai-completions',
+      networkProfile: 'internet',
+      compat: { tool_choice_style: 'flat_name' },
+      credentialRef: 'credential-1xm',
+    },
+    credentials: [{
+      id: 'credential-1xm',
+      provider_id: '1xm',
+      origin: 'https://api.1xm.ai',
+      apiKey: 'sk-onexm-secret',
+    }],
+    tools: [],
+  })
+  const onexmModels = configureProviders([{ ...onexm.provider, credential: onexm.selectedCredential }])
+  const onexmModel = onexmModels.getModel('1xm', 'gpt-5.6-terra')
+  assert.equal(onexmModel.baseUrl, 'https://api.1xm.ai/v1')
+  assert.deepEqual(onexmModel.compat, { tool_choice_style: 'flat_name' })
+  assert.deepEqual(
+    await onexmModels.providers.get('1xm').auth.apiKey.resolve(),
+    { auth: { apiKey: 'sk-onexm-secret' } },
+  )
+
+  const custom = validateBootstrap({
+    provider: {
+      id: 'custom_runtime',
+      type: 'openai_compatible',
+      name: 'Custom Runtime',
+      model: 'custom-model',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      apiProtocol: 'openai-completions',
+      networkProfile: 'local',
+      compat: { tool_choice_style: 'openai_nested' },
+      credentialRef: 'credential-custom_runtime',
+    },
+    credentials: [{
+      id: 'credential-custom_runtime',
+      provider_id: 'custom_runtime',
+      origin: 'http://127.0.0.1:11434',
+      apiKey: 'sk-custom-secret',
+    }],
+    tools: [],
+  })
+  const customModels = configureProviders([{ ...custom.provider, credential: custom.selectedCredential }])
+  assert.equal(customModels.getModel('custom_runtime', 'custom-model').baseUrl, 'http://127.0.0.1:11434/v1')
+  assert.deepEqual(
+    await customModels.providers.get('custom_runtime').auth.apiKey.resolve(),
+    { auth: { apiKey: 'sk-custom-secret' } },
+  )
+  assert.equal(customModels.providers.has('1xm'), false)
+})
+
 test('bootstrap rejects forbidden tool names case-insensitively', () => {
   for (const name of ['BASH', 'Read_File', 'writeFile', 'EDIT-FILE', 'pi-coding-agent']) {
     assert.throws(() => validateBootstrap({

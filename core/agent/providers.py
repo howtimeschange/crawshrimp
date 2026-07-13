@@ -217,6 +217,30 @@ class ProviderService:
     def credential_for_worker(self, provider_id: str, expected_origin: str) -> str:
         return self.credentials.read_for_worker(provider_id, expected_origin)
 
+    def runtime_provider_for_worker(self, provider_id: str, model_id: str) -> dict:
+        provider = self._provider_config(provider_id)
+        self._validate_provider_config(provider)
+        runtime = {
+            "id": provider["id"],
+            "type": provider["type"],
+            "name": provider["display_name"],
+            "model": str(model_id or ""),
+            "baseUrl": provider["base_url"],
+            "apiProtocol": provider["api_protocol"],
+            "networkProfile": provider.get("network_profile", "internet"),
+            "compat": provider.get("compat") or {},
+            "models": provider.get("models") or [],
+        }
+        credential = self.credentials.read_for_worker(provider_id, provider["base_url"])
+        selected_credential = {
+            "id": f"credential-{provider_id}",
+            "provider_id": provider_id,
+            "origin": normalize_origin(provider["base_url"]),
+            "apiKey": credential,
+        }
+        runtime["credentialRef"] = selected_credential["id"]
+        return {"provider": runtime, "selected_credential": selected_credential}
+
     def refresh_models(self, provider_id: str, transport=None, max_redirects: int = 1) -> dict:
         provider = self._provider_config(provider_id)
         url = provider["base_url"].rstrip("/") + "/models"
@@ -293,8 +317,9 @@ class ProviderService:
         provider_id = str(config.get("id") or "")
         stored = self.store.get_agent_provider_config(provider_id)
         if stored:
-            merged = dict(config)
-            merged.update(stored["config"])
+            merged = dict(stored["config"])
+            merged.update(config)
+            merged["id"] = stored["config"].get("id") or provider_id
             return merged
         return dict(config)
 

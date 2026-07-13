@@ -125,22 +125,9 @@ class AgentService:
             })
         tools = build_tool_specs(turn["mode"], development_zone=self.development_zone)
         provider_id = turn["model_ref"]["provider_id"]
-        credential = self.store.get_agent_credential(provider_id)
-        selected_credential = None
-        credentials = []
-        provider = {
-            "id": provider_id,
-            "model": turn["model_ref"]["model_id"],
-        }
-        if credential is not None:
-            selected_credential = {
-                "id": f"credential-{provider_id}",
-                "provider_id": credential["provider_id"],
-                "origin": credential["origin"],
-                "mask": credential["mask"],
-            }
-            credentials = [selected_credential]
-            provider["credentialRef"] = selected_credential["id"]
+        runtime_provider = self.providers.runtime_provider_for_worker(provider_id, turn["model_ref"]["model_id"])
+        provider = runtime_provider["provider"]
+        selected_credential = runtime_provider["selected_credential"]
         return {
             "turnId": turn["turn_id"],
             "turn": {
@@ -152,7 +139,7 @@ class AgentService:
             },
             "model": turn["model_ref"],
             "provider": provider,
-            "credentials": credentials,
+            "credentials": [selected_credential],
             "tools": [
                 {
                     "name": tool.wire_name,

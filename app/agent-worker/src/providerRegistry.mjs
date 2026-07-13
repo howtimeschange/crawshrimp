@@ -3,13 +3,14 @@ import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completio
 
 function normalizeModel(providerConfig) {
   const modelId = providerConfig.model || providerConfig.modelId || providerConfig.id
+  const baseUrl = providerConfig.baseUrl || providerConfig.base_url
   if (!modelId) throw new Error('Provider model is required')
   return {
     id: modelId,
     name: providerConfig.modelName || modelId,
     api: 'openai-completions',
     provider: providerConfig.id,
-    baseUrl: providerConfig.baseUrl,
+    baseUrl,
     reasoning: Boolean(providerConfig.reasoning),
     input: providerConfig.input || ['text'],
     cost: providerConfig.cost || { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -44,11 +45,12 @@ export function configureProviders(configs = []) {
   const models = createModels()
   for (const config of configs) {
     if (!config?.id) throw new Error('Provider id is required')
+    const baseUrl = config.baseUrl || config.base_url
     const credential = selectCredential(config)
     const provider = createProvider({
       id: config.id,
       name: config.name || config.id,
-      baseUrl: config.baseUrl,
+      baseUrl,
       headers: config.headers,
       auth: {
         apiKey: {
