@@ -16,6 +16,14 @@ class TaskInstanceRunApiTests(unittest.IsolatedAsyncioTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         data_sink.init_db()
+        original_runtime_install_guard = api_server.runtime_install_guard
+        api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
+        self.addCleanup(
+            setattr,
+            api_server,
+            "runtime_install_guard",
+            original_runtime_install_guard,
+        )
         api_server._run_logs.clear()
         api_server._run_status.clear()
         api_server._run_controls.clear()
