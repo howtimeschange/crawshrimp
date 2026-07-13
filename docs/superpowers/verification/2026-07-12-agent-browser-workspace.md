@@ -7,6 +7,8 @@ Machine: macOS local runner, Asia/Shanghai.
 
 ## G1 Integration Gates
 
+Status: pending final controller whole-branch review. The gates below are local evidence and do not replace that final review.
+
 - PASS: `cd app && npm audit --omit=dev`
   - Output: `found 0 vulnerabilities`
 - PASS: `cd app && node scripts/build-agent-worker.mjs && node dist/agent-worker/index.cjs --self-test`
@@ -18,6 +20,10 @@ Machine: macOS local runner, Asia/Shanghai.
   - Result: `# tests 24`, `# pass 24`, `# fail 0`
 - PASS: `PYTHONPATH=. python3 -m unittest tests.test_agent_providers tests.test_agent_credentials tests.test_agent_api tests.test_agent_c1_tools tests.test_agent_approvals -v`
   - Result: `Ran 74 tests in 1.469s`, `OK`
+- PASS: `PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py' -v`
+  - Fresh Task 12 readback: `Ran 808 tests in 43.530s`, `OK (skipped=1)`
+- PASS: `node --test tests/*.test.js`
+  - Fresh Task 12 readback: `# tests 858`, `# pass 858`, `# fail 0`
 
 ## G2 Browser Workspace And Packaging Gates
 
@@ -50,7 +56,7 @@ Machine: macOS local runner, Asia/Shanghai.
   - Result: `Ran 745 tests in 40.836s`, `OK (skipped=1)`
 - PASS: `node --test tests/*.test.js`
   - Supersedes earlier failing evidence: the previous `841/849` result is no longer current.
-  - Final rerun result: `# tests 849`, `# pass 849`, `# fail 0`, `# duration_ms 43283.660583`
+  - Later Task 12 rerun result: `# tests 858`, `# pass 858`, `# fail 0`, `# duration_ms 43159.190917`
   - Earlier stale source-contract failures fixed:
     - `App registers intelligent agent as the first top-level route and renders the workbench`
     - `Agent workbench source declares auto mode and two-level provider model controls`
@@ -67,6 +73,7 @@ Machine: macOS local runner, Asia/Shanghai.
 - Windows x64 real-machine acceptance: NOT RUN/BLOCKED. No real Windows x64 machine/OS build was available in this execution. This is a desktop release blocker.
 - 30-minute CPU/RSS/frames/drops: NOT RUN/BLOCKED. No 30-minute platform acceptance run was executed. This remains a desktop release blocker.
 - Installer launch/update drain/SQLite migration on real Windows: NOT RUN/BLOCKED. This is a desktop release blocker.
+- Browser handoff live acceptance: NOT RUN/BLOCKED. Port `9222` is currently owned by Chrome PID `74955` from `/Users/xingyicheng/Documents/crawshrimp/.worktrees/desktop-auto-update/.crawshrimp-runtime/chrome-profile`, not by this worktree; it was not stopped.
 
 ## Task 16 Local Gate Fixes
 
