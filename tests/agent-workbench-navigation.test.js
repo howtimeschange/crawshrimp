@@ -81,6 +81,9 @@ test('Approval evidence is loaded through preload bytes instead of naked localho
   const main = read('app/src/main.js')
 
   assert.match(card, /currentEvidence\?\.bytes/)
+  assert.match(card, /evidenceUnavailable/)
+  assert.match(card, /:disabled="approvalAllowDisabled"/)
+  assert.match(card, /证据截图不可用/)
   assert.match(card, /URL\.createObjectURL/)
   assert.match(card, /URL\.revokeObjectURL/)
   assert.doesNotMatch(card, /artifact_url/)
@@ -93,6 +96,7 @@ test('Approval evidence is loaded through preload bytes instead of naked localho
   assert.match(main, /delete next\.evidence_url/)
   assert.match(main, /delete next\.safe_evidence_url/)
   assert.match(main, /delete next\.session_id/)
+  assert.match(main, /evidence_unavailable:\s*true/)
   assert.match(main, /function readApprovalEvidenceForApproval\(approvalId, sessionId\)/)
   assert.match(main, /\/agent\/approvals\/\$\{encodeURIComponent\(safeApprovalId\)\}\/evidence/)
   assert.match(main, /\[MAIN_TOKEN_HEADER\]: getMainToken\(\)/)

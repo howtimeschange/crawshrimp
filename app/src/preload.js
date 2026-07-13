@@ -3,7 +3,6 @@ const { contextBridge, ipcRenderer } = require('electron')
 
 const DEFAULT_API_BASE = 'http://127.0.0.1:18765'
 const API_BASE_STORAGE_KEY = 'crawshrimp.apiBase'
-const API_TOKEN_STORAGE_KEY = 'crawshrimp.apiToken'
 const LOCAL_PROMPT_LIBRARY_FALLBACK_STORAGE_KEY = 'crawshrimp.localPromptLibraries.fallback.v1'
 const API_BASE_QUERY_KEYS = ['crawshrimp_api_base', 'api_base']
 
@@ -57,13 +56,7 @@ function rememberApiConnectionFromStatus(status) {
 
 async function apiToken() {
   if (apiTokenCache) return apiTokenCache
-  let statusToken = ''
-  try {
-    statusToken = String(await ipcRenderer.invoke('get-api-token') || '').trim()
-  } catch (error) {
-    if (!isMissingHandlerError(error)) throw error
-    statusToken = readStorageValue(API_TOKEN_STORAGE_KEY)
-  }
+  const statusToken = String(await ipcRenderer.invoke('get-api-token') || '').trim()
   if (statusToken) apiTokenCache = statusToken
   return apiTokenCache
 }

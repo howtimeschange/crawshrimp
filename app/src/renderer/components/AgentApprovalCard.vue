@@ -14,7 +14,9 @@
     </dl>
     <div v-if="evidence" class="agent-approval-evidence">
       <img v-if="evidenceImageUrl" :src="evidenceImageUrl" alt="审批截图" loading="lazy">
-      <div v-else class="agent-approval-evidence-placeholder">截图证据已记录</div>
+      <div v-else class="agent-approval-evidence-placeholder">
+        {{ evidenceUnavailable ? '证据截图不可用，请拒绝后重试' : '截图证据已记录' }}
+      </div>
       <dl>
         <div v-if="evidence.url">
           <dt>页面</dt>
@@ -27,8 +29,8 @@
       </dl>
     </div>
     <div class="agent-approval-actions">
-      <button type="button" class="agent-primary" @click="$emit('decide', 'allow_once')">允许一次</button>
-      <button type="button" class="agent-secondary" @click="$emit('decide', 'allow_session')">本会话允许同类操作</button>
+      <button type="button" class="agent-primary" :disabled="approvalAllowDisabled" @click="$emit('decide', 'allow_once')">允许一次</button>
+      <button type="button" class="agent-secondary" :disabled="approvalAllowDisabled" @click="$emit('decide', 'allow_session')">本会话允许同类操作</button>
       <button type="button" class="agent-danger" @click="$emit('decide', 'reject')">拒绝</button>
     </div>
   </article>
@@ -49,6 +51,10 @@ const evidence = computed(() => {
   const candidate = props.approval?.evidence || props.approval?.approval_evidence || null
   return candidate && typeof candidate === 'object' ? candidate : null
 })
+
+const evidenceHasBytes = computed(() => evidenceBytesToBlobPart(evidence.value?.bytes).byteLength > 0)
+const evidenceUnavailable = computed(() => Boolean(props.approval?.evidence_unavailable || evidence.value?.evidence_unavailable))
+const approvalAllowDisabled = computed(() => evidenceUnavailable.value || !evidenceHasBytes.value)
 
 function revokeEvidenceImageUrl() {
   if (!evidenceImageUrl.value) return
@@ -203,6 +209,12 @@ onBeforeUnmount(() => {
 
 .agent-secondary {
   color: var(--text2);
+}
+
+.agent-primary:disabled,
+.agent-secondary:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 
 .agent-danger {

@@ -66,7 +66,7 @@ test('preload exposes cloud approval methods on window.cs', () => {
   assert.match(source, /apiCall\('GET', '\/cloud-approval\/prompt-libraries'\)/)
 })
 
-test('preload falls back to local API when cloud prompt IPC handlers are missing', async () => {
+test('preload fails closed when cloud prompt IPC handlers and token IPC are missing', async () => {
   const source = read('app/src/preload.js')
   const requests = []
   const exposed = { value: null }
@@ -115,19 +115,16 @@ test('preload falls back to local API when cloud prompt IPC handlers are missing
   vm.runInNewContext(source, sandbox, { filename: 'app/src/preload.js' })
   assert.ok(exposed.value)
 
-  assert.deepEqual(await exposed.value.listCloudPromptLibraries(), {
-    libraries: [{ id: 7, name: '线上 Prompt 库' }],
-  })
-  assert.equal(requests[0].url.pathname, '/cloud-approval/prompt-libraries')
-  assert.equal(requests[0].options.headers['X-Crawshrimp-Token'], 'local-api-token')
-
-  assert.deepEqual(await exposed.value.resolveCloudPromptTemplates(7, { limit: 500, category: '' }), {
-    templates: [{ template_id: 'p-1', prompt_text: '来自线上 Prompt 库' }],
-  })
-  assert.equal(requests[1].url.pathname, '/cloud-approval/prompt-libraries/7/resolved')
-  assert.equal(requests[1].url.searchParams.get('limit'), '500')
-  assert.equal(requests[1].url.searchParams.has('category'), false)
-  assert.equal(requests[1].options.headers['X-Crawshrimp-Token'], 'local-api-token')
+  await assert.rejects(
+    () => exposed.value.listCloudPromptLibraries(),
+    /No handler registered for 'get-api-token'/,
+  )
+  await assert.rejects(
+    () => exposed.value.resolveCloudPromptTemplates(7, { limit: 500, category: '' }),
+    /No handler registered for 'get-api-token'/,
+  )
+  assert.equal(requests.length, 0)
+  assert.doesNotMatch(source, /crawshrimp\.apiToken|API_TOKEN_STORAGE_KEY/)
 })
 
 test('browser dev bridge exposes cloud approval methods with API fallback routes', () => {

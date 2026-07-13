@@ -473,7 +473,7 @@ class AgentService:
                 turn_id=turn_id,
                 event_id=f"approval-required-{approval_id}",
                 event_type="approval_required",
-                payload=self._public_approval_payload(approval_id, prepared, evidence),
+                payload=self._public_approval_payload(approval_id, session_id, prepared, evidence),
                 idempotency_key=f"approval-required:{approval_id}",
             )
             intent = self.store.get_prepared_intent_by_approval(approval_id)
@@ -635,10 +635,10 @@ class AgentService:
             )
             return approval["approval_id"]
 
-    def _public_approval_payload(self, approval_id: str, prepared: dict, evidence: dict) -> dict:
+    def _public_approval_payload(self, approval_id: str, session_id: str, prepared: dict, evidence: dict) -> dict:
         return {
             "approval_id": approval_id,
-            "session_id": prepared.get("session_id"),
+            "session_id": session_id,
             "canonical_tool": "scripts.run",
             "adapter_id": prepared.get("adapter_id"),
             "task_id": prepared.get("task_id"),

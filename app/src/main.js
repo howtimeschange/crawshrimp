@@ -1307,8 +1307,11 @@ async function protectApprovalEvidencePayload(payload = {}) {
         captured_at: next.captured_at || '',
       }
     } catch {
+      next.evidence_unavailable = true
       next.evidence = {
         artifact_hash: next.evidence_hash || next.artifact_hash || '',
+        evidence_unavailable: true,
+        message: '审批证据截图不可用，请拒绝后重试。',
         url: next.url || '',
         captured_at: next.captured_at || '',
       }

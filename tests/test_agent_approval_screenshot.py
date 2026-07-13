@@ -95,6 +95,7 @@ class AgentApprovalScreenshotTests(unittest.TestCase):
     def test_public_approval_payload_excludes_runtime_and_target_identifiers(self):
         payload = AgentService.__new__(AgentService)._public_approval_payload(
             "approval-a",
+            "session-a",
             {
                 "adapter_id": "tmall",
                 "task_id": "write-task",

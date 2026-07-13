@@ -187,6 +187,13 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(approval["runtime_generation"], "runtime-gen-1")
         self.assertEqual(approval["target_generation"], 7)
         self.assertEqual(approval["evidence_hash"], "sha256:evidence-1")
+        events = [
+            event for event in self.store.list_events(self.turn["turn_id"], 0)
+            if event["type"] == "approval_required"
+        ]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["payload"]["approval_id"], approval["approval_id"])
+        self.assertEqual(events[0]["payload"]["session_id"], self.session["session_id"])
 
         decided = await self.service.decide_approval(approval["approval_id"], "allow_once")
         self.assertEqual(decided["state"], "consumed")
