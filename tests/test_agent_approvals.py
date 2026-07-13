@@ -149,12 +149,34 @@ class AgentApprovalTests(unittest.TestCase):
             self.approvals.consume(rejected["approval_id"], self.approved_invocation(rejected, tool_call_id="call-rejected"))
 
         expired = self.approvals.issue(self.invocation(tool_call_id="call-expired"), expires_in=-1)
-        self.approvals.decide(expired["approval_id"], "allow_once")
+        with self.assertRaisesRegex(ApprovalExpired, "approval_expired"):
+            self.approvals.decide(expired["approval_id"], "allow_once")
         with self.assertRaises(ApprovalExpired):
             self.approvals.consume(expired["approval_id"], self.approved_invocation(expired, tool_call_id="call-expired"))
         persisted = self.store.get_approval(expired["approval_id"])
         self.assertEqual(persisted["state"], "expired")
         self.assertIsNone(persisted["consumed_at"])
+
+    def test_expired_pending_ticket_cannot_be_decided_or_granted(self):
+        for decision in ("allow_once", "allow_session", "reject"):
+            with self.subTest(decision=decision):
+                ticket = self.approvals.issue(
+                    self.invocation(tool_call_id=f"call-expired-{decision}"),
+                    expires_in=-1,
+                )
+
+                with self.assertRaisesRegex(ApprovalExpired, "approval_expired"):
+                    self.approvals.decide(ticket["approval_id"], decision)
+
+                persisted = self.store.get_approval(ticket["approval_id"])
+                self.assertEqual(persisted["state"], "expired")
+                self.assertIsNone(persisted["consumed_at"])
+                with self.store._connect() as conn:
+                    grants = conn.execute(
+                        "SELECT COUNT(*) AS count FROM agent_approval_grants WHERE approval_id=?",
+                        (ticket["approval_id"],),
+                    ).fetchone()["count"]
+                self.assertEqual(grants, 0)
 
     def test_pending_ticket_pauses_until_allow_once_decision(self):
         ticket = self.approvals.issue(self.invocation(tool_call_id="call-pending"), expires_in=60)
@@ -575,6 +597,21 @@ class AgentApprovalTests(unittest.TestCase):
             "target_generation",
         ):
             self.assertNotIn(private_field, body)
+
+    def test_http_decision_terminalizes_expired_generic_ticket(self):
+        ticket = self.approvals.issue(self.invocation(tool_call_id="call-http-expired"), expires_in=-1)
+
+        status, body = self._api_request(
+            "POST",
+            f"/agent/approvals/{ticket['approval_id']}/decision",
+            {"decision": "allow_once"},
+        )
+
+        persisted = self.store.get_approval(ticket["approval_id"])
+        self.assertEqual(status, 410)
+        self.assertEqual(body["detail"], "agent approval expired")
+        self.assertEqual(persisted["state"], "expired")
+        self.assertIsNone(persisted["consumed_at"])
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -539,6 +540,32 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         self.assertFalse(self._runtime_adapter_dir("product-session-policy-agent").exists())
+
+    async def test_product_route_expired_install_approval_fails_waiter_without_installing(self):
+        draft = await self._draft_valid_adapter("product-expired-agent")
+        task, approval = await self._start_install(
+            draft,
+            call_id="call-install-product-expired",
+            idem="idem-install-product-expired",
+        )
+        expired_at = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE agent_approvals SET expires_at=? WHERE approval_id=?",
+                (expired_at, approval["approval_id"]),
+            )
+            conn.commit()
+
+        with self.assertRaises(HTTPException) as raised:
+            await self._decide_through_product_route(approval["approval_id"], "allow_once")
+
+        self.assertEqual(raised.exception.status_code, 410)
+        self.assertEqual(raised.exception.detail, "agent approval expired")
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "expired")
+        self.assertNotIn(approval["approval_id"], self.service._approval_waiters)
+        with self.assertRaisesRegex(RuntimeError, "approval_expired"):
+            await asyncio.wait_for(task, timeout=1)
+        self.assertFalse(self._runtime_adapter_dir("product-expired-agent").exists())
 
     async def test_cancel_turn_terminalizes_pending_install_approval_before_late_allow(self):
         draft = await self._draft_valid_adapter("product-cancel-agent")

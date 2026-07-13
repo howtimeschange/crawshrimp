@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from core.agent.approvals import ApprovalService
+from core.agent.approvals import ApprovalExpired, ApprovalService
 from core.agent.attachments import AttachmentService, AttachmentValidationError
 from core.agent.capabilities.chrome import ChromeCapabilities
 from core.agent.capabilities.data import DataCapabilities
@@ -1074,12 +1074,24 @@ class AgentService:
             if normalized == "allow_session":
                 raise ValueError("adapter installation approvals can only be allowed once")
             if normalized == "reject":
-                rejected = ApprovalService(self.store).decide(approval_id, normalized)
+                try:
+                    rejected = ApprovalService(self.store).decide(approval_id, normalized)
+                except ApprovalExpired:
+                    waiter = self._approval_waiters.pop(approval_id, None)
+                    if waiter is not None and not waiter.done():
+                        waiter.set_exception(RuntimeError("approval_expired"))
+                    raise
                 waiter = self._approval_waiters.pop(approval_id, None)
                 if waiter is not None and not waiter.done():
                     waiter.set_exception(RuntimeError("approval_rejected"))
                 return self._public_approval_decision_payload(rejected, normalized)
-            decided = ApprovalService(self.store).decide(approval_id, normalized)
+            try:
+                decided = ApprovalService(self.store).decide(approval_id, normalized)
+            except ApprovalExpired:
+                waiter = self._approval_waiters.pop(approval_id, None)
+                if waiter is not None and not waiter.done():
+                    waiter.set_exception(RuntimeError("approval_expired"))
+                raise
             waiter = self._approval_waiters.get(approval_id)
             if waiter is not None and not waiter.done():
                 waiter.set_result(decided)

@@ -143,6 +143,7 @@ function loadPreloadHarness(options = {}) {
       location: { search: options.search || '' },
       localStorage: storage.api,
     },
+    process: { env: options.env || {} },
     URL,
     URLSearchParams,
     fetch: async (url, requestOptions) => {
@@ -162,6 +163,22 @@ function loadPreloadHarness(options = {}) {
   assert.ok(exposed.value)
   return { cs: exposed.value, moduleExports: sandbox.module.exports, storage, invokes, fetches }
 }
+
+test('preload does not expose internal test hooks in production evaluation', () => {
+  const harness = loadPreloadHarness()
+
+  assert.equal(harness.moduleExports.__test, undefined)
+})
+
+test('preload exposes internal test hooks only with explicit preload test flag', () => {
+  const harness = loadPreloadHarness({
+    env: { CRAWSHRIMP_PRELOAD_TEST: '1' },
+  })
+
+  assert.equal(typeof harness.moduleExports.__test?.apiBase, 'function')
+  assert.equal(typeof harness.moduleExports.__test?.rememberApiConnectionFromStatus, 'function')
+  assert.equal(typeof harness.moduleExports.__test?.apiCall, 'function')
+})
 
 test('preload ignores unsafe query API bases without storing them', () => {
   const harness = loadPreloadHarness({
@@ -204,7 +221,9 @@ test('preload stores normalized safe query and status bases with query precedenc
 })
 
 test('preload rejects unsafe request paths before token lookup, body serialization, or fetch', async () => {
-  const harness = loadPreloadHarness()
+  const harness = loadPreloadHarness({
+    env: { CRAWSHRIMP_PRELOAD_TEST: '1' },
+  })
   let serialized = false
 
   await assert.rejects(

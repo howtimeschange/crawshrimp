@@ -60,7 +60,53 @@ class AgentProviderNetworkRouteTests(unittest.TestCase):
         self.assertFalse(is_forbidden_internet_ip("8.8.8.8"))
         self.assertFalse(is_forbidden_internet_ip("2606:4700:4700::1111"))
 
+    def test_internet_direct_rejects_global_multicast_literal_targets(self):
+        for url in ["https://224.0.0.1/v1", "https://239.255.255.250/v1", "https://[ff0e::1]/v1"]:
+            with self.subTest(url=url), self.assertRaisesRegex(ProviderNetworkError, "literal"):
+                resolve_provider_route(
+                    url,
+                    "internet",
+                    {},
+                    resolver=resolver_for({}),
+                )
+
+        self.assertTrue(is_forbidden_internet_ip("224.0.0.1"))
+        self.assertTrue(is_forbidden_internet_ip("239.255.255.250"))
+        self.assertTrue(is_forbidden_internet_ip("ff0e::1"))
+
+    def test_internet_direct_rejects_global_multicast_resolved_targets(self):
+        for address in ["224.0.0.1", "239.255.255.250", "ff0e::1"]:
+            with self.subTest(address=address), self.assertRaisesRegex(ProviderNetworkError, "forbidden address"):
+                resolve_provider_route(
+                    "https://api.1xm.ai/v1",
+                    "internet",
+                    {},
+                    resolver=resolver_for({"api.1xm.ai": address}),
+                )
+
     def test_loopback_proxy_mode_skips_cgnat_target_dns_resolution(self):
+        calls = []
+
+        def proxy_only_resolver(host, port, *args, **kwargs):
+            calls.append((host, port))
+            if host == "127.0.0.1":
+                return [(None, None, None, None, ("127.0.0.1", port))]
+            if host == "api.1xm.ai":
+                raise AssertionError("proxy route must not resolve target host locally")
+            raise AssertionError(f"unexpected DNS lookup: {host}")
+
+        route = resolve_provider_route(
+            "https://api.1xm.ai/v1",
+            "internet",
+            {"HTTPS_PROXY": "http://127.0.0.1:29758"},
+            resolver=proxy_only_resolver,
+        )
+
+        self.assertEqual(route.mode, "proxy")
+        self.assertEqual(route.addresses, [])
+        self.assertEqual(calls, [("127.0.0.1", 29758)])
+
+    def test_loopback_proxy_mode_skips_multicast_target_dns_resolution(self):
         calls = []
 
         def proxy_only_resolver(host, port, *args, **kwargs):

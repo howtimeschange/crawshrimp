@@ -37,7 +37,8 @@ class ProviderNetworkRoute:
 
 
 def is_forbidden_internet_ip(address: str) -> bool:
-    return not ipaddress.ip_address(address).is_global
+    ip = ipaddress.ip_address(address)
+    return not ip.is_global or ip.is_multicast
 
 
 def resolve_addresses(host: str, port: int, resolver=socket.getaddrinfo) -> list[str]:

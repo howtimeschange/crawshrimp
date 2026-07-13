@@ -421,7 +421,11 @@ contextBridge.exposeInMainWorld('cs', {
   offStatus:()   => ipcRenderer.removeAllListeners('status'),
 })
 
-if (typeof module !== 'undefined' && module.exports) {
+if (
+  typeof module !== 'undefined' && module.exports &&
+  typeof process !== 'undefined' &&
+  process?.env?.CRAWSHRIMP_PRELOAD_TEST === '1'
+) {
   module.exports.__test = {
     apiBase,
     rememberApiConnectionFromStatus,

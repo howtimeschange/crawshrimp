@@ -81,14 +81,24 @@ class ApprovalService:
             state = "rejected"
         else:
             raise ValueError("approval decision must be allow_once, allow_session, or reject")
+        expired = False
         with self.store.transaction(immediate=True) as conn:
             ticket = self.store.get_approval(approval_id, conn=conn)
-            if normalized == "allow_session" and ticket["risk_effect_level"] == "irreversible":
+            if ticket["state"] == "pending" and parse_iso(ticket["expires_at"]) <= utc_now():
+                self.store.expire_approval(approval_id, conn=conn)
+                expired = True
+                updated = None
+            else:
+                updated = None
+            if not expired and normalized == "allow_session" and ticket["risk_effect_level"] == "irreversible":
                 raise ValueError("irreversible approvals can only be allowed once")
-            updated = self.store.update_approval_state(approval_id, state, conn=conn)
-            if normalized == "allow_session":
-                self.store.create_approval_grant(updated, conn=conn)
-            return updated
+            if not expired:
+                updated = self.store.update_approval_state(approval_id, state, conn=conn)
+                if normalized == "allow_session":
+                    self.store.create_approval_grant(updated, conn=conn)
+        if expired:
+            raise ApprovalExpired("approval_expired")
+        return updated
 
     def consume(self, approval_id: str, invocation: ToolInvocation) -> dict:
         expired = False
@@ -107,13 +117,16 @@ class ApprovalService:
                 ticket = self.store.get_approval(approval_id, conn=conn)
             else:
                 self._assert_binding(ticket, invocation)
-            if ticket["state"] != "approved":
-                raise ApprovalNotUsable(ticket["state"])
-            if parse_iso(ticket["expires_at"]) <= utc_now():
-                self.store.expire_approval(approval_id, conn=conn)
+            if ticket["state"] == "expired":
                 expired = True
-            else:
-                consumed = self.store.mark_approval_consumed(approval_id, conn=conn)
+            elif ticket["state"] != "approved":
+                raise ApprovalNotUsable(ticket["state"])
+            if not expired:
+                if parse_iso(ticket["expires_at"]) <= utc_now():
+                    self.store.expire_approval(approval_id, conn=conn)
+                    expired = True
+                else:
+                    consumed = self.store.mark_approval_consumed(approval_id, conn=conn)
         if expired:
             raise ApprovalExpired(approval_id)
         return consumed
