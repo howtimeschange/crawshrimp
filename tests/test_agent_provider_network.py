@@ -1,7 +1,11 @@
 import unittest
 import ipaddress
 
-from core.agent.provider_network import ProviderNetworkError, resolve_provider_route
+from core.agent.provider_network import (
+    ProviderNetworkError,
+    is_forbidden_internet_ip,
+    resolve_provider_route,
+)
 
 
 def resolver_for(mapping):
@@ -16,6 +20,68 @@ def resolver_for(mapping):
 
 
 class AgentProviderNetworkRouteTests(unittest.TestCase):
+    def test_internet_direct_rejects_cgnat_literal_target(self):
+        with self.assertRaisesRegex(ProviderNetworkError, "literal"):
+            resolve_provider_route(
+                "https://100.64.1.2/v1",
+                "internet",
+                {},
+                resolver=resolver_for({}),
+            )
+
+    def test_internet_direct_rejects_cgnat_resolved_target(self):
+        with self.assertRaisesRegex(ProviderNetworkError, "forbidden address"):
+            resolve_provider_route(
+                "https://api.1xm.ai/v1",
+                "internet",
+                {},
+                resolver=resolver_for({"api.1xm.ai": "100.64.1.2"}),
+            )
+
+    def test_internet_global_public_addresses_are_allowed(self):
+        route = resolve_provider_route(
+            "https://api.1xm.ai/v1",
+            "internet",
+            {},
+            resolver=resolver_for({"api.1xm.ai": "8.8.8.8"}),
+        )
+        self.assertEqual(route.mode, "direct")
+        self.assertEqual(route.addresses, ["8.8.8.8"])
+
+        route = resolve_provider_route(
+            "https://api.cloudflare.com/v1",
+            "internet",
+            {},
+            resolver=resolver_for({"api.cloudflare.com": "2606:4700:4700::1111"}),
+        )
+        self.assertEqual(route.mode, "direct")
+        self.assertEqual(route.addresses, ["2606:4700:4700::1111"])
+
+        self.assertFalse(is_forbidden_internet_ip("8.8.8.8"))
+        self.assertFalse(is_forbidden_internet_ip("2606:4700:4700::1111"))
+
+    def test_loopback_proxy_mode_skips_cgnat_target_dns_resolution(self):
+        calls = []
+
+        def proxy_only_resolver(host, port, *args, **kwargs):
+            calls.append((host, port))
+            if host == "127.0.0.1":
+                return [(None, None, None, None, ("127.0.0.1", port))]
+            if host == "api.1xm.ai":
+                raise AssertionError("proxy route must not resolve target host locally")
+            raise AssertionError(f"unexpected DNS lookup: {host}")
+
+        route = resolve_provider_route(
+            "https://api.1xm.ai/v1",
+            "internet",
+            {"HTTPS_PROXY": "http://127.0.0.1:29758"},
+            resolver=proxy_only_resolver,
+        )
+
+        self.assertEqual(route.mode, "proxy")
+        self.assertEqual(route.addresses, [])
+        self.assertEqual(calls, [("127.0.0.1", 29758)])
+
     def test_direct_fake_ip_resolution_is_rejected_for_internet_profile(self):
         with self.assertRaisesRegex(ProviderNetworkError, "forbidden address"):
             resolve_provider_route(
