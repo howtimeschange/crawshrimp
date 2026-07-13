@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { test } from 'node:test'
@@ -329,4 +330,53 @@ test('dist bundle self-test emits hello without dynamic require errors', async (
   assert.equal(hello.type, MESSAGE_TYPES.HELLO)
   assert.deepEqual(hello.tools, ['scripts_search'])
   assert.doesNotMatch(stdout + stderr, /dynamic require|Cannot find module/i)
+})
+
+test('dist bundle constructs OpenAI-compatible provider registry', async () => {
+  const build = spawn(process.execPath, ['scripts/build-agent-worker.mjs'], {
+    cwd: new URL('../..', import.meta.url),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const [buildCode] = await once(build, 'exit')
+  assert.equal(buildCode, 0)
+
+  const { createRequire } = await import('node:module')
+  const require = createRequire(import.meta.url)
+  const { configureProviders } = require(fileURLToPath(new URL('../../dist/agent-worker/index.cjs', import.meta.url)))
+
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    assert.equal(String(url), 'https://api.1xm.ai/v1/chat/completions')
+    assert.equal(init?.method, 'POST')
+    const body = [
+      `data: ${JSON.stringify({ id: 'cmpl-test', model: 'gpt-5.6-terra', choices: [{ delta: { content: 'OK' }, finish_reason: null }] })}`,
+      '',
+      `data: ${JSON.stringify({ id: 'cmpl-test', model: 'gpt-5.6-terra', choices: [{ delta: {}, finish_reason: 'stop' }] })}`,
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\n')
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+
+  try {
+    const models = configureProviders([{
+      id: '1xm',
+      model: 'gpt-5.6-terra',
+      baseUrl: 'https://api.1xm.ai/v1',
+      credentialRef: 'cred-1',
+      credential: { id: 'cred-1', apiKey: 'sk-test-bundle-provider', origin: 'https://api.1xm.ai' },
+      networkRoute: { mode: 'direct', target_origin: 'https://api.1xm.ai', addresses: ['127.0.0.1'] },
+    }])
+    const model = models.getModel('1xm', 'gpt-5.6-terra')
+    assert.equal(model?.id, 'gpt-5.6-terra')
+
+    const events = []
+    for await (const event of models.streamSimple(model, { messages: [{ role: 'user', content: 'hi' }] }, { tools: [] })) {
+      events.push(event.type)
+    }
+    assert.deepEqual(events, ['start', 'text_start', 'text_delta', 'text_end', 'done'])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })

@@ -48,6 +48,8 @@ function createAgentWorkerSupervisor({
   const timers = new Set()
   let worker = null
   let ready = null
+  let readySettled = false
+  let readyWaiters = 0
   let restartCount = 0
   let stopping = false
   let replacingWorker = false
@@ -74,8 +76,22 @@ function createAgentWorkerSupervisor({
     } finally {
       worker = null
       ready = null
+      readySettled = false
       replacingWorker = false
     }
+  }
+
+  function resolveReady(value) {
+    if (!ready || readySettled) return
+    readySettled = true
+    ready.resolve(value)
+  }
+
+  function rejectReady(error) {
+    if (!ready || readySettled) return
+    if (readyWaiters <= 0) return
+    readySettled = true
+    ready.reject(error)
   }
 
   function terminalizeTurn(turnId, status, reason) {
@@ -126,7 +142,10 @@ function createAgentWorkerSupervisor({
           ...(message.error ? { error: sanitizeDiagnostic(redactSecret(message.error, knownSecrets)) } : {}),
         },
       })
-      terminalizeTurn(turnId, status, 'worker_settled')
+      const terminalized = terminalizeTurn(turnId, status, 'worker_settled')
+      if (terminalized && !readySettled) {
+        rejectReady(new Error(`Agent Worker ${status} before ready: ${turnId}`))
+      }
     } catch (error) {
       lastError = sanitizeDiagnostic(error?.message || error)
       return
@@ -158,12 +177,12 @@ function createAgentWorkerSupervisor({
   function handleHello(message) {
     if (String(message.protocolVersion || '') !== AGENT_WORKER_PROTOCOL_VERSION) {
       lastError = `Agent Worker protocol mismatch: ${sanitizeDiagnostic(message.protocolVersion)}`
-      ready?.reject(new Error(lastError))
+      rejectReady(new Error(lastError))
       const doomed = worker
       if (doomed?.kill) doomed.kill()
       return
     }
-    ready?.resolve(message)
+    resolveReady(message)
   }
 
   function handleWorkerMessage(message) {
@@ -184,6 +203,7 @@ function createAgentWorkerSupervisor({
     clearWorkerListeners(worker)
     worker = spawnWorker()
     ready = createDeferred()
+    readySettled = false
     stdoutBuffer = Buffer.alloc(0)
     discardingOversizedStdout = false
 
@@ -220,6 +240,7 @@ function createAgentWorkerSupervisor({
     })
     worker.on?.('error', error => {
       lastError = sanitizeDiagnostic(error?.message || error)
+      rejectReady(new Error(`Agent Worker failed before ready: ${lastError}`))
       interruptThenRestart('worker_error').catch(err => {
         lastError = sanitizeDiagnostic(err?.message || err)
       })
@@ -227,6 +248,7 @@ function createAgentWorkerSupervisor({
     worker.on?.('exit', (code, signal) => {
       if (stopping || replacingWorker) return
       const reason = code === 23 ? 'worker_exit_23' : `worker_exit_${code ?? signal ?? 'unknown'}`
+      rejectReady(new Error(`Agent Worker exited before ready: ${reason}`))
       interruptThenRestart(reason).catch(error => {
         lastError = sanitizeDiagnostic(error?.message || error)
       })
@@ -292,20 +314,25 @@ function createAgentWorkerSupervisor({
     replaceIdleWorker()
     ensureWorkerSpawned()
     turns.set(normalizedTurnId, { turnId: normalizedTurnId, status: 'running' })
-    await sendToWorker({
-      type: 'start_turn',
-      requestId: crypto.randomUUID(),
-      turnId: normalizedTurnId,
-      messages: Array.isArray(payload?.messages) ? payload.messages : [],
-      ...(payload?.workerToken ? {
-        gateway: {
-          baseUrl: String(payload.gatewayUrl || ''),
-          workerToken: String(payload.workerToken),
-        },
-      } : {}),
-    })
-    await ensureWorkerReady()
-    return { turnId: normalizedTurnId, status: 'running' }
+    readyWaiters += 1
+    try {
+      await sendToWorker({
+        type: 'start_turn',
+        requestId: crypto.randomUUID(),
+        turnId: normalizedTurnId,
+        messages: Array.isArray(payload?.messages) ? payload.messages : [],
+        ...(payload?.workerToken ? {
+          gateway: {
+            baseUrl: String(payload.gatewayUrl || ''),
+            workerToken: String(payload.workerToken),
+          },
+        } : {}),
+      })
+      await ensureWorkerReady()
+      return { turnId: normalizedTurnId, status: 'running' }
+    } finally {
+      readyWaiters -= 1
+    }
   }
 
   async function abortTurn(turnId) {

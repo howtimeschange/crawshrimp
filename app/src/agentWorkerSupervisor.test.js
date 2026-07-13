@@ -163,6 +163,31 @@ test('protocol mismatch kills worker and rejects start without leaking stderr', 
   assert.doesNotMatch(JSON.stringify(supervisor.diagnostics()), /secret/)
 })
 
+test('pre-hello worker settlement rejects start and allows the next turn to replace worker', async () => {
+  const fake = fakeOptions()
+  const supervisor = createAgentWorkerSupervisor(fake.options)
+  const failed = once(supervisor, 'failed')
+  const start = supervisor.startTurn('turn-prehello-fail')
+
+  fake.workers[0].sendMessage({
+    type: 'turn_settled',
+    turnId: 'turn-prehello-fail',
+    status: 'error',
+    error: 'bf is not a constructor',
+  })
+
+  await failed
+  await assert.rejects(start, /failed before ready/)
+  assert.equal(fake.gatewayCalls.filter(item => item.path === '/agent/turns/turn-prehello-fail/settle').length, 1)
+  assert.deepEqual(supervisor.diagnostics().activeTurnIds, [])
+
+  const second = supervisor.startTurn('turn-after-prehello-fail')
+  assert.equal(fake.workers[0].killed, true)
+  assert.equal(fake.workers.length, 2)
+  fake.workers[1].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
+  await assert.doesNotReject(second)
+})
+
 test('abort sends worker abort and gateway cancel exactly once', async () => {
   const fake = fakeOptions()
   const supervisor = createAgentWorkerSupervisor(fake.options)
