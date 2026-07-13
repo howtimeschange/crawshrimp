@@ -216,7 +216,7 @@ class ProviderService:
             provider.get("network_profile", "internet"),
             self.environ,
             resolver=self.resolver,
-        ).to_public_dict()
+        ).to_worker_dict()
         credential = self.credentials.read_for_worker(provider_id, provider["base_url"])
         selected_credential = {
             "id": f"credential-{provider_id}",

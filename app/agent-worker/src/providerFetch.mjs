@@ -1,4 +1,4 @@
-import { ProxyAgent } from 'undici'
+import { Agent, ProxyAgent } from 'undici'
 import redaction from '../../src/secretRedaction.js'
 
 const { redactSecret } = redaction
@@ -14,7 +14,38 @@ function isLoopbackOrigin(origin) {
   return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.startsWith('127.')
 }
 
+function addressFamily(address) {
+  return String(address || '').includes(':') ? 6 : 4
+}
+
+function buildDirectDispatcher(route, targetOrigin) {
+  const addresses = Array.isArray(route.addresses) ? route.addresses.map(item => String(item || '').trim()).filter(Boolean) : []
+  if (addresses.length === 0) throw new Error('validated provider addresses are required for direct route')
+  const targetHost = new URL(targetOrigin).hostname.toLowerCase()
+  return new Agent({
+    connect: {
+      lookup(host, options, callback) {
+        if (String(host || '').toLowerCase() !== targetHost) {
+          callback(new Error(`provider lookup rejected for unexpected host: ${host}`))
+          return
+        }
+        const family = Number(options?.family || 0)
+        const selected = addresses.find(address => family === 0 || addressFamily(address) === family)
+        if (!selected) {
+          callback(new Error('provider pinned address family unavailable'))
+          return
+        }
+        const familyForSelected = addressFamily(selected)
+        if (options?.all) callback(null, [{ address: selected, family: familyForSelected }])
+        else callback(null, selected, familyForSelected)
+      },
+    },
+  })
+}
+
 function buildDispatcher(route) {
+  const targetOrigin = normalizeOrigin(route.target_origin, 'target_origin')
+  if (route.mode === 'direct') return buildDirectDispatcher(route, targetOrigin)
   if (route.mode !== 'proxy') return undefined
   const proxyUrl = String(route.proxy_url || '')
   const proxyOrigin = normalizeOrigin(route.proxy_origin || proxyUrl, 'proxy_origin')
@@ -42,7 +73,7 @@ export function installProviderFetch(route, options = {}) {
   const targetOrigin = normalizeOrigin(route?.target_origin, 'target_origin')
   const mode = String(route?.mode || 'direct')
   if (mode !== 'direct' && mode !== 'proxy') throw new Error(`unsupported provider route mode: ${mode}`)
-  const dispatcher = buildDispatcher({ ...route, mode })
+  const dispatcher = buildDispatcher({ ...route, mode, target_origin: targetOrigin })
   const previousGlobalFetch = globalThis.fetch
   const backingFetch = options.fetch || previousGlobalFetch
   if (typeof backingFetch !== 'function') throw new Error('global fetch is unavailable')
@@ -51,7 +82,6 @@ export function installProviderFetch(route, options = {}) {
   const controlledFetch = async (input, init = {}) => {
     let url = new URL(input?.url || input)
     if (url.origin !== targetOrigin) {
-      if (isLoopbackOrigin(url.origin)) return backingFetch(input, init)
       throw new Error(`provider egress target origin mismatch: ${url.origin}`)
     }
 

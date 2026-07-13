@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import dns from 'node:dns'
 import { createServer } from 'node:http'
 import { test } from 'node:test'
 
 import { configureProviders } from './providerRegistry.mjs'
+import { GatewayClient } from './gatewayClient.mjs'
 import { installProviderFetch, redactSecret } from './providerFetch.mjs'
 
 function listen(server) {
@@ -35,7 +37,7 @@ test('installProviderFetch allows direct requests only to validated target origi
     res.end('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
   }, async (origin) => {
     const calls = []
-    const restore = installProviderFetch({ mode: 'direct', target_origin: origin }, { onRequest: call => calls.push(call) })
+    const restore = installProviderFetch({ mode: 'direct', target_origin: origin, addresses: ['127.0.0.1'] }, { onRequest: call => calls.push(call) })
     try {
       const models = configureProviders([{
         id: 'faux-openai',
@@ -53,7 +55,7 @@ test('installProviderFetch allows direct requests only to validated target origi
       assert.equal(calls.length, 1)
       assert.equal(calls[0].url.origin, origin)
       assert.equal(calls[0].init.redirect, 'manual')
-      assert.equal(calls[0].init.dispatcher, undefined)
+      assert.equal(calls[0].init.dispatcher?.constructor?.name, 'Agent')
       assert.ok(events.some(event => event.type === 'text_delta'))
     } finally {
       restore()
@@ -61,12 +63,53 @@ test('installProviderFetch allows direct requests only to validated target origi
   })
 })
 
+test('installProviderFetch direct mode pins lookup to bootstrap addresses and preserves target host', async () => {
+  let expectedHost = ''
+  await withHttpServer((req, res) => {
+    assert.equal(req.headers.host, expectedHost)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"ok":true}')
+  }, async (localOrigin) => {
+    const port = new URL(localOrigin).port
+    const targetOrigin = `http://api.example.test:${port}`
+    expectedHost = `api.example.test:${port}`
+    const originalLookup = dns.lookup
+    let systemDnsUsed = false
+    dns.lookup = function lookupSpy(host, ...args) {
+      if (host === 'api.example.test') {
+        systemDnsUsed = true
+        const callback = args.at(-1)
+        callback(new Error('system DNS must not resolve provider target'))
+        return
+      }
+      return originalLookup.call(this, host, ...args)
+    }
+    const restore = installProviderFetch({ mode: 'direct', target_origin: targetOrigin, addresses: ['127.0.0.1'] })
+    try {
+      const response = await fetch(`${targetOrigin}/v1/models`)
+      assert.equal(response.status, 200)
+      assert.deepEqual(await response.json(), { ok: true })
+      assert.equal(systemDnsUsed, false)
+    } finally {
+      restore()
+      dns.lookup = originalLookup
+    }
+  })
+})
+
+test('installProviderFetch direct mode fails closed without validated addresses', () => {
+  assert.throws(
+    () => installProviderFetch({ mode: 'direct', target_origin: 'https://api.example.test' }),
+    /validated provider addresses are required/,
+  )
+})
+
 test('installProviderFetch blocks cross-origin redirects before authorization can follow', async () => {
   await withHttpServer((req, res) => {
     res.writeHead(302, { location: 'https://evil.example.test/v1/chat/completions' })
     res.end()
   }, async (origin) => {
-    const restore = installProviderFetch({ mode: 'direct', target_origin: origin })
+    const restore = installProviderFetch({ mode: 'direct', target_origin: origin, addresses: ['127.0.0.1'] })
     try {
       await assert.rejects(
         () => fetch(`${origin}/v1/chat/completions`, { headers: { authorization: 'Bearer sk-fake-provider-key' } }),
@@ -102,7 +145,7 @@ test('installProviderFetch uses validated loopback proxy dispatcher in proxy mod
 })
 
 test('installProviderFetch rejects provider request origins outside bootstrap target', async () => {
-  const restore = installProviderFetch({ mode: 'direct', target_origin: 'https://api.example.test' })
+  const restore = installProviderFetch({ mode: 'direct', target_origin: 'https://api.example.test', addresses: ['93.184.216.34'] })
   try {
     await assert.rejects(
       () => fetch('https://other.example.test/v1/chat/completions'),
@@ -110,6 +153,37 @@ test('installProviderFetch rejects provider request origins outside bootstrap ta
     )
   } finally {
     restore()
+  }
+})
+
+test('installProviderFetch rejects non-provider loopback origins instead of broad bypass', async () => {
+  const restore = installProviderFetch({ mode: 'direct', target_origin: 'https://api.example.test', addresses: ['93.184.216.34'] })
+  try {
+    await assert.rejects(() => fetch('http://127.0.0.1:18765/agent-worker/tools/call'), /provider egress target origin mismatch/)
+    await assert.rejects(() => fetch('http://127.0.0.1:18766/agent-worker/tools/call'), /provider egress target origin mismatch/)
+    await assert.rejects(() => fetch('http://localhost:18765/agent-worker/tools/call'), /provider egress target origin mismatch/)
+    await assert.rejects(() => fetch('http://[::1]:18765/agent-worker/tools/call'), /provider egress target origin mismatch/)
+  } finally {
+    restore()
+  }
+})
+
+test('GatewayClient keeps its captured fetch while provider wrapper rejects loopback globals', async () => {
+  const originalFetch = globalThis.fetch
+  const gatewayCalls = []
+  globalThis.fetch = async (input, init = {}) => {
+    gatewayCalls.push({ input: String(input), init })
+    return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  const gateway = new GatewayClient({ baseUrl: 'http://127.0.0.1:18765', workerToken: 'worker-fake-token' })
+  const restore = installProviderFetch({ mode: 'direct', target_origin: 'https://api.example.test', addresses: ['93.184.216.34'] })
+  try {
+    assert.deepEqual(await gateway.callTool({ id: 'tool-1', name: 'scripts_search', arguments: {} }), { ok: true })
+    assert.equal(gatewayCalls[0].input, 'http://127.0.0.1:18765/agent-worker/tools/call')
+    await assert.rejects(() => fetch('http://127.0.0.1:18765/agent-worker/tools/call'), /provider egress target origin mismatch/)
+  } finally {
+    restore()
+    globalThis.fetch = originalFetch
   }
 })
 

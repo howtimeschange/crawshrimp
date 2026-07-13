@@ -22,3 +22,24 @@ Verification:
 
 Concerns:
 - None blocking. Untracked runtime directories `.crawshrimp-dev-agent-browser/` and `.electron-user-data-agent-browser/` were left untouched.
+
+## Review Fix
+
+Status: completed.
+
+RED:
+- Added tests proving direct mode without private validated addresses fails closed.
+- Added a real fetch test where `api.example.test` system DNS is spied to fail, but provider fetch still reaches a local server through the pinned bootstrap address and preserves the original Host.
+- Added tests proving broad loopback global fetch bypass is removed while a `GatewayClient` constructed before provider patch still uses its captured trusted fetch.
+- Added bootstrap assertion that direct worker route includes private `addresses` and public provider output does not expose them.
+
+GREEN:
+- Added `ProviderNetworkRoute.to_worker_dict()` and switched worker bootstrap runtime route to include direct validated addresses only for the private worker bootstrap path.
+- Direct provider fetch now uses an undici `Agent` with a custom `lookup` pinned to bootstrap addresses. The request URL/hostname remain unchanged so Host and TLS identity stay provider-origin based.
+- Removed generic loopback bypass from the global provider wrapper. Gateway traffic is preserved by `GatewayClient` holding its constructor-time fetch reference.
+
+Verification:
+- `node --test app/agent-worker/src/providerFetch.test.mjs app/src/agentWorkerSupervisor.test.js`
+- `PYTHONPATH=. python3 -m unittest tests.test_agent_api -v`
+- `cd app && node scripts/build-agent-worker.mjs && node dist/agent-worker/index.cjs --self-test`
+- `git diff --check`

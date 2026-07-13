@@ -29,6 +29,12 @@ class ProviderNetworkRoute:
             "target_origin": self.target_origin,
         }
 
+    def to_worker_dict(self) -> dict:
+        route = self.to_public_dict()
+        if self.mode == "direct":
+            route["addresses"] = list(self.addresses)
+        return route
+
 
 def is_forbidden_internet_ip(address: str) -> bool:
     ip = ipaddress.ip_address(address)

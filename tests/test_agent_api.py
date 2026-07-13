@@ -197,6 +197,7 @@ class AgentWorkerApiTests(unittest.TestCase):
                     "proxy_url": "",
                     "proxy_origin": "",
                     "target_origin": "https://api.1xm.ai",
+                    "addresses": ["93.184.216.34"],
                 },
             },
         )
@@ -211,6 +212,7 @@ class AgentWorkerApiTests(unittest.TestCase):
         )
         self.assertEqual(bootstrap["selected_credential"]["apiKey"], "sk-onexm-secret")
         self.assertNotIn("sk-onexm-secret", json.dumps(self.service.list_providers_public(), ensure_ascii=False))
+        self.assertNotIn("93.184.216.34", json.dumps(self.service.list_providers_public(), ensure_ascii=False))
         self.assertNotIn("sk-onexm-secret", (self.root / "agent-runtime.db").read_bytes().decode("latin-1", errors="ignore"))
 
     def test_bootstrap_provider_switch_does_not_cross_credentials_and_origin_mismatch_fails_closed(self):
