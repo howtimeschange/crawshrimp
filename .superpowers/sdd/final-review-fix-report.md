@@ -1,107 +1,233 @@
 # Final Review Fix Report
 
-## Changed files
+## Scope
 
-- `cloud/approval-workbench/src/worker/batch-routes.ts`
-- `cloud/approval-workbench/src/worker/asset-routes.ts`
-- `cloud/approval-workbench/src/worker/machine-routes.ts`
-- `cloud/approval-workbench/src/worker/index.ts`
-- `cloud/approval-workbench/migrations/0006_dispatch_job_cancel_requested.sql`
-- `core/cloud_job_executors.py`
-- `core/cloud_machine_agent.py`
-- `app/src/renderer/views/CloudApprovalFrame.vue`
-- `docs/cloud-approval-workbench-runbook.md`
-- `cloud/approval-workbench/src/tests/assets.test.ts`
-- `cloud/approval-workbench/src/tests/machines.test.ts`
-- `cloud/approval-workbench/src/tests/review.test.ts`
-- `tests/test_cloud_job_executors.py`
-- `tests/test_cloud_machine_agent.py`
+- Fixed process-global provider fetch routing for overlapping agent turns.
+- Adjudicated the Python HTTP CONNECT false positive and locked the correct CONNECT-then-TLS construction with validation and regression coverage.
+- Starting HEAD: `74df6cd1`
+- Final amended commit: `1dd2ba8913174e6b8e125f2d875e6ee7427b63c1`
 
-## Fix summary
+## RED
 
-1. Regeneration now creates a new generated child asset uid (`regen-*`) instead of reusing the rejected asset uid. The rejected asset is preserved through `rejected_asset_uid`, and `parent_asset_uid` points to that rejected asset.
-2. Added user-session job cancellation at `POST /api/jobs/:job_uid/cancel`, persisted `cancel_requested`, audited the request, and made active leases surface cancellation through renew/progress so the desktop agent reports `cancelled`.
-3. Added cross-site protection for cookie-authenticated asset downloads: `Sec-Fetch-Site: cross-site` is rejected for session downloads, while machine bearer-token downloads remain lease-scoped. Download responses now include same-origin/CSP/no-store protections.
-4. Removed the always-visible local `CloudApprovalFrame` header chrome. It now fills the right workspace and only shows compact error/missing-url or machine-attention status states.
-5. Updated the runbook enrollment-token example to include `generate_ai_image`, `regenerate_ai_image`, `submit_tmall_material_test`, and `crawl_tmall_material_test_data`.
+### Provider fetch overlap
 
-## Tests run
+Added `withProviderFetch keeps overlapping async provider routes isolated and restores global fetch` in `app/agent-worker/src/providerFetch.test.mjs`.
 
-- PASS: `cd cloud/approval-workbench && npm run test -- src/tests/assets.test.ts src/tests/machines.test.ts src/tests/batches.test.ts src/tests/auth-routes.test.ts src/tests/material-data.test.ts`
-- PASS: `cd cloud/approval-workbench && npm run test -- src/tests/schema.test.ts src/tests/machines.test.ts src/tests/assets.test.ts src/tests/review.test.ts`
-- PASS: `cd cloud/approval-workbench && npm run test`
-- PASS: `cd cloud/approval-workbench && npm run typecheck`
-- PASS: `cd cloud/approval-workbench && npm run build` (Vite large chunk warning only)
-- PASS: `python -m unittest tests.test_cloud_job_executors tests.test_cloud_machine_agent`
-- PASS: `cd app && npm test -- --runInBand` (existing module-type warnings only)
-- PASS: `git diff --check`
+RED command:
 
-## Commit
+```bash
+cd app && node --test agent-worker/src/providerFetch.test.mjs
+```
 
-Code-fix commit: `8f740bd1`
+Expected failure observed:
 
-## Residual risk
+```text
+SyntaxError: The requested module './providerFetch.mjs' does not provide an export named 'withProviderFetch'
+```
 
-- Cloudflare deployment was not run in this final-review fix pass.
+This proved the current worker had no async turn-scoped provider fetch API and still depended on per-install global replacement.
 
-## Follow-up fix: cancelled lease recovery
+### Python HTTP proxy CONNECT (superseded false RED)
 
-- Fixed cancelled leased/running dispatch jobs so expired leases with `cancel_requested = 1` transition to terminal `cancelled`, clear lease ownership fields, and record a `cancelled` dispatch job event.
-- Tightened machine claim selection and the final lease update to explicitly require `cancel_requested != 1`, preventing malformed queued cancel-requested jobs from being claimed.
-- Added focused regression coverage for expired cancel-requested lease recovery and queued cancel-requested claim exclusion.
+This hypothesis was later disproved by controller inspection of the Python standard library. It is retained only as the audit trail for the rejected review finding; it is not evidence of a production defect. See `Correction Adjudication` below.
 
-## Follow-up tests
+Added `test_refresh_models_traverses_validated_loopback_http_proxy_with_connect` in `tests/test_agent_providers.py`.
 
-- PASS: `cd cloud/approval-workbench && npm test -- src/tests/machines.test.ts`
-- PASS: `cd cloud/approval-workbench && npm run typecheck`
-- PASS: `git diff --check`
+RED command:
 
-## Follow-up commit
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_providers.AgentProviderTests.test_refresh_models_traverses_validated_loopback_http_proxy_with_connect -v
+```
 
-- Code-fix commit: `4f88ffcaa03c924171cfab5c7cd05c4d7ae95f7a`
+Expected failure observed:
 
----
+```text
+TimeoutError: _ssl.c:993: The handshake operation timed out
+```
 
-## Desktop auto-update final review fix wave
+The local loopback proxy observed the route reaching CONNECT, but the old proxy connection path did not satisfy the required HTTP proxy tunnel behavior.
 
-### RED evidence
+## Initial GREEN and subsequent corrections
 
-- Critical drain/readiness: `node --test app/src/updateInstallCoordinator.test.js` failed at `requestInstall accepts real successful API drain response and quits only after cleanup`; actual events stopped at `release-drain:drain-1` instead of reaching `shutdown`, `set-installing`, and `quit-and-install`.
-- Critical API contract: `python -m pytest tests/test_runtime_install_guard.py tests/test_api_task_lifecycle.py::ApiTaskLifecycleTests::test_runtime_install_readiness_and_drain_gate_mutations -q` failed with `KeyError: 'install_ready'` on the successful `POST /runtime/update-drain` response.
-- Important downloaded manual-check status: `node --test tests/desktop-auto-update.test.js` failed because `update:check` returned `updateCoordinator.refreshReadiness()` directly instead of awaiting readiness and returning `updateService.getStatus()`.
-- Important formal manifest: `node --test scripts/validate-update-artifacts.test.js` failed because formal validation did not reject a missing required release asset.
-- Minor guard snapshots: the same Python focused run failed because mutating a returned blocker changed the guard's internal blocker label.
+- Added `AsyncLocalStorage`-backed `withProviderFetch(route, callback, options)` in `app/agent-worker/src/providerFetch.mjs`.
+- Kept legacy `installProviderFetch()` behavior for existing tests and callers.
+- Installed one temporary global dispatch wrapper while provider contexts are active; each fetch is routed through the route bound to its async context.
+- Restored the original `globalThis.fetch` only after all overlapping contexts settle, including reverse-order settlement.
+- Updated `startTurn()` in `app/agent-worker/src/index.mjs` to run provider runtime execution inside `withProviderFetch()` without reducing concurrent turn support.
+- Updated `_default_proxy_connection_factory()` in `core/agent/providers.py` to fail closed unless the proxy URL is `http://...`, while retaining `http.client.HTTPSConnection + set_tunnel()` so the provider side of the CONNECT tunnel is TLS-protected.
 
-### Implementation
+## Focused Results
 
-- `core/api_server.py`: renamed `_collect_install_blockers()` to `_collect_external_install_blockers()` and made successful `POST /runtime/update-drain` return a drain-specific readiness payload with `ready: true`, `install_ready: true`, `draining: true`, and no blockers after the drain is acquired.
-- `app/src/main.js`: changed downloaded `update:check` to refresh readiness for side effects, then return the stable updater status object.
-- `app/scripts/validate-update-artifacts.js`: added `--formal-release --version X.Y.Z` validation requiring the exact formal asset set: two macOS DMGs, two macOS ZIPs, two ZIP blockmaps, `latest-mac.yml`, Windows EXE, Windows EXE blockmap, and `latest.yml`; rejects missing or extra release assets.
-- `.github/workflows/build-desktop.yml`: runs formal manifest validation with `${APP_VERSION}` before rolling `desktop-latest` mutation and before versioned release metadata/publish steps.
-- `core/runtime_install_guard.py`: returns deep-copied blocker snapshots so callers cannot mutate guard state.
+```bash
+cd app && node --test agent-worker/src/providerFetch.test.mjs
+```
 
-### Minor finding disposition
+Result: 10 passed.
 
-- Guard shallow snapshots: fixed with focused coverage.
-- Helper naming: fixed by renaming to `_collect_external_install_blockers()` and updating direct references.
-- `SidebarUpdateFooter.vue` mount-level coverage: not added. The current app test stack has no Vue mount harness such as `@vue/test-utils` or DOM test runner, and adding one would be disproportionate for this fix wave. Existing coverage remains utility-level update display tests plus repo static wiring tests; no new heavyweight harness was introduced.
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_providers.AgentProviderTests.test_refresh_models_traverses_validated_loopback_http_proxy_with_connect -v
+```
 
-### GREEN evidence
+Result: 1 passed.
 
-- PASS: `node --test app/src/updateInstallCoordinator.test.js` (`18` tests)
-- PASS: `node --test tests/desktop-auto-update.test.js` (`12` tests)
-- PASS: `cd app && node --test scripts/validate-update-artifacts.test.js` (`14` tests; existing module-type warning only)
-- PASS: `python -m pytest tests/test_runtime_install_guard.py tests/test_api_task_lifecycle.py::ApiTaskLifecycleTests::test_runtime_install_readiness_and_drain_gate_mutations -q` (`11` tests, `2` subtests)
-- PASS: `cd app && npm test` (`171` tests; existing module-type warnings only)
-- PASS: `python -m py_compile core/runtime_install_guard.py core/api_server.py`
-- PASS: `node --check app/scripts/validate-update-artifacts.js && node --check app/src/updateInstallCoordinator.js && node --check app/src/main.js`
+```bash
+cd app && node --test agent-worker/src/providerFetch.test.mjs agent-worker/test/runtimeAdapter.test.mjs agent-worker/test/qualityFixes.test.mjs
+```
 
-### Self-review
+Result: 33 passed.
 
-- Scope is limited to the final review findings and tests around them.
-- No publish, push, retag, packaged update install, or real packaged acceptance was run or claimed.
-- `desktop-latest` remains manual-only: the workflow still uploads only DMG/EXE with `--latest=false`; update metadata is validated as a precondition but not uploaded to the rolling release.
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_provider_network tests.test_agent_providers -v
+```
 
-### Commit
+Result: 26 passed.
 
-- Code-fix commit: `6497ea17`
+```bash
+cd app && node scripts/build-agent-worker.mjs && node dist/agent-worker/index.cjs --self-test && node scripts/agent-build-gates.js
+```
+
+Result: build succeeded; self-test emitted hello; all agent build gates passed.
+
+Final amended commit after gateway capture correction: `1dd2ba89`.
+
+```bash
+git diff --check -- app/agent-worker/src/index.mjs app/agent-worker/src/providerFetch.mjs app/agent-worker/src/providerFetch.test.mjs core/agent/providers.py tests/test_agent_providers.py
+```
+
+Result: no whitespace errors.
+
+## Self-Review
+
+- Provider origin rejection remains per route and covers cross-origin fetch attempts in both overlapping contexts.
+- Direct pinned-address dispatcher, proxy dispatcher, manual redirect mode, same-origin redirect checks, and target-origin rejection are preserved in shared provider fetch construction.
+- `GatewayClient` captures the unrouted backing fetch even when another provider context is active, preserving Gateway authority and avoiding provider-wrapper interference.
+- Concurrent turns are still supported; no single-active-turn guard was added.
+- Python proxy validation remains restricted to loopback `http://` proxies from `provider_network.py`; `_default_proxy_connection_factory()` now also fails closed if called with an unexpected proxy scheme.
+- The Python proxy construction regression does not contact the public internet and does not print credentials.
+- Staged and committed only the six relevant source/test files; runtime data directories were not staged, cleaned, or deleted.
+
+## Files Changed In Commit
+
+- `app/agent-worker/src/index.mjs`
+- `app/agent-worker/src/gatewayClient.mjs`
+- `app/agent-worker/src/providerFetch.mjs`
+- `app/agent-worker/src/providerFetch.test.mjs`
+- `core/agent/providers.py`
+- `tests/test_agent_providers.py`
+
+## Remaining Concerns
+
+- None from the focused fix wave.
+
+## Correction Adjudication
+
+Controller review identified that the first Python proxy GREEN was wrong: `http.client.HTTPSConnection(proxy_host)` plus `set_tunnel(provider_host)` is the stdlib-supported HTTPS-over-HTTP-proxy path. `HTTPSConnection.connect()` opens TCP to the proxy, sends CONNECT through `HTTPConnection.connect()`, then wraps the established tunnel with TLS for `_tunnel_host`. The temporary `HTTPConnection` implementation and plaintext-inside-tunnel test would have regressed provider confidentiality.
+
+Corrective RED command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_providers.AgentProviderTests.test_proxy_connection_factory_uses_https_connection_with_http_proxy_tunnel -v
+```
+
+Expected failure observed against the bad GREEN:
+
+```text
+AssertionError: HTTPS provider over HTTP proxy must use HTTPSConnection
+```
+
+Corrective GREEN:
+
+- Replaced the plaintext local proxy integration test with `test_proxy_connection_factory_uses_https_connection_with_http_proxy_tunnel`.
+- The corrected regression patches `http.client.HTTPSConnection`, fails if `HTTPConnection` is used, and asserts the proxy host/port, timeout, tunnel target, tunnel port, and tunnel Host header.
+- Restored `_default_proxy_connection_factory()` to `http.client.HTTPSConnection(parsed.hostname, port=..., timeout=...)` plus `set_tunnel(endpoint["host"], endpoint["port"], headers={"Host": endpoint["host_header"]})`.
+- Kept the fail-closed proxy scheme check and added a concise comment documenting CONNECT-then-TLS behavior.
+- Kept the AsyncLocalStorage worker fix unchanged.
+
+Corrective focused results:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_providers.AgentProviderTests.test_proxy_connection_factory_uses_https_connection_with_http_proxy_tunnel -v
+```
+
+Result: 1 passed.
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_provider_network tests.test_agent_providers -v
+```
+
+Result: 26 passed.
+
+```bash
+cd app && node --test agent-worker/src/providerFetch.test.mjs agent-worker/test/runtimeAdapter.test.mjs agent-worker/test/qualityFixes.test.mjs
+```
+
+Result: 33 passed.
+
+```bash
+cd app && node scripts/build-agent-worker.mjs && node dist/agent-worker/index.cjs --self-test && node scripts/agent-build-gates.js
+```
+
+Result: build succeeded; self-test emitted hello; all agent build gates passed.
+
+Amended commit: `c184bce0`.
+
+## Gateway Fetch Capture Correction
+
+Whole-branch re-review identified one remaining valid overlap bug: if turn A had `withProviderFetch()` active, turn B could construct `GatewayClient` while `globalThis.fetch` was the installed context wrapper. B bootstrap ran outside provider context, but later gateway `emit`, `callTool`, or attachment requests inside B's provider context used the captured wrapper and were rejected as provider egress to the loopback Gateway origin.
+
+Corrective RED command:
+
+```bash
+cd app && node --test --test-name-pattern "GatewayClient constructed during provider context" agent-worker/src/providerFetch.test.mjs
+```
+
+Expected failure observed:
+
+```text
+Error: provider egress target origin mismatch: http://127.0.0.1:18765
+```
+
+Corrective GREEN:
+
+- Added `getUnroutedFetch()` in `providerFetch.mjs`, returning the original backing fetch while the context wrapper is installed.
+- Changed `GatewayClient` default `fetchImpl` to `getUnroutedFetch()`.
+- Passed `fetchImpl: getUnroutedFetch()` explicitly from `startTurn()` when constructing the per-turn Gateway client.
+- Added a regression where a Gateway client is constructed during provider context A, then used inside overlapping provider context B for `emit` and `callTool`; gateway calls reach the loopback Gateway origin while a direct global fetch to the same Gateway origin remains provider-rejected, and B's provider fetch still uses B's dispatcher.
+
+Corrective focused results:
+
+```bash
+cd app && node --test --test-name-pattern "GatewayClient constructed during provider context" agent-worker/src/providerFetch.test.mjs
+```
+
+Result: 1 passed.
+
+```bash
+cd app && node --test agent-worker/src/providerFetch.test.mjs agent-worker/test/runtimeAdapter.test.mjs agent-worker/test/qualityFixes.test.mjs
+```
+
+Result: 34 passed.
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_provider_network tests.test_agent_providers -v
+```
+
+Result: 26 passed.
+
+```bash
+cd app && node scripts/build-agent-worker.mjs && node dist/agent-worker/index.cjs --self-test && node scripts/agent-build-gates.js
+```
+
+Result: build succeeded; self-test emitted hello; all agent build gates passed.
+
+Final amended commit: `1dd2ba8913174e6b8e125f2d875e6ee7427b63c1`.
+
+Final controller verification:
+
+- Worker focused provider/runtime/quality: `34/34` PASS.
+- Python provider network/service: `26/26` PASS.
+- Repository Python: `811` PASS, `1` skipped.
+- Root Node: `864/864` PASS.
+- App: `381/381` PASS; production audit `0`; Vite build PASS.
+- Worker rebuild/self-test/all build gates and merge-base diff check: PASS.
+- Whole-branch re-review: `0` Critical, `0` Important, `Ready to merge: Yes`.

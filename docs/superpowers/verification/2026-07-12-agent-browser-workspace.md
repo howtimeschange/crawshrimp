@@ -3,18 +3,18 @@
 Worktree: `/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 Branch: `codex/agent-browser-workspace`
 Base observed before work: `7ded89760af6d46c51c229065b2409011b4a8d63`
-Code HEAD verified before this documentation update: `0461f037ec22541157e0e841068a40ccb0fb840b`
+Code HEAD verified before this documentation update: `1dd2ba8913174e6b8e125f2d875e6ee7427b63c1`
 Latest incorporated `main`: `95d549527891c377f1d82444c1f22d8736021baa` via merge commit `4bb4d507da0347af893ff9a6c09eae0424b0bba7`.
 Machine: macOS local runner, Asia/Shanghai.
 
 ## G1 Integration Gates
 
-Status: pending final controller whole-branch review. The gates below are local evidence and do not replace that final review.
+Status: PASS for G1/source merge readiness. Final whole-branch re-review returned `Ready to merge: Yes` with `0` Critical and `0` Important. G2 remains separately blocked as recorded below.
 
 - PASS: `cd app && npm audit --omit=dev`
   - Output: `found 0 vulnerabilities`
 - PASS: `cd app && node scripts/build-agent-worker.mjs && node dist/agent-worker/index.cjs --self-test`
-  - Final Task 12 output: `Built dist/agent-worker/index.cjs (678518 bytes)`
+  - Final post-review-fix output: `Built dist/agent-worker/index.cjs (678963 bytes)`
   - Output: `{"type":"hello","protocolVersion":"agent-worker.v1","tools":["scripts_search"]}`
 - PASS: `cd app && node scripts/agent-build-gates.js`
   - Final Task 12 output: PASS `pi-dependencies`, `license-notices`, `secret-scan`, `forbidden-tool-scan`, `asar-config`, `packaged-asar-artifacts`, `size-budgets`, `cjs-self-test`
@@ -23,11 +23,11 @@ Status: pending final controller whole-branch review. The gates below are local 
 - PASS: `PYTHONPATH=. python3 -m unittest tests.test_agent_providers tests.test_agent_credentials tests.test_agent_api tests.test_agent_c1_tools tests.test_agent_approvals -v`
   - Result: `Ran 74 tests in 1.469s`, `OK`
 - PASS: `PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py' -v`
-  - Final Task 12 readback on `0461f037`: `Ran 810 tests in 42.853s`, `OK (skipped=1)`
+  - Final post-review-fix readback on `1dd2ba89`: `Ran 811 tests in 42.866s`, `OK (skipped=1)`
 - PASS: `node --test tests/*.test.js`
-  - Final Task 12 readback on `0461f037`: `# tests 864`, `# pass 864`, `# fail 0`
+  - Final post-review-fix readback on `1dd2ba89`: `# tests 864`, `# pass 864`, `# fail 0`
 - PASS: `cd app && npm test && npm run vite:build`
-  - Final Task 12 readback on `0461f037`: `# tests 381`, `# pass 381`, `# fail 0`; Vite build completed in `768ms`.
+  - Final post-review-fix readback on `1dd2ba89`: `# tests 381`, `# pass 381`, `# fail 0`; Vite build completed in `681ms`.
 - PASS: `git diff --check "$(git merge-base main HEAD)"..HEAD`
   - Final Task 12 readback: no output, exit `0`.
 
@@ -97,6 +97,16 @@ Status: pending final controller whole-branch review. The gates below are local 
 - Layout matrix: PASS for expanded 40/60, collapse/reopen, narrow view, bottom composer, two footer selectors, and an `860px` centered collapsed conversation rail.
 - Browser exact-target handoff: PASS as recorded above.
 - Browser-plugin rendered QA: page identity `抓虾`, meaningful fixture DOM, no framework overlay, no console warning/error, collapse/reopen interaction, collapsed composer `860px`, and narrow composer `748px` at `860x760`.
+
+## Final Whole-Branch Review Closure
+
+- Review baseline/head: latest `main` `95d54952` through code head `1dd2ba89`.
+- Initial final review found two provider-boundary Important items. The concurrent-turn finding was valid; the HTTP CONNECT claim was technically adjudicated against Python stdlib behavior.
+- Worker fix: provider fetch routing now uses `AsyncLocalStorage` per turn, preserves overlapping provider origins/routes, restores global fetch only after all contexts settle, and gives GatewayClient an unrouted backing fetch even when created during another active provider context.
+- Regression: GatewayClient created in provider context A successfully performs `emit` and `callTool` inside overlapping context B, while direct global Gateway fetch remains provider-rejected and B's provider fetch uses B's dispatcher.
+- HTTP proxy confidentiality: retained `HTTPSConnection(proxy) + set_tunnel(provider)`, which sends HTTP CONNECT first and then wraps the tunnel with TLS for the provider host; added fail-closed scheme validation, documentation, and a regression locking the exact proxy/tunnel construction.
+- Focused final results: Worker provider/runtime/quality `34/34`; Python provider network/service `26/26`; Worker rebuild/self-test/all build gates PASS.
+- Final reviewer verdict: `0` Critical, `0` Important, `Ready to merge: Yes`. Remaining G2 items below are external release gates, not hidden source findings.
 
 ## Task 16 Local Gate Fixes
 
