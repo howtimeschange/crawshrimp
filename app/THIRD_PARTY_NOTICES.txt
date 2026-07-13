@@ -1,8 +1,9 @@
 THIRD PARTY NOTICES
 
-This desktop package includes runtime components from the following projects.
-The exact license texts remain available in the installed npm packages and
-upstream project distributions.
+This deterministic smoke inventory lists release-critical bundled runtime
+packages for the desktop package. It is not a substitute for legal review.
+License texts remain available in the installed npm packages and upstream
+project distributions.
 
 - @earendil-works/pi-agent-core 0.80.6
 - @earendil-works/pi-ai 0.80.6

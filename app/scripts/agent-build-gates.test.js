@@ -24,14 +24,16 @@ function withFixture(callback) {
     fs.mkdirSync(path.join(root, 'dist', 'agent-worker'), { recursive: true })
     fs.mkdirSync(path.join(root, 'agent-worker', 'src'), { recursive: true })
     fs.mkdirSync(path.join(root, 'src', 'renderer', 'components'), { recursive: true })
+    fs.copyFileSync(path.join(__dirname, '..', 'src', 'browserMediaManager.js'), path.join(root, 'src', 'browserMediaManager.js'))
+    fs.copyFileSync(path.join(__dirname, '..', 'src', 'screencastPump.js'), path.join(root, 'src', 'screencastPump.js'))
     fs.writeFileSync(path.join(root, 'dist', 'renderer', 'assets', 'index.js'), 'console.log("safe renderer")')
     fs.writeFileSync(path.join(root, 'dist', 'agent-worker', 'index.cjs'), 'console.log("safe worker")')
     fs.writeFileSync(path.join(root, 'agent-worker', 'src', 'runtimeAdapter.mjs'), 'const FORBIDDEN_TOOL_NAMES = new Set(["bash", "read_file", "write_file", "edit_file", "pi-coding-agent"])')
-    fs.writeFileSync(path.join(root, 'src', 'browserMediaManager.js'), 'if (this.active) await this.stopSubscription(this.active, { allowAnySender: true })')
-    fs.writeFileSync(path.join(root, 'src', 'screencastPump.js'), 'this.maxQueuedFrames = Math.max(this.maxQueuedFrames, this.latestFrame ? 1 : 0)')
     fs.writeFileSync(path.join(root, 'src', 'renderer', 'components', 'AgentTaskStrip.vue'), 'const visibleSessions = computed(() => props.sessions.slice(0, 2))')
     fs.writeFileSync(path.join(root, 'THIRD_PARTY_NOTICES.txt'), [
       'THIRD PARTY NOTICES',
+      'Deterministic smoke inventory for release-critical bundled runtime packages.',
+      'This file is not a substitute for legal review.',
       '@earendil-works/pi-agent-core 0.80.6',
       '@earendil-works/pi-ai 0.80.6',
       'Electron 43.1.0',
@@ -76,10 +78,23 @@ test('renderer bundle contains no CDP websocket or provider secret fields', () =
   assert.throws(() => scanSecrets(root), /renderer bundle leaks forbidden private material/)
 }))
 
+test('renderer secret scan fails hard when renderer output is missing', () => withFixture(root => {
+  fs.rmSync(path.join(root, 'dist', 'renderer'), { recursive: true, force: true })
+
+  assert.throws(() => scanSecrets(root), /renderer bundle missing/)
+}))
+
 test('license notices must cover release-critical runtime packages', () => withFixture(root => {
   assert.doesNotThrow(() => assertLicenseNotices(root))
   fs.writeFileSync(path.join(root, 'THIRD_PARTY_NOTICES.txt'), '@earendil-works/pi-agent-core 0.80.6\n')
   assert.throws(() => assertLicenseNotices(root), /missing third-party notices/)
+}))
+
+test('license notices describe a deterministic smoke inventory, not legal completeness', () => withFixture(root => {
+  const notices = fs.readFileSync(path.join(root, 'THIRD_PARTY_NOTICES.txt'), 'utf8')
+
+  assert.match(notices, /deterministic smoke inventory/i)
+  assert.doesNotMatch(notices, /complete legal|legal completeness|complete license/i)
 }))
 
 test('ASAR config is explicit and keeps Python resources unpacked outside app.asar', () => withFixture(root => {
@@ -124,4 +139,17 @@ test('build budgets enforce worker bundle size and browser workspace limits', ()
 
   fs.writeFileSync(path.join(root, 'dist', 'agent-worker', 'index.cjs'), Buffer.alloc(BUDGETS.agentWorkerBundleBytes + 1))
   assert.throws(() => assertBudgets(root), /agent worker bundle exceeds budget/)
+}))
+
+test('browser workspace budgets are executable behavior checks, not source regex', () => withFixture(root => {
+  fs.writeFileSync(
+    path.join(root, 'src', 'browserMediaManager.js'),
+    'if (this.active) await this.stopSubscription(this.active, { allowAnySender: true })\nmodule.exports = {}',
+  )
+  fs.writeFileSync(
+    path.join(root, 'src', 'screencastPump.js'),
+    'this.maxQueuedFrames = Math.max(this.maxQueuedFrames, this.latestFrame ? 1 : 0)\nmodule.exports = {}',
+  )
+
+  assert.throws(() => assertBudgets(root), /executable browser workspace budget/)
 }))

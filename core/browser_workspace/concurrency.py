@@ -165,10 +165,6 @@ class RunConcurrency:
         releases: list[tuple[str, Any]] = []
         acquire_order: list[str] = []
         try:
-            await self._acquire_global()
-            releases.append(("global", None))
-            acquire_order.append("global")
-
             site_lock = self._site_locks.setdefault(site_scope, _SiteReadWriteLock())
             if policy.mode == "read_safe":
                 await site_lock.acquire_read()
@@ -178,6 +174,10 @@ class RunConcurrency:
                 await site_lock.acquire_write()
                 releases.append(("site_write", site_lock))
                 acquire_order.append(f"site:{site_scope}:write")
+
+            await self._acquire_global()
+            releases.append(("global", None))
+            acquire_order.append("global")
 
             if policy.requires_foreground:
                 try:

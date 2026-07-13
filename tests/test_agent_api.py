@@ -5,8 +5,15 @@ import ipaddress
 import sqlite3
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+
+warnings.filterwarnings(
+    "ignore",
+    message=r".*builtin type SwigPy(?:Packed|Object|Iterator) has no __module__ attribute.*",
+    category=DeprecationWarning,
+)
 
 from core.agent.models import ModelRef
 from core.agent.service import AgentService
@@ -171,7 +178,9 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.assertEqual(second[0], 401)
         self.assertEqual(first[1]["turn"]["turn_id"], self.turn["turn_id"])
         self.assertLessEqual(len(first[1]["tools"]), 15)
-        self.assertNotIn("secret", json.dumps(first[1], ensure_ascii=False).lower())
+        serialized = json.dumps(first[1], ensure_ascii=False)
+        for excluded in (token, "public-token", "main-token", "agent-master.key"):
+            self.assertNotIn(excluded, serialized)
 
     def test_attachment_api_stages_safe_dtos_binds_turn_and_worker_inspects_without_paths(self):
         source = self.root / "safe upload.txt"

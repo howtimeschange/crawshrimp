@@ -173,3 +173,35 @@ test('task runner shares the browser workspace binding surface without private m
   assert.match(runner, /normalizeTaskRunnerBrowserBinding/)
   assert.doesNotMatch(`${app}\n${runner}`, /target_id|webSocketDebuggerUrl|cdp_base_url|target_ws_url/i)
 })
+
+test('browser panel collapse preserves the last expanded split width', () => {
+  const app = read('app/src/renderer/App.vue')
+
+  assert.match(app, /const browserLeftPanePercent = ref\(/)
+  assert.match(app, /@left-pane-percent-change="onBrowserLeftPanePercentChange"/)
+  assert.match(app, /leftPanePercent:\s*browserLeftPanePercent\.value/)
+  const toggleBody = app.match(/function toggleBrowserPanel\(\) \{[\s\S]*?\n}/)?.[0] || ''
+  assert.doesNotMatch(toggleBody, /leftPanePercent:\s*browserWorkspacePrefs\.leftPanePercent/)
+})
+
+test('approval card uses one in-flight decision state for all actions', () => {
+  const approval = read('app/src/renderer/components/AgentApprovalCard.vue')
+
+  assert.match(approval, /const decisionPending = ref\(false\)/)
+  assert.match(approval, /async function decideApproval\(/)
+  assert.match(approval, /if\s*\(\s*decisionPending\.value\s*\)\s*return/)
+  assert.match(approval, /finally\s*\{[\s\S]*decisionPending\.value\s*=\s*false/)
+  assert.equal((approval.match(/:disabled="approvalAllowActionDisabled"/g) || []).length, 2)
+  assert.match(approval, /:disabled="decisionPending"/)
+  assert.doesNotMatch(approval, /\$emit\('decide'/)
+})
+
+test('browser preview errors are translated without CDP engineering terms', () => {
+  const viewport = read('app/src/renderer/components/BrowserViewport.vue')
+
+  assert.match(viewport, /function browserPreviewErrorCopy\(/)
+  assert.match(viewport, /浏览器预览暂时不可用/)
+  const overlayBody = viewport.match(/const overlayState = computed\(\(\) => \{[\s\S]*?\n}\)/)?.[0] || ''
+  assert.match(overlayBody, /browserPreviewErrorCopy/)
+  assert.doesNotMatch(overlayBody, /CDP|Screencast|webSocket|target/i)
+})

@@ -116,8 +116,8 @@ const overlayState = computed(() => {
   if (state === 'invalid') return { title: '浏览器已重启，请重新运行任务', copy: '当前预览对应的浏览器会话已失效。', retry: false }
   if (state === 'closed') return { title: '目标页面已关闭', copy: '任务保留，但当前浏览器页面不可继续观看。', retry: true }
   if (state === 'concurrency_full') return { title: '当前已有 2 个任务运行', copy: '请等待或停止一个任务后再启动新的浏览器任务。', retry: false }
-  if (props.watchState?.status === 'error') return { title: '浏览器预览连接失败', copy: props.watchState.error || 'CDP Screencast 暂时不可用。', retry: true }
-  if (props.watchState?.status === 'starting') return { title: '正在连接浏览器预览', copy: '正在建立只读 Screencast。', retry: false }
+  if (props.watchState?.status === 'error') return { title: '浏览器预览连接失败', copy: browserPreviewErrorCopy(props.watchState.error), retry: true }
+  if (props.watchState?.status === 'starting') return { title: '正在连接浏览器预览', copy: '正在建立只读画面流。', retry: false }
   if (props.watchState?.status === 'reconnecting') return { title: '正在重连...', copy: '保留最后一帧，等待媒体流恢复。', retry: false }
   if (!props.lastFrame) return { title: '等待浏览器画面', copy: '收到第一帧后会显示只读预览。', retry: true }
   return null
@@ -156,6 +156,15 @@ function mediaStatusLabel(status) {
   if (status === 'reconnecting') return '重连中'
   if (status === 'error') return '预览错误'
   return '未直播'
+}
+
+function browserPreviewErrorCopy(error) {
+  const message = String(error || '').trim()
+  if (!message) return '浏览器预览暂时不可用，请重试。'
+  if (/cdp|screencast|websocket|target|debugger|127\.0\.0\.1|localhost|ws:|wss:/i.test(message)) {
+    return '浏览器预览暂时不可用，请重试或在真实 Chrome 中打开。'
+  }
+  return message
 }
 </script>
 

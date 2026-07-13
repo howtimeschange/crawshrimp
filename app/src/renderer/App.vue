@@ -124,6 +124,7 @@
         :browser-panel-expanded="browserPanelExpanded"
         @focus-binding="focusedBrowserBindingId = $event"
         @browser-panel-expanded-change="onBrowserPanelExpandedChange"
+        @left-pane-percent-change="onBrowserLeftPanePercentChange"
       />
       <ScriptList
         v-if="currentView === 'scripts' && !activeScript"
@@ -139,6 +140,7 @@
         :browser-panel-expanded="browserPanelExpanded"
         @focus-binding="focusedBrowserBindingId = $event"
         @browser-panel-expanded-change="onBrowserPanelExpandedChange"
+        @left-pane-percent-change="onBrowserLeftPanePercentChange"
       >
         <template #control>
           <TaskRunner
@@ -229,6 +231,7 @@ const focusSettingsPanelId = ref('')
 const sidebarCollapsed = ref(readSidebarCollapsed(window.localStorage))
 const browserWorkspacePrefs = loadBrowserWorkspacePreferences(window.localStorage)
 const browserPanelExpanded = ref(resolveInitialBrowserPanelExpanded(browserWorkspacePrefs.browserPanelExpanded))
+const browserLeftPanePercent = ref(browserWorkspacePrefs.leftPanePercent)
 const browserWorkspaceRef = ref(null)
 const focusedBrowserBindingId = ref('')
 const agentBrowserBindings = ref([])
@@ -348,12 +351,16 @@ function toggleBrowserPanel() {
   browserWorkspaceRef.value?.setExpanded?.(next)
   saveBrowserWorkspacePreferences(window.localStorage, {
     browserPanelExpanded: next,
-    leftPanePercent: browserWorkspacePrefs.leftPanePercent,
+    leftPanePercent: browserLeftPanePercent.value,
   })
 }
 
 function onBrowserPanelExpandedChange(expanded) {
   browserPanelExpanded.value = expanded
+}
+
+function onBrowserLeftPanePercentChange(percent) {
+  browserLeftPanePercent.value = percent
 }
 
 function onAgentBrowserBindingsChange(bindings = []) {

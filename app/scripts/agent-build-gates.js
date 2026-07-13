@@ -68,13 +68,24 @@ function assertPiDependencies(appRoot = process.cwd()) {
 
 function scanRendererBundle(appRoot = process.cwd(), forbidden) {
   const rendererRoot = path.join(appRoot, 'dist', 'renderer')
+  assertRendererBundlePresent(appRoot)
   return walkFiles(rendererRoot, isTextLikeBundleFile).some(file => readText(file).includes(forbidden))
 }
 
 function scanSecrets(appRoot = process.cwd()) {
+  assertRendererBundlePresent(appRoot)
   const leaked = FORBIDDEN_RENDERER_TERMS.filter(term => scanRendererBundle(appRoot, term))
   if (leaked.length) {
     throw new Error(`renderer bundle leaks forbidden private material: ${leaked.join(', ')}`)
+  }
+  return true
+}
+
+function assertRendererBundlePresent(appRoot = process.cwd()) {
+  const rendererRoot = path.join(appRoot, 'dist', 'renderer')
+  const files = walkFiles(rendererRoot, isTextLikeBundleFile)
+  if (!files.length) {
+    throw new Error(`renderer bundle missing or empty: ${rendererRoot}`)
   }
   return true
 }
@@ -159,19 +170,60 @@ function assertBudgets(appRoot = process.cwd()) {
     throw new Error(`agent worker bundle exceeds budget: ${workerBytes} > ${BUDGETS.agentWorkerBundleBytes}`)
   }
 
-  const mediaManager = readText(path.join(appRoot, 'src', 'browserMediaManager.js'))
-  if (!/if\s*\(\s*this\.active\s*\)\s*await\s+this\.stopSubscription/.test(mediaManager)) {
-    throw new Error(`maxActiveScreencasts budget drifted from ${BUDGETS.maxActiveScreencasts}`)
-  }
-
-  const pump = readText(path.join(appRoot, 'src', 'screencastPump.js'))
-  if (!/maxQueuedFrames\s*=\s*Math\.max\([^)]*1\s*:\s*0/.test(pump)) {
-    throw new Error(`maxQueuedFramesPerPump budget drifted from ${BUDGETS.maxQueuedFramesPerPump}`)
-  }
+  assertBrowserWorkspaceRuntimeBudgets(appRoot)
 
   const taskStrip = readText(path.join(appRoot, 'src', 'renderer', 'components', 'AgentTaskStrip.vue'))
   if (!/sessions\.slice\(0,\s*2\)/.test(taskStrip)) {
     throw new Error(`maxParallelRuns budget drifted from ${BUDGETS.maxParallelRuns}`)
+  }
+  return true
+}
+
+function assertBrowserWorkspaceRuntimeBudgets(appRoot = process.cwd()) {
+  const script = `
+    const assert = require('node:assert/strict')
+    const { BrowserMediaManager } = require(${JSON.stringify(path.join(appRoot, 'src', 'browserMediaManager.js'))})
+    const { ScreencastPump } = require(${JSON.stringify(path.join(appRoot, 'src', 'screencastPump.js'))})
+    ;(async () => {
+      const stops = []
+      class FakePump {
+        async start() {}
+        async stop() { stops.push('stop') }
+      }
+      const makePort = () => ({ postMessage() {}, close() {} })
+      const manager = new BrowserMediaManager({
+        fetchMediaBootstrap: async bindingId => ({ webSocketDebuggerUrl: 'ws://example.test/' + bindingId }),
+        createPump: () => new FakePump(),
+      })
+      await manager.startWatch('binding-a', makePort(), { id: 'sender' })
+      await manager.startWatch('binding-b', makePort(), { id: 'sender' })
+      assert.equal(stops.length, ${BUDGETS.maxActiveScreencasts}, 'new watch must stop the previous active screencast')
+
+      let releaseFrame
+      const firstDelivered = new Promise(resolve => { releaseFrame = resolve })
+      const pump = new ScreencastPump({
+        bindingId: 'binding-a',
+        onFrameReady: () => firstDelivered,
+      })
+      pump.acceptingFrames = true
+      pump.onFrame({ data: Buffer.from('one').toString('base64') })
+      pump.onFrame({ data: Buffer.from('two').toString('base64') })
+      assert.equal(pump.maxQueuedFrames, ${BUDGETS.maxQueuedFramesPerPump}, 'slow consumers must keep only one queued frame')
+      releaseFrame()
+      await new Promise(resolve => setImmediate(resolve))
+      await pump.stop()
+    })().catch(error => {
+      console.error(error && error.stack ? error.stack : error)
+      process.exit(1)
+    })
+  `
+  const result = spawnSync(process.execPath, ['-e', script], {
+    cwd: appRoot,
+    encoding: 'utf8',
+    timeout: 30_000,
+  })
+  if (result.status !== 0) {
+    throw new Error(`executable browser workspace budget check failed: ${(result.stderr || result.stdout || '').trim()}`)
   }
   return true
 }
@@ -230,6 +282,7 @@ module.exports = {
   assertLicenseNotices,
   assertPackagedAsarArtifacts,
   assertPiDependencies,
+  assertRendererBundlePresent,
   findPackagedResourceDirs,
   runAll,
   scanRendererBundle,

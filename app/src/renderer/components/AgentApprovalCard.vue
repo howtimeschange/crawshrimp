@@ -29,9 +29,9 @@
       </dl>
     </div>
     <div class="agent-approval-actions">
-      <button type="button" class="agent-primary" :disabled="approvalAllowDisabled" @click="$emit('decide', 'allow_once')">允许一次</button>
-      <button type="button" class="agent-secondary" :disabled="approvalAllowDisabled" @click="$emit('decide', 'allow_session')">本会话允许同类操作</button>
-      <button type="button" class="agent-danger" @click="$emit('decide', 'reject')">拒绝</button>
+      <button type="button" class="agent-primary" :disabled="approvalAllowActionDisabled" @click="decideApproval('allow_once')">允许一次</button>
+      <button type="button" class="agent-secondary" :disabled="approvalAllowActionDisabled" @click="decideApproval('allow_session')">本会话允许同类操作</button>
+      <button type="button" class="agent-danger" :disabled="decisionPending" @click="decideApproval('reject')">拒绝</button>
     </div>
   </article>
 </template>
@@ -42,10 +42,12 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 const props = defineProps({
   approval: { type: Object, required: true },
 })
-defineEmits(['decide'])
+const emit = defineEmits(['decide'])
 
 const evidenceImageUrl = ref('')
+const decisionPending = ref(false)
 let evidenceLoadToken = 0
+let decisionResetTimer = null
 
 const evidence = computed(() => {
   const candidate = props.approval?.evidence || props.approval?.approval_evidence || null
@@ -55,6 +57,7 @@ const evidence = computed(() => {
 const evidenceHasBytes = computed(() => evidenceBytesToBlobPart(evidence.value?.bytes).byteLength > 0)
 const evidenceUnavailable = computed(() => Boolean(props.approval?.evidence_unavailable || evidence.value?.evidence_unavailable))
 const approvalAllowDisabled = computed(() => evidenceUnavailable.value || !evidenceHasBytes.value)
+const approvalAllowActionDisabled = computed(() => decisionPending.value || approvalAllowDisabled.value)
 
 function revokeEvidenceImageUrl() {
   if (!evidenceImageUrl.value) return
@@ -76,6 +79,20 @@ function setEvidenceImageFromPayload(payload) {
   evidenceImageUrl.value = URL.createObjectURL(blob)
 }
 
+async function decideApproval(decision) {
+  if (decisionPending.value) return
+  decisionPending.value = true
+  try {
+    emit('decide', decision)
+  } finally {
+    if (!props.approval?.approval_id) decisionPending.value = false
+    clearTimeout(decisionResetTimer)
+    decisionResetTimer = setTimeout(() => {
+      decisionPending.value = false
+    }, 8000)
+  }
+}
+
 watch(
   () => evidence.value,
   async (currentEvidence) => {
@@ -89,8 +106,18 @@ watch(
   { immediate: true },
 )
 
+watch(
+  () => props.approval?.approval_id,
+  () => {
+    decisionPending.value = false
+    clearTimeout(decisionResetTimer)
+    decisionResetTimer = null
+  },
+)
+
 onBeforeUnmount(() => {
   evidenceLoadToken += 1
+  clearTimeout(decisionResetTimer)
   revokeEvidenceImageUrl()
 })
 </script>
@@ -212,7 +239,8 @@ onBeforeUnmount(() => {
 }
 
 .agent-primary:disabled,
-.agent-secondary:disabled {
+.agent-secondary:disabled,
+.agent-danger:disabled {
   cursor: not-allowed;
   opacity: 0.45;
 }

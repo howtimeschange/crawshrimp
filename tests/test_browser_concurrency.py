@@ -123,11 +123,8 @@ class BrowserConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             {"binding_id": "bb_2", "run_uid": "run_2", "site_scope": "temu-seller"},
             BrowserConcurrencyPolicy(mode="exclusive", site_scope="temu-seller"),
         ))
-        for _ in range(50):
-            if concurrency.active_count == 2:
-                break
-            await asyncio.sleep(0.01)
-        self.assertEqual(concurrency.active_count, 2)
+        await asyncio.sleep(0.05)
+        self.assertEqual(concurrency.active_count, 1)
 
         waiter.cancel()
         with self.assertRaises(asyncio.CancelledError):
@@ -141,6 +138,36 @@ class BrowserConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             BrowserConcurrencyPolicy(mode="exclusive", site_scope="temu-seller"),
         )
         await next_lease.release()
+
+    async def test_site_lock_waiter_does_not_hold_global_slot(self):
+        concurrency = RunConcurrency(global_limit=2)
+        first = await concurrency.acquire(
+            {"binding_id": "bb_1", "run_uid": "run_1", "site_scope": "temu-seller"},
+            BrowserConcurrencyPolicy(mode="exclusive", site_scope="temu-seller"),
+        )
+        same_site_waiting = asyncio.Event()
+
+        async def wait_for_same_site():
+            same_site_waiting.set()
+            lease = await concurrency.acquire(
+                {"binding_id": "bb_2", "run_uid": "run_2", "site_scope": "temu-seller"},
+                BrowserConcurrencyPolicy(mode="exclusive", site_scope="temu-seller"),
+            )
+            await lease.release()
+
+        waiter = asyncio.create_task(wait_for_same_site())
+        await same_site_waiting.wait()
+        await asyncio.sleep(0.05)
+
+        self.assertEqual(concurrency.active_count, 1)
+        other_site = await concurrency.acquire(
+            {"binding_id": "bb_3", "run_uid": "run_3", "site_scope": "amazon-seller"},
+            BrowserConcurrencyPolicy(mode="read_safe", site_scope="amazon-seller"),
+        )
+
+        await other_site.release()
+        await first.release()
+        await asyncio.wait_for(waiter, timeout=1)
 
     async def test_cancelled_waiter_blocked_on_foreground_releases_global_and_site(self):
         concurrency = RunConcurrency(global_limit=2)
@@ -172,14 +199,14 @@ class BrowserConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         )
         await next_lease.release()
 
-    async def test_lock_acquire_order_is_global_site_foreground(self):
+    async def test_lock_acquire_order_is_site_global_foreground(self):
         concurrency = RunConcurrency(global_limit=2)
         lease = await concurrency.acquire(
             {"binding_id": "bb_1", "run_uid": "run_1", "site_scope": "temu-seller"},
             BrowserConcurrencyPolicy(mode="exclusive", site_scope="temu-seller", requires_foreground=True),
         )
 
-        self.assertEqual(lease.acquire_order, ["global", "site:temu-seller:write", "foreground"])
+        self.assertEqual(lease.acquire_order, ["site:temu-seller:write", "global", "foreground"])
         await lease.release()
 
     async def test_run_level_foreground_lease_allows_same_owner_jsrunner_without_deadlock(self):

@@ -176,8 +176,6 @@ class ScriptCapabilities:
 
     async def run(self, session_id: str, turn_id: str, tool_call_id: str, capability_ref: str, params: dict) -> dict:
         claim_owner = str(tool_call_id or "")
-        reserved_run_ref = ""
-        started_run: dict | None = None
         try:
             ref = self.store.claim_capability_ref(
                 capability_ref,
@@ -187,38 +185,15 @@ class ScriptCapabilities:
             )
         except (KeyError, PermissionError, TimeoutError, CapabilityRefInProgress) as exc:
             raise CapabilityBindingError(str(exc)) from exc
-        payload = ref["payload"]
         try:
             adapters = list(self.catalog_provider() or [])
             if _catalog_revision(adapters) != ref["catalog_revision"]:
                 raise CapabilityBindingError("script catalog changed before run")
-            validated = self._validate_params(payload.get("params_schema") or [], params or {})
-            reserved = self.store.reserve_run_ref(
-                session_id=session_id,
-                turn_id=turn_id,
-                tool_call_id=tool_call_id,
-                capability_ref=capability_ref,
-            )
-            reserved_run_ref = reserved["run_ref"]
-            run = await self._start_runtime_run(payload["adapter_id"], payload["task_id"], validated)
-            self._runtime_run_id(run)
-            started_run = run
-            saved = self.store.attach_reserved_run_ref(reserved_run_ref, run)
-        except Exception as exc:
-            if reserved_run_ref:
-                if started_run is not None:
-                    try:
-                        await self._stop_runtime_run(started_run)
-                    except Exception as stop_exc:
-                        try:
-                            self.store.mark_run_ref_failed(reserved_run_ref, "orphaned")
-                        finally:
-                            raise RuntimeError(f"{exc} (run_ref={reserved_run_ref})") from stop_exc
-                self.store.mark_run_ref_failed(reserved_run_ref, "failed")
+            self._validate_params_schema_hash(ref["payload"])
+            self._validate_params(ref["payload"].get("params_schema") or [], params or {})
+        finally:
             self.store.release_capability_ref_claim(capability_ref, claim_owner)
-            raise
-        self.store.consume_claimed_capability_ref(capability_ref, claim_owner)
-        return {"status": "submitted", "terminal": False, "success": False, "run_ref": saved["run_ref"]}
+        raise CapabilityBindingError("direct script start is disabled; use prepared approval")
 
     def validate_and_claim_run(self, session_id: str, tool_call_id: str, capability_ref: str, params: dict) -> dict:
         claim_owner = str(tool_call_id or "")
@@ -236,6 +211,7 @@ class ScriptCapabilities:
             if _catalog_revision(adapters) != ref["catalog_revision"]:
                 raise CapabilityBindingError("script catalog changed before run")
             payload = ref["payload"]
+            self._validate_params_schema_hash(payload)
             validated = self._validate_params(payload.get("params_schema") or [], params or {})
             return {
                 "capability_ref": capability_ref,
@@ -289,6 +265,13 @@ class ScriptCapabilities:
     def _hash_payload(self, payload: object) -> str:
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         return hashlib.sha256(body).hexdigest()
+
+    def _validate_params_schema_hash(self, payload: dict) -> None:
+        params_schema = payload.get("params_schema") or []
+        expected = str(payload.get("params_schema_hash") or "").strip()
+        actual = self._hash_payload(params_schema)
+        if not expected or actual != expected:
+            raise CapabilityBindingError("script params schema hash mismatch")
 
     def _validate_params(self, params_schema: list[dict], params: dict) -> dict:
         supplied = dict(params or {})
