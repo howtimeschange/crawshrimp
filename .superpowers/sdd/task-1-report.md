@@ -1,38 +1,60 @@
-状态: DONE
+STATUS: DONE_WITH_CONCERNS
 
-改动文件:
-- core/config.py
-- tests/test_ai_settings_config.py
-- app/src/renderer/App.vue
-- app/src/renderer/views/SettingsPage.vue
-- app/src/renderer/views/AiImageWorkbench.vue
-- tests/ai-image-workbench-navigation.test.js
+## RED
 
-红灯测试失败摘要:
-- `python -m unittest tests.test_ai_settings_config -v`: 先失败于 `KeyError: 'gemini_3_1_flash_image_preview_key'`，确认默认 1XM Gemini key 未实现。
-- `node --test tests/ai-image-workbench-navigation.test.js`: 先失败于 AI image route 缺失、AI image focus sidebar 条件缺失、Settings focus/Gemini 字段缺失、`AiImageWorkbench.vue` 文件不存在。
+Command:
 
-绿灯验证命令和结果:
-- `python -m unittest tests.test_ai_settings_config -v`: PASS, 3 tests.
-- `node --test tests/ai-image-workbench-navigation.test.js`: PASS, 4 tests.
-- `cd app && npm test`: PASS, 69 tests. Existing Node `MODULE_TYPELESS_PACKAGE_JSON` warnings appeared for neighboring ESM-style tests.
+```bash
+cd app && node --test scripts/after-pack.test.js scripts/agent-build-gates.test.js
+```
 
-commit hash:
-- f3ac0bf804263c8af32acc32ea2035425d1edc23
+Result: exit 1, 24 tests, 21 pass, 3 fail.
 
-自审说明:
-- 只修改和提交了 brief 指定的 6 个 Task 1 文件。
-- 新增 `ai_image` route 位于 `任务中心` 后、`数据文件` 前，并在该 view 隐藏全局 sidebar。
-- Settings 支持 `focusPanelId`，工作台 `去设置 1XM Key` 进入 `ai-1xm` 面板。
-- 1XM 设置面板从旧 GPT-Image-2 命名改为 `1XM 图片模型`，并纳入两组 Gemini key 保存字段。
-- `AiImageWorkbench.vue` 仅实现本地工作台壳，不接入 Task 2+ 的生成执行链路。
+Key expected failures:
 
-concerns:
-- `cd app && npm test` 中的 `MODULE_TYPELESS_PACKAGE_JSON` 警告为既有测试风格提示，本次未改 `package.json`。
-- `.crawshrimp-runtime/`、`cloud/approval-workbench/.wrangler/`、`docs/superpowers/...` 保持未暂存，符合 brief。
+- `requirePackagedAppAsar rejects ASAR-only agent worker missing runtime resource entry`: `Missing expected exception.`
+- `requireAgentWorkerResource runs packaged runtime entry self-test`: `requireAgentWorkerResource is not a function`
+- `packaged ASAR artifact gate rejects ASAR-only worker missing runtime resource entry`: `Missing expected exception.`
 
-reviewer fix:
-- Important finding: `AiImageWorkbench.vue` subtitle must exactly include `支持主图、参考图、Prompt、自定义尺寸和多模型生成`, default output folder examples must include `~/Downloads/抓虾导出/AI生图` and `%USERPROFILE%\Downloads\抓虾导出\AI生图`, and the static navigation test must assert those exact strings.
-- TDD red: after adding the exact string assertions to `tests/ai-image-workbench-navigation.test.js`, `node --test tests/ai-image-workbench-navigation.test.js` failed on missing subtitle copy.
-- TDD green: updated `app/src/renderer/views/AiImageWorkbench.vue` to use the exact subtitle and default output folder examples. `node --test tests/ai-image-workbench-navigation.test.js` passed, 4 tests.
-- Regression: `cd app && npm test` passed, 69 tests. Existing Node `MODULE_TYPELESS_PACKAGE_JSON` warnings appeared for neighboring ESM-style tests.
+Root cause confirmed: existing checks accepted `app.asar/dist/agent-worker/index.cjs`, while packaged Electron Main spawns `${resourcesPath}/agent-worker/index.cjs`.
+
+## GREEN
+
+Command:
+
+```bash
+cd app && node scripts/build-agent-worker.mjs && node --test scripts/after-pack.test.js scripts/agent-build-gates.test.js && node scripts/agent-build-gates.js
+```
+
+Result: exit 0.
+
+Counts/output:
+
+- `Built dist/agent-worker/index.cjs (678963 bytes)`
+- `node --test`: 24 tests, 24 pass, 0 fail, 0 cancelled, 0 skipped, 0 todo.
+- `agent-build-gates`: PASS `pi-dependencies`, `license-notices`, `secret-scan`, `forbidden-tool-scan`, `asar-config`, `packaged-asar-artifacts`, `size-budgets`, `cjs-self-test`.
+
+Note: the first GREEN attempt failed only at `node scripts/agent-build-gates.js` because existing ignored packaged artifacts under `app/dist/mac` and `app/dist/mac-arm64` were stale and missing `Resources/agent-worker/index.cjs`. I copied the freshly built ignored `app/dist/agent-worker/index.cjs` into those ignored package output resource directories to validate the new gate against the current local artifact shape. No `app/dist` files are staged or committed.
+
+## Changed Files
+
+- `app/build.yml`
+- `app/scripts/after-pack.js`
+- `app/scripts/after-pack.test.js`
+- `app/scripts/agent-build-gates.js`
+- `app/scripts/agent-build-gates.test.js`
+
+## Commit
+
+Commit SHA: TBD
+
+## Self-Check
+
+- `git diff --check`: exit 0.
+- Diff is limited to Task 1 source/config/tests plus this report.
+- Did not delete, stage, or commit `.crawshrimp-dev-agent-browser/` or `.electron-user-data-agent-browser/`.
+- Did not stage or commit ignored/generated `app/dist` packaged outputs.
+
+## Residual Risk
+
+- `afterPack` now runs the worker `--self-test` through `process.execPath`; during actual Electron packaging this should be the Electron/Node executable context available to the hook, while tests use the Node executable. The build gate also runs the same runtime resource path self-test.

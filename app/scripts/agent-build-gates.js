@@ -4,7 +4,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
-const { requirePackagedAppAsar } = require('./after-pack')
+const { requireAgentWorkerResource, requirePackagedAppAsar } = require('./after-pack')
 
 const PI_VERSION = '0.80.6'
 const REQUIRED_NOTICE_TERMS = [
@@ -114,6 +114,9 @@ function assertAsarConfig(appRoot = process.cwd()) {
   if (!/extraResources:[\s\S]*to:\s*python-scripts/m.test(buildYml)) {
     throw new Error('python scripts must remain extraResources outside app.asar')
   }
+  if (!/extraResources:[\s\S]*from:\s*["']?dist\/agent-worker\/\*\*\/\*["']?[\s\S]*to:\s*["']?agent-worker["']?/m.test(buildYml)) {
+    throw new Error('agent worker must be packaged as Resources/agent-worker for packaged Main spawn')
+  }
   return true
 }
 
@@ -142,6 +145,7 @@ function findPackagedResourceDirs(appRoot = process.cwd()) {
 function assertPackagedAsarArtifacts(appRoot = process.cwd()) {
   for (const resourcesPath of findPackagedResourceDirs(appRoot)) {
     requirePackagedAppAsar(resourcesPath)
+    requireAgentWorkerResource(resourcesPath, { selfTest: true })
   }
   return true
 }

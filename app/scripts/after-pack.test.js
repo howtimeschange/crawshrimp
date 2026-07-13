@@ -5,10 +5,28 @@ const os = require('node:os')
 const path = require('node:path')
 const asar = require('@electron/asar')
 
-const { requirePackagedAppAsar, requirePythonBundle, requirePythonScriptsBundle } = require('./after-pack')
+const {
+  requireAgentWorkerResource,
+  requirePackagedAppAsar,
+  requirePythonBundle,
+  requirePythonScriptsBundle,
+} = require('./after-pack')
 
 async function createAsarPackage(sourceDir, asarPath) {
   await asar.createPackage(sourceDir, asarPath)
+}
+
+async function createResourcesWithAgentWorkerAsar(resourcesPath) {
+  const source = path.join(resourcesPath, 'source')
+  fs.mkdirSync(path.join(source, 'src'), { recursive: true })
+  fs.mkdirSync(path.join(source, 'dist', 'renderer'), { recursive: true })
+  fs.mkdirSync(path.join(source, 'dist', 'agent-worker'), { recursive: true })
+  fs.writeFileSync(path.join(source, 'src', 'main.js'), '')
+  fs.writeFileSync(path.join(source, 'package.json'), '{}')
+  fs.writeFileSync(path.join(source, 'THIRD_PARTY_NOTICES.txt'), '')
+  fs.writeFileSync(path.join(source, 'dist', 'renderer', 'index.html'), '')
+  fs.writeFileSync(path.join(source, 'dist', 'agent-worker', 'index.cjs'), '')
+  await createAsarPackage(source, path.join(resourcesPath, 'app.asar'))
 }
 
 test('requirePythonBundle rejects missing bundled Python source', () => {
@@ -142,6 +160,43 @@ test('requirePackagedAppAsar rejects ASAR missing release-critical entries', asy
       () => requirePackagedAppAsar(tmp),
       /dist\/agent-worker\/index\.cjs/
     )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('requirePackagedAppAsar rejects ASAR-only agent worker missing runtime resource entry', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-resources-'))
+
+  try {
+    await createResourcesWithAgentWorkerAsar(tmp)
+
+    assert.throws(
+      () => requirePackagedAppAsar(tmp),
+      /\[after-pack\] packaged Agent Worker runtime resource missing: .*agent-worker[/\\]index\.cjs/
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('requireAgentWorkerResource runs packaged runtime entry self-test', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-resources-'))
+
+  try {
+    await createResourcesWithAgentWorkerAsar(tmp)
+    const workerEntry = path.join(tmp, 'agent-worker', 'index.cjs')
+    fs.mkdirSync(path.dirname(workerEntry), { recursive: true })
+    fs.writeFileSync(
+      workerEntry,
+      [
+        '#!/usr/bin/env node',
+        'if (!process.argv.includes("--self-test")) process.exit(2)',
+        'console.log("agent worker fixture self-test ok")',
+      ].join('\n')
+    )
+
+    assert.equal(requireAgentWorkerResource(tmp, { selfTest: true }), workerEntry)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

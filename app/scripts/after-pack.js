@@ -15,6 +15,7 @@
 
 const fs   = require('fs')
 const path = require('path')
+const { spawnSync } = require('child_process')
 const asar = require('@electron/asar')
 
 const REQUIRED_BACKEND_IMPORTS = [
@@ -152,6 +153,29 @@ function requirePackagedAppAsar(resourcesPath) {
   if (forbidden.length) {
     throw new Error(`[after-pack] ${forbidden[0]} must not be packaged inside app.asar`)
   }
+  requireAgentWorkerResource(resourcesPath)
+}
+
+function requireAgentWorkerResource(resourcesPath, options = {}) {
+  const workerEntry = path.join(resourcesPath, 'agent-worker', 'index.cjs')
+  if (!fs.existsSync(workerEntry) || !fs.statSync(workerEntry).isFile()) {
+    throw new Error(`[after-pack] packaged Agent Worker runtime resource missing: ${workerEntry}`)
+  }
+
+  const selfTest = options.selfTest
+  if (selfTest) {
+    const executable = typeof selfTest === 'string' ? selfTest : options.executable || process.execPath
+    const result = spawnSync(executable, [workerEntry, '--self-test'], {
+      cwd: path.dirname(workerEntry),
+      encoding: 'utf8',
+      timeout: 30_000,
+    })
+    if (result.status !== 0) {
+      const output = (result.stderr || result.stdout || '').trim()
+      throw new Error(`[after-pack] packaged Agent Worker runtime resource self-test failed: ${workerEntry}${output ? `: ${output}` : ''}`)
+    }
+  }
+  return workerEntry
 }
 
 function normalizeAsarEntry(entry) {
@@ -190,6 +214,7 @@ async function afterPack(context) {
 
   requirePythonScriptsBundle(resourcesPath)
   requirePackagedAppAsar(resourcesPath)
+  requireAgentWorkerResource(resourcesPath, { selfTest: true })
 
   const destPython = path.join(resourcesPath, 'python')
   console.log(`[after-pack] Copying Python ${srcKey} → ${destPython}`)
@@ -224,6 +249,7 @@ function copyDirSync(src, dest) {
 }
 
 exports.default = afterPack
+exports.requireAgentWorkerResource = requireAgentWorkerResource
 exports.requirePackagedAppAsar = requirePackagedAppAsar
 exports.requirePythonBundle = requirePythonBundle
 exports.requirePythonScriptsBundle = requirePythonScriptsBundle

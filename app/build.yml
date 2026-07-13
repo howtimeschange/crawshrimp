@@ -72,6 +72,9 @@ files:
   - "node_modules/**/*"
 
 extraResources:
+  # Agent Worker runtime entry consumed by packaged Electron Main.
+  - from: "dist/agent-worker/**/*"
+    to: agent-worker
   # Python scripts (core/ + adapters/)
   - from: "../core"
     to: python-scripts/core

@@ -48,6 +48,8 @@ function withFixture(callback) {
     fs.writeFileSync(path.join(root, 'build.yml'), [
       'asar: true',
       'extraResources:',
+      '  - from: "dist/agent-worker/**/*"',
+      '    to: agent-worker',
       '  - from: "../core"',
       '    to: python-scripts/core',
       'asarUnpack:',
@@ -122,6 +124,66 @@ test('packaged ASAR artifact gate inspects real app.asar contents when present',
       () => assertPackagedAsarArtifacts(root),
       /dist\/agent-worker\/index\.cjs/
     )
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('packaged ASAR artifact gate rejects ASAR-only worker missing runtime resource entry', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-build-gates-asar-'))
+
+  try {
+    const resources = path.join(root, 'dist', 'mac-arm64', '抓虾.app', 'Contents', 'Resources')
+    const source = path.join(root, 'asar-source')
+    fs.mkdirSync(path.join(resources), { recursive: true })
+    fs.mkdirSync(path.join(source, 'src'), { recursive: true })
+    fs.mkdirSync(path.join(source, 'dist', 'renderer'), { recursive: true })
+    fs.mkdirSync(path.join(source, 'dist', 'agent-worker'), { recursive: true })
+    fs.writeFileSync(path.join(source, 'src', 'main.js'), '')
+    fs.writeFileSync(path.join(source, 'package.json'), '{}')
+    fs.writeFileSync(path.join(source, 'THIRD_PARTY_NOTICES.txt'), '')
+    fs.writeFileSync(path.join(source, 'dist', 'renderer', 'index.html'), '')
+    fs.writeFileSync(path.join(source, 'dist', 'agent-worker', 'index.cjs'), '')
+    await asar.createPackage(source, path.join(resources, 'app.asar'))
+
+    assert.throws(
+      () => assertPackagedAsarArtifacts(root),
+      /\[after-pack\] packaged Agent Worker runtime resource missing: .*agent-worker[/\\]index\.cjs/
+    )
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('packaged ASAR artifact gate runs runtime resource self-test', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-build-gates-asar-'))
+
+  try {
+    const resources = path.join(root, 'dist', 'mac-arm64', '抓虾.app', 'Contents', 'Resources')
+    const source = path.join(root, 'asar-source')
+    fs.mkdirSync(path.join(resources), { recursive: true })
+    fs.mkdirSync(path.join(source, 'src'), { recursive: true })
+    fs.mkdirSync(path.join(source, 'dist', 'renderer'), { recursive: true })
+    fs.mkdirSync(path.join(source, 'dist', 'agent-worker'), { recursive: true })
+    fs.writeFileSync(path.join(source, 'src', 'main.js'), '')
+    fs.writeFileSync(path.join(source, 'package.json'), '{}')
+    fs.writeFileSync(path.join(source, 'THIRD_PARTY_NOTICES.txt'), '')
+    fs.writeFileSync(path.join(source, 'dist', 'renderer', 'index.html'), '')
+    fs.writeFileSync(path.join(source, 'dist', 'agent-worker', 'index.cjs'), '')
+    await asar.createPackage(source, path.join(resources, 'app.asar'))
+
+    const workerEntry = path.join(resources, 'agent-worker', 'index.cjs')
+    fs.mkdirSync(path.dirname(workerEntry), { recursive: true })
+    fs.writeFileSync(
+      workerEntry,
+      [
+        '#!/usr/bin/env node',
+        'if (!process.argv.includes("--self-test")) process.exit(2)',
+        'console.log("agent worker fixture self-test ok")',
+      ].join('\n')
+    )
+
+    assert.equal(assertPackagedAsarArtifacts(root), true)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
