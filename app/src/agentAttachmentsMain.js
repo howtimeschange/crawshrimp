@@ -7,12 +7,9 @@ const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp'])
 function protectAgentAttachmentForRenderer(item = {}) {
   const protectedItem = {
     attachment_id: String(item.attachment_id || ''),
-    session_id: String(item.session_id || ''),
     sanitized_name: String(item.sanitized_name || ''),
     media_type: String(item.media_type || ''),
     size: Number(item.size || 0) || 0,
-    sha256: String(item.sha256 || ''),
-    state: String(item.state || ''),
   }
   const preview = protectPreviewForRenderer(item.preview, protectedItem.media_type)
   if (preview) protectedItem.preview = preview

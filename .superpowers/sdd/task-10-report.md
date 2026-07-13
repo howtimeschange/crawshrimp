@@ -107,3 +107,31 @@
   - `.superpowers/sdd/task-10-review-fix-render-console.json`
   - `.superpowers/sdd/task-10-review-fix-comparison-*-full.png`
   - `.superpowers/sdd/task-10-review-fix-comparison-*-focused.png`
+
+## Second Review Fix RED
+
+- 2026-07-13 17:17 CST: `node --test app/src/agentAttachmentsMain.test.js app/src/renderer/utils/agentAttachments.test.js`
+  - Failed as expected before implementation. DTO tests showed `session_id` still reached the renderer. Renderer tests showed duplicate and missing-id image previews did not revoke generated object URLs. The send-clear workflow helper contract was absent.
+
+## Second Review Fix GREEN
+
+- `node --test app/src/agentAttachmentsMain.test.js app/src/renderer/utils/agentAttachments.test.js app/src/renderer/utils/agentComposerModels.test.js tests/agent-workbench-navigation.test.js tests/browser-workspace-ui.test.js`
+  - Passed: 33 tests.
+  - Confirms duplicate/retry and missing-id discard paths revoke object URLs, renderer DTOs omit `session_id`, `sha256`, and `state`, and attachment staging -> submit IDs -> clear cards/errors is covered by executable behavior rather than the previous source-regex clear assertion.
+
+## Second Review Fix Render QA
+
+- No visual or layout code changed in this remediation; no new screenshot iteration was required.
+- Prior `design-qa.md` result remains `final result: passed`.
+
+## Second Review Fix Full Validation
+
+- `cd app && npm test`
+  - Passed: 360 tests.
+- `PYTHONPATH=. python3 -m unittest tests.test_agent_attachments tests.test_agent_api -v`
+  - Passed: 34 tests.
+  - Existing PyMuPDF/SWIG deprecation warnings still appear.
+- `cd app && npm run vite:build`
+  - Passed; Vite still reports the existing large chunk warning.
+- `git diff --check`
+  - Passed.

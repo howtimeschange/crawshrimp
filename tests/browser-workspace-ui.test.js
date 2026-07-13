@@ -103,11 +103,10 @@ test('agent narrow workspace keeps content and topbar compact without fixture-on
   assert.match(composer, /agent-composer-footer/)
 })
 
-test('agent composer supports attachment tray states and send clearing contracts', () => {
+test('agent composer supports attachment tray states', () => {
   const composer = read('app/src/renderer/components/AgentComposer.vue')
   const tray = read('app/src/renderer/components/AgentAttachmentTray.vue')
   const attachments = read('app/src/renderer/utils/agentAttachments.js')
-  const agent = read('app/src/renderer/views/AgentWorkbench.vue')
 
   assert.match(tray, /<img[\s\S]*previewUrl/)
   assert.match(tray, /attachment-kind-document|attachment-kind-sheet/)
@@ -120,8 +119,6 @@ test('agent composer supports attachment tray states and send clearing contracts
   assert.match(attachments, /AGENT_ATTACHMENT_MAX_BYTES\s*=\s*20\s*\*\s*1024\s*\*\s*1024/)
   assert.match(attachments, /最多 10 个附件/)
   assert.match(attachments, /20 MB/)
-  assert.match(agent, /buildStartTurnDto\(state,\s*content,\s*attachmentIds\)/)
-  assert.match(agent, /composerRef\.value\?\.clearAttachments\(\)/)
 })
 
 test('browser statusbar remains one line with priority ellipsis', () => {

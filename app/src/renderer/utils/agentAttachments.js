@@ -61,6 +61,7 @@ export function mergeAgentAttachmentSelection(currentItems = [], payload = {}) {
     const label = next.name || '附件'
     if (!next.attachmentId) {
       errors.push(`${label} 上传失败，请重试`)
+      revokeAttachmentPreviewUrls([next])
       continue
     }
     if (next.kind === 'unsupported') {
@@ -78,12 +79,26 @@ export function mergeAgentAttachmentSelection(currentItems = [], payload = {}) {
       revokeAttachmentPreviewUrls([next])
       continue
     }
-    if (knownIds.has(next.attachmentId)) continue
+    if (knownIds.has(next.attachmentId)) {
+      revokeAttachmentPreviewUrls([next])
+      continue
+    }
     items.push(next)
     knownIds.add(next.attachmentId)
   }
 
   return { items, errors }
+}
+
+export function attachmentIdsFromSelection(items = []) {
+  return (Array.isArray(items) ? items : [])
+    .map(item => String(item?.attachmentId || '').trim())
+    .filter(Boolean)
+}
+
+export function clearAgentAttachmentSelection(items = [], revoke = defaultRevokeObjectUrl) {
+  revokeAttachmentPreviewUrls(items, revoke)
+  return { items: [], errors: [] }
 }
 
 export function revokeAttachmentPreviewUrls(items = [], revoke = defaultRevokeObjectUrl) {

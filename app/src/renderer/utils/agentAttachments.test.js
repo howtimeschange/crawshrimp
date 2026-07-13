@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
+import * as agentAttachments from './agentAttachments.js'
 import {
   AGENT_ATTACHMENT_LIMIT,
   AGENT_ATTACHMENT_MAX_BYTES,
@@ -120,6 +121,64 @@ test('image preview bytes become a renderer-owned object URL without retaining r
   assert.deepEqual(created.map(entry => entry.type), ['image/png'])
 })
 
+test('discarded duplicate image previews revoke newly created object URLs', () => {
+  const originalCreateObjectURL = URL.createObjectURL
+  const originalRevokeObjectURL = URL.revokeObjectURL
+  const revoked = []
+  URL.createObjectURL = () => 'blob:duplicate'
+  URL.revokeObjectURL = url => revoked.push(url)
+  try {
+    const staged = [buildAttachmentPreviewState({
+      attachment_id: 'image-1',
+      sanitized_name: 'existing.png',
+      media_type: 'image/png',
+      size: 10,
+      preview_object_url: 'blob:existing',
+    })]
+
+    const result = mergeAgentAttachmentSelection(staged, {
+      attachments: [{
+        attachment_id: 'image-1',
+        sanitized_name: 'retry.png',
+        media_type: 'image/png',
+        size: 12,
+        preview: { mime: 'image/png', bytes: 'iVBORw0KGgo=' },
+      }],
+    })
+
+    assert.deepEqual(result.items.map(item => item.objectUrl), ['blob:existing'])
+    assert.deepEqual(revoked, ['blob:duplicate'])
+  } finally {
+    URL.createObjectURL = originalCreateObjectURL
+    URL.revokeObjectURL = originalRevokeObjectURL
+  }
+})
+
+test('attachments discarded for missing backend ids revoke generated object URLs', () => {
+  const originalCreateObjectURL = URL.createObjectURL
+  const originalRevokeObjectURL = URL.revokeObjectURL
+  const revoked = []
+  URL.createObjectURL = () => 'blob:missing-id'
+  URL.revokeObjectURL = url => revoked.push(url)
+  try {
+    const result = mergeAgentAttachmentSelection([], {
+      attachments: [{
+        sanitized_name: 'missing-id.png',
+        media_type: 'image/png',
+        size: 12,
+        preview: { mime: 'image/png', bytes: 'iVBORw0KGgo=' },
+      }],
+    })
+
+    assert.deepEqual(result.items, [])
+    assert.ok(result.errors.some(error => error.includes('missing-id.png') && error.includes('上传失败')))
+    assert.deepEqual(revoked, ['blob:missing-id'])
+  } finally {
+    URL.createObjectURL = originalCreateObjectURL
+    URL.revokeObjectURL = originalRevokeObjectURL
+  }
+})
+
 test('attachment picker cancel and retry keep staged items stable', () => {
   const staged = [{
     id: 'existing',
@@ -154,4 +213,28 @@ test('object URL previews are revoked on remove and unmount cleanup', () => {
   revokeAttachmentPreviewUrls(items, url => revoked.push(url))
 
   assert.deepEqual(revoked, ['blob:one', 'blob:one', 'blob:two'])
+})
+
+test('composer attachment workflow stages ids for submit and clears cards plus errors', () => {
+  assert.equal(typeof agentAttachments.attachmentIdsFromSelection, 'function')
+  assert.equal(typeof agentAttachments.clearAgentAttachmentSelection, 'function')
+
+  const staged = mergeAgentAttachmentSelection([], {
+    errors: [{ name: 'bad.exe', message: 'attachment type is not allowed' }],
+    attachments: [
+      { attachment_id: 'att-1', sanitized_name: '商品图.png', media_type: 'image/png', size: 20, preview_object_url: 'blob:att-1' },
+      { attachment_id: 'att-2', sanitized_name: '说明.md', media_type: 'text/markdown', size: 30 },
+    ],
+  })
+
+  const submittedAttachmentIds = agentAttachments.attachmentIdsFromSelection(staged.items)
+  const revoked = []
+  const cleared = agentAttachments.clearAgentAttachmentSelection(staged.items, url => revoked.push(url))
+
+  assert.deepEqual(submittedAttachmentIds, ['att-1', 'att-2'])
+  assert.equal(staged.items.length, 2)
+  assert.equal(staged.errors.length, 1)
+  assert.deepEqual(cleared.items, [])
+  assert.deepEqual(cleared.errors, [])
+  assert.deepEqual(revoked, ['blob:att-1'])
 })

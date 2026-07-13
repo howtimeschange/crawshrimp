@@ -25,6 +25,9 @@ test('main attachment protection keeps structured errors and strips private fiel
 
   assert.equal(payload.attachments.length, 1)
   assert.equal(payload.attachments[0].preview.mime, 'image/png')
+  assert.equal(payload.attachments[0].session_id, undefined)
+  assert.equal(payload.attachments[0].sha256, undefined)
+  assert.equal(payload.attachments[0].state, undefined)
   assert.equal(payload.attachments[0].path, undefined)
   assert.equal(payload.attachments[0].target_url, undefined)
   assert.deepEqual(payload.errors, [{ name: 'run.sh', code: 'unsupported_type', message: 'attachment type is not allowed' }])
@@ -66,4 +69,7 @@ test('single attachment protection does not expose unsafe preview fields', () =>
   })
 
   assert.equal(item.preview, undefined)
+  assert.equal(item.session_id, undefined)
+  assert.equal(item.sha256, undefined)
+  assert.equal(item.state, undefined)
 })

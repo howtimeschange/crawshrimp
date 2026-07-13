@@ -41,6 +41,8 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { IconArrowUp, IconPlus } from '@tabler/icons-vue'
 import AgentAttachmentTray from './AgentAttachmentTray.vue'
 import {
+  attachmentIdsFromSelection,
+  clearAgentAttachmentSelection,
   mergeAgentAttachmentSelection,
   revokeAttachmentPreviewUrls,
 } from '../utils/agentAttachments.js'
@@ -78,7 +80,7 @@ const modelOptions = computed(() => buildCombinedModelOptions(
 ))
 
 watch(attachments, () => {
-  emit('attachments-change', attachments.value.map(item => item.attachmentId).filter(Boolean))
+  emit('attachments-change', attachmentIdsFromSelection(attachments.value))
 }, { deep: true, immediate: true })
 
 async function pickAttachments() {
@@ -109,15 +111,15 @@ function removeAttachment(id) {
 }
 
 function clearAttachments() {
-  revokeAttachmentPreviewUrls(attachments.value)
-  attachments.value = []
-  attachmentErrors.value = []
+  const next = clearAgentAttachmentSelection(attachments.value)
+  attachments.value = next.items
+  attachmentErrors.value = next.errors
 }
 
 function submitComposer() {
   emit('submit', {
     content: props.draft,
-    attachmentIds: attachments.value.map(item => item.attachmentId).filter(Boolean),
+    attachmentIds: attachmentIdsFromSelection(attachments.value),
   })
 }
 
