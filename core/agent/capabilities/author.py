@@ -86,6 +86,43 @@ class AuthorCapabilities:
         root = self._resolve_artifact_ref(session_id, artifact_ref)
         return validate_adapter_dir(root).as_dict()
 
+    def prepare_adapter_install_descriptor(self, session_id: str, artifact_ref: str, install_mode: str = "copy") -> dict:
+        if str(install_mode or "copy").strip().lower() != "copy":
+            raise AgentInstallPolicyError("Agent installation only supports copy")
+        root = self._resolve_artifact_ref(session_id, artifact_ref)
+        report = validate_adapter_dir(root)
+        if not report.valid:
+            raise AgentInstallPolicyError("; ".join(report.errors))
+        manifest = adapter_loader._load_manifest(root)
+        if manifest is None:
+            raise AgentInstallPolicyError("adapter manifest is invalid")
+        return {
+            "artifact_ref": str(artifact_ref or ""),
+            "install_mode": "copy",
+            "adapter_id": manifest.id,
+            "version": manifest.version,
+            "content_hash": report.content_hash,
+            "files": list(report.files),
+            "errors": list(report.errors),
+        }
+
+    def install_validated_adapter(self, session_id: str, descriptor: dict) -> dict:
+        if str((descriptor or {}).get("install_mode") or "copy").strip().lower() != "copy":
+            raise AgentInstallPolicyError("Agent installation only supports copy")
+        artifact_ref = str((descriptor or {}).get("artifact_ref") or "")
+        approved_hash = str((descriptor or {}).get("content_hash") or "")
+        root = self._resolve_artifact_ref(session_id, artifact_ref)
+        report = validate_adapter_dir(root)
+        if not report.valid:
+            raise AgentInstallPolicyError("; ".join(report.errors))
+        if report.content_hash != approved_hash:
+            raise ArtifactHashMismatch(f"approved hash does not match artifact hash: {approved_hash} != {report.content_hash}")
+        try:
+            manifest = adapter_loader.install_from_dir(str(root), install_mode="copy", replace_existing=False)
+        except FileExistsError as exc:
+            raise AgentInstallPolicyError(str(exc)) from exc
+        return {"adapter_id": manifest.id, "version": manifest.version, "content_hash": report.content_hash}
+
     def install_adapter(self, session_id: str, artifact_ref: str, approved_hash: str, install_mode: str = "copy") -> dict:
         if str(install_mode or "copy").strip().lower() != "copy":
             raise AgentInstallPolicyError("Agent installation only supports copy")

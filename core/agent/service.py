@@ -502,10 +502,11 @@ class AgentService:
         if canonical == "author.validate_adapter":
             return self._author_capabilities().validate_adapter(session_id, args.get("artifact_ref", ""))
         if canonical == "author.install_adapter":
-            return self._author_capabilities().install_adapter(
+            return await self._install_adapter_with_approval(
                 session_id,
+                turn_id,
+                tool_call_id,
                 args.get("artifact_ref", ""),
-                args.get("approved_hash", ""),
                 install_mode=args.get("install_mode", "copy"),
             )
         raise CapabilityBindingError(f"unimplemented C1 tool: {canonical}")
@@ -524,6 +525,108 @@ class AgentService:
         if inspect.isawaitable(value):
             return await value
         return value
+
+    def _adapter_install_invocation(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        tool_call_id: str,
+        descriptor: dict,
+        ticket: dict | None = None,
+    ) -> ToolInvocation:
+        args = {
+            "artifact_ref": descriptor["artifact_ref"],
+            "install_mode": "copy",
+        }
+        return ToolInvocation(
+            session_id=session_id,
+            turn_id=turn_id,
+            tool_call_id=tool_call_id,
+            tool_name="author.install_adapter",
+            canonical_tool="author.install_adapter",
+            schema_version=1,
+            args=args,
+            artifact_hash=descriptor["content_hash"],
+            evidence_hash=descriptor["content_hash"],
+            risk={"effect_level": "local_write", "egress_level": "local_only"},
+            approval_scope=(ticket or {}).get("scope"),
+            approval_nonce=(ticket or {}).get("nonce"),
+        )
+
+    async def _install_adapter_with_approval(
+        self,
+        session_id: str,
+        turn_id: str,
+        tool_call_id: str,
+        artifact_ref: str,
+        install_mode: str = "copy",
+    ) -> dict:
+        author = self._author_capabilities()
+        descriptor = author.prepare_adapter_install_descriptor(session_id, artifact_ref, install_mode=install_mode)
+        invocation = self._adapter_install_invocation(
+            session_id=session_id,
+            turn_id=turn_id,
+            tool_call_id=tool_call_id,
+            descriptor=descriptor,
+        )
+        ttl_seconds = float(getattr(self, "adapter_install_approval_ttl_seconds", 30 * 60))
+        approval = ApprovalService(self.store).issue(invocation, expires_in=ttl_seconds, scope="tool_call")
+        loop = asyncio.get_running_loop()
+        waiter = loop.create_future()
+        self._approval_waiters[approval["approval_id"]] = waiter
+        self.store.transition_turn(
+            turn_id,
+            {"queued", "running", "awaiting_approval"},
+            "awaiting_approval",
+            {"awaiting_approval_id": approval["approval_id"], "tool_call_id": tool_call_id},
+        )
+        self.store.append_worker_event(
+            turn_id=turn_id,
+            event_id=f"approval-required-{approval['approval_id']}",
+            event_type="approval_required",
+            payload=self._public_adapter_install_approval_payload(approval, descriptor),
+            idempotency_key=f"approval-required:{approval['approval_id']}",
+        )
+        timeout = max(0.0, (_parse_dt(approval["expires_at"]) - datetime.now(timezone.utc)).total_seconds())
+        try:
+            decided = await asyncio.wait_for(asyncio.shield(waiter), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            self._approval_waiters.pop(approval["approval_id"], None)
+            self.store.set_approval_terminal_state(approval["approval_id"], "expired")
+            raise RuntimeError("approval_expired") from exc
+        except asyncio.CancelledError:
+            self._approval_waiters.pop(approval["approval_id"], None)
+            try:
+                self.store.set_approval_terminal_state(approval["approval_id"], "cancelled")
+            except Exception:
+                pass
+            raise
+        self._approval_waiters.pop(approval["approval_id"], None)
+        ticket = self.store.get_approval(approval["approval_id"])
+        consumed = ApprovalService(self.store).consume(
+            approval["approval_id"],
+            self._adapter_install_invocation(
+                session_id=session_id,
+                turn_id=turn_id,
+                tool_call_id=tool_call_id,
+                descriptor=descriptor,
+                ticket=ticket,
+            ),
+        )
+        if consumed["state"] != "consumed" or decided.get("state") not in {"approved", "consumed"}:
+            raise RuntimeError("approval_not_usable")
+        result = author.install_validated_adapter(session_id, descriptor)
+        try:
+            self.store.transition_turn(
+                turn_id,
+                {"awaiting_approval", "running", "queued"},
+                "running",
+                {"approved_tool_call_id": tool_call_id, "approval_id": approval["approval_id"]},
+            )
+        except Exception:
+            pass
+        return result
 
     async def _run_script_with_prepared_approval(
         self,
@@ -795,6 +898,28 @@ class AgentService:
             "scope": "tool_call",
         }
 
+    def _public_adapter_install_approval_payload(self, approval: dict, descriptor: dict) -> dict:
+        return {
+            "approval_id": approval["approval_id"],
+            "state": approval["state"],
+            "turn_id": approval.get("turn_id", ""),
+            "tool_call_id": approval.get("tool_call_id", ""),
+            "canonical_tool": "author.install_adapter",
+            "session_id": approval.get("session_id", ""),
+            "adapter_id": descriptor.get("adapter_id", ""),
+            "version": descriptor.get("version", ""),
+            "artifact_hash": descriptor.get("content_hash", ""),
+            "content_hash": descriptor.get("content_hash", ""),
+            "files": list(descriptor.get("files") or []),
+            "summary": f"Install local adapter {descriptor.get('adapter_id', '')}",
+            "description": "Copy validated adapter files into the local adapter directory without overwriting existing adapters.",
+            "risk": {
+                "effect_level": "local_write",
+                "egress_level": "local_only",
+            },
+            "scope": "tool_call",
+        }
+
     def _public_approval_decision_payload(self, approval: dict, decision: str) -> dict:
         return {
             "approval_id": approval["approval_id"],
@@ -906,7 +1031,22 @@ class AgentService:
         normalized = str(decision or "").strip()
         intent = self.store.get_prepared_intent_by_approval(approval_id)
         if intent is None:
-            return ApprovalService(self.store).decide(approval_id, normalized)
+            ticket = self.store.get_approval(approval_id)
+            if ticket["canonical_tool"] != "author.install_adapter":
+                return ApprovalService(self.store).decide(approval_id, normalized)
+            if normalized == "allow_session":
+                raise ValueError("adapter installation approvals can only be allowed once")
+            if normalized == "reject":
+                rejected = ApprovalService(self.store).decide(approval_id, normalized)
+                waiter = self._approval_waiters.pop(approval_id, None)
+                if waiter is not None and not waiter.done():
+                    waiter.set_exception(RuntimeError("approval_rejected"))
+                return self._public_approval_decision_payload(rejected, normalized)
+            decided = ApprovalService(self.store).decide(approval_id, normalized)
+            waiter = self._approval_waiters.get(approval_id)
+            if waiter is not None and not waiter.done():
+                waiter.set_result(decided)
+            return self._public_approval_decision_payload(decided, normalized)
         if normalized == "reject":
             rejected = self.store.reject_pending_prepared_approval(approval_id, "approval_rejected")
             claimed_intent = rejected["intent"]

@@ -30,7 +30,7 @@
     </div>
     <div class="agent-approval-actions">
       <button type="button" class="agent-primary" :disabled="approvalAllowActionDisabled" @click="decideApproval('allow_once')">允许一次</button>
-      <button type="button" class="agent-secondary" :disabled="approvalAllowActionDisabled" @click="decideApproval('allow_session')">本会话允许当前目标同类操作</button>
+      <button type="button" class="agent-secondary" :disabled="approvalAllowActionDisabled || !approvalAllowsSession" @click="decideApproval('allow_session')">本会话允许当前目标同类操作</button>
       <button type="button" class="agent-danger" :disabled="decisionPending" @click="decideApproval('reject')">拒绝</button>
     </div>
   </article>
@@ -61,7 +61,8 @@ const evidence = computed(() => {
 
 const evidenceHasBytes = computed(() => evidenceBytesToBlobPart(evidence.value?.bytes).byteLength > 0)
 const evidenceUnavailable = computed(() => Boolean(props.approval?.evidence_unavailable || evidence.value?.evidence_unavailable))
-const approvalAllowDisabled = computed(() => evidenceUnavailable.value || !evidenceHasBytes.value)
+const approvalAllowsSession = computed(() => props.approval?.canonical_tool !== 'author.install_adapter')
+const approvalAllowDisabled = computed(() => Boolean(evidence.value) && (evidenceUnavailable.value || !evidenceHasBytes.value))
 const approvalAllowActionDisabled = computed(() => decisionPending.value || approvalAllowDisabled.value)
 
 function revokeEvidenceImageUrl() {

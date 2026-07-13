@@ -307,6 +307,174 @@ class AgentAuthorToolTests(unittest.TestCase):
         searcher.assert_called_once_with("drawer", adapter_id="demo", task_id="export", url="https://example.com", limit=3)
 
 
+class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.env = patch.dict(os.environ, {"CRAWSHRIMP_DATA": str(self.root)}, clear=False)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.store = AgentStore(self.root / "agent-runtime.db")
+        self.addCleanup(self.store.close)
+        self.addCleanup(self._clear_loader_state)
+        self._clear_loader_state()
+        self.service = AgentService(self.store, data_root=self.root, development_zone=True)
+        self.session = self.service.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        self.turn = self.service.create_turn(
+            self.session["session_id"],
+            "install adapter",
+            "编写",
+            self.session["model_ref"],
+        )
+
+    def _clear_loader_state(self):
+        adapter_loader._adapters.clear()
+        adapter_loader._adapter_dirs.clear()
+        adapter_loader._enabled.clear()
+        adapter_loader._install_meta.clear()
+        runtime_paths.reset_runtime_data_root_cache()
+
+    async def _draft_valid_adapter(self, adapter_id: str = "approved-agent") -> dict:
+        drafted = await self.service.execute_tool(
+            self.turn["turn_id"],
+            f"call-draft-{adapter_id}",
+            "author_draft_adapter",
+            {
+                "files": {
+                    "manifest.yaml": _manifest(adapter_id),
+                    "scripts/export.js": ";(async () => ({ success: true, data: [], meta: { has_more: false } }))()",
+                }
+            },
+            f"idem-draft-{adapter_id}",
+        )
+        return drafted["output"]
+
+    async def _wait_for_pending_approval(self) -> dict:
+        for _ in range(50):
+            approvals = [
+                approval
+                for approval in self.store.list_approvals_for_turn(self.turn["turn_id"])
+                if approval["state"] == "pending"
+            ]
+            if approvals:
+                return approvals[-1]
+            await asyncio.sleep(0.01)
+        self.fail("timed out waiting for adapter install approval")
+
+    async def _start_install(self, draft: dict, *, call_id: str = "call-install", idem: str = "idem-install", **args):
+        payload = {"artifact_ref": draft["artifact_ref"], **args}
+        task = asyncio.create_task(self.service.execute_tool(
+            self.turn["turn_id"],
+            call_id,
+            "author_install_adapter",
+            payload,
+            idem,
+        ))
+        approval = await self._wait_for_pending_approval()
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        return task, approval
+
+    def _runtime_adapter_dir(self, adapter_id: str) -> Path:
+        return self.root / "adapters" / adapter_id
+
+    def _artifact_dir(self, draft: dict) -> Path:
+        return self.root / "agent-artifacts" / self.session["session_id"] / draft["artifact_id"]
+
+    async def test_install_adapter_waits_for_human_approval_and_publishes_bound_hash_summary(self):
+        draft = await self._draft_valid_adapter("approval-agent")
+        task, approval = await self._start_install(draft)
+
+        self.assertEqual(approval["canonical_tool"], "author.install_adapter")
+        self.assertFalse(self._runtime_adapter_dir("approval-agent").exists())
+        self.assertRegex(approval["artifact_hash"], r"^[0-9a-f]{64}$")
+        events = self.service.list_events(self.turn["turn_id"])
+        public_event = next(event for event in events if event["type"] == "approval_required")
+        self.assertEqual(public_event["payload"]["approval_id"], approval["approval_id"])
+        self.assertEqual(public_event["payload"]["artifact_hash"], approval["artifact_hash"])
+        self.assertEqual(public_event["payload"]["files"], ["manifest.yaml", "scripts/export.js"])
+
+        decided = await self.service.decide_approval(approval["approval_id"], "allow_once")
+        result = await asyncio.wait_for(task, timeout=1)
+
+        self.assertEqual(decided["decision"], "allow_once")
+        self.assertEqual(result["output"]["adapter_id"], "approval-agent")
+        self.assertEqual(result["output"]["content_hash"], approval["artifact_hash"])
+        self.assertTrue(self._runtime_adapter_dir("approval-agent").exists())
+
+    async def test_model_supplied_approved_hash_is_ignored_and_exact_artifact_hash_is_revalidated(self):
+        draft = await self._draft_valid_adapter("fake-hash-agent")
+        task, approval = await self._start_install(draft, approved_hash="0" * 64)
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        result = await asyncio.wait_for(task, timeout=1)
+
+        self.assertEqual(result["output"]["content_hash"], approval["artifact_hash"])
+        self.assertTrue(self._runtime_adapter_dir("fake-hash-agent").exists())
+
+        draft = await self._draft_valid_adapter("mutated-agent")
+        task, approval = await self._start_install(draft, call_id="call-install-mutated", idem="idem-install-mutated")
+        (self._artifact_dir(draft) / "scripts" / "export.js").write_text("mutated", encoding="utf-8")
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+
+        with self.assertRaises(ArtifactHashMismatch):
+            await asyncio.wait_for(task, timeout=1)
+        self.assertFalse(self._runtime_adapter_dir("mutated-agent").exists())
+
+    async def test_reject_expiry_and_cancel_leave_adapter_uninstalled(self):
+        draft = await self._draft_valid_adapter("reject-agent")
+        task, approval = await self._start_install(draft, call_id="call-install-reject", idem="idem-install-reject")
+        decided = await self.service.decide_approval(approval["approval_id"], "reject")
+        with self.assertRaisesRegex(RuntimeError, "approval_rejected"):
+            await asyncio.wait_for(task, timeout=1)
+        self.assertEqual(decided["decision"], "reject")
+        self.assertFalse(self._runtime_adapter_dir("reject-agent").exists())
+
+        draft = await self._draft_valid_adapter("expired-agent")
+        self.service.adapter_install_approval_ttl_seconds = 1
+        task, _approval = await self._start_install(draft, call_id="call-install-expire", idem="idem-install-expire")
+        with self.assertRaisesRegex(RuntimeError, "approval_expired"):
+            await asyncio.wait_for(task, timeout=2)
+        self.assertFalse(self._runtime_adapter_dir("expired-agent").exists())
+
+        draft = await self._draft_valid_adapter("cancel-agent")
+        self.service.adapter_install_approval_ttl_seconds = 30
+        task, _approval = await self._start_install(draft, call_id="call-install-cancel", idem="idem-install-cancel")
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(self._runtime_adapter_dir("cancel-agent").exists())
+
+    async def test_install_adapter_idempotency_does_not_install_twice(self):
+        draft = await self._draft_valid_adapter("idempotent-agent")
+        task, approval = await self._start_install(draft)
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        first = await asyncio.wait_for(task, timeout=1)
+
+        second = await self.service.execute_tool(
+            self.turn["turn_id"],
+            "call-install",
+            "author_install_adapter",
+            {"artifact_ref": draft["artifact_ref"]},
+            "idem-install",
+        )
+
+        self.assertEqual(second, first)
+        self.assertEqual(len(list(self._runtime_adapter_dir("idempotent-agent").glob("manifest.yaml"))), 1)
+
+    async def test_install_adapter_rejects_allow_session_policy(self):
+        draft = await self._draft_valid_adapter("session-policy-agent")
+        task, approval = await self._start_install(draft)
+
+        with self.assertRaisesRegex(ValueError, "allowed once"):
+            await self.service.decide_approval(approval["approval_id"], "allow_session")
+        self.assertFalse(task.done())
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(self._runtime_adapter_dir("session-policy-agent").exists())
+
+
 class AgentAuthorToolServiceTests(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
