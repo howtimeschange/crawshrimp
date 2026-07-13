@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 
 import {
   applyTurnQueued,
+  buildLocalApprovalDecisionEvent,
+  buildStartTurnDto,
   currentTurnCursor,
   emptyAgentWorkbenchState,
   reduceAgentEvents,
@@ -121,4 +123,79 @@ test('queued turn update projects selected session busy state before polling eve
   assert.equal(next.sessions['session-a'].turnId, 'turn-a')
   assert.equal(next.sessions['session-a'].runStatus, 'queued')
   assert.equal(next.runStatus, 'queued')
+})
+
+test('start turn DTO is structured-cloneable and only carries allowed primitive fields', () => {
+  const reactiveLikeState = {
+    mode: 'auto',
+    model: {
+      provider_id: '1xm',
+      model_id: 'gpt-5.6-terra',
+      nested: { forbidden: true },
+    },
+    providers: [{ id: '1xm' }],
+    messages: [{ role: 'assistant', content: 'forbidden history' }],
+    circular: null,
+    callback: () => {},
+  }
+  reactiveLikeState.circular = reactiveLikeState
+
+  const dto = buildStartTurnDto(reactiveLikeState, '  inspect sku data  ', [' file-1 ', '', 99])
+
+  assert.deepEqual(dto, {
+    content: 'inspect sku data',
+    mode: 'auto',
+    provider_id: '1xm',
+    model_id: 'gpt-5.6-terra',
+    model: { provider_id: '1xm', model_id: 'gpt-5.6-terra' },
+    attachment_ids: ['file-1', '99'],
+    messages: [{ role: 'user', content: 'inspect sku data' }],
+  })
+  assert.deepEqual(structuredClone(dto), dto)
+})
+
+test('local approval decision events do not consume backend sequence or cursor', () => {
+  let state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-a'), [
+    { sequence: 5, session_id: 'session-a', turn_id: 'turn-a', type: 'approval_required', payload: { approval_id: 'ap-1' } },
+  ])
+
+  state = reduceAgentEvents(state, [buildLocalApprovalDecisionEvent('ap-1', 'allow_once')])
+
+  assert.equal(state.sessions['session-a'].lastSequence, 5)
+  assert.equal(currentTurnCursor(state), 5)
+  assert.equal(state.sessions['session-a'].seenSequences.has('turn-a:6'), false)
+
+  state = reduceAgentEvents(state, [
+    { sequence: 6, session_id: 'session-a', turn_id: 'turn-a', type: 'turn_status', payload: { status: 'running' } },
+  ])
+
+  assert.equal(state.sessions['session-a'].runStatus, 'running')
+  assert.equal(state.sessions['session-a'].lastSequence, 6)
+  assert.equal(currentTurnCursor(state), 6)
+})
+
+test('browser binding survives approval clearing until authoritative terminal event', () => {
+  let state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-a'), [
+    {
+      sequence: 1,
+      session_id: 'session-a',
+      turn_id: 'turn-a',
+      type: 'approval_required',
+      payload: { approval_id: 'ap-1', browser_binding_id: 'bb-session-a' },
+    },
+  ])
+
+  assert.equal(state.pendingApproval.browser_binding_id, 'bb-session-a')
+  assert.equal(state.sessions['session-a'].browser_binding_id, 'bb-session-a')
+
+  state = reduceAgentEvents(state, [buildLocalApprovalDecisionEvent('ap-1', 'allow_once')])
+
+  assert.equal(state.pendingApproval, null)
+  assert.equal(state.sessions['session-a'].browser_binding_id, 'bb-session-a')
+
+  state = reduceAgentEvents(state, [
+    { sequence: 2, session_id: 'session-a', turn_id: 'turn-a', type: 'turn_status', payload: { status: 'completed' } },
+  ])
+
+  assert.equal(state.sessions['session-a'].browser_binding_id, '')
 })

@@ -97,6 +97,8 @@ import AgentTaskStrip from '../components/AgentTaskStrip.vue'
 import AgentApprovalCard from '../components/AgentApprovalCard.vue'
 import {
   applyTurnQueued,
+  buildLocalApprovalDecisionEvent,
+  buildStartTurnDto,
   emptyAgentWorkbenchState,
   reduceAgentEvents,
   selectAgentSession,
@@ -216,7 +218,8 @@ async function loadProviders() {
 async function ensureSession() {
   const current = state.sessions[state.selectedSessionId]
   if (current?.sessionId && !current.sessionId.startsWith('local-')) return current.sessionId
-  const created = await window.cs.agent.createSession({ mode: state.mode, model: state.model })
+  const model = buildStartTurnDto(state, '').model
+  const created = await window.cs.agent.createSession({ mode: state.mode, model })
   const sessionId = created.session_id || created.sessionId
   ObjectAssign(state, selectAgentSession(state, sessionId))
   return sessionId
@@ -229,12 +232,7 @@ async function submitTurn() {
   state.composer.submitting = true
   try {
     const sessionId = await ensureSession()
-    const turn = await window.cs.agent.startTurn(sessionId, {
-      content,
-      mode: state.mode,
-      model: state.model,
-      messages: [{ role: 'user', content }],
-    })
+    const turn = await window.cs.agent.startTurn(sessionId, buildStartTurnDto(state, content))
     ObjectAssign(state, applyTurnQueued(state, sessionId, turn))
     draft.value = ''
     state.composer.submitting = false
@@ -266,11 +264,8 @@ async function decideApproval(decision) {
   const safeDecision = ['allow_once', 'allow_session', 'reject'].includes(decision) ? decision : 'reject'
   try {
     await window.cs.agent.decideApproval(approval.approval_id, safeDecision)
-    ObjectAssign(state, reduceAgentEvents(state, [{
-      sequence: (state.lastSequence || 0) + 1,
-      type: 'approval_decided',
-      payload: { approval_id: approval.approval_id, decision: safeDecision },
-    }]))
+    ObjectAssign(state, reduceAgentEvents(state, [buildLocalApprovalDecisionEvent(approval.approval_id, safeDecision)]))
+    await pollEvents()
   } catch (error) {
     connection.error = error?.message || '提交确认失败'
   }

@@ -23,6 +23,7 @@ export function createSessionState(sessionId, patch = {}) {
     sessionId: String(sessionId || 'local-agent-session'),
     title: patch.title || '新会话',
     turnId: patch.turnId || '',
+    browser_binding_id: String(patch.browser_binding_id || patch.browserBindingId || ''),
     lastSequence: Number(patch.lastSequence || 0) || 0,
     runStatus: patch.runStatus || 'idle',
     approvalStatus: patch.approvalStatus || 'idle',
@@ -31,6 +32,34 @@ export function createSessionState(sessionId, patch = {}) {
     pendingApproval: patch.pendingApproval || null,
     turnCursors: patch.turnCursors && typeof patch.turnCursors === 'object' ? { ...patch.turnCursors } : {},
     seenSequences: new Set(Array.isArray(patch.seenSequences) ? patch.seenSequences.map(String) : []),
+  }
+}
+
+export function buildStartTurnDto(state, text, attachmentIds = []) {
+  const content = String(text || '').trim()
+  const mode = normalizeMode(state?.mode)
+  const model = normalizeModelRef(state?.model)
+  return {
+    content,
+    mode,
+    provider_id: model.provider_id,
+    model_id: model.model_id,
+    model,
+    attachment_ids: normalizeAttachmentIds(attachmentIds),
+    messages: [{ role: 'user', content }],
+  }
+}
+
+export function buildLocalApprovalDecisionEvent(approvalId, decision) {
+  return {
+    sequence: 0,
+    event_id: `local-approval-${String(approvalId || '').trim() || 'unknown'}`,
+    type: 'approval_decided',
+    payload: {
+      approval_id: String(approvalId || '').trim(),
+      decision: normalizeApprovalDecision(decision),
+      local_only: true,
+    },
   }
 }
 
@@ -105,6 +134,8 @@ function reduceAgentEvent(state, event) {
     appendStep(current, event, payload, type)
   } else if (type === 'approval_required') {
     const evidence = normalizeApprovalEvidence(payload)
+    const bindingId = normalizeBindingId(payload)
+    if (bindingId) current.browser_binding_id = bindingId
     current.pendingApproval = {
       approval_id: String(payload.approval_id || payload.id || ''),
       title: payload.title || payload.name || '需要确认后继续',
@@ -119,9 +150,15 @@ function reduceAgentEvent(state, event) {
     if (!approvalId || current.pendingApproval?.approval_id === approvalId) current.pendingApproval = null
     current.approvalStatus = payload.decision || payload.status || 'decided'
   } else if (type === 'run_status' || type === 'turn_status') {
+    const bindingId = normalizeBindingId(payload)
+    if (bindingId) current.browser_binding_id = bindingId
     current.runStatus = String(payload.status || payload.state || current.runStatus || 'idle')
+    if (isTerminalRunStatus(current.runStatus)) current.browser_binding_id = ''
+  } else if (isBindingLifecycleClearEvent(type, payload)) {
+    current.browser_binding_id = ''
   } else if (type === 'error') {
     current.runStatus = 'failed'
+    current.browser_binding_id = ''
     appendMessage(current, event, { text: payload.message || payload.error || '智能体运行失败', role: 'system' })
   }
 
@@ -162,6 +199,45 @@ function normalizeApprovalEvidence(payload = {}) {
     url: payload.url || '',
     captured_at: payload.captured_at || '',
   }
+}
+
+function normalizeModelRef(model = {}) {
+  return {
+    provider_id: String(model?.provider_id || DEFAULT_AGENT_MODEL.provider_id),
+    model_id: String(model?.model_id || DEFAULT_AGENT_MODEL.model_id),
+  }
+}
+
+function normalizeMode(mode) {
+  const safeMode = String(mode || 'auto')
+  return ['auto', 'ask', 'manual'].includes(safeMode) ? safeMode : 'auto'
+}
+
+function normalizeAttachmentIds(attachmentIds = []) {
+  return Array.from(new Set(
+    (Array.isArray(attachmentIds) ? attachmentIds : [])
+      .map(item => String(item || '').trim())
+      .filter(Boolean)
+  ))
+}
+
+function normalizeApprovalDecision(decision) {
+  const safeDecision = String(decision || '')
+  return ['allow_once', 'allow_session', 'reject'].includes(safeDecision) ? safeDecision : 'reject'
+}
+
+function normalizeBindingId(payload = {}) {
+  return String(payload.browser_binding_id || payload.browserBindingId || payload.binding_id || '').trim()
+}
+
+function isTerminalRunStatus(status) {
+  return ['completed', 'failed', 'cancelled', 'canceled', 'interrupted'].includes(String(status || '').trim())
+}
+
+function isBindingLifecycleClearEvent(type, payload = {}) {
+  if (['browser_binding_released', 'browser_binding_invalid', 'binding_released', 'binding_invalid'].includes(type)) return true
+  const state = String(payload.state || payload.status || '').trim()
+  return ['browser_binding_status', 'binding_status'].includes(type) && ['released', 'invalid'].includes(state)
 }
 
 export function currentTurnCursor(state) {

@@ -53,6 +53,16 @@ test('Agent workbench does not inject demo events by default and preserves appro
   assert.match(main, /decision must be allow_once, allow_session, or reject/)
 })
 
+test('Agent workbench sends cloneable DTOs and uses local approval events without backend sequence numbers', () => {
+  const source = read('app/src/renderer/views/AgentWorkbench.vue')
+
+  assert.match(source, /buildStartTurnDto/)
+  assert.match(source, /startTurn\(sessionId,\s*buildStartTurnDto\(state,\s*content/)
+  assert.doesNotMatch(source, /startTurn\(sessionId,\s*\{[\s\S]{0,180}model:\s*state\.model/)
+  assert.match(source, /buildLocalApprovalDecisionEvent\(approval\.approval_id,\s*safeDecision\)/)
+  assert.doesNotMatch(source, /sequence:\s*\(state\.lastSequence\s*\|\|\s*0\)\s*\+\s*1/)
+})
+
 test('Provider settings expose agent provider panel without raw image-key fallback', () => {
   const settings = read('app/src/renderer/views/SettingsPage.vue')
   const preload = read('app/src/preload.js')
