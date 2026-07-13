@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -30,6 +32,39 @@ class AgentAttachmentTests(unittest.TestCase):
     def write_file(self, name: str, data: bytes) -> Path:
         path = self.sources / name
         path.write_bytes(data)
+        return path
+
+    def write_pdf_fixture(self, name: str, text: str) -> Path:
+        path = self.sources / name
+        code = """
+import sys
+import fitz
+
+pdf_path = sys.argv[1]
+text = sys.argv[2]
+doc = fitz.open()
+page = doc.new_page()
+page.insert_text((72, 72), text)
+doc.save(pdf_path)
+doc.close()
+"""
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-W",
+                "ignore:.*builtin type.*has no __module__ attribute.*:DeprecationWarning",
+                "-c",
+                code,
+                str(path),
+                text,
+            ],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if result.returncode != 0:
+            self.fail(result.stderr)
         return path
 
     def test_stages_allowed_types_with_sanitized_renderer_safe_dtos_and_hashes(self):
@@ -346,15 +381,13 @@ class AgentAttachmentTests(unittest.TestCase):
         self.assertTrue(inspected["content"]["truncated"])
 
     def test_pdf_and_xlsx_inspect_return_controlled_bounded_content(self):
-        import fitz
         from openpyxl import Workbook
 
-        pdf_path = self.sources / "report.pdf"
-        doc = fitz.open()
-        page = doc.new_page()
-        page.insert_text((72, 72), "PDF hello controlled extraction")
-        doc.save(str(pdf_path))
-        doc.close()
+        for module_name in list(sys.modules):
+            if module_name == "fitz" or module_name == "pymupdf" or module_name.startswith("pymupdf."):
+                sys.modules.pop(module_name, None)
+
+        pdf_path = self.write_pdf_fixture("report.pdf", "PDF hello controlled extraction")
 
         xlsx_path = self.sources / "book.xlsx"
         wb = Workbook()
@@ -381,6 +414,63 @@ class AgentAttachmentTests(unittest.TestCase):
         self.assertEqual(sheet["content"]["kind"], "spreadsheet_preview")
         self.assertEqual(sheet["content"]["sheets"][0]["name"], "Data")
         self.assertEqual(sheet["content"]["sheets"][0]["rows"][1][:3], ["A100", 3, None])
+        imported_pdf_modules = [
+            module_name for module_name in sys.modules
+            if module_name == "fitz" or module_name == "pymupdf" or module_name.startswith("pymupdf.")
+        ]
+        self.assertEqual(imported_pdf_modules, [])
+
+    def test_pdf_extract_accepts_known_swig_child_stderr(self):
+        completed = subprocess.CompletedProcess(
+            args=["python"],
+            returncode=0,
+            stdout=json.dumps({"kind": "pdf_text", "text": "child text", "page_count": 1, "truncated": False}),
+            stderr=(
+                "<frozen importlib._bootstrap>:488: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute\n"
+                "sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute\n"
+            ),
+        )
+
+        pdf_path = self.write_file("safe.pdf", b"%PDF-1.7\n")
+        with patch("core.agent.attachments.subprocess.run", return_value=completed):
+            extracted = self.service._extract_pdf_text(pdf_path, max_bytes=4096)
+
+        self.assertEqual(extracted, {"kind": "pdf_text", "text": "child text", "page_count": 1, "truncated": False})
+
+    def test_pdf_extract_fails_closed_for_child_process_errors(self):
+        pdf_path = self.write_file("secret.pdf", b"%PDF-1.7\n")
+        cases = [
+            subprocess.TimeoutExpired(cmd=["python"], timeout=0.01),
+            subprocess.CompletedProcess(args=["python"], returncode=2, stdout="", stderr=f"boom {self.sources / 'secret.pdf'}"),
+            subprocess.CompletedProcess(args=["python"], returncode=0, stdout="{not-json", stderr=""),
+            subprocess.CompletedProcess(args=["python"], returncode=0, stdout="x" * (1024 * 1024 + 1), stderr=""),
+            subprocess.CompletedProcess(
+                args=["python"],
+                returncode=0,
+                stdout=json.dumps({"kind": "pdf_text", "text": "child text", "page_count": 1, "truncated": False}),
+                stderr="unexpected child stderr",
+            ),
+        ]
+
+        for case in cases:
+            with self.subTest(case=type(case).__name__ if isinstance(case, Exception) else case.stderr[:24]):
+                if isinstance(case, Exception):
+                    patcher = patch("core.agent.attachments.subprocess.run", side_effect=case)
+                else:
+                    patcher = patch("core.agent.attachments.subprocess.run", return_value=case)
+                with patcher as run_mock:
+                    extracted = self.service._extract_pdf_text(pdf_path, max_bytes=4096)
+
+                serialized = json.dumps(extracted, ensure_ascii=False)
+                self.assertTrue(run_mock.called)
+                self.assertEqual(extracted["kind"], "pdf_text")
+                self.assertEqual(extracted["text"], "")
+                self.assertEqual(extracted["page_count"], 0)
+                self.assertTrue(extracted["truncated"])
+                self.assertIn("error", extracted)
+                self.assertNotIn(str(self.sources), serialized)
+                self.assertNotIn("unexpected child stderr", serialized)
+                self.assertNotIn("boom", serialized)
 
     def test_xlsx_zip_bomb_is_rejected_during_controlled_extract(self):
         xlsx_path = self.sources / "bomb.xlsx"

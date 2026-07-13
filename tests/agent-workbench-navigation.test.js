@@ -113,7 +113,9 @@ test('Approval evidence is loaded through preload bytes instead of naked localho
 
   assert.match(card, /currentEvidence\?\.bytes/)
   assert.match(card, /evidenceUnavailable/)
-  assert.match(card, /:disabled="approvalAllowDisabled"/)
+  assert.match(card, /approvalAllowDisabled\s*=\s*computed\(\(\)\s*=>\s*evidenceUnavailable\.value\s*\|\|\s*!evidenceHasBytes\.value\)/)
+  assert.match(card, /approvalAllowActionDisabled\s*=\s*computed\(\(\)\s*=>\s*decisionPending\.value\s*\|\|\s*approvalAllowDisabled\.value\)/)
+  assert.match(card, /:disabled="approvalAllowActionDisabled"/)
   assert.match(card, /证据截图不可用/)
   assert.match(card, /URL\.createObjectURL/)
   assert.match(card, /URL\.revokeObjectURL/)

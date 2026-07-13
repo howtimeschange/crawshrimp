@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import re
 import stat
-import time
+import subprocess
+import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +21,14 @@ IMAGE_PREVIEW_MAX_BYTES = 1024 * 1024
 PDF_MAX_PAGES = 8
 PDF_MAX_CHARS = 20000
 PDF_MAX_SECONDS = 2.0
+PDF_WORKER_TIMEOUT_SECONDS = PDF_MAX_SECONDS + 1.0
+PDF_WORKER_MAX_STDOUT_BYTES = 1024 * 1024
+PYMUPDF_SWIG_WARNING_MARKERS = (
+    "builtin type SwigPyPacked has no __module__ attribute",
+    "builtin type SwigPyObject has no __module__ attribute",
+    "builtin type SwigPyIterator has no __module__ attribute",
+    "builtin type swigvarlink has no __module__ attribute",
+)
 XLSX_MAX_ZIP_ENTRIES = 200
 XLSX_MAX_UNCOMPRESSED_BYTES = 10 * 1024 * 1024
 XLSX_MAX_SHEETS = 4
@@ -458,31 +468,71 @@ class AttachmentService:
 
     def _extract_pdf_text(self, path: Path, max_bytes: int) -> dict:
         try:
-            import fitz
-            started = time.monotonic()
-            text_parts = []
-            truncated = False
-            with fitz.open(str(path)) as doc:
-                page_count = int(doc.page_count)
-                for index in range(min(page_count, PDF_MAX_PAGES)):
-                    if time.monotonic() - started > PDF_MAX_SECONDS:
-                        truncated = True
-                        break
-                    page_text = doc.load_page(index).get_text("text") or ""
-                    text_parts.append(page_text)
-                    if sum(len(part) for part in text_parts) >= PDF_MAX_CHARS:
-                        truncated = True
-                        break
-                if page_count > PDF_MAX_PAGES:
-                    truncated = True
-            text = "".join(text_parts)
-            char_limit = max(0, min(int(max_bytes or 0), PDF_MAX_CHARS))
-            if len(text) > char_limit:
-                text = text[:char_limit]
-                truncated = True
-            return {"kind": "pdf_text", "text": text, "page_count": page_count, "truncated": truncated}
-        except Exception as exc:
-            return {"kind": "pdf_text", "text": "", "page_count": 0, "truncated": True, "error": str(exc)}
+            return self._run_pdf_extract_worker(path, max_bytes=max_bytes)
+        except Exception:
+            return self._pdf_extract_error()
+
+    def _run_pdf_extract_worker(self, path: Path, max_bytes: int) -> dict:
+        worker_path = Path(__file__).with_name("pdf_extract_worker.py").resolve(strict=True)
+        pdf_path = path.resolve(strict=True)
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(worker_path),
+                str(pdf_path),
+                str(max(0, min(int(max_bytes or 0), PDF_MAX_CHARS))),
+                str(PDF_MAX_PAGES),
+                str(PDF_MAX_CHARS),
+                str(PDF_MAX_SECONDS),
+            ],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=PDF_WORKER_TIMEOUT_SECONDS,
+            check=False,
+        )
+        stdout = result.stdout or ""
+        stderr = result.stderr or ""
+        if len(stdout.encode("utf-8", errors="replace")) > PDF_WORKER_MAX_STDOUT_BYTES:
+            return self._pdf_extract_error()
+        if self._unknown_pdf_worker_stderr(stderr):
+            return self._pdf_extract_error()
+        if result.returncode != 0:
+            return self._pdf_extract_error()
+        try:
+            payload = json.loads(stdout)
+        except (TypeError, json.JSONDecodeError):
+            return self._pdf_extract_error()
+        return self._normalize_pdf_worker_payload(payload)
+
+    def _unknown_pdf_worker_stderr(self, stderr: str) -> bool:
+        for line in str(stderr or "").splitlines():
+            if not line.strip():
+                continue
+            if any(marker in line for marker in PYMUPDF_SWIG_WARNING_MARKERS):
+                continue
+            return True
+        return False
+
+    def _normalize_pdf_worker_payload(self, payload) -> dict:
+        if not isinstance(payload, dict):
+            return self._pdf_extract_error()
+        if payload.get("kind") != "pdf_text":
+            return self._pdf_extract_error()
+        text = payload.get("text")
+        page_count = payload.get("page_count")
+        truncated = payload.get("truncated")
+        if not isinstance(text, str) or not isinstance(page_count, int) or not isinstance(truncated, bool):
+            return self._pdf_extract_error()
+        return {
+            "kind": "pdf_text",
+            "text": text[:PDF_MAX_CHARS],
+            "page_count": max(0, page_count),
+            "truncated": bool(truncated or len(text) > PDF_MAX_CHARS),
+        }
+
+    def _pdf_extract_error(self) -> dict:
+        return {"kind": "pdf_text", "text": "", "page_count": 0, "truncated": True, "error": "pdf extraction failed"}
 
     def _extract_xlsx_preview(self, path: Path, max_bytes: int) -> dict:
         zip_check = self._check_xlsx_zip_limits(path)
