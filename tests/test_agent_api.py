@@ -16,6 +16,7 @@ warnings.filterwarnings(
 )
 
 from core.agent.models import ModelRef
+from core.agent.event_dto import public_agent_event
 from core.agent.providers import ProviderDisabledError
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
@@ -459,6 +460,77 @@ class AgentWorkerApiTests(unittest.TestCase):
             "cdp_base_url",
         ):
             self.assertNotIn(forbidden, serialized_public)
+
+    def test_public_agent_event_filters_adapter_files_to_safe_relative_paths(self):
+        public_event = public_agent_event(
+            {
+                "event_id": "evt-adapter-files-public",
+                "type": "approval_required",
+                "payload": {
+                    "approval_id": "approval-adapter-files",
+                    "canonical_tool": "author.install_adapter",
+                    "files": [
+                        " manifest.yaml ",
+                        "scripts/export.js",
+                        "中文/导出.js",
+                        "/Users/xingyicheng/private/adapter.js",
+                        "../secret.js",
+                        "scripts/../secret.js",
+                        "./dot.js",
+                        "scripts/.",
+                        "scripts//double.js",
+                        "C:/private/adapter.js",
+                        "C:\\private\\adapter.js",
+                        "~/.ssh/config",
+                        "https://example.test/adapter.js",
+                        "file:///tmp/adapter.js",
+                        "//server/share/adapter.js",
+                        "scripts\\windows.js",
+                        "bad\x00nul.js",
+                        "bad\x1fcontrol.js",
+                        "",
+                        "   ",
+                        ".",
+                        17,
+                        {"path": "/Users/xingyicheng/private/object.js"},
+                    ],
+                },
+            }
+        )
+
+        self.assertEqual(public_event["payload"]["files"], ["manifest.yaml", "scripts/export.js", "中文/导出.js"])
+        serialized_public = json.dumps(public_event, ensure_ascii=False)
+        for forbidden in (
+            "/Users/xingyicheng/private",
+            "../secret.js",
+            "scripts/../secret.js",
+            "./dot.js",
+            "scripts/.",
+            "scripts//double.js",
+            "C:/private/adapter.js",
+            "C:\\private\\adapter.js",
+            "~/.ssh/config",
+            "https://example.test/adapter.js",
+            "file:///tmp/adapter.js",
+            "//server/share/adapter.js",
+            "scripts\\windows.js",
+            "bad\\u0000nul.js",
+            "bad\\u001fcontrol.js",
+        ):
+            self.assertNotIn(forbidden, serialized_public)
+
+        non_array_event = public_agent_event(
+            {
+                "event_id": "evt-adapter-files-non-array",
+                "type": "approval_required",
+                "payload": {
+                    "approval_id": "approval-adapter-files-non-array",
+                    "canonical_tool": "author.install_adapter",
+                    "files": "manifest.yaml",
+                },
+            }
+        )
+        self.assertNotIn("files", non_array_event["payload"])
 
     def test_worker_token_cannot_call_public_agent_api_and_api_token_cannot_call_worker_api(self):
         token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]

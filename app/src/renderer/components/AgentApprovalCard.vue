@@ -91,12 +91,29 @@ const approvalAllowsSession = computed(() => props.approval?.canonical_tool !== 
 const approvalAllowDisabled = computed(() => approvalRequiresEvidence.value && (evidenceUnavailable.value || !evidenceHasBytes.value))
 const approvalAllowActionDisabled = computed(() => decisionPending.value || approvalAllowDisabled.value)
 const showsAdapterReview = computed(() => props.approval?.canonical_tool === 'author.install_adapter')
-const adapterFiles = computed(() => (
+const safeAdapterFiles = computed(() => (
   Array.isArray(props.approval?.files)
-    ? props.approval.files.map(String).filter(Boolean).slice(0, 20)
+    ? props.approval.files
+      .filter(item => typeof item === 'string')
+      .map(item => item.trim())
+      .filter(isSafeRelativeAdapterFile)
     : []
 ))
-const adapterFileOverflowCount = computed(() => Math.max(0, (props.approval?.files?.length || 0) - 20))
+const adapterFiles = computed(() => safeAdapterFiles.value.slice(0, 20))
+const adapterFileOverflowCount = computed(() => Math.max(0, safeAdapterFiles.value.length - 20))
+
+function isSafeRelativeAdapterFile(value) {
+  if (typeof value !== 'string') return false
+  const candidate = value.trim()
+  if (!candidate) return false
+  if (/[\u0000-\u001f\u007f]/.test(candidate)) return false
+  if (candidate.startsWith('/') || candidate.startsWith('~') || candidate.startsWith('\\')) return false
+  if (candidate.includes('\\')) return false
+  if (/^[A-Za-z]:/.test(candidate)) return false
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(candidate)) return false
+  if (/^[A-Za-z0-9.-]+\.[A-Za-z]{2,}\//.test(candidate)) return false
+  return candidate.split('/').every(segment => segment && segment !== '.' && segment !== '..')
+}
 
 function revokeEvidenceImageUrl() {
   if (!evidenceImageUrl.value) return

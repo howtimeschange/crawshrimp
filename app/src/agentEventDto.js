@@ -126,6 +126,29 @@ function isPlainObject(value) {
   return proto === Object.prototype || proto === null
 }
 
+function isSafeRelativeAdapterFile(value) {
+  if (typeof value !== 'string') return false
+  const candidate = value.trim()
+  if (!candidate) return false
+  if (/[\u0000-\u001f\u007f]/.test(candidate)) return false
+  if (candidate.startsWith('/') || candidate.startsWith('~') || candidate.startsWith('\\')) return false
+  if (candidate.includes('\\')) return false
+  if (/^[A-Za-z]:/.test(candidate)) return false
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(candidate)) return false
+  if (/^[A-Za-z0-9.-]+\.[A-Za-z]{2,}\//.test(candidate)) return false
+  const segments = candidate.split('/')
+  return segments.every(segment => segment && segment !== '.' && segment !== '..')
+}
+
+function sanitizeAdapterFiles(value) {
+  if (!Array.isArray(value)) return undefined
+  const files = value
+    .filter(item => typeof item === 'string')
+    .map(item => item.trim())
+    .filter(isSafeRelativeAdapterFile)
+  return files.length ? files : undefined
+}
+
 function toCloneSafeValue(value, seen = new WeakSet(), options = {}) {
   if (value === null) return null
   const type = typeof value
@@ -203,7 +226,9 @@ function pickPublicKeys(source, allowedKeys) {
     if (!descriptor || !Object.prototype.hasOwnProperty.call(descriptor, 'value')) continue
     const next = key === 'evidence'
       ? pickPublicEvidence(descriptor.value)
-      : toCloneSafeValue(descriptor.value, new WeakSet())
+      : key === 'files'
+        ? sanitizeAdapterFiles(descriptor.value)
+        : toCloneSafeValue(descriptor.value, new WeakSet())
     if (next !== undefined) result[key] = next
   }
   return result

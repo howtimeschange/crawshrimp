@@ -20,7 +20,31 @@ test('main approval protection preserves public binding through reducer while fi
       browser_binding_id: 'bb-public',
       adapter_id: 'tmall-ops-assistant',
       version: '2026.07.14',
-      files: ['manifest.yaml', 'tmall-material-test.js'],
+      files: [
+        ' manifest.yaml ',
+        'scripts/export.js',
+        '中文/导出.js',
+        '/Users/xingyicheng/private/adapter.js',
+        '../secret.js',
+        'scripts/../secret.js',
+        './dot.js',
+        'scripts/.',
+        'scripts//double.js',
+        'C:/private/adapter.js',
+        'C:\\private\\adapter.js',
+        '~/.ssh/config',
+        'https://example.test/adapter.js',
+        'file:///tmp/adapter.js',
+        '//server/share/adapter.js',
+        'scripts\\windows.js',
+        'bad\u0000nul.js',
+        'bad\u001fcontrol.js',
+        '',
+        '   ',
+        '.',
+        false,
+        { path: '/Users/xingyicheng/private/object.js' },
+      ],
       content_hash: 'sha256:content-public',
       artifact_hash: 'sha256:artifact-private',
       evidence_hash: 'sha256:evidence-private',
@@ -44,7 +68,7 @@ test('main approval protection preserves public binding through reducer while fi
   assert.equal(state.sessions['local-agent-session'].pendingApproval.browser_binding_id, 'bb-public')
   assert.equal(protectedEvents[0].payload.adapter_id, 'tmall-ops-assistant')
   assert.equal(protectedEvents[0].payload.version, '2026.07.14')
-  assert.deepEqual(protectedEvents[0].payload.files, ['manifest.yaml', 'tmall-material-test.js'])
+  assert.deepEqual(protectedEvents[0].payload.files, ['manifest.yaml', 'scripts/export.js', '中文/导出.js'])
   assert.equal(protectedEvents[0].payload.content_hash, 'sha256:content-public')
 
   const serialized = JSON.stringify(protectedEvents)
@@ -63,6 +87,21 @@ test('main approval protection preserves public binding through reducer while fi
     'sk-private',
     'local_path',
     '/Users/xingyicheng/private/adapter',
+    '../secret.js',
+    'scripts/../secret.js',
+    './dot.js',
+    'scripts/.',
+    'scripts//double.js',
+    'C:/private/adapter.js',
+    'C:\\private\\adapter.js',
+    '~/.ssh/config',
+    'https://example.test/adapter.js',
+    'file:///tmp/adapter.js',
+    '//server/share/adapter.js',
+    'scripts\\windows.js',
+    'bad\\u0000nul.js',
+    'bad\\u001fcontrol.js',
+    '/Users/xingyicheng/private/object.js',
     'webSocketDebuggerUrl',
     'cdp_base_url',
   ]) {

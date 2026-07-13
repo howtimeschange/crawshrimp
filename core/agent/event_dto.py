@@ -135,6 +135,41 @@ def is_forbidden_public_key(key: str) -> bool:
     return False
 
 
+def _is_safe_relative_adapter_file(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    candidate = value.strip()
+    if not candidate:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+        return False
+    if candidate.startswith(("/", "~", "\\")):
+        return False
+    if "\\" in candidate:
+        return False
+    if len(candidate) >= 2 and candidate[1] == ":" and candidate[0].isalpha():
+        return False
+    scheme_index = candidate.find(":")
+    if scheme_index > 0:
+        scheme = candidate[:scheme_index]
+        if scheme[0].isalpha() and all(ch.isalnum() or ch in "+.-" for ch in scheme):
+            return False
+    first_segment = candidate.split("/", 1)[0]
+    if "/" in candidate and "." in first_segment:
+        suffix = first_segment.rsplit(".", 1)[-1]
+        if len(suffix) >= 2 and suffix.isalpha():
+            return False
+    segments = candidate.split("/")
+    return all(segment and segment not in {".", ".."} for segment in segments)
+
+
+def _sanitize_adapter_files(value: Any) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    files = [item.strip() for item in value if isinstance(item, str) and _is_safe_relative_adapter_file(item)]
+    return files or None
+
+
 def _clone_safe(value: Any, *, seen: set[int] | None = None, allow_evidence_binary: bool = False, allow_binary: bool = False) -> Any:
     if seen is None:
         seen = set()
@@ -196,6 +231,8 @@ def _pick_public(source: dict, allowed_keys: set[str]) -> dict:
             continue
         if safe_key == "evidence":
             safe_value = _pick_public_evidence(value)
+        elif safe_key == "files":
+            safe_value = _sanitize_adapter_files(value)
         else:
             safe_value = _clone_safe(value)
         if safe_value is not None:

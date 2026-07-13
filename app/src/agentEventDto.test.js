@@ -313,7 +313,31 @@ test('approval install adapter events expose only public binding and adapter aud
       browser_binding_id: 'bb-public',
       adapter_id: 'tmall-ops-assistant',
       version: '2026.07.14',
-      files: ['manifest.yaml', 'tools/audit.js'],
+      files: [
+        ' manifest.yaml ',
+        'tools/audit.js',
+        '中文/导出.js',
+        '/Users/xingyicheng/private/adapter.js',
+        '../secret.js',
+        'tools/../secret.js',
+        './dot.js',
+        'tools/.',
+        'tools//double.js',
+        'C:/private/adapter.js',
+        'C:\\private\\adapter.js',
+        '~/.ssh/config',
+        'https://example.test/adapter.js',
+        'file:///tmp/adapter.js',
+        '//server/share/adapter.js',
+        'tools\\windows.js',
+        'bad\u0000nul.js',
+        'bad\u001fcontrol.js',
+        '',
+        '   ',
+        '.',
+        17,
+        { path: '/Users/xingyicheng/private/object.js' },
+      ],
       content_hash: 'sha256:content-public',
       artifact_hash: 'sha256:artifact-private',
       evidence_hash: 'sha256:evidence-private',
@@ -332,7 +356,7 @@ test('approval install adapter events expose only public binding and adapter aud
   assert.equal(result.payload.browser_binding_id, 'bb-public')
   assert.equal(result.payload.adapter_id, 'tmall-ops-assistant')
   assert.equal(result.payload.version, '2026.07.14')
-  assert.deepEqual(result.payload.files, ['manifest.yaml', 'tools/audit.js'])
+  assert.deepEqual(result.payload.files, ['manifest.yaml', 'tools/audit.js', '中文/导出.js'])
   assert.equal(result.payload.content_hash, 'sha256:content-public')
   const serialized = JSON.stringify(result)
   for (const forbidden of [
@@ -354,12 +378,41 @@ test('approval install adapter events expose only public binding and adapter aud
     'sk-private',
     'local_path',
     '/Users/xingyicheng/private/adapter',
+    '../secret.js',
+    'tools/../secret.js',
+    './dot.js',
+    'tools/.',
+    'tools//double.js',
+    'C:/private/adapter.js',
+    'C:\\private\\adapter.js',
+    '~/.ssh/config',
+    'https://example.test/adapter.js',
+    'file:///tmp/adapter.js',
+    '//server/share/adapter.js',
+    'tools\\windows.js',
+    'bad\\u0000nul.js',
+    'bad\\u001fcontrol.js',
+    '/Users/xingyicheng/private/object.js',
     'webSocketDebuggerUrl',
     'cdp_base_url',
   ]) {
     assert.doesNotMatch(serialized, new RegExp(forbidden.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'))
   }
   assert.doesNotThrow(() => structuredClone(result))
+})
+
+test('approval install adapter events omit malformed non-array files fields', () => {
+  const result = normalizeAgentEventForRenderer({
+    event_id: 'evt-adapter-approval-non-array',
+    type: 'approval_required',
+    payload: {
+      approval_id: 'approval-adapter-non-array',
+      canonical_tool: 'author.install_adapter',
+      files: 'manifest.yaml',
+    },
+  })
+
+  assert.equal(result.payload.files, undefined)
 })
 
 test('event list normalization accepts array and envelope forms', () => {
