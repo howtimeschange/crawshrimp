@@ -3,6 +3,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
+const path = require('node:path')
 const vm = require('node:vm')
 
 const {
@@ -104,7 +105,7 @@ function createLocalStorage(initial = {}) {
 }
 
 function loadPreloadHarness(options = {}) {
-  const source = fs.readFileSync('app/src/preload.js', 'utf8')
+  const source = fs.readFileSync(path.join(__dirname, 'preload.js'), 'utf8')
   const exposed = { value: null }
   const invokes = []
   const fetches = []
