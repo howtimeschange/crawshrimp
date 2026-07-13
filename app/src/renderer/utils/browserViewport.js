@@ -150,6 +150,59 @@ export function createBrowserWatchFrameGuard() {
   }
 }
 
+export function createBrowserWatchPortBuffer({ ttlMs = 3000, now = () => Date.now() } = {}) {
+  const ports = new Map()
+
+  function closePort(port) {
+    try { port?.close?.() } catch {}
+  }
+
+  function prune() {
+    const current = now()
+    for (const [subscriptionId, entry] of ports.entries()) {
+      if (entry.expiresAt <= current) {
+        ports.delete(subscriptionId)
+        closePort(entry.port)
+      }
+    }
+  }
+
+  return {
+    receive(subscriptionId, port) {
+      const safeSubscriptionId = String(subscriptionId || '')
+      if (!safeSubscriptionId || !port) {
+        closePort(port)
+        return false
+      }
+      prune()
+      const existing = ports.get(safeSubscriptionId)
+      if (existing) closePort(existing.port)
+      ports.set(safeSubscriptionId, {
+        port,
+        expiresAt: now() + Math.max(1, Number(ttlMs || 3000) || 3000),
+      })
+      return true
+    },
+    claim(subscriptionId) {
+      const safeSubscriptionId = String(subscriptionId || '')
+      if (!safeSubscriptionId) return null
+      prune()
+      const entry = ports.get(safeSubscriptionId)
+      if (!entry) return null
+      ports.delete(safeSubscriptionId)
+      if (entry.expiresAt <= now()) {
+        closePort(entry.port)
+        return null
+      }
+      return entry.port
+    },
+    clear() {
+      for (const entry of ports.values()) closePort(entry.port)
+      ports.clear()
+    },
+  }
+}
+
 export async function drawJpegFrame(canvas, arrayBuffer, metadata = {}, options = {}) {
   if (!canvas || !arrayBuffer) return null
   const bitmap = await createImageBitmap(new Blob([arrayBuffer], { type: 'image/jpeg' }))

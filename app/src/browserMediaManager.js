@@ -48,14 +48,19 @@ class BrowserMediaManager {
     createPump,
     isTrustedSender = () => true,
     fetchImpl = fetch,
+    now = () => Date.now(),
+    handoffLeaseTtlMs = 3000,
   } = {}) {
     if (typeof fetchMediaBootstrap !== 'function') throw new Error('fetchMediaBootstrap is required')
     this.fetchMediaBootstrap = fetchMediaBootstrap
     this.createPump = createPump || (options => new ScreencastPump(options))
     this.isTrustedSender = isTrustedSender
     this.fetchImpl = fetchImpl
+    this.now = now
+    this.handoffLeaseTtlMs = Math.max(1, Number(handoffLeaseTtlMs || 3000) || 3000)
     this.active = null
     this.subscriptions = new Map()
+    this.handoffLeases = new Map()
   }
 
   async startWatch(bindingId, port, senderFrame) {
@@ -126,6 +131,28 @@ class BrowserMediaManager {
     return true
   }
 
+  consumeHandoffLease(bindingId, senderFrame) {
+    const safeBindingId = normalizeBindingId(bindingId)
+    this.assertTrusted(senderFrame)
+    const active = this.active
+    if (active?.bindingId === safeBindingId && sameSender(active.senderFrame, senderFrame)) {
+      this.recordHandoffLease(active)
+    }
+    const lease = this.handoffLeases.get(safeBindingId)
+    if (!lease) throw new Error('no browser handoff lease')
+    if (lease.expiresAt <= this.now()) {
+      this.handoffLeases.delete(safeBindingId)
+      throw new Error('browser handoff lease expired')
+    }
+    if (!sameSender(lease.senderFrame, senderFrame)) throw new Error('browser handoff owner mismatch')
+    if (isSenderDestroyed(lease.senderFrame)) throw new Error('browser handoff owner destroyed')
+    this.handoffLeases.delete(safeBindingId)
+    return {
+      bindingId: lease.bindingId,
+      subscriptionId: lease.subscriptionId,
+    }
+  }
+
   async forceStopWatch(subscriptionId) {
     const subscription = this.subscriptions.get(String(subscriptionId || ''))
     if (!subscription) return { ok: true }
@@ -141,6 +168,7 @@ class BrowserMediaManager {
   async stopForSenderFrame(senderFrame) {
     const active = Array.from(this.subscriptions.values()).filter(subscription => sameSender(subscription.senderFrame, senderFrame))
     for (const subscription of active) await this.stopSubscription(subscription, { allowAnySender: true })
+    this.clearHandoffLeasesForSender(senderFrame)
   }
 
   assertTrusted(senderFrame) {
@@ -164,6 +192,22 @@ class BrowserMediaManager {
       await pump?.stop?.()
     } catch (error) {
       subscription.cleanupError = error
+    }
+  }
+
+  recordHandoffLease(subscription) {
+    if (!subscription?.bindingId || !subscription?.senderFrame) return
+    this.handoffLeases.set(subscription.bindingId, {
+      bindingId: subscription.bindingId,
+      subscriptionId: subscription.subscriptionId,
+      senderFrame: subscription.senderFrame,
+      expiresAt: this.now() + this.handoffLeaseTtlMs,
+    })
+  }
+
+  clearHandoffLeasesForSender(senderFrame) {
+    for (const [bindingId, lease] of this.handoffLeases.entries()) {
+      if (sameSender(lease.senderFrame, senderFrame)) this.handoffLeases.delete(bindingId)
     }
   }
 
@@ -205,6 +249,7 @@ class BrowserMediaManager {
 
   async stopSubscription(subscription, { allowAnySender = false } = {}) {
     if (!subscription || !subscription.active) return
+    this.recordHandoffLease(subscription)
     subscription.active = false
     if (this.active === subscription) this.active = null
     this.subscriptions.delete(subscription.subscriptionId)

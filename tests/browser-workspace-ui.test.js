@@ -53,6 +53,18 @@ test('workspace source keeps browser watch public and stops subscriptions by id'
   assert.doesNotMatch(combined, /target_id|webSocketDebuggerUrl|cdp_base_url|target_ws_url|profile|pid|token/i)
 })
 
+test('workspace opens real window before clearing the local watch state', () => {
+  const workspace = read('app/src/renderer/views/BrowserWorkspace.vue')
+  const match = workspace.match(/async function pauseAndOpenRealWindow[\s\S]*?\n}/)
+  assert.ok(match, 'pauseAndOpenRealWindow should exist')
+  const body = match[0]
+  assert.ok(
+    body.indexOf('openBrowserRealWindow') >= 0 &&
+      body.indexOf('openBrowserRealWindow') < body.indexOf('stopActiveWatch'),
+    'real-window handoff should ask Main to pause/focus before renderer clears watch state',
+  )
+})
+
 test('workspace implements approved layout constraints and mobile single-view switcher', () => {
   const workspace = read('app/src/renderer/views/BrowserWorkspace.vue')
   const strip = read('app/src/renderer/components/BrowserSessionStrip.vue')

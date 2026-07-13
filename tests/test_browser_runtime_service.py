@@ -449,6 +449,79 @@ class BrowserRuntimeApiTests(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertEqual(body["detail"], "Forbidden")
 
+    def test_real_window_handoff_pauses_binding_owner_and_returns_private_exact_target(self):
+        env = {"CRAWSHRIMP_API_TOKEN": "unit-api-token", "CRAWSHRIMP_MAIN_TOKEN": "unit-main-token"}
+        binding_body = {
+            "runtime_id": "managed-chrome-9222",
+            "runtime_generation": "g1",
+            "target_id": "target-exact",
+            "run_uid": "run-owner",
+            "instance_uid": "instance-owner",
+            "adapter_id": "adapter-owner",
+            "task_id": "task-owner",
+            "site_scope": "https://example.test",
+            "url": "https://example.test/page",
+            "title": "Example",
+            "main": True,
+            "owner": "owner-1",
+        }
+        paused_jids = []
+
+        def pause_jid(jid):
+            paused_jids.append(jid)
+            return {"ok": True, "status": "pausing"}
+
+        with patch("core.runtime_paths.data_root", return_value=self.root), \
+                patch("core.browser_workspace.service.ProcessIdentityVerifier.verify", return_value=None), \
+                patch("core.api_server._pause_run_jid", side_effect=pause_jid), \
+                patch.dict(os.environ, env, clear=False):
+            data_sink.init_db()
+            self._api_request("POST", "/browser/runtime/ensure", self.identity_body(), self.headers(api=True, main=True))
+            _, allocated = self._api_request("POST", "/browser/bindings", binding_body, self.headers(api=True, main=True))
+            status, body = self._api_request(
+                "POST",
+                f"/browser/bindings/{allocated['browser_binding_id']}/real-window-handoff",
+                headers=self.headers(api=True, main=True),
+            )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(paused_jids, ["instance::instance-owner"])
+        self.assertEqual(body["pause_status"], "pausing")
+        self.assertEqual(body["target_id"], "target-exact")
+        self.assertEqual(body["browser_ws_url"], "ws://127.0.0.1:9222/devtools/browser/browser-1")
+        self.assertEqual(body["cdp_base_url"], "http://127.0.0.1:9222")
+
+    def test_real_window_handoff_rejects_pause_status_that_is_not_paused_or_pausing(self):
+        env = {"CRAWSHRIMP_API_TOKEN": "unit-api-token", "CRAWSHRIMP_MAIN_TOKEN": "unit-main-token"}
+        binding_body = {
+            "runtime_id": "managed-chrome-9222",
+            "runtime_generation": "g1",
+            "target_id": "target-exact",
+            "run_uid": "run-owner",
+            "instance_uid": "instance-owner",
+            "adapter_id": "adapter-owner",
+            "task_id": "task-owner",
+            "site_scope": "https://example.test",
+            "url": "https://example.test/page",
+            "title": "Example",
+            "main": True,
+            "owner": "owner-1",
+        }
+        with patch("core.runtime_paths.data_root", return_value=self.root), \
+                patch("core.browser_workspace.service.ProcessIdentityVerifier.verify", return_value=None), \
+                patch("core.api_server._pause_run_jid", return_value={"ok": True, "status": "running"}), \
+                patch.dict(os.environ, env, clear=False):
+            data_sink.init_db()
+            self._api_request("POST", "/browser/runtime/ensure", self.identity_body(), self.headers(api=True, main=True))
+            _, allocated = self._api_request("POST", "/browser/bindings", binding_body, self.headers(api=True, main=True))
+            status, _body = self._api_request(
+                "POST",
+                f"/browser/bindings/{allocated['browser_binding_id']}/real-window-handoff",
+                headers=self.headers(api=True, main=True),
+            )
+
+        self.assertEqual(status, 409)
+
     def test_approval_evidence_legacy_path_requires_main_token(self):
         env = {"CRAWSHRIMP_API_TOKEN": "unit-api-token", "CRAWSHRIMP_MAIN_TOKEN": "unit-main-token"}
         evidence_dir = self.root / "agent-approval-evidence" / "bb_approved"

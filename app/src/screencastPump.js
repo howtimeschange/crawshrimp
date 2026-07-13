@@ -12,14 +12,28 @@ function parseJsonPayload(message) {
 async function openCdpSocket(webSocketDebuggerUrl) {
   const ws = new WebSocket(webSocketDebuggerUrl)
   await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('timed out connecting to CDP target')), 10_000)
-    ws.addEventListener('open', () => {
+    let settled = false
+    const closeConnectingSocket = () => {
+      if (ws.readyState !== WebSocket.CONNECTING) return
+      if (typeof ws.close === 'function') ws.close()
+      else if (typeof ws.terminate === 'function') ws.terminate()
+    }
+    const settle = (callback, value) => {
+      if (settled) return
+      settled = true
       clearTimeout(timeout)
-      resolve()
+      callback(value)
+    }
+    const fail = error => {
+      closeConnectingSocket()
+      settle(reject, error)
+    }
+    const timeout = setTimeout(() => fail(new Error('timed out connecting to CDP target')), 10_000)
+    ws.addEventListener('open', () => {
+      settle(resolve)
     }, { once: true })
     ws.addEventListener('error', event => {
-      clearTimeout(timeout)
-      reject(event.error || new Error('failed to connect to CDP target'))
+      fail(event.error || new Error('failed to connect to CDP target'))
     }, { once: true })
   })
   return ws

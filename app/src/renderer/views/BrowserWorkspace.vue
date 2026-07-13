@@ -59,6 +59,7 @@ import {
   nextWatchRequest,
 } from '../utils/browserWorkspaceState.js'
 import {
+  createBrowserWatchPortBuffer,
   createBrowserWatchFrameGuard,
   normalizeBrowserWatchFrame,
 } from '../utils/browserViewport.js'
@@ -87,6 +88,7 @@ let activePort = null
 let resizeStart = null
 let activeWatchRequest = null
 const frameGuard = createBrowserWatchFrameGuard()
+const portBuffer = createBrowserWatchPortBuffer()
 
 const normalizedBindings = computed(() => normalizeBrowserBindings(props.bindings))
 const browserPanelExpanded = computed(() => localExpanded.value)
@@ -135,11 +137,9 @@ watch([browserPanelExpanded, leftPanePercent], () => {
 onMounted(() => {
   if (typeof window.cs?.onBrowserWatchPort === 'function') {
     unlistenWatchPort = window.cs.onBrowserWatchPort(({ subscriptionId, port }) => {
-      if (!subscriptionId || subscriptionId !== activeSubscriptionId) {
-        try { port?.close?.() } catch {}
-        return
-      }
-      attachPort(port, subscriptionId)
+      if (!subscriptionId) return portBuffer.receive(subscriptionId, port)
+      if (subscriptionId === activeSubscriptionId) attachPort(port, subscriptionId)
+      else portBuffer.receive(subscriptionId, port)
     })
   }
 })
@@ -148,6 +148,7 @@ onUnmounted(() => {
   window.removeEventListener('pointermove', onResizeMove)
   window.removeEventListener('pointerup', endResize)
   if (typeof unlistenWatchPort === 'function') unlistenWatchPort()
+  portBuffer.clear()
   void stopActiveWatch()
 })
 
@@ -208,6 +209,8 @@ async function syncWatch() {
     activeSubscriptionId = String(result?.subscriptionId || '')
     watchState.subscriptionId = activeSubscriptionId
     watchState.bindingId = bindingId
+    const bufferedPort = portBuffer.claim(activeSubscriptionId)
+    if (bufferedPort) attachPort(bufferedPort, activeSubscriptionId)
   } catch (error) {
     if (!isCurrentWatchRequest(request, activeWatchRequest, bindingId)) return
     activeSubscriptionId = ''
@@ -226,6 +229,10 @@ async function stopActiveWatch() {
   if (activePort) {
     try { activePort.close?.() } catch {}
     activePort = null
+  }
+  const bufferedPort = portBuffer.claim(subscriptionId)
+  if (bufferedPort) {
+    try { bufferedPort.close?.() } catch {}
   }
   if (subscriptionId && typeof window.cs?.stopBrowserWatch === 'function') {
     try {
@@ -275,9 +282,9 @@ function postPort(message, targetPort = activePort) {
 async function pauseAndOpenRealWindow(bindingId) {
   const safeBindingId = String(bindingId || activeFocusedBindingId.value || '')
   if (!safeBindingId || typeof window.cs?.openBrowserRealWindow !== 'function') return
-  await stopActiveWatch()
   try {
     await window.cs.openBrowserRealWindow(safeBindingId)
+    await stopActiveWatch()
   } catch (error) {
     watchState.status = 'error'
     watchState.error = error?.message || '打开真实 Chrome 失败'

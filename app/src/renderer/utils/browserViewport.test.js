@@ -5,6 +5,7 @@ import {
   acceptBrowserWatchFrame,
   computeContainRect,
   createBrowserFrameRenderer,
+  createBrowserWatchPortBuffer,
   isFreshFrame,
   normalizeBrowserWatchFrame,
   resizeCanvasForDpr,
@@ -243,4 +244,27 @@ test('browser watch frame guard rejects stale subscriptions and isolates fresh s
     latestBySubscription
   )
   assert.equal(newSubscriptionEarlyFrame.accept, true)
+})
+
+test('browser watch port buffer keeps early ports until claimed and closes expired or replayed ports', () => {
+  const closed = []
+  let now = 1000
+  const buffer = createBrowserWatchPortBuffer({ ttlMs: 20, now: () => now })
+  const early = { id: 'early', close: () => closed.push('early') }
+  const replay = { id: 'replay', close: () => closed.push('replay') }
+  const expired = { id: 'expired', close: () => closed.push('expired') }
+
+  assert.equal(buffer.receive('sub-a', early), true)
+  assert.equal(buffer.claim('sub-a'), early)
+  assert.equal(buffer.claim('sub-a'), null)
+
+  assert.equal(buffer.receive('sub-a', replay), true)
+  assert.equal(buffer.receive('sub-a', { id: 'replacement', close: () => closed.push('replacement') }), true)
+  assert.equal(buffer.claim('sub-a').id, 'replacement')
+  assert.deepEqual(closed, ['replay'])
+
+  assert.equal(buffer.receive('sub-expired', expired), true)
+  now += 21
+  assert.equal(buffer.claim('sub-expired'), null)
+  assert.deepEqual(closed, ['replay', 'expired'])
 })

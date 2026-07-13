@@ -73,6 +73,7 @@ class FakeWebSocket {
   }
 
   close() {
+    this.closeCount = (this.closeCount || 0) + 1
     this.readyState = 3
     this.dispatch('close')
   }
@@ -338,5 +339,24 @@ test('CDP session emits one redacted fatal event on socket error', async () => {
     assert.doesNotMatch(String(fatalEvents[0].message), /private\.test|ws:\/\//)
   } finally {
     global.WebSocket = originalWebSocket
+  }
+})
+
+test('CDP session closes a CONNECTING socket when connect times out', async () => {
+  const originalWebSocket = global.WebSocket
+  const originalSetTimeout = global.setTimeout
+  global.WebSocket = FakeWebSocket
+  FakeWebSocket.instances = []
+  global.setTimeout = (handler, _ms, ...args) => originalSetTimeout(handler, 0, ...args)
+  try {
+    const creating = createCdpSession('ws://private.test/devtools/page/timeout')
+    await assert.rejects(creating, /timed out connecting/)
+
+    const socket = FakeWebSocket.instances[0]
+    assert.equal(socket.closeCount, 1)
+    assert.equal(socket.readyState, 3)
+  } finally {
+    global.WebSocket = originalWebSocket
+    global.setTimeout = originalSetTimeout
   }
 })

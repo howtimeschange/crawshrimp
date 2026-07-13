@@ -33,7 +33,8 @@ const { evaluateUpdatePlatform, resolveTestFeedUrl } = require('./updatePlatform
 const { createAgentWorkerSupervisor } = require('./agentWorkerSupervisor')
 const { buildAgentWorkerEnv } = require('./agentWorkerProcess')
 const { buildPublicDesktopStatus, buildPublicLaunchChromeResult } = require('./desktopStatus')
-const { BrowserMediaManager } = require('./browserMediaManager')
+const { BrowserMediaManager, resolveTargetWebSocket } = require('./browserMediaManager')
+const { createCdpSession } = require('./screencastPump')
 const APP_METADATA = require('../package.json')
 
 const DEFAULT_API_PORT = parseInt(process.env.CRAWSHRIMP_PORT || '18765')
@@ -1373,6 +1374,26 @@ const browserMediaManager = new BrowserMediaManager({
   isTrustedSender: senderFrame => isTrustedRendererUrl(senderFrame?.url || ''),
 })
 
+async function activateExactBrowserBindingTarget(bootstrap = {}) {
+  const targetId = String(bootstrap?.target_id || '').trim()
+  const browserWsUrl = String(bootstrap?.browser_ws_url || '').trim()
+  if (!targetId || !browserWsUrl) throw new Error('browser handoff target metadata is missing')
+
+  let browserSession = null
+  let targetSession = null
+  try {
+    browserSession = await createCdpSession(browserWsUrl)
+    await browserSession.send('Target.activateTarget', { targetId })
+
+    const targetWsUrl = await resolveTargetWebSocket(bootstrap)
+    targetSession = await createCdpSession(targetWsUrl)
+    await targetSession.send('Page.bringToFront')
+  } finally {
+    await targetSession?.close?.()
+    await browserSession?.close?.()
+  }
+}
+
 function normalizeUpdaterApiError(error) {
   const status = Number(error?.status || error?.statusCode || error?.response?.status || 0) || undefined
   const responseData = error?.response?.data || error?.response || null
@@ -2357,12 +2378,18 @@ secureHandle('browser:stop-watch', async (event, subscriptionId) => {
 
 secureHandle('browser:open-real-window', async (event, bindingId) => {
   const safeBindingId = assertShortText(bindingId, 'bindingId', 160)
-  browserMediaManager.assertBindingOwner(safeBindingId, event.senderFrame)
-  await mainApiCall('POST', `/browser/bindings/${encodeURIComponent(safeBindingId)}/media-bootstrap`, {}, {
+  const handoff = browserMediaManager.consumeHandoffLease(safeBindingId, event.senderFrame)
+  const bootstrap = await mainApiCall('POST', `/browser/bindings/${encodeURIComponent(safeBindingId)}/real-window-handoff`, {}, {
     ensureReady: false,
     timeoutMs: 5000,
   })
-  return launchChrome('')
+  await activateExactBrowserBindingTarget(bootstrap)
+  await browserMediaManager.forceStopWatch(handoff.subscriptionId)
+  return {
+    ok: true,
+    browser_binding_id: safeBindingId,
+    pause_status: String(bootstrap?.pause_status || ''),
+  }
 })
 
 secureHandle('get-chrome-tabs', async () => {

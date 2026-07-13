@@ -318,6 +318,26 @@ test('open-real-window owner gate requires active binding and the same trusted s
   assert.throws(() => manager.assertBindingOwner('bb-a', sender('evil', 'https://evil.test/')), /untrusted/i)
 })
 
+test('open-real-window handoff lease survives stop, is sender-bound, expires, and is one-shot', async () => {
+  const now = { value: 1000 }
+  const manager = makeManager({ now: () => now.value, handoffLeaseTtlMs: 50 })
+  const owner = sender('renderer-a')
+  const foreign = sender('renderer-b')
+  const sub = await manager.startWatch('bb-a', new FakePort('a'), owner)
+
+  await manager.stopWatch(sub.subscriptionId, owner)
+
+  assert.throws(() => manager.consumeHandoffLease('bb-a', foreign), /owner|handoff/i)
+  assert.equal(manager.consumeHandoffLease('bb-a', owner).bindingId, 'bb-a')
+  assert.throws(() => manager.consumeHandoffLease('bb-a', owner), /handoff/i)
+
+  const sub2 = await manager.startWatch('bb-a', new FakePort('b'), owner)
+  await manager.stopWatch(sub2.subscriptionId, owner)
+  now.value += 51
+
+  assert.throws(() => manager.consumeHandoffLease('bb-a', owner), /expired|handoff/i)
+})
+
 test('resolves the exact target page WebSocket from private bootstrap metadata', async () => {
   const requested = []
   const wsUrl = await resolveTargetWebSocket({

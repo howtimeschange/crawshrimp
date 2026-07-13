@@ -5796,6 +5796,31 @@ def browser_binding_media_bootstrap(binding_id: str, _: None = Depends(require_m
         raise _browser_workspace_http_error(exc) from exc
 
 
+@app.post("/browser/bindings/{binding_id}/real-window-handoff")
+def browser_binding_real_window_handoff(binding_id: str, _: None = Depends(require_main_token)):
+    try:
+        bootstrap = browser_workspace.media_bootstrap(binding_id)
+        jid = _run_jid(
+            str(bootstrap.get("adapter_id") or ""),
+            str(bootstrap.get("task_id") or ""),
+            str(bootstrap.get("instance_uid") or ""),
+        )
+        pause_result = _pause_run_jid(jid)
+        pause_status = str((pause_result or {}).get("status") or "").strip()
+        if pause_status not in {"paused", "pausing"}:
+            raise HTTPException(status_code=409, detail="binding owner run did not enter paused state")
+        current = browser_workspace.media_bootstrap(binding_id)
+        if (
+            str(current.get("runtime_generation") or "") != str(bootstrap.get("runtime_generation") or "")
+            or int(current.get("target_generation") or 0) != int(bootstrap.get("target_generation") or 0)
+            or str(current.get("target_id") or "") != str(bootstrap.get("target_id") or "")
+        ):
+            raise HTTPException(status_code=409, detail="browser binding changed during handoff")
+        return {**current, "pause_status": pause_status}
+    except BrowserWorkspaceError as exc:
+        raise _browser_workspace_http_error(exc) from exc
+
+
 def _approval_evidence_path_for_main(approval_id: str, session_id: str) -> Path:
     safe_approval_id = str(approval_id or "").strip()
     safe_session_id = str(session_id or "").strip()
