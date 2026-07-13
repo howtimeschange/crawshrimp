@@ -25,6 +25,7 @@ class PreparedRuntimeBridge:
         self.dispatch_release = asyncio.Event()
         self.terminal = asyncio.Event()
         self.terminal_payload = {"status": "completed", "success": True, "terminal": True}
+        self.terminal_error = None
         self.recover_error = None
 
     async def prepare_run(self, adapter_id, task_id, params):
@@ -62,6 +63,8 @@ class PreparedRuntimeBridge:
 
     async def wait_run_terminal(self, runtime_handle, signal=None):
         await self.terminal.wait()
+        if self.terminal_error is not None:
+            raise self.terminal_error
         return dict(self.terminal_payload)
 
     async def cancel_prepared_run(self, prepared_id, status="cancelled", error="cancelled"):
@@ -290,6 +293,81 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Exception):
             await self.service.decide_approval(approval["approval_id"], "allow_once")
         self.assertEqual(self.bridge.dispatched, ["prepared-1"])
+
+    async def test_wait_terminal_failure_terminalizes_consumed_approval_once_and_seals_capability(self):
+        ref = await self._capability_ref()
+        self.bridge.terminal_error = RuntimeError("wait exploded")
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-wait-fail",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-wait-fail",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        self.bridge.terminal.set()
+
+        with self.assertRaisesRegex(RuntimeError, "wait exploded"):
+            await asyncio.wait_for(pending, timeout=1)
+
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        self.assertEqual(intent["state"], "failed")
+        self.assertIn("wait exploded", intent["terminal_reason"])
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "consumed")
+        self.assertEqual(self.store.get_run_ref_by_tool_call("call-run-wait-fail")["state"], "failed")
+        self.assertEqual(self.store.get_tool_call("call-run-wait-fail")["status"], "failed")
+        self.assertEqual(len(self.bridge.stopped), 1)
+        self.assertEqual(self.bridge.cancelled, [])
+        with self.assertRaises(Exception):
+            self.store.claim_capability_ref(ref, self.session["session_id"], "script_run", "second-owner")
+
+        await self.service._terminalize_prepared_intent(intent, "failed", "wait exploded")
+        self.assertEqual(len(self.bridge.stopped), 1)
+        failed_events = [
+            event for event in self.store.list_events(self.turn["turn_id"], 0)
+            if event["type"] == "turn_status" and event["payload"].get("status") == "failed"
+        ]
+        self.assertLessEqual(len(failed_events), 1)
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "consumed")
+
+    async def test_attach_reserved_run_ref_failure_terminalizes_dispatched_intent_and_preserves_consumed(self):
+        ref = await self._capability_ref()
+        original_attach = self.store.attach_reserved_run_ref
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-attach-fail",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-attach-fail",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        self.bridge.terminal.set()
+
+        with patch.object(self.store, "attach_reserved_run_ref", side_effect=KeyError("attach failed")):
+            with self.assertRaisesRegex(KeyError, "attach failed"):
+                await asyncio.wait_for(pending, timeout=1)
+
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        self.assertEqual(intent["state"], "failed")
+        self.assertIn("attach failed", intent["terminal_reason"])
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "consumed")
+        self.assertEqual(original_attach, self.store.attach_reserved_run_ref)
+        self.assertEqual(self.store.get_run_ref_by_tool_call("call-run-attach-fail")["state"], "failed")
+        self.assertEqual(len(self.bridge.stopped), 1)
+        with self.assertRaises(Exception):
+            self.store.claim_capability_ref(ref, self.session["session_id"], "script_run", "second-owner")
 
     async def test_active_approval_expiry_cleans_prepared_resources_and_fails_worker_call(self):
         self.service.prepared_approval_ttl_seconds = 0.05

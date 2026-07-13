@@ -172,39 +172,129 @@ class AgentApprovalTests(unittest.TestCase):
 
         self.assertEqual(consumed["state"], "consumed")
 
-    def test_allow_session_reuses_same_session_tool_and_risk_after_current_ticket_consumes(self):
-        ticket = self.approvals.issue(self.invocation(tool_call_id="call-session-1"), expires_in=60)
+    def test_allow_session_reuses_only_same_invocation_identity_after_current_ticket_consumes(self):
+        ticket = self.approvals.issue(
+            self.invocation(
+                tool_call_id="call-session-1",
+                canonical_tool="scripts.run",
+                tool_name="scripts.run",
+                args={"capability_ref": "capability-a", "params": {"path": "a.xlsx"}},
+                artifact_hash="sha256:evidence-a",
+                browser_binding_id="binding-a",
+                runtime_generation="runtime-a",
+                target_generation=1,
+            ),
+            expires_in=60,
+        )
         decided = self.approvals.decide(ticket["approval_id"], "allow_session")
 
         current = self.approvals.consume(
             ticket["approval_id"],
-            self.approved_invocation(ticket, tool_call_id="call-session-1"),
+            self.approved_invocation(
+                ticket,
+                tool_call_id="call-session-1",
+                canonical_tool="scripts.run",
+                tool_name="scripts.run",
+                args={"capability_ref": "capability-a", "params": {"path": "a.xlsx"}},
+                artifact_hash="sha256:evidence-a",
+                browser_binding_id="binding-a",
+                runtime_generation="runtime-a",
+                target_generation=1,
+            ),
         )
-        next_ticket = self.approvals.issue(
+        matching_ticket = self.approvals.issue(
             self.invocation(
                 tool_call_id="call-session-2",
-                turn_id=self.turn["turn_id"],
-                args={"path": "different.xlsx"},
-                artifact_hash="sha256:artifact-b",
+                canonical_tool="scripts.run",
+                tool_name="scripts.run",
+                args={"capability_ref": "capability-a", "params": {"path": "a.xlsx"}},
+                artifact_hash="sha256:evidence-a",
+                browser_binding_id="binding-a",
+                runtime_generation="runtime-a",
+                target_generation=1,
                 approval_scope=None,
                 approval_nonce=None,
             ),
             expires_in=60,
         )
         reused = self.approvals.consume(
-            next_ticket["approval_id"],
+            matching_ticket["approval_id"],
             self.approved_invocation(
-                next_ticket,
+                matching_ticket,
                 tool_call_id="call-session-2",
-                turn_id=self.turn["turn_id"],
-                args={"path": "different.xlsx"},
-                artifact_hash="sha256:artifact-b",
+                canonical_tool="scripts.run",
+                tool_name="scripts.run",
+                args={"capability_ref": "capability-a", "params": {"path": "a.xlsx"}},
+                artifact_hash="sha256:evidence-a",
+                browser_binding_id="binding-a",
+                runtime_generation="runtime-a",
+                target_generation=1,
             ),
+        )
+        changed_args = self.approvals.issue(
+            self.invocation(
+                tool_call_id="call-session-3",
+                canonical_tool="scripts.run",
+                tool_name="scripts.run",
+                args={"capability_ref": "capability-b", "params": {"path": "a.xlsx"}},
+                artifact_hash="sha256:evidence-a",
+                browser_binding_id="binding-a",
+                runtime_generation="runtime-a",
+                target_generation=1,
+                approval_scope=None,
+                approval_nonce=None,
+            ),
+            expires_in=60,
+        )
+        changed_binding = self.approvals.issue(
+            self.invocation(
+                tool_call_id="call-session-4",
+                canonical_tool="scripts.run",
+                tool_name="scripts.run",
+                args={"capability_ref": "capability-a", "params": {"path": "a.xlsx"}},
+                artifact_hash="sha256:evidence-a",
+                browser_binding_id="binding-b",
+                runtime_generation="runtime-a",
+                target_generation=1,
+                approval_scope=None,
+                approval_nonce=None,
+            ),
+            expires_in=60,
         )
 
         self.assertEqual(decided["state"], "approved")
         self.assertEqual(current["state"], "consumed")
         self.assertEqual(reused["state"], "consumed")
+        with self.assertRaises(ApprovalNotUsable):
+            self.approvals.consume(
+                changed_args["approval_id"],
+                self.approved_invocation(
+                    changed_args,
+                    tool_call_id="call-session-3",
+                    canonical_tool="scripts.run",
+                    tool_name="scripts.run",
+                    args={"capability_ref": "capability-b", "params": {"path": "a.xlsx"}},
+                    artifact_hash="sha256:evidence-a",
+                    browser_binding_id="binding-a",
+                    runtime_generation="runtime-a",
+                    target_generation=1,
+                ),
+            )
+        with self.assertRaises(ApprovalNotUsable):
+            self.approvals.consume(
+                changed_binding["approval_id"],
+                self.approved_invocation(
+                    changed_binding,
+                    tool_call_id="call-session-4",
+                    canonical_tool="scripts.run",
+                    tool_name="scripts.run",
+                    args={"capability_ref": "capability-a", "params": {"path": "a.xlsx"}},
+                    artifact_hash="sha256:evidence-a",
+                    browser_binding_id="binding-b",
+                    runtime_generation="runtime-a",
+                    target_generation=1,
+                ),
+            )
 
     def test_allow_session_grant_still_requires_full_pending_ticket_binding(self):
         grant_source = self.approvals.issue(self.invocation(tool_call_id="call-grant-source"), expires_in=60)
@@ -316,6 +406,27 @@ class AgentApprovalTests(unittest.TestCase):
 
         persisted = self.store.get_approval(irreversible["approval_id"])
         self.assertEqual(persisted["state"], "pending")
+
+    def test_legacy_allow_session_grants_without_strict_columns_do_not_match_new_pending_tickets(self):
+        ticket = self.approvals.issue(self.invocation(tool_call_id="call-legacy-source"), expires_in=60)
+        self.approvals.decide(ticket["approval_id"], "allow_session")
+        with self.store._connect() as conn:
+            conn.execute(
+                """
+                UPDATE agent_approval_grants
+                SET args_hash='', artifact_hash='', browser_generation='', browser_binding_id='',
+                    runtime_generation='', target_generation=NULL
+                """
+            )
+
+        pending = self.approvals.issue(self.invocation(tool_call_id="call-legacy-pending"), expires_in=60)
+
+        with self.assertRaises(ApprovalNotUsable):
+            self.approvals.consume(
+                pending["approval_id"],
+                self.approved_invocation(pending, tool_call_id="call-legacy-pending"),
+            )
+        self.assertEqual(self.store.get_approval(pending["approval_id"])["state"], "pending")
 
     def test_consumed_ticket_cannot_be_reapproved(self):
         ticket = self.approvals.issue(self.invocation(tool_call_id="call-resurrect"), expires_in=60)

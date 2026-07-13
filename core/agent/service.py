@@ -530,36 +530,33 @@ class AgentService:
             except asyncio.TimeoutError as exc:
                 await self._terminalize_prepared_intent(intent, "expired", "approval_expired")
                 raise RuntimeError("approval_expired") from exc
-            terminal = normalize_run_status(dict(await self._maybe_await(
-                self.runtime_bridge.wait_run_terminal(runtime_handle)
-            ) or {}))
-            if not terminal["terminal"]:
-                raise RuntimeError("prepared run ended without terminal status")
-            if not terminal["success"]:
-                try:
-                    self.store.update_prepared_intent_state(
-                        self.store.get_prepared_intent_by_approval(approval_id)["intent_id"],
-                        {"dispatching", "dispatched"},
-                        "failed",
-                        terminal["status"],
-                    )
-                except Exception:
-                    pass
-                raise RuntimeError(f"script run failed: {terminal['status']}")
-            saved = self.store.attach_reserved_run_ref(reserved_run_ref, runtime_handle)
-            self.store.update_prepared_intent_state(
-                self.store.get_prepared_intent_by_approval(approval_id)["intent_id"],
-                {"dispatching", "dispatched"},
-                "completed",
-                terminal["status"],
-            )
-            self.store.consume_claimed_capability_ref(capability_ref, claimed["claim_owner"])
-            return {
-                "status": terminal["status"],
-                "terminal": True,
-                "success": True,
-                "run_ref": saved["run_ref"],
-            }
+            try:
+                terminal = normalize_run_status(dict(await self._maybe_await(
+                    self.runtime_bridge.wait_run_terminal(runtime_handle)
+                ) or {}))
+                if not terminal["terminal"]:
+                    raise RuntimeError("prepared run ended without terminal status")
+                if not terminal["success"]:
+                    raise RuntimeError(f"script run failed: {terminal['status']}")
+                saved = self.store.attach_reserved_run_ref(reserved_run_ref, runtime_handle)
+                self.store.update_prepared_intent_state(
+                    self.store.get_prepared_intent_by_approval(approval_id)["intent_id"],
+                    {"dispatching", "dispatched"},
+                    "completed",
+                    terminal["status"],
+                )
+                self.store.consume_claimed_capability_ref(capability_ref, claimed["claim_owner"])
+                return {
+                    "status": terminal["status"],
+                    "terminal": True,
+                    "success": True,
+                    "run_ref": saved["run_ref"],
+                }
+            except Exception as exc:
+                latest_intent = self.store.get_prepared_intent_by_approval(approval_id)
+                if latest_intent is not None:
+                    await self._terminalize_prepared_intent(latest_intent, "failed", str(exc) or exc.__class__.__name__)
+                raise
         except asyncio.CancelledError:
             if approval_id:
                 intent = self.store.get_prepared_intent_by_approval(approval_id)
@@ -585,7 +582,11 @@ class AgentService:
         except Exception:
             if approval_id:
                 self._approval_waiters.pop(approval_id, None)
-            if prepared_id and not approval_id:
+                intent = self.store.get_prepared_intent_by_approval(approval_id)
+                if intent is not None and intent["state"] in NONTERMINAL_PREPARED_STATES:
+                    await self._terminalize_prepared_intent(intent, "failed", "prepared approval failed")
+                raise
+            if prepared_id:
                 try:
                     await self._maybe_await(self.runtime_bridge.cancel_prepared_run(
                         prepared_id,
@@ -865,9 +866,17 @@ class AgentService:
         except Exception as exc:
             errors.append(exc)
         try:
-            self.store.release_capability_ref_claim(intent["capability_ref"], intent["tool_call_id"])
+            approval = self.store.get_approval(intent["approval_id"])
+        except Exception:
+            approval = {}
+        try:
+            if approval.get("state") == "consumed":
+                self.store.consume_claimed_capability_ref(intent["capability_ref"], intent["tool_call_id"])
+            else:
+                self.store.release_capability_ref_claim(intent["capability_ref"], intent["tool_call_id"])
         except Exception as exc:
-            errors.append(exc)
+            if "already consumed" not in str(exc) and "claim not active" not in str(exc):
+                errors.append(exc)
         if errors:
             if len(errors) == 1:
                 raise errors[0]
@@ -925,14 +934,14 @@ class AgentService:
             reason,
             clear_cleanup=True,
         )
-        if target in {"cancelled", "interrupted", "expired"}:
+        if target in {"cancelled", "interrupted", "expired", "failed"}:
             try:
                 self.store.transition_turn(
                     finalized["turn_id"],
                     {"queued", "running", "awaiting_approval"},
                     target,
                     {
-                        ("cancel_reason" if target == "cancelled" else "interrupt_reason" if target == "interrupted" else "expire_reason"): reason,
+                        ("cancel_reason" if target == "cancelled" else "interrupt_reason" if target == "interrupted" else "expire_reason" if target == "expired" else "error"): reason,
                         "approval_id": finalized["approval_id"],
                         "tool_call_id": finalized["tool_call_id"],
                     },

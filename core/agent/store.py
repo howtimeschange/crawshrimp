@@ -246,8 +246,15 @@ class AgentStore:
                     approval_id TEXT NOT NULL REFERENCES agent_approvals(approval_id) ON DELETE CASCADE,
                     session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
                     canonical_tool TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL DEFAULT 1,
+                    args_hash TEXT NOT NULL DEFAULT '',
+                    artifact_hash TEXT NOT NULL DEFAULT '',
                     risk_effect_level TEXT NOT NULL,
                     risk_egress_level TEXT NOT NULL,
+                    browser_generation TEXT,
+                    browser_binding_id TEXT NOT NULL DEFAULT '',
+                    runtime_generation TEXT NOT NULL DEFAULT '',
+                    target_generation INTEGER,
                     state TEXT NOT NULL,
                     expires_at TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -363,6 +370,13 @@ class AgentStore:
             self._ensure_column(conn, "agent_approvals", "runtime_generation", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approvals", "target_generation", "INTEGER")
             self._ensure_column(conn, "agent_approvals", "evidence_hash", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_approval_grants", "schema_version", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(conn, "agent_approval_grants", "args_hash", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_approval_grants", "artifact_hash", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_approval_grants", "browser_generation", "TEXT")
+            self._ensure_column(conn, "agent_approval_grants", "browser_binding_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_approval_grants", "runtime_generation", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_approval_grants", "target_generation", "INTEGER")
             self._ensure_column(conn, "agent_prepared_intents", "runtime_handle_json", "TEXT NOT NULL DEFAULT '{}'")
             self._ensure_column(conn, "agent_prepared_intents", "cleanup_target", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_prepared_intents", "cleanup_reason", "TEXT NOT NULL DEFAULT ''")
@@ -1800,17 +1814,27 @@ class AgentStore:
                 """
                 INSERT INTO agent_approval_grants(
                     grant_id, approval_id, session_id, canonical_tool,
-                    risk_effect_level, risk_egress_level, state,
+                    schema_version, args_hash, artifact_hash,
+                    risk_effect_level, risk_egress_level,
+                    browser_generation, browser_binding_id, runtime_generation, target_generation,
+                    state,
                     expires_at, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     grant_id,
                     ticket["approval_id"],
                     ticket["session_id"],
                     ticket["canonical_tool"],
+                    int(ticket.get("schema_version") or 1),
+                    ticket.get("args_hash") or "",
+                    ticket.get("artifact_hash") or "",
                     ticket["risk_effect_level"],
                     ticket["risk_egress_level"],
+                    ticket.get("browser_generation"),
+                    ticket.get("browser_binding_id") or "",
+                    ticket.get("runtime_generation") or "",
+                    ticket.get("target_generation"),
                     "active",
                     ticket["expires_at"],
                     now,
@@ -1837,8 +1861,18 @@ class AgentStore:
                 SELECT * FROM agent_approval_grants
                 WHERE session_id=?
                   AND canonical_tool=?
+                  AND schema_version=?
+                  AND args_hash=?
+                  AND artifact_hash=?
                   AND risk_effect_level=?
                   AND risk_egress_level=?
+                  AND COALESCE(browser_generation, '')=COALESCE(?, '')
+                  AND browser_binding_id=?
+                  AND runtime_generation=?
+                  AND (
+                    (target_generation IS NULL AND ? IS NULL)
+                    OR target_generation=?
+                  )
                   AND state='active'
                   AND expires_at>?
                 ORDER BY created_at DESC
@@ -1847,8 +1881,16 @@ class AgentStore:
                 (
                     ticket["session_id"],
                     ticket["canonical_tool"],
+                    int(ticket.get("schema_version") or 1),
+                    ticket.get("args_hash") or "",
+                    ticket.get("artifact_hash") or "",
                     ticket["risk_effect_level"],
                     ticket["risk_egress_level"],
+                    ticket.get("browser_generation"),
+                    ticket.get("browser_binding_id") or "",
+                    ticket.get("runtime_generation") or "",
+                    ticket.get("target_generation"),
+                    ticket.get("target_generation"),
                     _now_iso(),
                 ),
             ).fetchone()
@@ -1897,12 +1939,18 @@ class AgentStore:
                 """
                 UPDATE agent_approvals
                 SET state=?, updated_at=?
-                WHERE approval_id=?
+                WHERE approval_id=? AND state IN ('pending', 'approved')
                 """,
                 (state, now, approval_id),
             )
             if cursor.rowcount == 0:
-                raise KeyError(approval_id)
+                existing = conn.execute(
+                    "SELECT * FROM agent_approvals WHERE approval_id=?",
+                    (approval_id,),
+                ).fetchone()
+                if existing is None:
+                    raise KeyError(approval_id)
+                return self._approval_from_row(existing)
             result = self.get_approval(approval_id, conn=conn)
             if owned:
                 conn.commit()
