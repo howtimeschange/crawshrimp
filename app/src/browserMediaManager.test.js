@@ -318,24 +318,55 @@ test('open-real-window owner gate requires active binding and the same trusted s
   assert.throws(() => manager.assertBindingOwner('bb-a', sender('evil', 'https://evil.test/')), /untrusted/i)
 })
 
-test('open-real-window handoff lease survives stop, is sender-bound, expires, and is one-shot', async () => {
+test('normal stop paths do not mint open-real-window handoff leases', async () => {
+  const manager = makeManager()
+  const owner = sender('renderer-a')
+  const sub = await manager.startWatch('bb-a', new FakePort('a'), owner)
+
+  await manager.stopWatch(sub.subscriptionId, owner)
+  assert.throws(() => manager.consumeHandoffLease('bb-a', owner, 'missing-token'), /handoff/i)
+
+  await manager.startWatch('bb-a', new FakePort('a2'), owner)
+  await manager.startWatch('bb-b', new FakePort('b'), owner)
+  assert.throws(() => manager.consumeHandoffLease('bb-a', owner, 'missing-token'), /handoff/i)
+
+  await manager.stopForSenderFrame(owner)
+  assert.throws(() => manager.consumeHandoffLease('bb-b', owner, 'missing-token'), /handoff/i)
+})
+
+test('explicit open-real-window handoff is sender-bound, expires, and is one-shot', async () => {
   const now = { value: 1000 }
   const manager = makeManager({ now: () => now.value, handoffLeaseTtlMs: 50 })
   const owner = sender('renderer-a')
   const foreign = sender('renderer-b')
+  await manager.startWatch('bb-a', new FakePort('a'), owner)
+
+  const handoff = manager.beginHandoff('bb-a', owner)
+  assert.throws(() => manager.consumeHandoffLease('bb-a', foreign, handoff.token), /owner|handoff/i)
+  assert.equal(manager.consumeHandoffLease('bb-a', owner, handoff.token).bindingId, 'bb-a')
+  assert.throws(() => manager.consumeHandoffLease('bb-a', owner, handoff.token), /handoff/i)
+
+  const handoff2 = manager.beginHandoff('bb-a', owner)
+  now.value += 51
+
+  assert.throws(() => manager.consumeHandoffLease('bb-a', owner, handoff2.token), /expired|handoff/i)
+})
+
+test('explicit handoff survives a normal stop race and failure cleanup removes the token', async () => {
+  const manager = makeManager()
+  const owner = sender('renderer-a')
   const sub = await manager.startWatch('bb-a', new FakePort('a'), owner)
+  const handoff = manager.beginHandoff('bb-a', owner)
 
   await manager.stopWatch(sub.subscriptionId, owner)
 
-  assert.throws(() => manager.consumeHandoffLease('bb-a', foreign), /owner|handoff/i)
-  assert.equal(manager.consumeHandoffLease('bb-a', owner).bindingId, 'bb-a')
-  assert.throws(() => manager.consumeHandoffLease('bb-a', owner), /handoff/i)
+  assert.equal(manager.consumeHandoffLease('bb-a', owner, handoff.token).subscriptionId, sub.subscriptionId)
 
-  const sub2 = await manager.startWatch('bb-a', new FakePort('b'), owner)
-  await manager.stopWatch(sub2.subscriptionId, owner)
-  now.value += 51
+  await manager.startWatch('bb-a', new FakePort('b'), owner)
+  const failed = manager.beginHandoff('bb-a', owner)
+  manager.clearHandoffLease(failed)
 
-  assert.throws(() => manager.consumeHandoffLease('bb-a', owner), /expired|handoff/i)
+  assert.throws(() => manager.consumeHandoffLease('bb-a', owner, failed.token), /handoff/i)
 })
 
 test('resolves the exact target page WebSocket from private bootstrap metadata', async () => {

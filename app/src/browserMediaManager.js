@@ -131,15 +131,36 @@ class BrowserMediaManager {
     return true
   }
 
-  consumeHandoffLease(bindingId, senderFrame) {
+  beginHandoff(bindingId, senderFrame) {
     const safeBindingId = normalizeBindingId(bindingId)
     this.assertTrusted(senderFrame)
-    const active = this.active
-    if (active?.bindingId === safeBindingId && sameSender(active.senderFrame, senderFrame)) {
-      this.recordHandoffLease(active)
+    const subscription = this.active
+    if (!subscription) throw new Error('no active watch subscription')
+    if (subscription.bindingId !== safeBindingId || !sameSender(subscription.senderFrame, senderFrame)) {
+      throw new Error('binding owner mismatch')
     }
+    const token = `bh_${crypto.randomUUID()}`
+    const lease = {
+      token,
+      bindingId: subscription.bindingId,
+      subscriptionId: subscription.subscriptionId,
+      senderFrame: subscription.senderFrame,
+      expiresAt: this.now() + this.handoffLeaseTtlMs,
+    }
+    this.handoffLeases.set(safeBindingId, lease)
+    return {
+      token,
+      bindingId: lease.bindingId,
+      subscriptionId: lease.subscriptionId,
+    }
+  }
+
+  consumeHandoffLease(bindingId, senderFrame, token) {
+    const safeBindingId = normalizeBindingId(bindingId)
+    this.assertTrusted(senderFrame)
     const lease = this.handoffLeases.get(safeBindingId)
     if (!lease) throw new Error('no browser handoff lease')
+    if (lease.token !== String(token || '')) throw new Error('browser handoff token mismatch')
     if (lease.expiresAt <= this.now()) {
       this.handoffLeases.delete(safeBindingId)
       throw new Error('browser handoff lease expired')
@@ -151,6 +172,14 @@ class BrowserMediaManager {
       bindingId: lease.bindingId,
       subscriptionId: lease.subscriptionId,
     }
+  }
+
+  clearHandoffLease(handoff) {
+    const bindingId = String(handoff?.bindingId || '')
+    if (!bindingId) return
+    const lease = this.handoffLeases.get(bindingId)
+    if (!lease) return
+    if (!handoff?.token || lease.token === handoff.token) this.handoffLeases.delete(bindingId)
   }
 
   async forceStopWatch(subscriptionId) {
@@ -193,16 +222,6 @@ class BrowserMediaManager {
     } catch (error) {
       subscription.cleanupError = error
     }
-  }
-
-  recordHandoffLease(subscription) {
-    if (!subscription?.bindingId || !subscription?.senderFrame) return
-    this.handoffLeases.set(subscription.bindingId, {
-      bindingId: subscription.bindingId,
-      subscriptionId: subscription.subscriptionId,
-      senderFrame: subscription.senderFrame,
-      expiresAt: this.now() + this.handoffLeaseTtlMs,
-    })
   }
 
   clearHandoffLeasesForSender(senderFrame) {
@@ -249,7 +268,6 @@ class BrowserMediaManager {
 
   async stopSubscription(subscription, { allowAnySender = false } = {}) {
     if (!subscription || !subscription.active) return
-    this.recordHandoffLease(subscription)
     subscription.active = false
     if (this.active === subscription) this.active = null
     this.subscriptions.delete(subscription.subscriptionId)
