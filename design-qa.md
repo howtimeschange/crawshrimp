@@ -1,93 +1,70 @@
-# Task 14 Browser Workspace Design QA
+# Task 10 Design QA
 
-## Source
+source visual truth path:
+- `/var/folders/kk/y55jpfk113xcv1bjkn7ypr680000gn/T/codex-clipboard-f549eaba-d4e2-4581-8767-f24b53e45946.png`
+- `/var/folders/kk/y55jpfk113xcv1bjkn7ypr680000gn/T/codex-clipboard-3f2d7fda-ce62-4b3e-8697-6dc63d2b754a.png`
+- `/var/folders/kk/y55jpfk113xcv1bjkn7ypr680000gn/T/codex-clipboard-ce449cba-ee81-45e9-a294-f93c42fdb5d4.png`
+- `/var/folders/kk/y55jpfk113xcv1bjkn7ypr680000gn/T/codex-clipboard-15723068-aa47-4bfb-a358-d4032f166cce.png`
+- `/var/folders/kk/y55jpfk113xcv1bjkn7ypr680000gn/T/codex-clipboard-f16a2fbf-e78c-4df1-a88d-2cd26314a871.png`
 
-- Expanded source: `docs/superpowers/assets/agent-browser-workspace-ui-anchor-grok.png`
-- Collapsed source: `docs/superpowers/assets/agent-browser-workspace-ui-anchor-grok-collapsed.png`
-- Implementation expanded: `docs/superpowers/assets/task14-browser-workspace-expanded-implementation.png`
-- Implementation collapsed: `docs/superpowers/assets/task14-browser-workspace-collapsed-implementation.png`
-- Expanded comparison: `docs/superpowers/assets/task14-browser-workspace-expanded-comparison.png`
-- Collapsed comparison: `docs/superpowers/assets/task14-browser-workspace-collapsed-comparison.png`
-- Agent pane focused comparison: `docs/superpowers/assets/task14-browser-workspace-agent-pane-focused-comparison.png`
-- Browser pane focused comparison: `docs/superpowers/assets/task14-browser-workspace-browser-pane-focused-comparison.png`
-- Required viewport: `1440x1024`
+implementation screenshot path:
+- `.superpowers/sdd/task-10-render-expanded.png`
+- `.superpowers/sdd/task-10-render-collapsed.png`
+- `.superpowers/sdd/task-10-render-attachments.png`
+- `.superpowers/sdd/task-10-render-attachment-remove.png`
+- `.superpowers/sdd/task-10-render-after-send.png`
+- `.superpowers/sdd/task-10-render-narrow.png`
 
-## Final Evidence
+viewport:
+- Desktop expanded/collapsed: 1440 x 1024.
+- Narrow: 390 x 844.
 
-- Capture surface: real Codex in-app browser.
-- Expanded state: `http://127.0.0.1:5173/?browserWorkspaceFixture=anchor&browserPanel=expanded`.
-- Collapsed state: `http://127.0.0.1:5173/?browserWorkspaceFixture=anchor&browserPanel=collapsed`.
-- Full-view evidence: expanded and collapsed source-vs-implementation comparisons were opened from the same input captures.
-- Focused evidence: Agent pane and Browser pane focused comparisons were opened to inspect local fidelity.
-- Console inspection: final error/warn log array was empty.
+state:
+- Browser Workspace expanded and collapsed.
+- Composer staged with image, markdown document, and xlsx sheet attachments.
+- Attachment remove state.
+- Successful send state with staged attachments cleared.
 
-## Iteration History
+full-view comparison evidence:
+- `.superpowers/sdd/task-10-comparison-collapsed-full.png`
+- `.superpowers/sdd/task-10-comparison-attachments-full.png`
 
-- Initial RED tests covered contain layout, stale frame filtering, focus/collapse state, preference persistence, public binding contracts, and source layout coverage.
-- Initial GREEN implementation added the read-only Browser Workspace, titlebar toggle, session strip, viewport states, watcher lifecycle, and explicit dev-only anchor fixture.
-- First controller QA surfaced narrow-pane visual issues around Agent density, browser statusbar wrapping, fixture cleanliness, TaskRunner binding sharing, stale watch starts, fixture row count, and default split.
-- Second pass fixed compact Agent layout, statusbar ellipsis, clean fixture mode, TaskRunner binding emission, stale watch guards, eight-row fixture table, and 39% default split.
-- Third controller QA surfaced 960px breakpoint behavior, narrow fixture table cropping, user bubble width, row density, and Screencast label text.
-- Third pass made the 960px breakpoint inclusive, added App-level narrow Browser Workspace visual collapse without saving sidebar preference changes, tightened fixture filters/table density, expanded compact user bubble width, and changed the label to `直播中 · Screencast`.
-- Final controller QA surfaced two remaining issues: Agent steps collapsing in the 960px control pane and fixture product/SKU text overlap.
-- Final microfixes prevented Agent thread children from flex-shrinking, let the Agent thread scroll vertically while the composer stays visible, added fixed fixture table column widths, and clipped product/SKU text inside their columns.
-- Final P2 tweak increased the inventory status column to 15% and tightened badge padding so `库存紧张` and `即将售罄` render fully.
+focused region comparison evidence:
+- `.superpowers/sdd/task-10-comparison-collapsed-focused.png`
+- `.superpowers/sdd/task-10-comparison-attachments-focused.png`
 
-## 1440x1024 QA
+primary interactions tested:
+- Toggle Browser Workspace expanded/collapsed.
+- Add attachments through safe `window.cs.agent.selectAttachments` stub.
+- Render image thumbnail, markdown card, and spreadsheet card.
+- Remove one document attachment without dropping valid image/sheet items.
+- Send turn and verify staged UI clears.
+- Reload narrow viewport and verify composer/tray remains usable.
 
-- Expanded state: passed with no remaining P0/P1/P2 findings.
-- Collapsed state: passed with no remaining P0/P1/P2 findings.
-- Source vs implementation full-view comparisons passed for both expanded and collapsed states.
-- Focused Agent pane comparison passed.
-- Focused Browser pane comparison passed.
-- Intentional differences accepted by controller:
-  - Existing provider, model, and session controls remain from the current product surface.
-  - Empty thumbnails use the unified dark treatment required by the brief.
-  - Saved 40% split may differ slightly from the fresh 39% default.
+console errors checked:
+- No page errors.
+- Console contained Vite debug messages and the standard React DevTools informational message only.
+- Metrics evidence: header selectors `0`; footer order `添加附件`, `运行模式`, `模型`, `发送`; desktop rail width `860`; composer width `860`; after send attachment cards `0`; narrow body scroll width `390` equals viewport width `390`.
 
-## Responsive QA
+**Findings**
+- No actionable P0/P1/P2 findings remain.
 
-- 960x620:
-  - Browser Workspace switched to mobile single-view.
-  - Sidebar rendered at 56px.
-  - Document `scrollWidth` was 960.
-  - Control and Browser views were exclusive.
-  - Agent steps height was 116px.
-  - Agent thread scrolled with `scrollHeight=463` and `clientHeight=338`.
-  - Composer remained fixed and visible.
-  - Browser table stayed inside the viewport.
-  - No product/SKU/status text overlap remained.
-- 1280x800:
-  - Document `scrollWidth` was 1280.
-  - Browser, table, and filters stayed within the 1280px viewport.
-  - First two table cells did not overlap.
-  - Table `scrollWidth` equaled `clientWidth`.
+**Required Fidelity Surfaces**
+- Fonts and typography: Existing app font stack, weights, line heights, and small UI scale are preserved. Composer footer controls and attachment labels fit their containers without clipping in desktop and 390px narrow viewport.
+- Spacing and layout rhythm: Conversation/thread/approval/composer share the same centered 860px rail. Expanded Browser Workspace still keeps the 40/60 split, while collapsed mode centers the rail instead of stretching full width.
+- Colors and visual tokens: Existing dark tokens are reused through `var(--bg)`, `var(--bg2)`, `var(--bg3)`, `var(--border)`, `var(--text*)`, and `var(--orange)`. No new one-off palette or decorative gradients beyond the bottom dock fade.
+- Image quality and asset fidelity: Image attachments render as actual thumbnails from safe preview URLs. Document and sheet attachments use Tabler icons, not custom SVG/CSS drawings. No absolute local file paths are rendered.
+- Copy and content: Header keeps title/session/new-session status only. Composer footer shows attach, `auto`, combined `provider · model`, and send in the required order. Attachment cards show name, type/size, and remove.
 
-## Interaction QA
+**Comparison History**
+- Iteration 1 finding: Original implementation had header mode/provider/model selectors, a disabled `+` placeholder, no attachment tray, and left-aligned/full-width composer behavior.
+- Fix made: Split workbench into `AgentThread`, `AgentComposer`, and `AgentAttachmentTray`; moved mode/model controls to the composer footer; added safe DTO-based attachment preview state; set shared `.agent-conversation-rail` to 860px centered.
+- Post-fix visual evidence: `.superpowers/sdd/task-10-render-collapsed.png`, `.superpowers/sdd/task-10-render-expanded.png`, `.superpowers/sdd/task-10-render-attachments.png`, `.superpowers/sdd/task-10-render-narrow.png`.
+- Iteration 2 finding: Initial render QA automation saved screenshots but failed while writing metrics because a Node variable was referenced inside page context.
+- Fix made: Re-ran QA with metrics collected in page context and merged in Node.
+- Post-fix visual evidence: `.superpowers/sdd/task-10-render-console.json`.
 
-- Titlebar browser collapse/expand state worked.
-- Selecting the second task tab changed the title and URL to `Temu活动数据` / `campaign-data`.
-- Approval copy remained paused.
-- No automatic real-browser open was observed.
-
-## Fidelity Checklist
-
-- Typography: passed for the required product surface; existing app controls intentionally keep their current font/weight treatment.
-- Spacing: passed for expanded, collapsed, focused, 960px, and 1280px surfaces.
-- Tokens: passed using existing dark app tokens plus fixture-local Temu capture tokens.
-- Images/assets: passed with real implementation captures and side-by-side comparison PNGs.
-- Copy: passed, including `直播中 · Screencast`, approval pause copy, task titles, URLs, and full inventory status badges.
-
-## Remaining P3
-
-- Fixture browser row density and site chrome are not pixel-identical to the source image. Controller accepted this as P3 and not a handoff blocker.
-
-## Automated Checks
-
-- `node --test tests/browser-workspace-ui.test.js`: passed.
-- `cd app && node --test src/renderer/utils/browserWorkspaceState.test.js src/renderer/utils/browserViewport.test.js`: passed.
-- `cd app && npm test`: passed.
-- `cd app && npm run vite:build`: passed.
-- `git diff --check`: passed.
+**Follow-up Polish**
+- P3: The fixture session strip currently shows compact session chips with similar `新会话` labels; this matches the existing session-strip contract but could be differentiated later if product copy changes.
 
 final result: passed

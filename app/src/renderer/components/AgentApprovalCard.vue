@@ -97,7 +97,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .agent-approval-card {
-  width: min(720px, 100%);
+  width: 100%;
   border: 1px solid var(--border);
   border-left: 3px solid var(--orange);
   border-radius: 8px;

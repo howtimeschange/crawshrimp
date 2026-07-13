@@ -22,18 +22,25 @@ test('App registers intelligent agent as the first top-level route and renders t
   assert.match(app, /const currentView = ref\('agent'\)/)
 })
 
-test('Agent workbench source declares auto mode and two-level provider model controls', () => {
+test('Agent workbench source declares auto mode and shared composer provider model controls', () => {
   const source = read('app/src/renderer/views/AgentWorkbench.vue')
+  const header = source.match(/<header class="agent-topbar">[\s\S]*?<\/header>/)?.[0] || ''
+  const composer = read('app/src/renderer/components/AgentComposer.vue')
 
   assert.match(source, /mode:\s*'auto'/)
   assert.match(source, /provider_id/)
   assert.match(source, /model_id/)
   assert.match(source, /selectProvider/)
   assert.match(source, /selectModel/)
+  assert.doesNotMatch(header, /aria-label="运行模式"/)
+  assert.doesNotMatch(header, /aria-label="模型供应商"/)
+  assert.doesNotMatch(header, /aria-label="模型"/)
+  assert.match(composer, /aria-label="添加附件"[\s\S]*aria-label="运行模式"[\s\S]*aria-label="模型"[\s\S]*aria-label="发送"/)
+  assert.match(composer, /providerLabel[\s\S]*·[\s\S]*modelId/)
   assert.match(source, /defineEmits\(\['browser-bindings-change'\]\)/)
   assert.match(source, /emit\('browser-bindings-change',\s*extractBrowserBindings\(state\)\)/)
   assert.match(source, /bindings\.slice\(0,\s*2\)/)
-  assert.match(source, /disabled/)
+  assert.doesNotMatch(source, /class="agent-compose-tool" disabled/)
   assert.doesNotMatch(source, /screencast|Screencast|canvas/i)
 })
 

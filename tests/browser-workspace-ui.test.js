@@ -84,14 +84,44 @@ test('workspace implements approved layout constraints and mobile single-view sw
 
 test('agent narrow workspace keeps content and topbar compact without fixture-only hacks', () => {
   const agent = read('app/src/renderer/views/AgentWorkbench.vue')
+  const composer = read('app/src/renderer/components/AgentComposer.vue')
+  const thread = read('app/src/renderer/components/AgentThread.vue')
+  const approval = read('app/src/renderer/components/AgentApprovalCard.vue')
 
   assert.match(agent, /container-type:\s*inline-size/)
+  assert.match(agent, /\.agent-conversation-rail[\s\S]*max-width:\s*860px/)
+  assert.match(agent, /\.agent-conversation-rail[\s\S]*margin:\s*0\s+auto/)
+  assert.match(agent, /\.agent-composer-dock[\s\S]*justify-content:\s*center/)
   assert.match(agent, /@container\s+agent-workspace\s+\(max-width:\s*620px\)/)
-  assert.match(agent, /agent-message\.user[\s\S]*max-width:\s*520px/)
-  assert.match(agent, /agent-steps[\s\S]*width:\s*100%/)
-  assert.match(agent, /agent-thread\s*>\s*\*[\s\S]*flex:\s*0\s+0\s+auto/)
+  assert.match(thread, /agent-message\.user[\s\S]*max-width:\s*520px/)
+  assert.match(thread, /agent-steps[\s\S]*width:\s*100%/)
+  assert.match(thread, /agent-thread\s*>\s*\*[\s\S]*flex:\s*0\s+0\s+auto/)
+  assert.match(approval, /agent-approval-card[\s\S]*width:\s*100%/)
   assert.match(agent, /agent-title-row[\s\S]*flex-wrap:\s*nowrap/)
   assert.match(agent, /agent-task-strip-compact/)
+  assert.match(composer, /AgentAttachmentTray/)
+  assert.match(composer, /agent-composer-footer/)
+})
+
+test('agent composer supports attachment tray states and send clearing contracts', () => {
+  const composer = read('app/src/renderer/components/AgentComposer.vue')
+  const tray = read('app/src/renderer/components/AgentAttachmentTray.vue')
+  const attachments = read('app/src/renderer/utils/agentAttachments.js')
+  const agent = read('app/src/renderer/views/AgentWorkbench.vue')
+
+  assert.match(tray, /<img[\s\S]*previewUrl/)
+  assert.match(tray, /attachment-kind-document|attachment-kind-sheet/)
+  assert.match(tray, /name[\s\S]*sizeLabel[\s\S]*移除/)
+  assert.match(composer, /pickAttachments/)
+  assert.match(composer, /removeAttachment/)
+  assert.match(composer, /retryAttachment/)
+  assert.match(composer, /onBeforeUnmount[\s\S]*revokeAttachmentPreviewUrls/)
+  assert.match(attachments, /AGENT_ATTACHMENT_LIMIT\s*=\s*10/)
+  assert.match(attachments, /AGENT_ATTACHMENT_MAX_BYTES\s*=\s*20\s*\*\s*1024\s*\*\s*1024/)
+  assert.match(attachments, /最多 10 个附件/)
+  assert.match(attachments, /20 MB/)
+  assert.match(agent, /buildStartTurnDto\(state,\s*content,\s*attachmentIds\)/)
+  assert.match(agent, /composerRef\.value\?\.clearAttachments\(\)/)
 })
 
 test('browser statusbar remains one line with priority ellipsis', () => {

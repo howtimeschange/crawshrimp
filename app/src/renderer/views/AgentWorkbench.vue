@@ -3,31 +3,6 @@
     <header class="agent-topbar">
       <div class="agent-title-row">
         <h2>智能体</h2>
-        <select v-model="state.mode" class="agent-select agent-mode" aria-label="运行模式">
-          <option value="auto">auto</option>
-          <option value="ask">ask</option>
-          <option value="manual">manual</option>
-        </select>
-        <select
-          :value="state.model.provider_id"
-          class="agent-select"
-          aria-label="模型供应商"
-          @change="selectProvider($event.target.value)"
-        >
-          <option v-for="provider in providers" :key="provider.id" :value="provider.id">
-            {{ provider.display_name || provider.id }}
-          </option>
-        </select>
-        <select
-          :value="state.model.model_id"
-          class="agent-select agent-model"
-          aria-label="模型"
-          @change="selectModel($event.target.value)"
-        >
-          <option v-for="model in selectedProviderModels" :key="model.id" :value="model.id">
-            {{ model.id }}
-          </option>
-        </select>
         <AgentTaskStrip
           :class="{ 'agent-task-strip-compact': anchorFixture }"
           :sessions="sessionList"
@@ -39,62 +14,47 @@
 
     <div class="agent-body">
       <div class="agent-thread-column">
-        <section class="agent-thread" aria-live="polite">
-          <div v-if="connection.loading" class="agent-state">正在连接智能体运行时...</div>
-          <div v-else-if="connection.reconnecting" class="agent-state warning">连接中断，正在按 after cursor 续拉事件...</div>
-          <div v-else-if="connection.error" class="agent-state error">
-            <strong>连接失败</strong>
-            <span>{{ connection.error }}</span>
-            <button type="button" @click="loadProviders">重试</button>
-          </div>
-          <template v-else>
-            <p v-if="!displayMessages.length" class="agent-assistant-copy">等待智能体运行事件...</p>
-            <p
-              v-for="message in displayMessages"
-              :key="message.id"
-              :class="['agent-message', message.role === 'user' ? 'user' : 'assistant']"
-            >
-              {{ message.text }}
-            </p>
-
-            <ol class="agent-steps" aria-label="执行步骤">
-              <li v-for="step in displaySteps" :key="step.id" :class="stepClass(step)">
-                <span class="agent-step-status"></span>
-                <span>{{ step.label }}</span>
-                <code>{{ step.code }}</code>
-              </li>
-            </ol>
-
-            <AgentApprovalCard
-              v-if="displayApproval"
-              :approval="displayApproval"
-              @decide="decideApproval"
-            />
-
-            <div v-if="!state.pendingApproval && state.runStatus === 'completed'" class="agent-state ok">任务已完成</div>
-          </template>
-        </section>
+        <div class="agent-conversation-rail">
+          <AgentThread
+            :connection="connection"
+            :messages="displayMessages"
+            :steps="displaySteps"
+            :approval="displayApproval"
+            :pending-approval="state.pendingApproval"
+            :run-status="state.runStatus"
+            @retry-connection="loadProviders"
+            @decide="decideApproval"
+          />
+        </div>
       </div>
     </div>
 
-    <form class="agent-composer" @submit.prevent="submitTurn">
-      <button type="button" class="agent-compose-tool" disabled aria-label="添加上下文">+</button>
-      <textarea
-        v-model="draft"
-        rows="1"
-        placeholder="继续描述任务，或补充限制条件..."
-        :disabled="turnBusy"
-      ></textarea>
-      <button type="submit" class="agent-send" :disabled="turnBusy || !draft.trim()" aria-label="发送">›</button>
-    </form>
-    <p class="agent-model-footnote">auto · {{ providerLabel }} / {{ state.model.model_id }}</p>
+    <div class="agent-composer-dock">
+      <div class="agent-conversation-rail">
+        <AgentComposer
+          ref="composerRef"
+          v-model:draft="draft"
+          v-model:mode="state.mode"
+          :busy="turnBusy"
+          :session-id="state.selectedSessionId"
+          :provider-label="providerLabel"
+          :model-id="state.model.model_id"
+          :providers="providers"
+          :ensure-session="ensureSession"
+          @select-provider-model="selectProviderModel"
+          @attachments-change="stagedAttachmentIds = $event"
+          @submit="submitTurn"
+        />
+      </div>
+    </div>
   </section>
 </template>
 
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import AgentTaskStrip from '../components/AgentTaskStrip.vue'
-import AgentApprovalCard from '../components/AgentApprovalCard.vue'
+import AgentComposer from '../components/AgentComposer.vue'
+import AgentThread from '../components/AgentThread.vue'
 import {
   applyTurnQueued,
   buildLocalApprovalDecisionEvent,
@@ -111,6 +71,8 @@ const state = reactive(emptyAgentWorkbenchState())
 const emit = defineEmits(['browser-bindings-change'])
 const workbenchDefaults = { mode: 'auto' }
 const draft = ref('')
+const composerRef = ref(null)
+const stagedAttachmentIds = ref([])
 const providersPayload = ref({ providers: [], default_model: state.model })
 const connection = reactive({ loading: true, empty: false, error: '', reconnecting: false })
 let pollTimer = null
@@ -176,16 +138,18 @@ function selectModel(modelId) {
   ObjectAssign(state, updateAgentModel(state, { provider_id: state.model.provider_id, model_id: modelId }))
 }
 
-function selectSession(sessionId) {
-  ObjectAssign(state, selectAgentSession(state, sessionId))
+function selectProviderModel(selection = {}) {
+  const providerId = String(selection.providerId || '').trim()
+  const modelId = String(selection.modelId || '').trim()
+  if (!providerId || !modelId) return
+  const provider = providers.value.find(item => item.id === providerId) || providers.value[0]
+  if (!provider) return
+  const model = (provider.models || []).find(item => item.id === modelId) || provider.models?.[0]
+  ObjectAssign(state, updateAgentModel(state, { provider_id: provider.id, model_id: model?.id || modelId }))
 }
 
-function stepClass(step) {
-  return {
-    done: ['completed', 'tool_result'].includes(step.status),
-    pending: ['pending', 'approval_required', 'idle'].includes(step.status),
-    running: ['running', 'step_started', 'tool_call'].includes(step.status),
-  }
+function selectSession(sessionId) {
+  ObjectAssign(state, selectAgentSession(state, sessionId))
 }
 
 watch(() => state.sessions, () => {
@@ -226,16 +190,18 @@ async function ensureSession() {
   return sessionId
 }
 
-async function submitTurn() {
-  const content = draft.value.trim()
-  if (!content || turnBusy.value) return
+async function submitTurn(payload = {}) {
+  const content = String(payload.content ?? draft.value).trim()
+  const attachmentIds = Array.isArray(payload.attachmentIds) ? payload.attachmentIds : stagedAttachmentIds.value
+  if ((!content && !attachmentIds.length) || turnBusy.value) return
   connection.error = ''
   state.composer.submitting = true
   try {
     const sessionId = await ensureSession()
-    const turn = await window.cs.agent.startTurn(sessionId, buildStartTurnDto(state, content))
+    const turn = await window.cs.agent.startTurn(sessionId, buildStartTurnDto(state, content, attachmentIds))
     ObjectAssign(state, applyTurnQueued(state, sessionId, turn))
     draft.value = ''
+    composerRef.value?.clearAttachments()
     state.composer.submitting = false
     await pollEvents()
   } catch (error) {
@@ -319,7 +285,7 @@ onUnmounted(() => {
   height: 100%;
   min-height: 0;
   display: grid;
-  grid-template-rows: 52px 1fr auto auto;
+  grid-template-rows: 52px 1fr auto;
   background: var(--bg);
   overflow: hidden;
   container-name: agent-workspace;
@@ -353,23 +319,6 @@ onUnmounted(() => {
   flex: 0 0 auto;
 }
 
-.agent-select {
-  height: 30px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg2);
-  color: var(--text2);
-  padding: 0 10px;
-  font-size: 12px;
-  min-width: 0;
-  flex: 0 1 auto;
-}
-
-.agent-model {
-  min-width: 150px;
-  max-width: 150px;
-}
-
 .agent-body {
   min-height: 0;
   overflow: hidden;
@@ -377,180 +326,27 @@ onUnmounted(() => {
 
 .agent-thread-column {
   height: 100%;
-  display: block;
+  display: flex;
+  justify-content: center;
   padding: 24px 28px;
   min-width: 0;
 }
 
-.agent-thread {
-  height: 100%;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  padding-bottom: 18px;
-}
-
-.agent-thread > * {
-  flex: 0 0 auto;
-}
-
-.agent-user-bubble {
-  align-self: flex-end;
-  width: min(520px, 48%);
-  margin: 0;
-  padding: 13px 16px;
-  border: 1px solid var(--border);
-  border-radius: 11px;
-  background: #242430;
-  color: var(--text);
-  line-height: 1.55;
-}
-
-.agent-assistant-copy,
-.agent-message {
-  width: min(720px, 70%);
-  margin: 0;
-  color: var(--text);
-  line-height: 1.6;
-  font-size: 13px;
-}
-
-.agent-message.user {
-  align-self: flex-end;
-  width: min(520px, 48%);
-  padding: 12px 14px;
-  border-radius: 10px;
-  background: var(--bg3);
-}
-
-.agent-steps {
-  width: min(720px, 70%);
-  list-style: none;
-  display: grid;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  overflow: hidden;
-}
-
-.agent-steps li {
-  display: grid;
-  grid-template-columns: 14px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 12px;
-  min-height: 38px;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--border);
-  color: var(--text2);
-}
-
-.agent-steps li:last-child {
-  border-bottom: 0;
-}
-
-.agent-steps li.pending {
-  background: rgba(255, 107, 43, 0.1);
-  color: var(--text);
-}
-
-.agent-step-status {
-  width: 12px;
-  height: 12px;
-  border: 1px solid currentColor;
-  border-radius: 50%;
-}
-
-.agent-steps li.done .agent-step-status {
-  background: var(--text2);
-}
-
-.agent-steps code {
-  color: var(--text3);
-  font-size: 11px;
-}
-
-.agent-state {
-  width: min(720px, 70%);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 14px;
-  background: var(--bg2);
-  color: var(--text2);
-}
-
-.agent-state.error {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  color: #f87171;
-}
-
-.agent-state.warning {
-  color: var(--orange);
-}
-
-.agent-state.ok {
-  color: #4ade80;
-}
-
-.agent-composer {
-  display: grid;
-  grid-template-columns: 34px minmax(0, 1fr) 34px;
-  gap: 10px;
-  align-items: center;
-  width: min(720px, calc(100% - 56px));
-  min-height: 62px;
-  margin: 0 0 0 28px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg2);
-  padding: 10px 10px 10px 12px;
-}
-
-.agent-composer textarea {
+.agent-conversation-rail {
   width: 100%;
-  min-height: 36px;
-  max-height: 86px;
-  resize: none;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  color: var(--text);
-  padding: 9px 0 0;
+  max-width: 860px;
+  margin: 0 auto;
+  min-width: 0;
 }
 
-.agent-compose-tool,
-.agent-send {
-  width: 30px;
-  height: 30px;
-  border: 0;
-  border-radius: 8px;
-  background: var(--bg3);
-  color: var(--text2);
-  font-size: 18px;
-}
-
-.agent-send:not(:disabled) {
-  background: var(--orange);
-  color: white;
-}
-
-.agent-model-footnote {
-  margin: 8px 0 14px 30px;
-  color: var(--text3);
-  font-size: 12px;
+.agent-composer-dock {
+  display: flex;
+  justify-content: center;
+  padding: 0 28px 18px;
+  background: linear-gradient(to top, var(--bg) 78%, rgba(18, 18, 22, 0));
 }
 
 @media (max-width: 900px) {
-  .agent-user-bubble,
-  .agent-assistant-copy,
-  .agent-message,
-  .agent-steps,
-  .agent-state {
-    width: 100%;
-  }
-
   .agent-topbar {
     align-items: flex-start;
     flex-direction: column;
@@ -570,19 +366,6 @@ onUnmounted(() => {
   .agent-title-row h2 {
     margin-right: 6px;
     font-size: 17px;
-  }
-
-  .agent-mode {
-    width: 62px;
-  }
-
-  .agent-select:not(.agent-mode):not(.agent-model) {
-    width: 68px;
-  }
-
-  .agent-model {
-    min-width: 122px;
-    max-width: 122px;
   }
 
   .agent-title-row :deep(.agent-task-strip) {
@@ -612,26 +395,8 @@ onUnmounted(() => {
     padding: 18px 18px;
   }
 
-  .agent-user-bubble,
-  .agent-message.user {
-    width: min(520px, 96%);
-    max-width: 520px;
-  }
-
-  .agent-assistant-copy,
-  .agent-message.assistant,
-  .agent-steps,
-  .agent-state {
-    width: 100%;
-  }
-
-  .agent-composer {
-    width: calc(100% - 36px);
-    margin-left: 18px;
-  }
-
-  .agent-model-footnote {
-    margin-left: 20px;
+  .agent-composer-dock {
+    padding: 0 18px 14px;
   }
 }
 </style>
