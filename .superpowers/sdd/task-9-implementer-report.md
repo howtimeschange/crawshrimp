@@ -47,3 +47,13 @@ Review Fix2 2026-07-13:
 
 Review Fix2 Tests:
 - PYTHONPATH=. python3 -m unittest tests.test_agent_attachments -v
+
+Review Fix3 2026-07-13:
+- Copy now caches actual staged head bytes and re-runs extension/media detection before atomic rename and DB insert.
+- Persisted media_type comes from post-copy actual staged bytes, not the pre-copy validation result.
+- Validate-after-swap regressions cover valid PNG replaced with MZ and valid TXT replaced with binary; both reject with 0 rows/0 files.
+- Existing actual-size growth and rollback tests remain green.
+
+Review Fix3 Tests:
+- PYTHONPATH=. python3 -m unittest tests.test_agent_store tests.test_agent_attachments tests.test_agent_api -v
+- node --test app/agent-worker/src/runtimeAdapter.test.mjs app/agent-worker/src/providerFetch.test.mjs tests/agent-workbench-navigation.test.js

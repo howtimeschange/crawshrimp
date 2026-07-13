@@ -211,6 +211,7 @@ class AttachmentService:
         digest = hashlib.sha256()
         tmp_path = None
         actual_bytes = 0
+        actual_head = bytearray()
         try:
             with NamedTemporaryFile("wb", delete=False, dir=str(destination.parent), prefix=f".{attachment_id}.") as tmp:
                 tmp_path = Path(tmp.name)
@@ -223,10 +224,15 @@ class AttachmentService:
                     if next_size > MAX_ATTACHMENT_BYTES:
                         raise AttachmentValidationError("attachment exceeds 20MiB while staging")
                     digest.update(chunk)
+                    if len(actual_head) < 4096:
+                        actual_head.extend(chunk[:4096 - len(actual_head)])
                     tmp.write(chunk)
                     actual_bytes = next_size
                 tmp.flush()
                 os.fsync(tmp.fileno())
+            actual_media_type = _detect_media_type(item.suffix, bytes(actual_head))
+            if actual_media_type != ALLOWED_EXTENSIONS[item.suffix]:
+                raise AttachmentValidationError("attachment content changed while staging")
             post_source = os.fstat(item.fd)
             if int(post_source.st_dev) != item.st_dev or int(post_source.st_ino) != item.st_ino:
                 raise AttachmentValidationError("attachment changed identity while staging")
@@ -240,7 +246,7 @@ class AttachmentService:
                 attachment_id=attachment_id,
                 session_id=session_id,
                 sanitized_name=item.sanitized_name,
-                media_type=item.media_type,
+                media_type=actual_media_type,
                 size=actual_bytes,
                 sha256=digest.hexdigest(),
                 relative_path=relative_path,

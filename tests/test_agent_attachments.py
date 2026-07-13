@@ -220,6 +220,40 @@ class AgentAttachmentTests(unittest.TestCase):
         staged_files = list((self.root / "agent-attachments").rglob("*"))
         self.assertFalse([path for path in staged_files if path.is_file()])
 
+    def test_copy_revalidates_actual_magic_after_valid_png_is_replaced(self):
+        swapped = self.write_file("swapped.png", b"\x89PNG\r\n\x1a\n" + b"a" * 16)
+        original_validate = self.service._validate_source
+
+        def validate_then_replace_with_executable(path):
+            item = original_validate(path)
+            Path(path).write_bytes(b"MZ\x90\x00not-a-png")
+            return item
+
+        with patch.object(self.service, "_validate_source", side_effect=validate_then_replace_with_executable):
+            with self.assertRaises(AttachmentValidationError):
+                self.service.stage_paths(self.session["session_id"], [swapped])
+
+        self.assertEqual(self.store.list_session_attachments(self.session["session_id"]), [])
+        staged_files = list((self.root / "agent-attachments").rglob("*"))
+        self.assertFalse([path for path in staged_files if path.is_file()])
+
+    def test_copy_revalidates_actual_text_after_valid_txt_becomes_binary(self):
+        swapped = self.write_file("swapped.txt", b"plain text")
+        original_validate = self.service._validate_source
+
+        def validate_then_replace_with_binary(path):
+            item = original_validate(path)
+            Path(path).write_bytes(b"\x00\xff\x00binary")
+            return item
+
+        with patch.object(self.service, "_validate_source", side_effect=validate_then_replace_with_binary):
+            with self.assertRaises(AttachmentValidationError):
+                self.service.stage_paths(self.session["session_id"], [swapped])
+
+        self.assertEqual(self.store.list_session_attachments(self.session["session_id"]), [])
+        staged_files = list((self.root / "agent-attachments").rglob("*"))
+        self.assertFalse([path for path in staged_files if path.is_file()])
+
     def test_copy_io_error_rolls_back_partial_temp_file(self):
         large = self.write_file("large.txt", b"a" * (2 * 1024 * 1024 + 1))
         real_read = os.read
