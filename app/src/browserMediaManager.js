@@ -189,6 +189,24 @@ class BrowserMediaManager {
     return { ok: true }
   }
 
+  async stopMatchingActiveWatch(bindingId, senderFrame) {
+    const safeBindingId = normalizeBindingId(bindingId)
+    this.assertTrusted(senderFrame)
+    if (isSenderDestroyed(senderFrame)) throw new Error('browser handoff sender destroyed')
+
+    const subscription = this.active
+    if (!subscription || subscription.bindingId !== safeBindingId || !sameSender(subscription.senderFrame, senderFrame)) {
+      return { ok: true, stopped: false }
+    }
+
+    await this.stopSubscription(subscription, { allowAnySender: true })
+    return {
+      ok: true,
+      stopped: true,
+      subscriptionId: subscription.subscriptionId,
+    }
+  }
+
   async stopAll() {
     const active = Array.from(this.subscriptions.values())
     for (const subscription of active) await this.stopSubscription(subscription, { allowAnySender: true })
@@ -202,6 +220,7 @@ class BrowserMediaManager {
 
   assertTrusted(senderFrame) {
     if (!this.isTrustedSender(senderFrame)) throw new Error('untrusted browser watch sender')
+    if (isSenderDestroyed(senderFrame)) throw new Error('browser watch sender destroyed')
   }
 
   isCurrentSubscription(subscription) {

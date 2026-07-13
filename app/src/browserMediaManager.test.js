@@ -303,19 +303,71 @@ test('port close cleanup catches pump stop failures without unhandled rejection'
   }
 })
 
-test('open-real-window owner gate requires active binding and the same trusted sender', async () => {
+test('open-real-window cleanup does not require an active watch subscription', async () => {
   const manager = makeManager()
   const owner = sender('renderer-a')
-  const foreign = sender('renderer-b')
 
-  assert.throws(() => manager.assertBindingOwner('bb-a', owner), /active watch/i)
+  assert.deepEqual(await manager.stopMatchingActiveWatch('bb-a', owner), {
+    ok: true,
+    stopped: false,
+  })
 
-  await manager.startWatch('bb-a', new FakePort('a'), owner)
+  const sub = await manager.startWatch('bb-a', new FakePort('a'), owner)
+  await manager.stopWatch(sub.subscriptionId, owner)
 
-  assert.equal(manager.assertBindingOwner('bb-a', owner), true)
-  assert.throws(() => manager.assertBindingOwner('bb-b', owner), /binding owner/i)
-  assert.throws(() => manager.assertBindingOwner('bb-a', foreign), /binding owner/i)
-  assert.throws(() => manager.assertBindingOwner('bb-a', sender('evil', 'https://evil.test/')), /untrusted/i)
+  assert.deepEqual(await manager.stopMatchingActiveWatch('bb-a', owner), {
+    ok: true,
+    stopped: false,
+  })
+})
+
+test('open-real-window cleanup ignores a mismatched active watch', async () => {
+  const manager = makeManager()
+  const owner = sender('renderer-a')
+  const port = new FakePort('b')
+  const sub = await manager.startWatch('bb-b', port, owner)
+
+  assert.deepEqual(await manager.stopMatchingActiveWatch('bb-a', owner), {
+    ok: true,
+    stopped: false,
+  })
+  assert.equal(manager.active, sub)
+  assert.equal(manager.subscriptions.has(sub.subscriptionId), true)
+  assert.deepEqual(manager.events, [
+    ['start', 'bb-b', 'ws://private.test/devtools/page/b'],
+  ])
+})
+
+test('open-real-window cleanup stops only a matching active watch', async () => {
+  const manager = makeManager()
+  const owner = sender('renderer-a')
+  const sub = await manager.startWatch('bb-a', new FakePort('a'), owner)
+
+  assert.deepEqual(await manager.stopMatchingActiveWatch('bb-a', owner), {
+    ok: true,
+    stopped: true,
+    subscriptionId: sub.subscriptionId,
+  })
+  assert.equal(manager.active, null)
+  assert.equal(manager.subscriptions.size, 0)
+  assert.deepEqual(manager.events, [
+    ['start', 'bb-a', 'ws://private.test/devtools/page/a'],
+    ['stop', 'bb-a'],
+  ])
+})
+
+test('open-real-window cleanup rejects destroyed and untrusted senders before cleanup', async () => {
+  const manager = makeManager()
+  const destroyed = {
+    ...sender('renderer-a'),
+    isDestroyed: () => true,
+  }
+
+  await assert.rejects(() => manager.stopMatchingActiveWatch('bb-a', destroyed), /destroyed/i)
+  await assert.rejects(
+    () => manager.stopMatchingActiveWatch('bb-a', sender('evil', 'https://evil.test/')),
+    /untrusted/i,
+  )
 })
 
 test('normal stop paths do not mint open-real-window handoff leases', async () => {

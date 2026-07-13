@@ -2398,23 +2398,17 @@ secureHandle('browser:stop-watch', async (event, subscriptionId) => {
 
 secureHandle('browser:open-real-window', async (event, bindingId) => {
   const safeBindingId = assertShortText(bindingId, 'bindingId', 160)
-  const handoff = browserMediaManager.beginHandoff(safeBindingId, event.senderFrame)
-  try {
-    const bootstrap = await mainApiCall('POST', `/browser/bindings/${encodeURIComponent(safeBindingId)}/real-window-handoff`, {}, {
-      ensureReady: false,
-      timeoutMs: 5000,
-    })
-    await activateExactBrowserBindingTarget(bootstrap)
-    const claimed = browserMediaManager.consumeHandoffLease(safeBindingId, event.senderFrame, handoff.token)
-    await browserMediaManager.forceStopWatch(claimed.subscriptionId)
-    return {
-      ok: true,
-      browser_binding_id: safeBindingId,
-      pause_status: String(bootstrap?.pause_status || ''),
-    }
-  } catch (error) {
-    browserMediaManager.clearHandoffLease(handoff)
-    throw error
+  browserMediaManager.assertTrusted(event.senderFrame)
+  const bootstrap = await mainApiCall('POST', `/browser/bindings/${encodeURIComponent(safeBindingId)}/real-window-handoff`, {}, {
+    ensureReady: false,
+    timeoutMs: 5000,
+  })
+  await activateExactBrowserBindingTarget(bootstrap)
+  await browserMediaManager.stopMatchingActiveWatch(safeBindingId, event.senderFrame)
+  return {
+    ok: true,
+    browser_binding_id: safeBindingId,
+    pause_status: String(bootstrap?.pause_status || ''),
   }
 })
 
