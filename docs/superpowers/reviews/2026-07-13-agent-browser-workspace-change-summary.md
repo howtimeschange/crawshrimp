@@ -4,10 +4,10 @@
 
 - 工作区：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 - 分支：`codex/agent-browser-workspace`
-- 实现与修复基线 HEAD：`e465772f885b3e760b68873cc31b46108a7ca9f3`（本总结提交后 HEAD 会前移，reviewer 必须现场执行 `git rev-parse HEAD`）
+- 实现与最终双审 closure 基线 HEAD：`6ca2db365afd88372ea18d8d9a34852917e930c0`（本总结提交后 HEAD 会前移，reviewer 必须现场执行 `git rev-parse HEAD`）
 - 已合入的最新 `origin/main`：`95d549527891c377f1d82444c1f22d8736021baa`
 - main 合并提交：`4bb4d507da0347af893ff9a6c09eae0424b0bba7`
-- 实现基线审查范围：`origin/main..e465772f`，123 commits、190 files、约 `+48,356/-650`
+- 当前审查范围：`origin/main..6ca2db36`，132 commits、193 files、`+49,721/-661`
 - 完整 diff 包：在最终总结提交后，从实际 `BASE=$(git merge-base origin/main HEAD)` 到实际 `HEAD` 重新生成；不得使用旧的 `b6f1b8ab` 包。
 - 当前状态：未 push、未创建 PR、未回合 main。2026-07-13 重新 fetch 后 `origin/main` 仍为 `95d54952` 且已是分支祖先，因此同步为 no-op，没有制造空 merge commit。
 
@@ -244,9 +244,28 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 - 关键回归：`tests/test_agent_author_tools.py`、`test_agent_approval_orchestration.py`、`test_agent_attachments.py`、`test_agent_providers.py`、`test_task_instance_run_api.py` 及对应 App/Node 测试。
 - 提交范围：`1377f81e..e465772f`；任务级最终复审均为 `0 Critical / 0 Important`。
 
-## 4. 当前 fresh 验证证据
+### 3.14 最终双审 closure：产品审批链、公开审计上下文、global-unicast 与 preload fallback
 
-在 `HEAD=e465772f`、`origin/main=95d54952` 上重新执行：
+**问题**：在 `cd3d0076` 的独立 Codex/Grok 复核中仍确认四组有效边界缺口：产品 HTTP 审批决定绕过 `AgentService`，导致 Adapter 安装 waiter 不会被正确唤醒且 `allow_session` 可误入；Main→Renderer 审批 DTO 丢失公开 opaque binding 与安全 Adapter 审计信息；internet 直连 predicate 未拒绝 CGNAT 等所有 non-global 地址；preload fallback 可从 query/localStorage/status 接受任意 API base，并曾允许绝对 request URL 携带本地 API token 或 provider body。
+
+**解决**：
+
+- 产品审批路由统一调用 `AgentService.decide_approval()`；安装审批的 allow/reject/invalid decision 与真实 waiter/副作用保持一致，普通审批仍只返回 public DTO。
+- `browser_binding_id` 作为公开 opaque identifier 贯通 Main sanitizer、event reducer 与 Browser Workspace；Adapter 审批只公开 `adapter_id`、`version`、安全相对 `files` 和服务端 `content_hash`，并在 Python、JavaScript 和显示层过滤绝对路径、遍历、Windows 路径、URL、控制字符与私有 hash/generation/nonce/credential。
+- internet direct egress 改为只接受 `ipaddress.ip_address(address).is_global`；CGNAT literal/resolver 均拒绝，同时 loopback proxy 仍在目标 DNS 前返回，不受本机 Fake-IP 影响。
+- 新增 preload URL 安全 helper：只接受带显式有效端口的 `http://127.0.0.1`、`http://localhost`、`http://[::1]`；拒绝任意 scheme absolute URL、scheme-relative 与反斜杠 request path；unsafe query/storage/status 不得持久化，unsafe stored base 立即删除，且 URL 必须在取 token、序列化 body、fetch 前完成验证。
+
+**改动点**：
+
+- 审批产品链：`core/api_server.py`、`core/agent/service.py`、`tests/test_agent_author_tools.py`、`tests/test_agent_approvals.py`。
+- 公开 DTO/UI：`core/agent/event_dto.py`、`app/src/agentEventsMain.js`、`app/src/agentEventDto.js`、`app/src/renderer/components/AgentApprovalCard.vue` 及对应 Python/Node/UI 测试。
+- Provider 网络：`core/agent/provider_network.py`、`tests/test_agent_provider_network.py`。
+- Preload fallback：`app/src/preloadApiSecurity.js`、`app/src/preloadApiSecurity.test.js`、`app/src/preload.js`。
+- 计划与提交：`docs/superpowers/plans/2026-07-13-agent-browser-workspace-final-dual-review-closure.md`；`422cb2cc..6ca2db36`。四个任务最终复审均为规格符合、质量 Approved、`0 Critical / 0 Important / 0 Minor`。
+
+## 4. 当前验证证据与待跑门槛
+
+最近一次完整全量基线是在 `HEAD=e465772f`、`origin/main=95d54952` 上重新执行：
 
 - Python：`851` passed，`1` skipped。
 - 根目录 Node：`868/868` passed。
@@ -260,7 +279,18 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 - 最新 main 包含关系：`git merge-base --is-ancestor origin/main HEAD` exit `0`。
 - tracked 工作区 clean；仅 `.crawshrimp-dev-agent-browser/` 与 `.electron-user-data-agent-browser/` 两个受保护运行目录未跟踪。
 
-较早基线的真实 Electron 验收覆盖过 provider 保存/刷新、流式回复、附件矩阵、expanded/collapsed/narrow 布局、精确目标接管与 macOS 30 分钟 Screencast/CPU/RSS。当前 `e465772f` 的五项人工回归（Key 保存、消息 structured clone、窄窗 composer、footer selector、附件预览/删除）在生成本总结时仍因 Mac 锁屏待补；不得把旧证据冒充当前 HEAD 的 fresh UI 证据。历史证据见：
+最终 closure 在 `HEAD=6ca2db36` 上已有以下 fresh 聚焦证据：
+
+- 审批产品链：Python `55/55`。
+- Approval DTO/UI：Node `25/25`、Python `27/27`、当时 App 全量 `408/408`。
+- Provider global-unicast：Python provider/API `61/61`。
+- Preload fallback：Node preload/security/navigation `25/25`。
+- 四任务均经过独立任务 reviewer 的规格/质量双门槛；最终均为 `0 Critical / 0 Important / 0 Minor`。
+- `git diff --check "$(git merge-base origin/main HEAD)"..HEAD`：PASS；`origin/main` 仍为当前分支祖先。
+
+`6ca2db36` 的完整 Python、Root Node、App、audit、Vite、Worker、build gates、fresh arm64 package、packaged Worker self-test、strict codesign 和当前 Electron 五项实机验收将在本轮 Codex/Grok clean-room 审查及任何有效修复完成后统一重跑。上述 `e465772f` 全量结果是已验证基线，不得冒充当前 HEAD 的最终 fresh 全量证据。
+
+较早基线的真实 Electron 验收覆盖过 provider 保存/刷新、流式回复、附件矩阵、expanded/collapsed/narrow 布局、精确目标接管与 macOS 30 分钟 Screencast/CPU/RSS。当前 `6ca2db36` 的五项人工回归（Key 保存、消息 structured clone、窄窗 composer、footer selector、附件预览/删除）在生成本总结时尚待本轮补测；不得把旧证据冒充当前 HEAD 的 fresh UI 证据。历史证据见：
 
 - `docs/superpowers/verification/2026-07-12-agent-browser-workspace.md`
 - `.superpowers/sdd/clean-room-remediation-live-acceptance.md`
@@ -289,6 +319,10 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 8. build gates 是否检查真实产物而非只检查源码字符串；notice 只可称 smoke gate。
 9. 合并 `main` 的四个冲突文件是否同时保留 update/titlebar/key 状态与 Agent/Browser 行为。
 10. `author.install_adapter` 是否只接受服务端 descriptor/hash，等待人类 `allow_once`，并在 reject/expire/cancel/interrupt/late allow/重复调用下保持零副作用。
+11. HTTP/UI 审批决定是否始终经 `AgentService.decide_approval()`，普通与安装审批是否都只返回 public DTO 且正确终结 waiter。
+12. `browser_binding_id` 是否作为公开 opaque id 保留，同时 Adapter files/content hash 是否经过 Python、Main/Renderer 和显示层的同等过滤。
+13. Provider internet direct route 是否只接受 global-unicast，且 loopback proxy 分支仍完全跳过目标 DNS。
+14. preload fallback 是否只能连接显式端口 loopback HTTP，是否在读取 token/序列化 provider body 前拒绝 unsafe base 与所有 absolute request URL，并清除不安全 stored state。
 
 ## 7. 审查与修复规则
 

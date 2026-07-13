@@ -6,7 +6,7 @@
 
 - Worktree：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 - Branch：`codex/agent-browser-workspace`
-- 实现与修复基线 HEAD：`e465772f885b3e760b68873cc31b46108a7ca9f3`（交接文档提交后 HEAD 会前移，必须现场重取）
+- 实现与最终双审 closure 基线 HEAD：`6ca2db365afd88372ea18d8d9a34852917e930c0`（交接文档提交后 HEAD 会前移，必须现场重取）
 - 当前记录 `origin/main`：`95d549527891c377f1d82444c1f22d8736021baa`
 - 完整审查包：使用 controller 在 dispatch 时提供的最新绝对路径；如果路径或 HEAD 不一致，运行 Superpowers `review-package "$BASE" HEAD` 重新生成，不得使用旧的 `b6f1b8ab` 包。
 - 改动总结：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace/docs/superpowers/reviews/2026-07-13-agent-browser-workspace-change-summary.md`
@@ -41,6 +41,7 @@ git diff --check "$BASE"..HEAD
 - `docs/superpowers/plans/2026-07-12-agent-browser-workspace.md`
 - `docs/superpowers/plans/2026-07-13-agent-browser-workspace-clean-room-remediation.md`
 - `docs/superpowers/plans/2026-07-13-agent-browser-workspace-dual-review-remediation.md`
+- `docs/superpowers/plans/2026-07-13-agent-browser-workspace-final-dual-review-closure.md`
 - `docs/superpowers/specs/2026-07-12-crawshrimp-agent-runtime-design.md`
 - `docs/superpowers/specs/2026-07-12-crawshrimp-browser-workspace-design.md`
 - `docs/superpowers/specs/2026-07-12-agent-browser-workspace-ui-brief.md`
@@ -56,6 +57,7 @@ git diff --check "$BASE"..HEAD
 - direct/proxy/HTTP CONNECT/redirect/DNS/Fake-IP/credential-origin 是否 fail-closed 且不过度拒绝。
 - 重叠 turn 的 `AsyncLocalStorage` provider route 与 Gateway unrouted fetch 是否隔离。
 - custom provider compat/config 更新、模型刷新、测试、1XM flat tool choice 是否正确。
+- internet direct route 是否对 literal/resolver 地址都只允许 global-unicast；CGNAT、benchmark/Fake-IP、private/reserved 等 non-global 地址必须拒绝，而 loopback proxy route 不得提前解析目标 DNS。
 
 ### B. 工具、Policy、审批、prepared intent
 
@@ -65,6 +67,8 @@ git diff --check "$BASE"..HEAD
 - approval/evidence 是否绑定 args hash、nonce、session/turn、binding、runtime/target generation。
 - session grant 是否会跨错误 session、provider、evidence 或不可逆操作复用。
 - `author.install_adapter` 是否只信任服务端计算的 descriptor/hash，真实等待人类 `allow_once`，批准后立即复验；`allow_session`、reject、expire、cancel、interrupt、late allow、重复调用是否均 fail-closed/no-overwrite。
+- 产品 HTTP/UI 审批决定是否统一进入 `AgentService.decide_approval()`；普通审批响应是否仍经 public DTO，安装审批是否正确唤醒/终结 waiter。
+- Adapter 审批公开上下文是否仅包含 opaque `browser_binding_id`、`adapter_id`、`version`、安全相对 `files` 与服务端 `content_hash`，并在 Python/Main/Renderer/UI 同时拒绝路径、URL、控制字符、nonce、generation、credential 和私有 hash。
 
 ### C. BrowserBinding、CDP、并发、Screencast
 
@@ -81,6 +85,7 @@ git diff --check "$BASE"..HEAD
 - public status/event/approval/binding/attachment 是否采用 allowlist。
 - 不得泄露 key、token、绝对路径、CDP websocket、target id、runtime/target generation、PID/profile 等私有字段。
 - preload 是否只暴露产品级安全 API，不能暴露任意 CDP/media bootstrap。
+- preload token-bearing HTTP fallback 是否只接受带显式有效端口的 `http://127.0.0.1`、`http://localhost`、`http://[::1]`；unsafe query/storage/status 必须忽略或删除，任意 absolute/scheme-relative/backslash request URL 必须在取 token、序列化 body 和 fetch 前拒绝。
 - unknown event 与 approval hydration 是否在保留安全业务字段时递归剥离 snake/camel/mixed private key，并保持 structured-clone safe。
 
 ### E. 附件与 UI 产品语义
@@ -125,9 +130,9 @@ node dist/agent-worker/index.cjs --self-test
 node scripts/agent-build-gates.js
 ```
 
-当前预期：Python `851` passed / `1` skipped，Root Node `868/868`，App `405/405`，audit `0`，Vite/Worker/build gates、fresh packaged Worker self-test 与 macOS strict codesign PASS。结果不同必须报告，不得自行掩盖。
+最近一次完整全量基线 `e465772f` 的结果是：Python `851` passed / `1` skipped，Root Node `868/868`，App `405/405`，audit `0`，Vite/Worker/build gates、fresh packaged Worker self-test 与 macOS strict codesign PASS。当前 `6ca2db36` 只完成了 closure 聚焦门槛：审批 Python `55/55`，DTO Node `25/25` + Python `27/27` + 当时 App `408/408`，Provider Python `61/61`，preload Node `25/25`。完整 current-HEAD 全量将在双审及任何有效修复后统一重跑；不得把旧基线数量冒充当前 HEAD 的 fresh 全量。
 
-当前实现基线的 fresh Electron 五项人工回归在 prompt 更新时因 Mac 锁屏待补。旧验收可以作历史参考，但不得作为当前 HEAD 的 fresh UI 通过证据；如审查发生在解锁与补测之后，以 controller 的最新验收报告为准。
+当前 `6ca2db36` 的 fresh Electron 五项人工回归在 prompt 更新时尚待本轮补测。旧验收可以作历史参考，但不得作为当前 HEAD 的 fresh UI 通过证据；如审查发生在补测之后，以 controller 的最新验收报告为准。
 
 ## 报告格式
 
