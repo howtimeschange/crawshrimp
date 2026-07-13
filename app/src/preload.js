@@ -261,6 +261,7 @@ contextBridge.exposeInMainWorld('cs', {
   agent: Object.freeze({
     createSession: payload => ipcRenderer.invoke('agent:create-session', payload || {}),
     startTurn: (sessionId, payload) => ipcRenderer.invoke('agent:start-turn', sessionId, payload || {}),
+    selectAttachments: sessionId => ipcRenderer.invoke('agent:select-attachments', sessionId),
     cancelTurn: turnId => ipcRenderer.invoke('agent:cancel-turn', turnId),
     listEvents: (turnId, after = 0) => ipcRenderer.invoke('agent:list-events', turnId, after),
     decideApproval: (approvalId, decision) => ipcRenderer.invoke('agent:decide-approval', approvalId, decision),

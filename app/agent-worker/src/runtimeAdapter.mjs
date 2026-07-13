@@ -72,6 +72,40 @@ function validateCredentialSelection(input) {
   return { credentials, selectedCredential }
 }
 
+function validateAttachmentRef(ref = {}, turnId = '') {
+  const serialized = JSON.stringify(ref)
+  if (/(^|")(\w*path\w*)"\s*:/.test(serialized)) {
+    throw new Error('Bootstrap attachment refs must not include filesystem path fields')
+  }
+  const attachmentId = String(ref.attachment_id || '')
+  if (!/^att_[A-Za-z0-9_-]{20,}$/.test(attachmentId)) {
+    throw new Error('Bootstrap attachment id is invalid')
+  }
+  const refTurnId = String(ref.turn_id || '')
+  if (turnId && refTurnId && refTurnId !== String(turnId)) {
+    throw new Error('Bootstrap attachment turn binding mismatch')
+  }
+  const read = ref.read && typeof ref.read === 'object' ? ref.read : {}
+  if (!String(read.endpoint || '').startsWith(`/agent/worker/turns/${encodeURIComponent(refTurnId || turnId)}/attachments/${encodeURIComponent(attachmentId)}/inspect`)) {
+    throw new Error('Bootstrap attachment read endpoint is invalid')
+  }
+  return {
+    attachment_id: attachmentId,
+    session_id: String(ref.session_id || ''),
+    turn_id: refTurnId || String(turnId || ''),
+    sanitized_name: String(ref.sanitized_name || ''),
+    media_type: String(ref.media_type || ''),
+    size: Math.max(0, Number(ref.size || 0) || 0),
+    sha256: String(ref.sha256 || ''),
+    state: String(ref.state || ''),
+    read: {
+      endpoint: String(read.endpoint || ''),
+      max_bytes: Math.max(0, Number(read.max_bytes || 0) || 0),
+      token_ref: String(read.token_ref || 'turn_worker_token'),
+    },
+  }
+}
+
 export function adaptProviderPayload(providerId, payload) {
   if (providerId !== '1xm') return payload
   const choice = payload?.tool_choice
@@ -88,11 +122,14 @@ export function validateBootstrap(input = {}) {
   }
   if (!input.provider?.id) throw new Error('Bootstrap provider is required')
   const { credentials, selectedCredential } = validateCredentialSelection(input)
+  const attachments = (Array.isArray(input.attachments) ? input.attachments : [])
+    .map((ref) => validateAttachmentRef(ref, input.turnId || input.turn_id || input.turn?.turn_id || ''))
   return {
     ...input,
     tools,
     credentials,
     selectedCredential,
+    attachments,
   }
 }
 
@@ -111,6 +148,13 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
 
     const toolResults = []
     let toolRounds = 0
+    const readAttachment = async (attachmentId, options = {}) => {
+      const ref = safeBootstrap.attachments.find((item) => item.attachment_id === String(attachmentId || ''))
+      if (!ref) throw new Error(`Attachment was not supplied by Gateway: ${attachmentId}`)
+      const maxBytes = Math.min(Number(options.maxBytes ?? options.max_bytes ?? ref.read.max_bytes ?? 0) || 0, ref.read.max_bytes || 0)
+      if (!gateway.inspectAttachment) throw new Error('Gateway attachment inspect is unavailable')
+      return gateway.inspectAttachment(ref.attachment_id, { maxBytes, endpoint: ref.read.endpoint })
+    }
     try {
       while (!state.aborted) {
         const stream = provider.stream({
@@ -118,6 +162,8 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           messages,
           tools: safeBootstrap.tools,
           toolResults: [...toolResults],
+          attachments: safeBootstrap.attachments,
+          readAttachment,
           signal: controller.signal,
         })
         let sawToolCall = false

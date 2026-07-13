@@ -173,6 +173,77 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.assertLessEqual(len(first[1]["tools"]), 15)
         self.assertNotIn("secret", json.dumps(first[1], ensure_ascii=False).lower())
 
+    def test_attachment_api_stages_safe_dtos_binds_turn_and_worker_inspects_without_paths(self):
+        source = self.root / "safe upload.txt"
+        source.write_text("hello via api", encoding="utf-8")
+
+        staged = self._api_request(
+            "POST",
+            f"/agent/sessions/{self.session['session_id']}/attachments",
+            {"paths": [str(source)]},
+        )
+        self.assertEqual(staged[0], 200)
+        self.assertEqual(len(staged[1]["attachments"]), 1)
+        attachment = staged[1]["attachments"][0]
+        self.assertEqual(attachment["session_id"], self.session["session_id"])
+        self.assertEqual(attachment["sanitized_name"], "safe-upload.txt")
+        self.assertNotIn(str(self.root), json.dumps(staged[1], ensure_ascii=False))
+
+        created = self._api_request(
+            "POST",
+            "/agent/turns",
+            {
+                "session_id": self.session["session_id"],
+                "content": "inspect attachment",
+                "mode": "auto",
+                "model": self.session["model_ref"],
+                "attachment_ids": [attachment["attachment_id"]],
+            },
+        )
+        self.assertEqual(created[0], 200)
+        self.assertEqual(created[1]["attachment_refs"][0]["attachment_id"], attachment["attachment_id"])
+        self.assertNotIn("path", json.dumps(created[1], ensure_ascii=False).lower())
+
+        token = self.service.issue_worker_token(created[1]["turn_id"], process_id="worker-attachment")["token"]
+        bootstrap = self.service.worker_bootstrap(created[1]["turn_id"], token)
+        self.assertEqual(bootstrap["attachments"][0]["attachment_id"], attachment["attachment_id"])
+        self.assertNotIn(str(self.root), json.dumps(bootstrap, ensure_ascii=False))
+
+        headers = [(b"x-crawshrimp-worker-token", token.encode("utf-8")), (b"content-type", b"application/json")]
+        inspected = self._api_request(
+            "POST",
+            f"/agent/worker/turns/{created[1]['turn_id']}/attachments/{attachment['attachment_id']}/inspect",
+            {"max_bytes": 64},
+            headers=headers,
+        )
+        self.assertEqual(inspected[0], 200)
+        self.assertEqual(inspected[1]["content"]["text"], "hello via api")
+        self.assertNotIn(str(self.root), json.dumps(inspected[1], ensure_ascii=False))
+
+    def test_attachment_api_rejects_cross_session_turn_binding(self):
+        source = self.root / "owned.txt"
+        source.write_text("owned", encoding="utf-8")
+        staged = self._api_request(
+            "POST",
+            f"/agent/sessions/{self.session['session_id']}/attachments",
+            {"paths": [str(source)]},
+        )
+        other_session = self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+
+        created = self._api_request(
+            "POST",
+            "/agent/turns",
+            {
+                "session_id": other_session["session_id"],
+                "content": "bad bind",
+                "mode": "auto",
+                "model": other_session["model_ref"],
+                "attachment_ids": [staged[1]["attachments"][0]["attachment_id"]],
+            },
+        )
+
+        self.assertEqual(created[0], 400)
+
     def test_bootstrap_includes_only_selected_provider_runtime_config_and_plaintext_credential(self):
         self.service.store_credential("1xm", "sk-onexm-secret")
         token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]

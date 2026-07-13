@@ -1366,6 +1366,23 @@ async function protectAgentEventsForRenderer(events = []) {
   return { ...events, events: protectedEvents }
 }
 
+function protectAgentAttachmentForRenderer(item = {}) {
+  return {
+    attachment_id: String(item.attachment_id || ''),
+    session_id: String(item.session_id || ''),
+    sanitized_name: String(item.sanitized_name || ''),
+    media_type: String(item.media_type || ''),
+    size: Number(item.size || 0) || 0,
+    sha256: String(item.sha256 || ''),
+    state: String(item.state || ''),
+  }
+}
+
+function protectAgentAttachmentsForRenderer(payload = {}) {
+  const attachments = Array.isArray(payload?.attachments) ? payload.attachments : []
+  return { attachments: attachments.map(protectAgentAttachmentForRenderer).filter(item => item.attachment_id) }
+}
+
 const browserMediaManager = new BrowserMediaManager({
   fetchMediaBootstrap: bindingId => mainApiCall('POST', `/browser/bindings/${encodeURIComponent(bindingId)}/media-bootstrap`, {}, {
     ensureReady: false,
@@ -2440,6 +2457,7 @@ secureHandle('agent:start-turn', async (_, sessionId, payload = {}) => {
       content: assertShortText(body.content || body.message || 'start', 'content', 20000),
       mode: String(body.mode || 'auto'),
       model,
+      attachment_ids: Array.isArray(body.attachment_ids) ? body.attachment_ids.map(item => String(item || '').trim()).filter(Boolean) : [],
     })
     const processId = crypto.randomUUID()
     const issued = await apiCall('POST', `/agent/turns/${encodeURIComponent(turn.turn_id)}/worker-token`, {
@@ -2456,6 +2474,24 @@ secureHandle('agent:start-turn', async (_, sessionId, payload = {}) => {
   const queued = agentTurnStartQueue.then(run, run)
   agentTurnStartQueue = queued.catch(() => {})
   return queued
+})
+
+secureHandle('agent:select-attachments', async (_, sessionId) => {
+  const safeSessionId = assertShortText(sessionId, 'sessionId', 160)
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: '选择附件',
+    properties: ['openFile', 'multiSelections'],
+    filters: [
+      { name: 'Agent attachments', extensions: ['png', 'jpg', 'jpeg', 'webp', 'pdf', 'txt', 'md', 'csv', 'xlsx'] },
+    ],
+  })
+  if (result.canceled || !Array.isArray(result.filePaths) || result.filePaths.length === 0) {
+    return { attachments: [] }
+  }
+  const payload = await apiCall('POST', `/agent/sessions/${encodeURIComponent(safeSessionId)}/attachments`, {
+    paths: result.filePaths.slice(0, 10),
+  })
+  return protectAgentAttachmentsForRenderer(payload)
 })
 
 secureHandle('agent:cancel-turn', async (_, turnId) => {

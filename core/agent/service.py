@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from core.agent.approvals import ApprovalService
+from core.agent.attachments import AttachmentService, AttachmentValidationError
 from core.agent.capabilities.chrome import ChromeCapabilities
 from core.agent.capabilities.data import DataCapabilities
 from core.agent.capabilities.author import AuthorCapabilities
@@ -96,6 +97,7 @@ class AgentService:
             self.providers = ProviderService(store, self.data_root, environ=provider_environ)
         else:
             self.providers = ProviderService(store, self.data_root, resolver=resolver, environ=provider_environ)
+        self.attachments = AttachmentService(store, self.data_root)
 
     def close(self) -> None:
         self.store.close()
@@ -119,8 +121,26 @@ class AgentService:
     def create_session(self, mode: str, model_ref: ModelRef | dict) -> dict:
         return self.store.create_session(mode, model_ref)
 
-    def create_turn(self, session_id: str, content: str, mode: str, model_ref: ModelRef | dict) -> dict:
-        return self.store.create_turn(session_id, content, mode, model_ref)
+    def create_turn(
+        self,
+        session_id: str,
+        content: str,
+        mode: str,
+        model_ref: ModelRef | dict,
+        attachment_ids: list[str] | None = None,
+    ) -> dict:
+        if attachment_ids:
+            self.attachments.validate_for_new_turn(session_id, attachment_ids)
+        turn = self.store.create_turn(session_id, content, mode, model_ref)
+        if attachment_ids:
+            turn["attachment_refs"] = self.attachments.bind_turn_attachments(
+                session_id,
+                turn["turn_id"],
+                attachment_ids,
+            )
+        else:
+            turn["attachment_refs"] = []
+        return turn
 
     def get_turn(self, turn_id: str) -> dict:
         return self.store.get_turn(turn_id)
@@ -185,8 +205,15 @@ class AgentService:
                 for tool in tools[:15]
             ],
             "selected_credential": selected_credential,
+            "attachments": self.attachments.list_turn_refs(turn_id, worker_token_ref="turn_worker_token"),
             "expires_at": binding["expires_at"],
         }
+
+    def stage_attachments(self, session_id: str, paths: list[str | Path]) -> list[dict]:
+        return self.attachments.stage_paths(session_id, paths)
+
+    def inspect_attachment_for_worker(self, attachment_id: str, turn_id: str, token: str, max_bytes: int = 1048576) -> dict:
+        return self.attachments.inspect_for_worker(attachment_id, turn_id, token, max_bytes=max_bytes)
 
     def append_worker_event(self, turn_id: str, token: str, event: dict) -> dict:
         self.store.validate_worker_token(token, turn_id)
@@ -216,7 +243,7 @@ class AgentService:
         for intent in intents:
             await self._terminalize_prepared_intent(intent, target, reason)
         try:
-            return self.store.transition_turn(
+            result = self.store.transition_turn(
                 turn_id,
                 {"queued", "running", "awaiting_approval"},
                 target,
@@ -226,6 +253,8 @@ class AgentService:
                 },
                 revoke_worker_tokens=True,
             )
+            self.attachments.cleanup_terminal_turn(turn_id)
+            return result
         except AgentStateConflict:
             self.store.revoke_worker_tokens_for_turn(turn_id)
             return self.store.get_turn(turn_id)
@@ -241,13 +270,15 @@ class AgentService:
         if target == "completed":
             self._assert_turn_script_runs_terminal_success(turn_id)
         known_secrets = self._known_provider_secrets(turn)
-        return self.store.transition_turn(
+        result = self.store.transition_turn(
             turn_id,
             {"queued", "running", "awaiting_approval"},
             target,
             _redact_secret({**turn.get("checkpoint", {}), **(checkpoint or {})}, known_secrets),
             revoke_worker_tokens=True,
         )
+        self.attachments.cleanup_terminal_turn(turn_id)
+        return result
 
     def _known_provider_secrets(self, turn: dict) -> list[str]:
         try:

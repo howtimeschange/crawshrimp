@@ -60,6 +60,18 @@ export class GatewayClient {
     })
   }
 
+  async inspectAttachment(_attachmentId, { endpoint, maxBytes = 1048576, signal } = {}) {
+    const safeEndpoint = String(endpoint || '')
+    if (!safeEndpoint.startsWith('/agent/worker/turns/') || !safeEndpoint.includes('/attachments/')) {
+      throw new Error('Attachment inspect endpoint is invalid')
+    }
+    return this.#request(safeEndpoint, {
+      method: 'POST',
+      body: JSON.stringify({ max_bytes: maxBytes }),
+      signal,
+    })
+  }
+
   async #request(path, init = {}, options = {}) {
     const timeoutMs = options.timeoutMs ?? this.timeoutMs
     const timeout = combineAbortSignals(init.signal, timeoutMs)

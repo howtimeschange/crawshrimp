@@ -300,6 +300,23 @@ class AgentStore:
                     expires_at TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS agent_attachments (
+                    attachment_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    turn_id TEXT REFERENCES agent_turns(turn_id) ON DELETE SET NULL,
+                    sanitized_name TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'staged',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_attachments_session
+                    ON agent_attachments(session_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_agent_attachments_turn
+                    ON agent_attachments(turn_id, created_at);
                 CREATE TABLE IF NOT EXISTS agent_run_refs (
                     run_ref TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
@@ -361,6 +378,8 @@ class AgentStore:
             self._ensure_column(conn, "agent_worker_tokens", "token_digest", "TEXT")
             self._ensure_column(conn, "agent_worker_tokens", "scope", "TEXT NOT NULL DEFAULT 'agent_worker'")
             self._ensure_column(conn, "agent_worker_tokens", "revoked_at", "TEXT")
+            self._ensure_column(conn, "agent_attachments", "turn_id", "TEXT")
+            self._ensure_column(conn, "agent_attachments", "state", "TEXT NOT NULL DEFAULT 'staged'")
             self._ensure_column(conn, "agent_capability_refs", "claimed_at", "TEXT")
             self._ensure_column(conn, "agent_capability_refs", "claim_owner", "TEXT")
             self._ensure_column(conn, "agent_egress_providers", "fields_json", "TEXT NOT NULL DEFAULT '[]'")
@@ -468,6 +487,184 @@ class AgentStore:
             )
             self.append_event(turn_id, "turn_created", {"status": "queued"}, conn=conn)
         return self.get_turn(turn_id)
+
+    def new_attachment_id(self) -> str:
+        return f"att_{uuid4().hex}{uuid4().hex[:8]}"
+
+    def create_attachment(
+        self,
+        attachment_id: str,
+        session_id: str,
+        sanitized_name: str,
+        media_type: str,
+        size: int,
+        sha256: str,
+        relative_path: str,
+    ) -> dict:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_attachments(
+                    attachment_id, session_id, turn_id, sanitized_name, media_type,
+                    size, sha256, relative_path, state, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    attachment_id,
+                    session_id,
+                    None,
+                    sanitized_name,
+                    media_type,
+                    int(size),
+                    sha256,
+                    relative_path,
+                    "staged",
+                    now,
+                    now,
+                ),
+            )
+        return self.get_attachment(attachment_id)
+
+    def get_attachment(self, attachment_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_attachments WHERE attachment_id=?",
+                (attachment_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(attachment_id)
+        return self._attachment_from_row(row)
+
+    def list_session_attachments(self, session_id: str) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM agent_attachments
+                WHERE session_id=?
+                ORDER BY created_at ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        return [self._attachment_from_row(row) for row in rows]
+
+    def list_turn_attachments(self, turn_id: str) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM agent_attachments
+                WHERE turn_id=?
+                ORDER BY created_at ASC
+                """,
+                (turn_id,),
+            ).fetchall()
+        return [self._attachment_from_row(row) for row in rows]
+
+    def bind_turn_attachments(
+        self,
+        session_id: str,
+        turn_id: str,
+        attachment_ids: list[str],
+        allow_reuse: bool = False,
+    ) -> list[dict]:
+        ids = [str(item or "").strip() for item in (attachment_ids or []) if str(item or "").strip()]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate attachment ids are not allowed")
+        if len(ids) > 10:
+            raise ValueError("at most 10 attachments are allowed")
+        if not ids:
+            return []
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            turn = conn.execute("SELECT * FROM agent_turns WHERE turn_id=?", (turn_id,)).fetchone()
+            if turn is None:
+                raise KeyError(turn_id)
+            if turn["session_id"] != session_id:
+                raise PermissionError("turn session mismatch")
+            rows = conn.execute(
+                f"SELECT * FROM agent_attachments WHERE attachment_id IN ({','.join('?' for _ in ids)})",
+                ids,
+            ).fetchall()
+            by_id = {row["attachment_id"]: row for row in rows}
+            for attachment_id in ids:
+                row = by_id.get(attachment_id)
+                if row is None:
+                    raise KeyError(attachment_id)
+                if row["session_id"] != session_id:
+                    raise PermissionError("attachment session mismatch")
+                if row["state"] == "deleted":
+                    raise PermissionError("attachment has been deleted")
+                existing_turn = str(row["turn_id"] or "")
+                if existing_turn and existing_turn != turn_id and not allow_reuse:
+                    raise PermissionError("attachment already bound to a turn")
+                conn.execute(
+                    """
+                    UPDATE agent_attachments
+                    SET turn_id=?, state='bound', updated_at=?
+                    WHERE attachment_id=?
+                    """,
+                    (turn_id, now, attachment_id),
+                )
+            result_rows = conn.execute(
+                f"SELECT * FROM agent_attachments WHERE attachment_id IN ({','.join('?' for _ in ids)})",
+                ids,
+            ).fetchall()
+        by_id = {row["attachment_id"]: self._attachment_from_row(row) for row in result_rows}
+        return [by_id[attachment_id] for attachment_id in ids]
+
+    def validate_staged_attachments_for_session(self, session_id: str, attachment_ids: list[str]) -> None:
+        ids = [str(item or "").strip() for item in (attachment_ids or []) if str(item or "").strip()]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate attachment ids are not allowed")
+        if len(ids) > 10:
+            raise ValueError("at most 10 attachments are allowed")
+        if not ids:
+            return
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM agent_attachments WHERE attachment_id IN ({','.join('?' for _ in ids)})",
+                ids,
+            ).fetchall()
+        by_id = {row["attachment_id"]: row for row in rows}
+        for attachment_id in ids:
+            row = by_id.get(attachment_id)
+            if row is None:
+                raise KeyError(attachment_id)
+            if row["session_id"] != session_id:
+                raise PermissionError("attachment session mismatch")
+            if row["state"] == "deleted":
+                raise PermissionError("attachment has been deleted")
+            if row["turn_id"]:
+                raise PermissionError("attachment already bound to a turn")
+
+    def get_attachment_for_turn(self, attachment_id: str, turn_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM agent_attachments
+                WHERE attachment_id=? AND turn_id=? AND state='bound'
+                """,
+                (attachment_id, turn_id),
+            ).fetchone()
+        if row is None:
+            raise PermissionError("attachment turn binding mismatch")
+        return self._attachment_from_row(row)
+
+    def mark_attachment_deleted(self, attachment_id: str) -> dict:
+        now = _now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE agent_attachments
+                SET state='deleted', updated_at=?
+                WHERE attachment_id=?
+                """,
+                (now, attachment_id),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(attachment_id)
+        return self.get_attachment(attachment_id)
 
     def get_turn(self, turn_id: str) -> dict:
         with self._connect() as conn:
@@ -2020,6 +2217,21 @@ class AgentStore:
             "type": row["event_type"],
             "payload": _json_loads(row["payload_json"]),
             "created_at": row["created_at"],
+        }
+
+    def _attachment_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "attachment_id": row["attachment_id"],
+            "session_id": row["session_id"],
+            "turn_id": row["turn_id"] or "",
+            "sanitized_name": row["sanitized_name"],
+            "media_type": row["media_type"],
+            "size": int(row["size"] or 0),
+            "sha256": row["sha256"],
+            "relative_path": row["relative_path"],
+            "state": row["state"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
         }
 
     def _tool_call_from_row(self, row: sqlite3.Row) -> dict:

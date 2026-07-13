@@ -45,6 +45,7 @@ from core.agent.approvals import (
     ApprovalNotUsable,
     ApprovalStateConflict,
 )
+from core.agent.attachments import AttachmentValidationError
 from core.agent.capabilities.scripts import CapabilityBindingError
 from core.agent.models import AgentStateConflict, ModelRef, ToolInvocation
 from core.agent.providers import ProviderNetworkError, UnknownProviderError
@@ -5624,6 +5625,15 @@ class AgentTurnCreateRequest(BaseModel):
     content: str
     mode: str
     model: ModelRef
+    attachment_ids: list[str] = Field(default_factory=list)
+
+
+class AgentAttachmentStageRequest(BaseModel):
+    paths: list[str] = Field(default_factory=list)
+
+
+class AgentAttachmentInspectRequest(BaseModel):
+    max_bytes: int = 1048576
 
 
 class AgentCredentialRequest(BaseModel):
@@ -6782,9 +6792,21 @@ def create_agent_session(req: AgentSessionCreateRequest):
 @app.post("/agent/turns")
 def create_agent_turn(req: AgentTurnCreateRequest):
     try:
-        return _get_agent_service().create_turn(req.session_id, req.content, req.mode, req.model)
+        return _get_agent_service().create_turn(req.session_id, req.content, req.mode, req.model, req.attachment_ids)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent session not found") from exc
+    except (AttachmentValidationError, PermissionError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/agent/sessions/{session_id}/attachments")
+def stage_agent_attachments(session_id: str, req: AgentAttachmentStageRequest):
+    try:
+        return {"attachments": _get_agent_service().stage_attachments(session_id, req.paths)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent session not found") from exc
+    except AttachmentValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/agent/turns/{turn_id}")
@@ -6874,6 +6896,23 @@ def append_agent_worker_event(turn_id: str, req: AgentWorkerEventRequest, reques
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except (AgentIdempotencyConflict, AgentStateConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/agent/worker/turns/{turn_id}/attachments/{attachment_id}/inspect")
+def inspect_agent_worker_attachment(turn_id: str, attachment_id: str, req: AgentAttachmentInspectRequest, request: Request):
+    try:
+        return _get_agent_service().inspect_attachment_for_worker(
+            attachment_id,
+            turn_id,
+            _worker_token_from_request(request),
+            max_bytes=req.max_bytes,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent attachment not found") from exc
+    except (PermissionError, TimeoutError) as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=410, detail="agent attachment file is no longer available") from exc
 
 
 @app.post("/agent-worker/events")
