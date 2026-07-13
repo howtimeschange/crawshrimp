@@ -183,7 +183,7 @@ test('desktop classifies CDP health and refuses to spawn into an unknown occupie
 test('desktop launch-chrome IPC returns only public browser status', () => {
   const main = readRepoFile('app/src/main.js')
 
-  assert.match(main, /function buildPublicLaunchChromeResult\(result = \{\}\)/)
+  assert.match(main, /const \{ buildPublicDesktopStatus, buildPublicLaunchChromeResult \} = require\('\.\/desktopStatus'\)/)
   assert.match(main, /secureHandle\('launch-chrome', async \(_, customPath\) => buildPublicLaunchChromeResult\(await launchChrome\(customPath \|\| ''\)\)\)/)
   assert.doesNotMatch(main, /secureHandle\('launch-chrome', async \(_, customPath\) => launchChrome\(customPath \|\| ''\)\)/)
 })

@@ -32,7 +32,7 @@ const { createUpdateInstallCoordinator } = require('./updateInstallCoordinator')
 const { evaluateUpdatePlatform, resolveTestFeedUrl } = require('./updatePlatform')
 const { createAgentWorkerSupervisor } = require('./agentWorkerSupervisor')
 const { buildAgentWorkerEnv } = require('./agentWorkerProcess')
-const { buildPublicDesktopStatus } = require('./desktopStatus')
+const { buildPublicDesktopStatus, buildPublicLaunchChromeResult } = require('./desktopStatus')
 const { BrowserMediaManager } = require('./browserMediaManager')
 const APP_METADATA = require('../package.json')
 
@@ -1198,22 +1198,6 @@ async function performLaunchChrome(customPath = '') {
 }
 
 const launchChrome = createSingleFlightRecovery(performLaunchChrome)
-
-function buildPublicLaunchChromeResult(result = {}) {
-  const publicResult = {
-    ok: Boolean(result?.ok),
-    code: result?.code ? String(result.code) : '',
-    msg: result?.msg ? String(result.msg) : '',
-  }
-  const diagnostic = result?.diagnostic || null
-  if (diagnostic && typeof diagnostic === 'object') {
-    publicResult.diagnostic = {}
-    for (const key of ['ok', 'kind', 'message']) {
-      if (diagnostic[key] !== undefined && diagnostic[key] !== null) publicResult.diagnostic[key] = diagnostic[key]
-    }
-  }
-  return publicResult
-}
 
 // ── HTTP helper (call FastAPI) ─────────────────────────────────────────────────
 

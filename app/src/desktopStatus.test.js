@@ -1,7 +1,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 
-const { buildPublicDesktopStatus } = require('./desktopStatus')
+const { buildPublicDesktopStatus, buildPublicLaunchChromeResult } = require('./desktopStatus')
 
 test('buildPublicDesktopStatus excludes all tokens from renderer status', () => {
   const status = buildPublicDesktopStatus({
@@ -97,6 +97,33 @@ test('buildPublicDesktopStatus returns only renderer-safe status fields', () => 
     'cdpPort',
     'renderer-api-token',
   ]) {
+    assert.doesNotMatch(serialized, new RegExp(forbidden.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  }
+})
+
+test('buildPublicLaunchChromeResult sanitizes renderer-facing launch messages', () => {
+  const result = buildPublicLaunchChromeResult({
+    ok: false,
+    code: 'CDP_START_TIMEOUT',
+    msg: 'Chrome 已启动但 CDP 未就绪：profile /Users/private/profile ws://127.0.0.1:9222 token=secret-token target-a',
+    diagnostic: {
+      ok: false,
+      kind: 'timeout',
+      message: 'Chrome 未就绪',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/browser/private',
+      target_id: 'target-a',
+      profile_path: '/Users/private/profile',
+    },
+  })
+  const serialized = JSON.stringify(result)
+
+  assert.deepEqual(result, {
+    ok: false,
+    code: 'CDP_START_TIMEOUT',
+    msg: 'Chrome 已启动但 CDP 未就绪，请检查专用浏览器窗口是否正常打开。',
+    diagnostic: { ok: false, kind: 'timeout', message: 'Chrome 未就绪' },
+  })
+  for (const forbidden of ['/Users/private', 'ws://', 'secret-token', 'target-a', 'webSocketDebuggerUrl', 'profile_path']) {
     assert.doesNotMatch(serialized, new RegExp(forbidden.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   }
 })

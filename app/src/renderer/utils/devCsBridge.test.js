@@ -11,12 +11,16 @@ test('dev browser bridge installs only when preload bridge is missing', () => {
   assert.match(rendererEntry, /installDevCsBridge\(\)/)
 })
 
-test('dev browser bridge supports task instances and local API token header', () => {
+test('dev browser bridge supports task instances with memory-only local API token', () => {
   assert.match(source, /X-Crawshrimp-Token/)
   assert.match(source, /listTaskInstances/)
   assert.match(source, /createTaskInstance/)
   assert.match(source, /runTaskInstance/)
-  assert.match(source, /TOKEN_STORAGE_KEY = 'crawshrimp\.apiToken'/)
+  assert.doesNotMatch(source, /TOKEN_STORAGE_KEY/)
+  assert.doesNotMatch(source, /crawshrimp\.apiToken/)
+  assert.doesNotMatch(source, /localStorage\?\.setItem\(TOKEN_STORAGE_KEY/)
+  assert.match(source, /let apiTokenCache = ''/)
+  assert.match(source, /apiTokenCache = queryToken/)
   assert.match(source, /API_BASE_STORAGE_KEY = 'crawshrimp\.apiBase'/)
   assert.match(source, /crawshrimp_api_base/)
 })

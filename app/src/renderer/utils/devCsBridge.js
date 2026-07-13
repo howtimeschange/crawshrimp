@@ -1,11 +1,11 @@
 const DEFAULT_API_BASE = 'http://127.0.0.1:18765'
 const API_PORT_PROBE_RANGE = Array.from({ length: 11 }, (_, index) => 18765 + index)
-const TOKEN_STORAGE_KEY = 'crawshrimp.apiToken'
 const API_BASE_STORAGE_KEY = 'crawshrimp.apiBase'
 const LOCAL_PROMPT_LIBRARY_STORAGE_KEY = 'crawshrimp.localPromptLibraries.v1'
 const TOKEN_QUERY_KEYS = ['crawshrimp_token', 'api_token', 'token']
 const API_BASE_QUERY_KEYS = ['crawshrimp_api_base', 'api_base']
 let discoveredApiBase = ''
+let apiTokenCache = ''
 
 function isLocalRenderer() {
   if (typeof window === 'undefined') return false
@@ -59,14 +59,10 @@ function apiBase() {
 function apiToken() {
   const queryToken = readQueryValue(TOKEN_QUERY_KEYS)
   if (queryToken) {
-    try { window.localStorage?.setItem(TOKEN_STORAGE_KEY, queryToken) } catch {}
+    apiTokenCache = queryToken
     return queryToken
   }
-  try {
-    return String(window.localStorage?.getItem(TOKEN_STORAGE_KEY) || '').trim()
-  } catch {
-    return ''
-  }
+  return apiTokenCache
 }
 
 function devModeError(message) {
@@ -151,7 +147,7 @@ async function apiCall(method, path, body) {
   if (!response.ok) {
     const detail = payload?.detail || payload?.error || payload?.message || String(payload || response.statusText)
     if (response.status === 401) {
-      throw devModeError(`开发浏览器模式缺少本地 API token：请在 localStorage.${TOKEN_STORAGE_KEY} 写入当前 .crawshrimp-dev/api-token，或用 ?crawshrimp_token=... 打开页面`)
+      throw devModeError('开发浏览器模式缺少本地 API token：请使用 ?crawshrimp_token=... 打开页面，或配置 Vite 开发环境的一次性初始化。')
     }
     throw devModeError(detail)
   }
