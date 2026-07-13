@@ -376,6 +376,19 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(task.done())
         return task, approval
 
+    async def _decide_through_product_route(self, approval_id: str, decision: str):
+        from core import api_server
+
+        original = api_server.agent_service
+        api_server.agent_service = self.service
+        try:
+            return await api_server.decide_agent_approval(
+                approval_id,
+                api_server.AgentApprovalDecisionRequest(decision=decision),
+            )
+        finally:
+            api_server.agent_service = original
+
     def _runtime_adapter_dir(self, adapter_id: str) -> Path:
         return self.root / "adapters" / adapter_id
 
@@ -473,6 +486,58 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         self.assertFalse(self._runtime_adapter_dir("session-policy-agent").exists())
+
+    async def test_product_route_allow_once_wakes_install_waiter(self):
+        draft = await self._draft_valid_adapter("product-allow-agent")
+        task, approval = await self._start_install(
+            draft,
+            call_id="call-install-product-allow",
+            idem="idem-install-product-allow",
+        )
+
+        decided = await self._decide_through_product_route(approval["approval_id"], "allow_once")
+        result = await asyncio.wait_for(task, timeout=1)
+
+        self.assertEqual(decided["decision"], "allow_once")
+        self.assertEqual(result["output"]["adapter_id"], "product-allow-agent")
+        self.assertEqual(result["output"]["content_hash"], approval["artifact_hash"])
+        self.assertTrue(self._runtime_adapter_dir("product-allow-agent").exists())
+
+    async def test_product_route_reject_fails_install_waiter(self):
+        draft = await self._draft_valid_adapter("product-reject-agent")
+        task, approval = await self._start_install(
+            draft,
+            call_id="call-install-product-reject",
+            idem="idem-install-product-reject",
+        )
+
+        decided = await self._decide_through_product_route(approval["approval_id"], "reject")
+
+        self.assertEqual(decided["decision"], "reject")
+        with self.assertRaisesRegex(RuntimeError, "approval_rejected"):
+            await asyncio.wait_for(task, timeout=1)
+        self.assertFalse(self._runtime_adapter_dir("product-reject-agent").exists())
+
+    async def test_product_route_rejects_allow_session(self):
+        draft = await self._draft_valid_adapter("product-session-policy-agent")
+        task, approval = await self._start_install(
+            draft,
+            call_id="call-install-product-session-policy",
+            idem="idem-install-product-session-policy",
+        )
+
+        from fastapi import HTTPException
+
+        with self.assertRaises(HTTPException) as ctx:
+            await self._decide_through_product_route(approval["approval_id"], "allow_session")
+
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("allowed once", str(ctx.exception.detail))
+        self.assertFalse(task.done())
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(self._runtime_adapter_dir("product-session-policy-agent").exists())
 
     async def test_cancel_turn_terminalizes_pending_install_approval_before_late_allow(self):
         draft = await self._draft_valid_adapter("product-cancel-agent")

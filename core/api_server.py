@@ -7087,10 +7087,7 @@ def issue_agent_approval(req: AgentApprovalIssueRequest):
 async def decide_agent_approval(approval_id: str, req: AgentApprovalDecisionRequest):
     try:
         service = _get_agent_service()
-        if service.store.get_prepared_intent_by_approval(approval_id) is not None:
-            return await service.decide_approval(approval_id, req.decision)
-        decided = ApprovalService(service.store).decide(approval_id, req.decision)
-        return _public_agent_approval_decision_payload(decided, req.decision)
+        return await service.decide_approval(approval_id, req.decision)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent approval not found") from exc
     except ApprovalStateConflict as exc:
