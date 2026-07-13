@@ -79,15 +79,6 @@ watch(
       setEvidenceImageFromPayload(currentEvidence)
       return
     }
-    const artifactUrl = String(currentEvidence?.artifact_url || '')
-    if (!artifactUrl.startsWith('/agent/approval-evidence/')) return
-    try {
-      const payload = await window.cs?.agent?.readApprovalEvidence?.(artifactUrl)
-      if (token !== evidenceLoadToken) return
-      setEvidenceImageFromPayload(payload)
-    } catch {
-      if (token === evidenceLoadToken) revokeEvidenceImageUrl()
-    }
   },
   { immediate: true },
 )

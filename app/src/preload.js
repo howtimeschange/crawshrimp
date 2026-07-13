@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron')
 
 const DEFAULT_API_BASE = 'http://127.0.0.1:18765'
 const API_BASE_STORAGE_KEY = 'crawshrimp.apiBase'
+const API_TOKEN_STORAGE_KEY = 'crawshrimp.apiToken'
 const LOCAL_PROMPT_LIBRARY_FALLBACK_STORAGE_KEY = 'crawshrimp.localPromptLibraries.fallback.v1'
 const API_BASE_QUERY_KEYS = ['crawshrimp_api_base', 'api_base']
 
@@ -56,7 +57,13 @@ function rememberApiConnectionFromStatus(status) {
 
 async function apiToken() {
   if (apiTokenCache) return apiTokenCache
-  const statusToken = String(await ipcRenderer.invoke('get-api-token') || '').trim()
+  let statusToken = ''
+  try {
+    statusToken = String(await ipcRenderer.invoke('get-api-token') || '').trim()
+  } catch (error) {
+    if (!isMissingHandlerError(error)) throw error
+    statusToken = readStorageValue(API_TOKEN_STORAGE_KEY)
+  }
   if (statusToken) apiTokenCache = statusToken
   return apiTokenCache
 }
@@ -264,7 +271,6 @@ contextBridge.exposeInMainWorld('cs', {
     cancelTurn: turnId => ipcRenderer.invoke('agent:cancel-turn', turnId),
     listEvents: (turnId, after = 0) => ipcRenderer.invoke('agent:list-events', turnId, after),
     decideApproval: (approvalId, decision) => ipcRenderer.invoke('agent:decide-approval', approvalId, decision),
-    readApprovalEvidence: evidencePath => ipcRenderer.invoke('agent:read-approval-evidence', String(evidencePath || '')),
     listProviders: () => invokeWithApiFallback('agent:list-providers', [],
       () => apiCall('GET', '/agent/providers')),
     saveProviderConfig: payload => invokeWithApiFallback('agent:save-provider-config', [payload || {}],

@@ -1226,19 +1226,7 @@ function mainApiCall(method, urlPath, body = null, options = {}) {
   })
 }
 
-function normalizeApprovalEvidencePath(rawPath = '') {
-  const safePath = String(rawPath || '').trim()
-  if (!safePath.startsWith('/agent/approval-evidence/')) {
-    throw new Error('approval evidence path is not allowed')
-  }
-  if (/^https?:\/\//i.test(safePath) || safePath.includes('..') || safePath.includes('\\')) {
-    throw new Error('approval evidence path is not allowed')
-  }
-  return safePath
-}
-
-function readApprovalEvidenceBytes(rawPath = '') {
-  const safePath = normalizeApprovalEvidencePath(rawPath)
+function readBackendBytes(safePath) {
   const doRequest = () => new Promise((resolve, reject) => {
     const req = http.request({
       hostname: '127.0.0.1',
@@ -1290,15 +1278,27 @@ function readApprovalEvidenceBytes(rawPath = '') {
   })
 }
 
+function readApprovalEvidenceForApproval(approvalId, sessionId) {
+  const safeApprovalId = String(approvalId || '').trim()
+  const safeSessionId = String(sessionId || '').trim()
+  if (!safeApprovalId || !safeSessionId) {
+    throw new Error('approval evidence binding is required')
+  }
+  const query = new URLSearchParams({ session_id: safeSessionId }).toString()
+  return readBackendBytes(`/agent/approvals/${encodeURIComponent(safeApprovalId)}/evidence?${query}`)
+}
+
 async function protectApprovalEvidencePayload(payload = {}) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload
-  const evidencePath = String(payload.evidence_url || payload.safe_evidence_url || '').trim()
   const next = { ...payload }
   delete next.evidence_url
   delete next.safe_evidence_url
-  if (evidencePath.startsWith('/agent/approval-evidence/')) {
+  const approvalId = String(next.approval_id || '').trim()
+  const sessionId = String(next.session_id || '').trim()
+  delete next.session_id
+  if (approvalId && sessionId) {
     try {
-      const evidence = await readApprovalEvidenceBytes(evidencePath)
+      const evidence = await readApprovalEvidenceForApproval(approvalId, sessionId)
       next.evidence = {
         artifact_hash: next.evidence_hash || next.artifact_hash || '',
         mime: evidence.mime,
@@ -2410,10 +2410,6 @@ secureHandle('agent:decide-approval', async (_, approvalId, decision) => {
     throw new Error('decision must be allow_once, allow_session, or reject')
   }
   return apiCall('POST', `/agent/approvals/${encodeURIComponent(safeApprovalId)}/decision`, { decision: safeDecision })
-})
-
-secureHandle('agent:read-approval-evidence', async (_, evidencePath) => {
-  return readApprovalEvidenceBytes(evidencePath)
 })
 
 secureHandle('agent:list-providers', async () => {

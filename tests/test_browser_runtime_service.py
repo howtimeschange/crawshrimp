@@ -3,10 +3,14 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 from core import data_sink
+from core.agent.models import ModelRef
+from core.agent.service import AgentService
+from core.agent.store import AgentStore
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
 from core.browser_workspace.service import BrowserRuntimeService, BindingNotActive, BindingStaleGeneration, InvalidRuntimeIdentity
 from core.browser_workspace.store import BrowserBindingStore
@@ -196,6 +200,7 @@ class BrowserRuntimeApiTests(unittest.TestCase):
             from core import api_server
 
             body = json.dumps(json_body or {}).encode("utf-8") if json_body is not None else b""
+            request_path, _, query = path.partition("?")
             messages = []
             sent = False
 
@@ -216,9 +221,9 @@ class BrowserRuntimeApiTests(unittest.TestCase):
                     "http_version": "1.1",
                     "method": method,
                     "scheme": "http",
-                    "path": path,
-                    "raw_path": path.encode("utf-8"),
-                    "query_string": b"",
+                    "path": request_path,
+                    "raw_path": request_path.encode("utf-8"),
+                    "query_string": query.encode("utf-8"),
                     "headers": headers or [(b"content-type", b"application/json")],
                     "client": ("127.0.0.1", 12345),
                     "server": ("127.0.0.1", 18765),
@@ -235,6 +240,96 @@ class BrowserRuntimeApiTests(unittest.TestCase):
             return status, body
 
         return asyncio.run(run_request())
+
+    def _approval_evidence_fixture(self, *, session_id="session-a", state="pending", runtime_generation="g1", target_generation=1):
+        from core import api_server
+
+        suffix = session_id.replace("_", "-")
+        browser_store = BrowserBindingStore()
+        browser_workspace = BrowserRuntimeService(browser_store, process_verifier=lambda _identity: None)
+        browser_workspace.ensure_runtime(ManagedRuntimeIdentity(
+            runtime_id="managed-chrome-9222",
+            profile_id="default",
+            runtime_generation="g1",
+            pid=4321,
+            profile_path=str(self.profile),
+            port=9222,
+            cdp_base_url="http://127.0.0.1:9222",
+            browser_ws_url="ws://127.0.0.1:9222/devtools/browser/browser-1",
+            managed=True,
+        ))
+        binding = browser_workspace.allocate_binding(BrowserBindingRequest(
+            runtime_id="managed-chrome-9222",
+            runtime_generation="g1",
+            target_id=f"target-{suffix}",
+            run_uid=f"run-{suffix}",
+            instance_uid=f"instance-{suffix}",
+            adapter_id="tmall",
+            task_id="write-task",
+            site_scope="https://seller.example.test",
+            url="https://seller.example.test/page",
+            title="Seller",
+            main=True,
+            owner=f"run-{suffix}",
+        ))
+        evidence_dir = self.root / "agent-approval-evidence" / binding.binding_id
+        evidence_dir.mkdir(parents=True)
+        (evidence_dir / "evidence.png").write_bytes(b"png-bytes")
+
+        agent_store = AgentStore(self.root / "agent.db")
+        session = agent_store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        turn = agent_store.create_turn(session["session_id"], "run", "auto", session["model_ref"])
+        run_ref = agent_store.reserve_run_ref(session["session_id"], turn["turn_id"], "call-a", "cap-ref-a")
+        now = datetime.now(timezone.utc)
+        approval = agent_store.create_approval({
+            "session_id": session["session_id"],
+            "turn_id": turn["turn_id"],
+            "tool_call_id": "call-a",
+            "tool_name": "scripts.run",
+            "canonical_tool": "scripts.run",
+            "schema_version": 1,
+            "args_hash": "sha256:args-a",
+            "artifact_hash": "sha256:evidence-a",
+            "risk_effect_level": "remote_mutate",
+            "risk_egress_level": "business_detail",
+            "scope": "tool_call",
+            "state": state,
+            "expires_at": (now + timedelta(minutes=5)).isoformat(),
+            "nonce": "nonce-a",
+            "browser_binding_id": binding.binding_id,
+            "runtime_generation": runtime_generation,
+            "target_generation": target_generation,
+            "evidence_hash": "sha256:evidence-a",
+            "consumed_at": now.isoformat() if state == "consumed" else None,
+            "created_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+        })
+        intent = agent_store.create_prepared_intent({
+            "process_generation": "process-a",
+            "session_id": session["session_id"],
+            "turn_id": turn["turn_id"],
+            "tool_call_id": "call-a",
+            "run_ref": run_ref["run_ref"],
+            "capability_ref": "cap-ref-a",
+            "adapter_id": "tmall",
+            "task_id": "write-task",
+            "canonical_args": {"sku": "A1"},
+            "args_hash": "sha256:args-a",
+            "prepared_id": f"prepared-{suffix}",
+            "run_uid": f"run-{suffix}",
+            "task_run_id": f"task-run-{suffix}",
+            "browser_binding_id": binding.binding_id,
+            "runtime_generation": runtime_generation,
+            "target_generation": target_generation,
+            "approval_id": approval["approval_id"],
+            "evidence_hash": "sha256:evidence-a",
+            "evidence_url": f"/agent/approval-evidence/{binding.binding_id}/evidence.png",
+            "runtime_handle": {},
+            "state": "awaiting_approval",
+            "terminal_reason": "",
+            "expires_at": (now + timedelta(minutes=5)).isoformat(),
+        })
+        return api_server, browser_workspace, AgentService(agent_store), binding, approval, intent, session
 
     def test_main_only_routes_reject_missing_or_renderer_api_token(self):
         env = {"CRAWSHRIMP_API_TOKEN": "unit-api-token", "CRAWSHRIMP_MAIN_TOKEN": "unit-main-token"}
@@ -285,7 +380,7 @@ class BrowserRuntimeApiTests(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertEqual(body["detail"], "Forbidden")
 
-    def test_approval_evidence_requires_renderer_token_and_exact_binding_file(self):
+    def test_approval_evidence_legacy_path_requires_main_token(self):
         env = {"CRAWSHRIMP_API_TOKEN": "unit-api-token", "CRAWSHRIMP_MAIN_TOKEN": "unit-main-token"}
         evidence_dir = self.root / "agent-approval-evidence" / "bb_approved"
         evidence_dir.mkdir(parents=True)
@@ -297,24 +392,126 @@ class BrowserRuntimeApiTests(unittest.TestCase):
             valid_token = self._api_request(
                 "GET",
                 "/agent/approval-evidence/bb_approved/evidence.png",
+                headers=self.headers(api=True, main=True),
+            )
+            renderer_token = self._api_request(
+                "GET",
+                "/agent/approval-evidence/bb_approved/evidence.png",
                 headers=[(b"x-crawshrimp-token", b"unit-api-token")],
             )
             wrong_binding = self._api_request(
                 "GET",
                 "/agent/approval-evidence/bb_other/evidence.png",
-                headers=[(b"x-crawshrimp-token", b"unit-api-token")],
+                headers=self.headers(api=True, main=True),
             )
             wrong_file = self._api_request(
                 "GET",
                 "/agent/approval-evidence/bb_approved/other.png",
-                headers=[(b"x-crawshrimp-token", b"unit-api-token")],
+                headers=self.headers(api=True, main=True),
             )
 
         self.assertEqual(missing_token[0], 401)
+        self.assertEqual(renderer_token[0], 403)
         self.assertEqual(valid_token[0], 200)
         self.assertEqual(valid_token[1], b"png-bytes")
         self.assertEqual(wrong_binding[0], 404)
         self.assertEqual(wrong_file[0], 404)
+
+    def test_approval_scoped_evidence_allows_only_same_session_current_pending_ticket(self):
+        env = {"CRAWSHRIMP_API_TOKEN": "unit-api-token", "CRAWSHRIMP_MAIN_TOKEN": "unit-main-token"}
+        with patch("core.runtime_paths.data_root", return_value=self.root), patch.dict(os.environ, env, clear=False):
+            data_sink.init_db()
+            api_server, workspace, service, _binding, approval, _intent, session = self._approval_evidence_fixture()
+            original_workspace = api_server.browser_workspace
+            original_agent_service = api_server.agent_service
+            api_server.browser_workspace = workspace
+            api_server.agent_service = service
+            try:
+                ok = self._api_request(
+                    "GET",
+                    f"/agent/approvals/{approval['approval_id']}/evidence?session_id={session['session_id']}",
+                    headers=self.headers(api=True, main=True),
+                )
+                wrong_session = self._api_request(
+                    "GET",
+                    f"/agent/approvals/{approval['approval_id']}/evidence?session_id=session-b",
+                    headers=self.headers(api=True, main=True),
+                )
+                renderer_token = self._api_request(
+                    "GET",
+                    f"/agent/approvals/{approval['approval_id']}/evidence?session_id={session['session_id']}",
+                    headers=[(b"x-crawshrimp-token", b"unit-api-token")],
+                )
+            finally:
+                api_server.browser_workspace = original_workspace
+                api_server.agent_service = original_agent_service
+
+        self.assertEqual(ok[0], 200)
+        self.assertEqual(ok[1], b"png-bytes")
+        self.assertEqual(wrong_session[0], 404)
+        self.assertEqual(renderer_token[0], 403)
+
+    def test_approval_scoped_evidence_fails_for_terminal_released_or_stale_binding(self):
+        env = {"CRAWSHRIMP_API_TOKEN": "unit-api-token", "CRAWSHRIMP_MAIN_TOKEN": "unit-main-token"}
+        terminal_statuses = ["consumed", "rejected", "expired"]
+        with patch("core.runtime_paths.data_root", return_value=self.root), patch.dict(os.environ, env, clear=False):
+            data_sink.init_db()
+            for state in terminal_statuses:
+                with self.subTest(state=state):
+                    api_server, workspace, service, _binding, approval, _intent, session = self._approval_evidence_fixture(
+                        session_id=f"session-{state}",
+                        state=state,
+                    )
+                    original_workspace = api_server.browser_workspace
+                    original_agent_service = api_server.agent_service
+                    api_server.browser_workspace = workspace
+                    api_server.agent_service = service
+                    try:
+                        status, _body = self._api_request(
+                            "GET",
+                            f"/agent/approvals/{approval['approval_id']}/evidence?session_id={session['session_id']}",
+                            headers=self.headers(api=True, main=True),
+                        )
+                    finally:
+                        api_server.browser_workspace = original_workspace
+                        api_server.agent_service = original_agent_service
+                    self.assertEqual(status, 410)
+
+            api_server, workspace, service, binding, approval, _intent, session = self._approval_evidence_fixture(session_id="session-release")
+            workspace.release_binding(binding.binding_id, "run-session-release")
+            original_workspace = api_server.browser_workspace
+            original_agent_service = api_server.agent_service
+            api_server.browser_workspace = workspace
+            api_server.agent_service = service
+            try:
+                released = self._api_request(
+                    "GET",
+                    f"/agent/approvals/{approval['approval_id']}/evidence?session_id={session['session_id']}",
+                    headers=self.headers(api=True, main=True),
+                )
+            finally:
+                api_server.browser_workspace = original_workspace
+                api_server.agent_service = original_agent_service
+            self.assertEqual(released[0], 409)
+
+            api_server, workspace, service, _binding, approval, _intent, session = self._approval_evidence_fixture(
+                session_id="session-stale",
+                runtime_generation="g2",
+            )
+            original_workspace = api_server.browser_workspace
+            original_agent_service = api_server.agent_service
+            api_server.browser_workspace = workspace
+            api_server.agent_service = service
+            try:
+                stale = self._api_request(
+                    "GET",
+                    f"/agent/approvals/{approval['approval_id']}/evidence?session_id={session['session_id']}",
+                    headers=self.headers(api=True, main=True),
+                )
+            finally:
+                api_server.browser_workspace = original_workspace
+                api_server.agent_service = original_agent_service
+            self.assertEqual(stale[0], 409)
 
 
 if __name__ == "__main__":

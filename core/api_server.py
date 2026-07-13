@@ -5795,8 +5795,54 @@ def browser_binding_media_bootstrap(binding_id: str, _: None = Depends(require_m
         raise _browser_workspace_http_error(exc) from exc
 
 
+def _approval_evidence_path_for_main(approval_id: str, session_id: str) -> Path:
+    safe_approval_id = str(approval_id or "").strip()
+    safe_session_id = str(session_id or "").strip()
+    if not safe_approval_id or not safe_session_id:
+        raise HTTPException(status_code=404, detail="approval evidence not found")
+    store = _get_agent_service().store
+    try:
+        approval = store.get_approval(safe_approval_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="approval evidence not found") from exc
+    if str(approval.get("session_id") or "") != safe_session_id:
+        raise HTTPException(status_code=404, detail="approval evidence not found")
+    if str(approval.get("state") or "") not in {"pending", "approved"}:
+        raise HTTPException(status_code=410, detail="approval evidence is no longer available")
+    intent = store.get_prepared_intent_by_approval(safe_approval_id)
+    if not intent or str(intent.get("session_id") or "") != safe_session_id:
+        raise HTTPException(status_code=404, detail="approval evidence not found")
+    binding_id = str(intent.get("browser_binding_id") or "").strip()
+    evidence_url = str(intent.get("evidence_url") or "").strip()
+    prefix = f"/agent/approval-evidence/{binding_id}/"
+    if not binding_id or not evidence_url.startswith(prefix):
+        raise HTTPException(status_code=404, detail="approval evidence not found")
+    filename = evidence_url[len(prefix):]
+    try:
+        binding = browser_workspace.get_current(binding_id)
+    except BrowserWorkspaceError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    expected_runtime = str(intent.get("runtime_generation") or approval.get("runtime_generation") or "")
+    expected_target_generation = int(intent.get("target_generation") or approval.get("target_generation") or 0)
+    if (
+        binding.runtime_generation != expected_runtime
+        or int(binding.target_generation or 0) != expected_target_generation
+    ):
+        raise HTTPException(status_code=409, detail="approval evidence binding generation mismatch")
+    try:
+        return browser_workspace.resolve_approval_evidence_path(binding_id, filename)
+    except BrowserWorkspaceError as exc:
+        raise HTTPException(status_code=404, detail="approval evidence not found") from exc
+
+
+@app.get("/agent/approvals/{approval_id}/evidence")
+def get_agent_approval_evidence_for_main(approval_id: str, session_id: str, _: None = Depends(require_main_token)):
+    path = _approval_evidence_path_for_main(approval_id, session_id)
+    return FileResponse(path, media_type="image/png")
+
+
 @app.get("/agent/approval-evidence/{binding_id}/{filename}")
-def get_agent_approval_evidence(binding_id: str, filename: str):
+def get_agent_approval_evidence(binding_id: str, filename: str, _: None = Depends(require_main_token)):
     try:
         path = browser_workspace.resolve_approval_evidence_path(binding_id, filename)
         return FileResponse(path, media_type="image/png")

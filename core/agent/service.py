@@ -638,6 +638,7 @@ class AgentService:
     def _public_approval_payload(self, approval_id: str, prepared: dict, evidence: dict) -> dict:
         return {
             "approval_id": approval_id,
+            "session_id": prepared.get("session_id"),
             "canonical_tool": "scripts.run",
             "adapter_id": prepared.get("adapter_id"),
             "task_id": prepared.get("task_id"),
