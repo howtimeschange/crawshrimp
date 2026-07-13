@@ -35,21 +35,66 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 const props = defineProps({
   approval: { type: Object, required: true },
 })
 defineEmits(['decide'])
 
+const evidenceImageUrl = ref('')
+let evidenceLoadToken = 0
+
 const evidence = computed(() => {
   const candidate = props.approval?.evidence || props.approval?.approval_evidence || null
   return candidate && typeof candidate === 'object' ? candidate : null
 })
 
-const evidenceImageUrl = computed(() => {
-  const url = String(evidence.value?.artifact_url || '')
-  return url.startsWith('/agent/approval-evidence/') ? url : ''
+function revokeEvidenceImageUrl() {
+  if (!evidenceImageUrl.value) return
+  URL.revokeObjectURL(evidenceImageUrl.value)
+  evidenceImageUrl.value = ''
+}
+
+function evidenceBytesToBlobPart(bytes) {
+  if (bytes instanceof Uint8Array) return bytes
+  if (Array.isArray(bytes)) return new Uint8Array(bytes)
+  if (bytes?.data && Array.isArray(bytes.data)) return new Uint8Array(bytes.data)
+  return new Uint8Array()
+}
+
+function setEvidenceImageFromPayload(payload) {
+  const bytes = evidenceBytesToBlobPart(payload?.bytes)
+  if (!bytes.byteLength) return
+  const blob = new Blob([bytes], { type: String(payload?.mime || 'image/png') })
+  evidenceImageUrl.value = URL.createObjectURL(blob)
+}
+
+watch(
+  () => evidence.value,
+  async (currentEvidence) => {
+    const token = ++evidenceLoadToken
+    revokeEvidenceImageUrl()
+    if (currentEvidence?.bytes) {
+      setEvidenceImageFromPayload(currentEvidence)
+      return
+    }
+    const artifactUrl = String(currentEvidence?.artifact_url || '')
+    if (!artifactUrl.startsWith('/agent/approval-evidence/')) return
+    try {
+      const payload = await window.cs?.agent?.readApprovalEvidence?.(artifactUrl)
+      if (token !== evidenceLoadToken) return
+      setEvidenceImageFromPayload(payload)
+    } catch {
+      if (token === evidenceLoadToken) revokeEvidenceImageUrl()
+    }
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  evidenceLoadToken += 1
+  revokeEvidenceImageUrl()
 })
 </script>
 

@@ -228,7 +228,11 @@ class BrowserRuntimeApiTests(unittest.TestCase):
             )
             status = next(item["status"] for item in messages if item["type"] == "http.response.start")
             response_body = b"".join(item.get("body", b"") for item in messages if item["type"] == "http.response.body")
-            return status, json.loads(response_body.decode("utf-8") or "{}")
+            try:
+                body = json.loads(response_body.decode("utf-8") or "{}")
+            except json.JSONDecodeError:
+                body = response_body
+            return status, body
 
         return asyncio.run(run_request())
 
@@ -280,6 +284,37 @@ class BrowserRuntimeApiTests(unittest.TestCase):
 
         self.assertEqual(status, 403)
         self.assertEqual(body["detail"], "Forbidden")
+
+    def test_approval_evidence_requires_renderer_token_and_exact_binding_file(self):
+        env = {"CRAWSHRIMP_API_TOKEN": "unit-api-token", "CRAWSHRIMP_MAIN_TOKEN": "unit-main-token"}
+        evidence_dir = self.root / "agent-approval-evidence" / "bb_approved"
+        evidence_dir.mkdir(parents=True)
+        (evidence_dir / "evidence.png").write_bytes(b"png-bytes")
+
+        with patch("core.runtime_paths.data_root", return_value=self.root), patch.dict(os.environ, env, clear=False):
+            data_sink.init_db()
+            missing_token = self._api_request("GET", "/agent/approval-evidence/bb_approved/evidence.png", headers=[])
+            valid_token = self._api_request(
+                "GET",
+                "/agent/approval-evidence/bb_approved/evidence.png",
+                headers=[(b"x-crawshrimp-token", b"unit-api-token")],
+            )
+            wrong_binding = self._api_request(
+                "GET",
+                "/agent/approval-evidence/bb_other/evidence.png",
+                headers=[(b"x-crawshrimp-token", b"unit-api-token")],
+            )
+            wrong_file = self._api_request(
+                "GET",
+                "/agent/approval-evidence/bb_approved/other.png",
+                headers=[(b"x-crawshrimp-token", b"unit-api-token")],
+            )
+
+        self.assertEqual(missing_token[0], 401)
+        self.assertEqual(valid_token[0], 200)
+        self.assertEqual(valid_token[1], b"png-bytes")
+        self.assertEqual(wrong_binding[0], 404)
+        self.assertEqual(wrong_file[0], 404)
 
 
 if __name__ == "__main__":

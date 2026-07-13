@@ -5,10 +5,12 @@ Chrome 启动参数：--remote-debugging-port=9222
 import json
 import logging
 import asyncio
+import base64
 from typing import Optional
 from urllib.request import build_opener, ProxyHandler, Request
 from urllib.error import URLError
 from urllib.parse import quote
+from websockets.sync.client import connect as websocket_create_connection
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,54 @@ class CDPBridge:
 
     def get_tab_ws_url(self, tab: dict) -> str:
         return tab.get("webSocketDebuggerUrl", "")
+
+    def _exact_page_target(self, target_id: str) -> dict:
+        safe_target_id = str(target_id or "").strip()
+        if not safe_target_id:
+            raise LookupError("CDP target_id is required")
+        tab = self.get_tab(safe_target_id)
+        if not tab or str(tab.get("type") or "") != "page":
+            raise LookupError(f"CDP page target not found: {safe_target_id}")
+        ws_url = self.get_tab_ws_url(tab)
+        if not ws_url:
+            raise LookupError(f"CDP page target websocket not found: {safe_target_id}")
+        return tab
+
+    def _send_page_command(self, ws, message_id: int, method: str, params: dict | None = None) -> dict:
+        ws.send(json.dumps({
+            "id": message_id,
+            "method": method,
+            "params": params or {},
+        }))
+        while True:
+            raw = ws.recv()
+            message = json.loads(raw)
+            if int(message.get("id") or 0) != message_id:
+                continue
+            if message.get("error"):
+                raise RuntimeError(message["error"].get("message") or str(message["error"]))
+            return dict(message.get("result") or {})
+
+    def capture_screenshot(self, target_id: str) -> bytes:
+        tab = self._exact_page_target(target_id)
+        ws_url = self.get_tab_ws_url(tab)
+        with websocket_create_connection(ws_url, timeout=5) as ws:
+            self._send_page_command(ws, 1, "Page.enable")
+            result = self._send_page_command(ws, 2, "Page.captureScreenshot", {
+                "format": "png",
+                "fromSurface": True,
+            })
+        encoded = str(result.get("data") or "")
+        if not encoded:
+            raise RuntimeError("CDP screenshot payload is empty")
+        return base64.b64decode(encoded)
+
+    def target_url(self, target_id: str) -> str:
+        tab = self._exact_page_target(target_id)
+        url = str(tab.get("url") or "").strip()
+        if not url:
+            raise LookupError(f"CDP page target URL not found: {target_id}")
+        return url
 
     def get_child_targets(self, parent_target_ids: set[str] | list[str] | tuple[str, ...], timeout: float = 5) -> list[dict]:
         owned_ids = {str(item or "").strip() for item in parent_target_ids or [] if str(item or "").strip()}

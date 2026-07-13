@@ -1226,6 +1226,111 @@ function mainApiCall(method, urlPath, body = null, options = {}) {
   })
 }
 
+function normalizeApprovalEvidencePath(rawPath = '') {
+  const safePath = String(rawPath || '').trim()
+  if (!safePath.startsWith('/agent/approval-evidence/')) {
+    throw new Error('approval evidence path is not allowed')
+  }
+  if (/^https?:\/\//i.test(safePath) || safePath.includes('..') || safePath.includes('\\')) {
+    throw new Error('approval evidence path is not allowed')
+  }
+  return safePath
+}
+
+function readApprovalEvidenceBytes(rawPath = '') {
+  const safePath = normalizeApprovalEvidencePath(rawPath)
+  const doRequest = () => new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port: apiPort,
+      path: safePath,
+      method: 'GET',
+      headers: {
+        [API_TOKEN_HEADER]: getApiToken(),
+        [MAIN_TOKEN_HEADER]: getMainToken(),
+        Accept: 'image/png',
+      },
+    }, (res) => {
+      const chunks = []
+      res.on('data', chunk => chunks.push(Buffer.from(chunk)))
+      res.on('end', () => {
+        const body = Buffer.concat(chunks)
+        const statusCode = Number(res.statusCode || 0)
+        if (statusCode >= 400) {
+          let detail = res.statusMessage || `HTTP ${statusCode}`
+          try {
+            const parsed = JSON.parse(body.toString('utf8') || '{}')
+            detail = parsed.detail || parsed.error || parsed.message || detail
+          } catch {}
+          const error = new Error(detail)
+          error.statusCode = statusCode
+          reject(error)
+          return
+        }
+        resolve({
+          mime: String(res.headers['content-type'] || 'image/png').split(';')[0] || 'image/png',
+          bytes: new Uint8Array(body),
+        })
+      })
+    })
+    req.on('error', reject)
+    req.setTimeout(5000, () => {
+      const error = new Error('Request timed out after 5000ms')
+      error.code = 'ETIMEDOUT'
+      req.destroy(error)
+    })
+    req.end()
+  })
+
+  return backendController.runWhenReady(doRequest, {
+    retries: 0,
+    retryDelayMs: 0,
+    retryableCodes: new Set(['ECONNREFUSED', 'ECONNRESET', 'EPIPE']),
+    describeFailure: describeApiCallFailure,
+  })
+}
+
+async function protectApprovalEvidencePayload(payload = {}) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload
+  const evidencePath = String(payload.evidence_url || payload.safe_evidence_url || '').trim()
+  const next = { ...payload }
+  delete next.evidence_url
+  delete next.safe_evidence_url
+  if (evidencePath.startsWith('/agent/approval-evidence/')) {
+    try {
+      const evidence = await readApprovalEvidenceBytes(evidencePath)
+      next.evidence = {
+        artifact_hash: next.evidence_hash || next.artifact_hash || '',
+        mime: evidence.mime,
+        bytes: evidence.bytes,
+        url: next.url || '',
+        captured_at: next.captured_at || '',
+      }
+    } catch {
+      next.evidence = {
+        artifact_hash: next.evidence_hash || next.artifact_hash || '',
+        url: next.url || '',
+        captured_at: next.captured_at || '',
+      }
+    }
+  }
+  return next
+}
+
+async function protectAgentEventsForRenderer(events = []) {
+  const source = Array.isArray(events) ? events : (Array.isArray(events?.events) ? events.events : null)
+  if (!source) return events
+  const protectedEvents = await Promise.all(source.map(async event => {
+    if (String(event?.type || '') !== 'approval_required') return event
+    return {
+      ...event,
+      payload: await protectApprovalEvidencePayload(event.payload || {}),
+    }
+  }))
+  if (Array.isArray(events)) return protectedEvents
+  return { ...events, events: protectedEvents }
+}
+
 const browserMediaManager = new BrowserMediaManager({
   fetchMediaBootstrap: bindingId => mainApiCall('POST', `/browser/bindings/${encodeURIComponent(bindingId)}/media-bootstrap`, {}, {
     ensureReady: false,
@@ -2294,7 +2399,8 @@ secureHandle('agent:cancel-turn', async (_, turnId) => {
 secureHandle('agent:list-events', async (_, turnId, after = 0) => {
   const safeTurnId = assertShortText(turnId, 'turnId', 160)
   const safeAfter = Math.max(0, Number(after || 0) || 0)
-  return apiCall('GET', `/agent/turns/${encodeURIComponent(safeTurnId)}/events?after=${safeAfter}`)
+  const events = await apiCall('GET', `/agent/turns/${encodeURIComponent(safeTurnId)}/events?after=${safeAfter}`)
+  return protectAgentEventsForRenderer(events)
 })
 
 secureHandle('agent:decide-approval', async (_, approvalId, decision) => {
@@ -2304,6 +2410,10 @@ secureHandle('agent:decide-approval', async (_, approvalId, decision) => {
     throw new Error('decision must be allow_once, allow_session, or reject')
   }
   return apiCall('POST', `/agent/approvals/${encodeURIComponent(safeApprovalId)}/decision`, { decision: safeDecision })
+})
+
+secureHandle('agent:read-approval-evidence', async (_, evidencePath) => {
+  return readApprovalEvidenceBytes(evidencePath)
 })
 
 secureHandle('agent:list-providers', async () => {

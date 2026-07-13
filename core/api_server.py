@@ -102,7 +102,7 @@ API_VERSION = "1.4.16"
 API_TOKEN_HEADER = "x-crawshrimp-token"
 MAIN_TOKEN_HEADER = "x-crawshrimp-main-token"
 PUBLIC_API_PATHS = {"/health", "/docs", "/openapi.json", "/redoc", "/docs/oauth2-redirect"}
-PUBLIC_API_PREFIXES = ("/adapter-assets/", "/tmall-ai-image-approval/", "/agent/approval-evidence/")
+PUBLIC_API_PREFIXES = ("/adapter-assets/", "/tmall-ai-image-approval/")
 
 # In-memory task run state for live status / logs
 _run_logs: dict = {}   # job_id -> list[str]

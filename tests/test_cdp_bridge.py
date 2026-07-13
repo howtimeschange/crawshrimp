@@ -1,5 +1,7 @@
 import unittest
 from unittest.mock import patch
+import base64
+import json
 
 from core.cdp_bridge import CDPBridge
 
@@ -13,6 +15,65 @@ class DummyResponse:
 
 
 class CDPBridgeTests(unittest.TestCase):
+    def test_capture_screenshot_and_target_url_use_exact_target_websocket(self):
+        tabs = [
+            {
+                "id": "target-a",
+                "type": "page",
+                "url": "https://seller-a.example.test/item",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/target-a",
+            },
+            {
+                "id": "target-b",
+                "type": "page",
+                "url": "https://seller-b.example.test/item",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/target-b",
+            },
+        ]
+        sent = []
+
+        class FakeWs:
+            def __init__(self, ws_url):
+                self.ws_url = ws_url
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, _exc_type, _exc, _tb):
+                return False
+
+            def send(self, payload):
+                message = json.loads(payload)
+                sent.append((self.ws_url, message))
+
+            def recv(self):
+                message = sent[-1][1]
+                if message["method"] == "Page.captureScreenshot":
+                    return json.dumps({
+                        "id": message["id"],
+                        "result": {"data": base64.b64encode(b"target-b-png").decode("ascii")},
+                    })
+                return json.dumps({"id": message["id"], "result": {}})
+
+        bridge = CDPBridge("http://127.0.0.1:9222")
+        with patch.object(bridge, "get_tabs", return_value=tabs), \
+                patch("core.cdp_bridge.websocket_create_connection", side_effect=lambda url, timeout=5: FakeWs(url), create=True):
+            screenshot = bridge.capture_screenshot("target-b")
+            url = bridge.target_url("target-b")
+
+        self.assertEqual(screenshot, b"target-b-png")
+        self.assertEqual(url, "https://seller-b.example.test/item")
+        self.assertTrue(sent)
+        self.assertTrue(all(ws_url.endswith("/target-b") for ws_url, _ in sent))
+        self.assertIn("Page.enable", [message["method"] for _, message in sent])
+        self.assertIn("Page.captureScreenshot", [message["method"] for _, message in sent])
+
+    def test_capture_screenshot_fails_closed_when_target_is_missing(self):
+        bridge = CDPBridge("http://127.0.0.1:9222")
+        with patch.object(bridge, "get_tabs", return_value=[{"id": "target-a", "type": "page"}]):
+            with self.assertRaises(LookupError):
+                bridge.capture_screenshot("target-b")
+
     def test_new_tab_encodes_full_target_url_query(self):
         target_url = (
             "https://www.temu.com/de-en/example-g-606106067809179.html"
