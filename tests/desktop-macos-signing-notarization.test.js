@@ -11,6 +11,16 @@ function readRepoFile(relativePath) {
   return fs.readFileSync(path.join(repoRoot, relativePath), 'utf8')
 }
 
+function readMacSignIgnorePatterns(buildYml) {
+  const signIgnoreBlock = buildYml.match(/^  signIgnore:\n((?:    - '[^']+'\n?)+)/m)
+  assert.ok(signIgnoreBlock, 'mac signIgnore contains scoped regex patterns')
+  return [...signIgnoreBlock[1].matchAll(/^    - '([^']+)'$/gm)].map(match => new RegExp(match[1]))
+}
+
+function isMacSignIgnored(patterns, appPath) {
+  return patterns.some(pattern => pattern.test(appPath))
+}
+
 test('mac desktop packaging is configured for Developer ID notarization', () => {
   const buildYml = readRepoFile('app/build.yml')
 
@@ -25,13 +35,18 @@ test('mac desktop packaging is configured for Developer ID notarization', () => 
 
 test('mac desktop signing ignores bundled Python bytecode but not native runtime binaries', () => {
   const buildYml = readRepoFile('app/build.yml')
-  const signIgnoreMatch = buildYml.match(/^  signIgnore:\n    - '([^']+)'$/m)
+  const signIgnore = readMacSignIgnorePatterns(buildYml)
 
-  assert.ok(signIgnoreMatch, 'mac signIgnore contains one scoped regex')
-  const signIgnore = new RegExp(signIgnoreMatch[1])
-  assert.match('/抓虾.app/Contents/Resources/python/pkg/__pycache__/module.pyc', signIgnore)
-  assert.doesNotMatch('/抓虾.app/Contents/Resources/python/bin/python3', signIgnore)
-  assert.doesNotMatch('/抓虾.app/Contents/Resources/python/lib/native.so', signIgnore)
+  assert.equal(isMacSignIgnored(signIgnore, '/抓虾.app/Contents/Resources/python/pkg/__pycache__/module.pyc'), true)
+  assert.equal(isMacSignIgnored(signIgnore, '/抓虾.app/Contents/Resources/python/lib/python3.12/site-packages/tzdata/zoneinfo/Asia/Shanghai'), true)
+  assert.equal(isMacSignIgnored(signIgnore, '/抓虾.app/Contents/Frameworks/Electron Framework.framework/Resources/en-US.pak'), true)
+  assert.equal(isMacSignIgnored(signIgnore, '/抓虾.app/Contents/Frameworks/Electron Framework.framework/Versions/Current/Resources/pt_PT_NEUTER.lproj/locale.pak'), true)
+  assert.equal(isMacSignIgnored(signIgnore, '/抓虾.app/Contents/Resources/python-scripts/adapters/tmall-packaging-upload/vendor/tesseract/tesseract-core.wasm'), true)
+  assert.equal(isMacSignIgnored(signIgnore, '/抓虾.app/Contents/Resources/python-scripts/adapters/tmall-packaging-upload/vendor/tesseract/lang/chi_sim.traineddata.gz'), true)
+  assert.equal(isMacSignIgnored(signIgnore, '/抓虾.app/Contents/Resources/python/bin/python3'), false)
+  assert.equal(isMacSignIgnored(signIgnore, '/抓虾.app/Contents/Resources/python/lib/native.so'), false)
+  assert.equal(isMacSignIgnored(signIgnore, '/抓虾.app/Contents/Resources/app.asar.unpacked/node_modules/native/addon.node'), false)
+  assert.equal(isMacSignIgnored(signIgnore, '/抓虾.app/Contents/Frameworks/抓虾 Helper.app/Contents/MacOS/抓虾 Helper'), false)
 })
 
 test('desktop workflow signs with electron-builder and notarizes apps before DMGs on formal tags', () => {

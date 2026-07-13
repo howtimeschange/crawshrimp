@@ -87,6 +87,21 @@ function isTransientDownloadFailure(result) {
   )
 }
 
+function isTransientSigningTimestampFailure(result) {
+  const output = `${result.stdout || ''}\n${result.stderr || ''}`
+  return (
+    /codesign\b/i.test(output) &&
+    (
+      /The timestamp service is not available\.?/i.test(output) ||
+      /A timestamp was expected but was not found\.?/i.test(output)
+    )
+  )
+}
+
+function isTransientBuilderFailure(result) {
+  return isTransientDownloadFailure(result) || isTransientSigningTimestampFailure(result)
+}
+
 function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
@@ -96,11 +111,11 @@ for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
   result = runBuilder()
   writeResultOutput(result)
 
-  if (result.error || result.status === 0 || !isTransientDownloadFailure(result) || attempt === maxAttempts) {
+  if (result.error || result.status === 0 || !isTransientBuilderFailure(result) || attempt === maxAttempts) {
     break
   }
 
-  console.warn(`[build] electron-builder transient download failure on attempt ${attempt}/${maxAttempts}; retrying`)
+  console.warn(`[build] electron-builder transient failure on attempt ${attempt}/${maxAttempts}; retrying`)
   sleep(retryDelayMs)
 }
 

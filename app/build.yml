@@ -23,7 +23,11 @@ mac:
   entitlements: assets/entitlements.mac.plist
   entitlementsInherit: assets/entitlements.mac.inherit.plist
   signIgnore:
-    - '/Contents/Resources/python/.*\.pyc$'
+    - '/.*\.pyc$'
+    - '/Contents/Resources/python/.*/site-packages/tzdata/zoneinfo/.*$'
+    - '/Contents/Frameworks/Electron Framework\.framework(/.*)?/Resources/.*\.pak$'
+    - '/Contents/Resources/python-scripts/adapters/.*/vendor/tesseract/.*\.wasm$'
+    - '/Contents/Resources/python-scripts/adapters/.*/vendor/tesseract/.*\.traineddata(\.gz)?$'
   target:
     - target: dmg
       arch:
