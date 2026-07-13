@@ -59,8 +59,18 @@ test('Agent workbench sends cloneable DTOs and uses local approval events withou
   assert.match(source, /buildStartTurnDto/)
   assert.match(source, /startTurn\(sessionId,\s*buildStartTurnDto\(state,\s*content/)
   assert.doesNotMatch(source, /startTurn\(sessionId,\s*\{[\s\S]{0,180}model:\s*state\.model/)
-  assert.match(source, /buildLocalApprovalDecisionEvent\(approval\.approval_id,\s*safeDecision\)/)
+  assert.match(source, /buildLocalApprovalDecisionEvent\(approval\.approval_id,\s*safeDecision,\s*\{ sessionId: approvalSessionId,\s*turnId: approvalTurnId \}\)/)
   assert.doesNotMatch(source, /sequence:\s*\(state\.lastSequence\s*\|\|\s*0\)\s*\+\s*1/)
+})
+
+test('Agent workbench approval decisions capture the original session and poll the original turn', () => {
+  const source = read('app/src/renderer/views/AgentWorkbench.vue')
+
+  assert.match(source, /const approvalSessionId = state\.selectedSessionId/)
+  assert.match(source, /const approvalTurnId = state\.sessions\?\.\[approvalSessionId\]\?\.turnId/)
+  assert.match(source, /buildLocalApprovalDecisionEvent\(approval\.approval_id,\s*safeDecision,\s*\{ sessionId: approvalSessionId,\s*turnId: approvalTurnId \}\)/)
+  assert.match(source, /await pollEvents\(\{ sessionId: approvalSessionId,\s*turnId: approvalTurnId \}\)/)
+  assert.match(source, /async function pollEvents\(target = \{\}\)/)
 })
 
 test('Provider settings expose agent provider panel without raw image-key fallback', () => {

@@ -50,9 +50,11 @@ export function buildStartTurnDto(state, text, attachmentIds = []) {
   }
 }
 
-export function buildLocalApprovalDecisionEvent(approvalId, decision) {
+export function buildLocalApprovalDecisionEvent(approvalId, decision, target = {}) {
   return {
     sequence: 0,
+    session_id: String(target.sessionId || target.session_id || '').trim(),
+    turn_id: String(target.turnId || target.turn_id || '').trim(),
     event_id: `local-approval-${String(approvalId || '').trim() || 'unknown'}`,
     type: 'approval_decided',
     payload: {
@@ -231,7 +233,21 @@ function normalizeBindingId(payload = {}) {
 }
 
 function isTerminalRunStatus(status) {
-  return ['completed', 'failed', 'cancelled', 'canceled', 'interrupted'].includes(String(status || '').trim())
+  return [
+    'completed',
+    'complete',
+    'succeeded',
+    'success',
+    'failed',
+    'failure',
+    'error',
+    'cancelled',
+    'canceled',
+    'aborted',
+    'interrupted',
+    'rejected',
+    'expired',
+  ].includes(String(status || '').trim().toLowerCase())
 }
 
 function isBindingLifecycleClearEvent(type, payload = {}) {
@@ -240,10 +256,10 @@ function isBindingLifecycleClearEvent(type, payload = {}) {
   return ['browser_binding_status', 'binding_status'].includes(type) && ['released', 'invalid'].includes(state)
 }
 
-export function currentTurnCursor(state) {
-  const sessionId = state?.selectedSessionId || Object.keys(state?.sessions || {})[0] || 'local-agent-session'
+export function currentTurnCursor(state, target = {}) {
+  const sessionId = target.sessionId || target.session_id || state?.selectedSessionId || Object.keys(state?.sessions || {})[0] || 'local-agent-session'
   const session = state?.sessions?.[sessionId]
-  const turnId = session?.turnId || '__session__'
+  const turnId = target.turnId || target.turn_id || session?.turnId || '__session__'
   return Number(session?.turnCursors?.[turnId] || 0) || 0
 }
 

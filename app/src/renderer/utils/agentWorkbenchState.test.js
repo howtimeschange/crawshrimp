@@ -174,6 +174,41 @@ test('local approval decision events do not consume backend sequence or cursor',
   assert.equal(currentTurnCursor(state), 6)
 })
 
+test('local approval decision events target the captured session even after selection changes', () => {
+  let state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-a'), [
+    {
+      sequence: 5,
+      session_id: 'session-a',
+      turn_id: 'turn-a',
+      type: 'approval_required',
+      payload: { approval_id: 'ap-a', browser_binding_id: 'bb-a' },
+    },
+  ])
+  state = selectAgentSession(state, 'session-b')
+  state = reduceAgentEvents(state, [
+    {
+      sequence: 1,
+      session_id: 'session-b',
+      turn_id: 'turn-b',
+      type: 'approval_required',
+      payload: { approval_id: 'ap-b', browser_binding_id: 'bb-b' },
+    },
+  ])
+
+  state = reduceAgentEvents(state, [
+    buildLocalApprovalDecisionEvent('ap-a', 'allow_once', { sessionId: 'session-a', turnId: 'turn-a' }),
+  ])
+
+  assert.equal(state.selectedSessionId, 'session-b')
+  assert.equal(state.sessions['session-a'].pendingApproval, null)
+  assert.equal(state.sessions['session-a'].approvalStatus, 'allow_once')
+  assert.equal(state.sessions['session-a'].browser_binding_id, 'bb-a')
+  assert.equal(state.sessions['session-a'].lastSequence, 5)
+  assert.equal(state.sessions['session-b'].pendingApproval.approval_id, 'ap-b')
+  assert.equal(state.sessions['session-b'].browser_binding_id, 'bb-b')
+  assert.equal(currentTurnCursor(state), 1)
+})
+
 test('browser binding survives approval clearing until authoritative terminal event', () => {
   let state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-a'), [
     {
@@ -198,4 +233,63 @@ test('browser binding survives approval clearing until authoritative terminal ev
   ])
 
   assert.equal(state.sessions['session-a'].browser_binding_id, '')
+})
+
+test('authoritative terminal run statuses clear binding while nonterminal statuses keep it', () => {
+  const terminalStatuses = [
+    'completed',
+    'complete',
+    'succeeded',
+    'success',
+    'failed',
+    'failure',
+    'error',
+    'cancelled',
+    'canceled',
+    'aborted',
+    'interrupted',
+    'rejected',
+    'expired',
+  ]
+  const nonterminalStatuses = ['queued', 'running', 'awaiting_approval']
+
+  for (const status of terminalStatuses) {
+    const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), `session-${status}`), [
+      {
+        sequence: 1,
+        session_id: `session-${status}`,
+        turn_id: `turn-${status}`,
+        type: 'approval_required',
+        payload: { approval_id: `ap-${status}`, browser_binding_id: `bb-${status}` },
+      },
+      {
+        sequence: 2,
+        session_id: `session-${status}`,
+        turn_id: `turn-${status}`,
+        type: 'turn_status',
+        payload: { status },
+      },
+    ])
+    assert.equal(state.sessions[`session-${status}`].browser_binding_id, '', `${status} should clear binding`)
+  }
+
+  for (const status of nonterminalStatuses) {
+    const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), `session-${status}`), [
+      {
+        sequence: 1,
+        session_id: `session-${status}`,
+        turn_id: `turn-${status}`,
+        type: 'approval_required',
+        payload: { approval_id: `ap-${status}`, browser_binding_id: `bb-${status}` },
+      },
+      {
+        sequence: 2,
+        session_id: `session-${status}`,
+        turn_id: `turn-${status}`,
+        type: 'turn_status',
+        payload: { status },
+      },
+    ])
+    assert.equal(state.sessions[`session-${status}`].browser_binding_id, `bb-${status}`, `${status} should keep binding`)
+  }
 })

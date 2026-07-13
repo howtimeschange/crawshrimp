@@ -243,12 +243,13 @@ async function submitTurn() {
   }
 }
 
-async function pollEvents() {
-  const current = state.sessions[state.selectedSessionId]
-  const turnId = current?.turnId
+async function pollEvents(target = {}) {
+  const sessionId = String(target.sessionId || target.session_id || state.selectedSessionId || '').trim()
+  const current = state.sessions[sessionId]
+  const turnId = String(target.turnId || target.turn_id || current?.turnId || '').trim()
   if (!turnId || typeof window.cs?.agent?.listEvents !== 'function') return
   try {
-    const payload = await window.cs.agent.listEvents(turnId, currentTurnCursor(state))
+    const payload = await window.cs.agent.listEvents(turnId, currentTurnCursor(state, { sessionId, turnId }))
     const events = Array.isArray(payload) ? payload : (payload.events || [])
     ObjectAssign(state, reduceAgentEvents(state, events))
     connection.reconnecting = false
@@ -261,11 +262,13 @@ async function pollEvents() {
 async function decideApproval(decision) {
   const approval = state.pendingApproval
   if (!approval?.approval_id) return
+  const approvalSessionId = state.selectedSessionId
+  const approvalTurnId = state.sessions?.[approvalSessionId]?.turnId
   const safeDecision = ['allow_once', 'allow_session', 'reject'].includes(decision) ? decision : 'reject'
   try {
     await window.cs.agent.decideApproval(approval.approval_id, safeDecision)
-    ObjectAssign(state, reduceAgentEvents(state, [buildLocalApprovalDecisionEvent(approval.approval_id, safeDecision)]))
-    await pollEvents()
+    ObjectAssign(state, reduceAgentEvents(state, [buildLocalApprovalDecisionEvent(approval.approval_id, safeDecision, { sessionId: approvalSessionId, turnId: approvalTurnId })]))
+    await pollEvents({ sessionId: approvalSessionId, turnId: approvalTurnId })
   } catch (error) {
     connection.error = error?.message || '提交确认失败'
   }
