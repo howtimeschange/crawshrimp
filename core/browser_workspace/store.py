@@ -105,7 +105,21 @@ class BrowserBindingStore:
         now = utc_now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conflict = conn.execute(
+            primary_conflict = conn.execute(
+                """
+                SELECT binding_id
+                FROM browser_bindings
+                WHERE target_id = ?
+                  AND state IN ('allocating','bound','paused','human_controlled')
+                LIMIT 1
+                """,
+                (request.target_id,),
+            ).fetchone()
+            if primary_conflict:
+                raise BrowserTargetOwnershipConflict(
+                    f"browser target already owned by another binding: {request.target_id}"
+                )
+            child_conflict = conn.execute(
                 """
                 SELECT binding_id
                 FROM browser_child_targets
@@ -115,7 +129,7 @@ class BrowserBindingStore:
                 """,
                 (request.target_id,),
             ).fetchone()
-            if conflict:
+            if child_conflict:
                 raise BrowserTargetOwnershipConflict(
                     f"browser target already owned by another binding: {request.target_id}"
                 )

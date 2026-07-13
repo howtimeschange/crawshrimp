@@ -32,9 +32,9 @@ class BrowserBindingStoreTests(unittest.TestCase):
         self.runtime_patcher.stop()
         self.tmp.cleanup()
 
-    def identity(self, runtime_generation="g1", pid=4321, profile_path=None, cdp_base_url="http://127.0.0.1:9222"):
+    def identity(self, runtime_id="managed-chrome-9222", runtime_generation="g1", pid=4321, profile_path=None, cdp_base_url="http://127.0.0.1:9222"):
         return ManagedRuntimeIdentity(
-            runtime_id="managed-chrome-9222",
+            runtime_id=runtime_id,
             profile_id="default",
             runtime_generation=runtime_generation,
             pid=pid,
@@ -45,9 +45,9 @@ class BrowserBindingStoreTests(unittest.TestCase):
             managed=True,
         )
 
-    def request(self, run_uid="run-1", target_id="target-1", runtime_generation="g1", main=True, owner="owner-1"):
+    def request(self, run_uid="run-1", target_id="target-1", runtime_id="managed-chrome-9222", runtime_generation="g1", main=True, owner="owner-1"):
         return BrowserBindingRequest(
-            runtime_id="managed-chrome-9222",
+            runtime_id=runtime_id,
             runtime_generation=runtime_generation,
             target_id=target_id,
             run_uid=run_uid,
@@ -66,6 +66,45 @@ class BrowserBindingStoreTests(unittest.TestCase):
 
         with self.assertRaises(TargetAlreadyBound):
             self.service.allocate_binding(self.request(run_uid="r2", target_id="t1"))
+
+    def test_active_primary_target_is_unique_across_runtime_and_generation(self):
+        self.service.ensure_runtime(self.identity(runtime_id="managed-chrome-other", runtime_generation="g2"))
+        self.service.allocate_binding(self.request(run_uid="r1", target_id="shared-target"))
+
+        with self.assertRaises(TargetAlreadyBound):
+            self.service.allocate_binding(self.request(
+                run_uid="r2",
+                target_id="shared-target",
+                runtime_id="managed-chrome-other",
+                runtime_generation="g2",
+            ))
+
+    def test_released_primary_target_can_be_reused_by_new_runtime_generation(self):
+        first = self.service.allocate_binding(self.request(run_uid="r1", target_id="shared-target", owner="r1"))
+        self.service.release_binding(first.binding_id, "r1")
+        self.service.ensure_runtime(self.identity(runtime_id="managed-chrome-other", runtime_generation="g2"))
+
+        second = self.service.allocate_binding(self.request(
+            run_uid="r2",
+            target_id="shared-target",
+            runtime_id="managed-chrome-other",
+            runtime_generation="g2",
+        ))
+
+        self.assertEqual(second.target_id, "shared-target")
+
+    def test_invalidated_primary_target_can_be_reused_by_new_generation(self):
+        first = self.service.allocate_binding(self.request(run_uid="r1", target_id="shared-target"))
+
+        self.service.ensure_runtime(self.identity(runtime_generation="g2"))
+        second = self.service.allocate_binding(self.request(
+            run_uid="r2",
+            target_id="shared-target",
+            runtime_generation="g2",
+        ))
+
+        self.assertEqual(self.service.get(first.binding_id).state, "invalid")
+        self.assertEqual(second.target_id, "shared-target")
 
     def test_run_uid_can_have_only_one_active_main_binding(self):
         self.service.allocate_binding(self.request(run_uid="r1", target_id="t1", main=True))
