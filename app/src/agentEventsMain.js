@@ -8,7 +8,6 @@ function createProtectAgentEventsForRenderer({ readApprovalEvidenceForApproval }
     const next = { ...payload }
     delete next.evidence_url
     delete next.safe_evidence_url
-    delete next.browser_binding_id
     const approvalId = String(next.approval_id || '').trim()
     const sessionId = String(next.session_id || '').trim()
     delete next.session_id

@@ -315,7 +315,7 @@ class AgentWorkerApiTests(unittest.TestCase):
                     "credentials": {"apiKey": "nested-api-key-private"},
                 },
                 "risk": {"effect_level": "remote_read", "egress_level": "business_detail"},
-                "browser_binding_id": "bb-private",
+                "browser_binding_id": "bb-public",
                 "evidence_hash": "sha256:evidence-private",
                 "evidence_url": "/agent/approval-evidence/private.png",
                 "runtime_generation": "runtime-private",
@@ -345,6 +345,7 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.assertEqual(payload["scope"], "tool_call")
         self.assertEqual(payload["url"], "https://seller.example.test/item/1")
         self.assertEqual(payload["captured_at"], "2026-07-14T03:45:00+08:00")
+        self.assertEqual(payload["browser_binding_id"], "bb-public")
         self.assertEqual(
             payload["evidence"],
             {
@@ -359,8 +360,6 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.assertEqual(payload["risk"], {"effect_level": "remote_read", "egress_level": "business_detail"})
         serialized_public = json.dumps(public_event, ensure_ascii=False)
         for forbidden in (
-            "browser_binding_id",
-            "bb-private",
             "evidence_hash",
             "evidence-private",
             "evidence_url",
@@ -393,6 +392,73 @@ class AgentWorkerApiTests(unittest.TestCase):
         serialized_stored = json.dumps(stored_event, ensure_ascii=False)
         for retained in ("nested-artifact-private", "nested-evidence-private", "nested-private.png", "sk-nested-token"):
             self.assertIn(retained, serialized_stored)
+
+    def test_public_approval_event_preserves_adapter_descriptor_without_private_audit_fields(self):
+        token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-adapter-approval")["token"]
+        headers = [(b"x-crawshrimp-worker-token", token.encode("utf-8")), (b"content-type", b"application/json")]
+        event = {
+            "event_id": "evt-adapter-approval-public",
+            "idempotency_key": "idem-adapter-approval-public",
+            "type": "approval_required",
+            "payload": {
+                "approval_id": "approval-adapter-public",
+                "session_id": self.session["session_id"],
+                "canonical_tool": "author.install_adapter",
+                "browser_binding_id": "bb-public",
+                "adapter_id": "tmall-ops-assistant",
+                "version": "2026.07.14",
+                "files": ["manifest.yaml", "tmall-material-test.js"],
+                "content_hash": "sha256:content-public",
+                "artifact_hash": "sha256:artifact-private",
+                "evidence_hash": "sha256:evidence-private",
+                "target_id": "target-private",
+                "runtime_generation": "runtime-generation-private",
+                "target_generation": "target-generation-private",
+                "browser_generation": "browser-generation-private",
+                "nonce": "nonce-private",
+                "credentials": {"api_key": "sk-private"},
+                "local_path": "/Users/xingyicheng/private/adapter",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/private",
+                "cdp_base_url": "http://127.0.0.1:9222",
+            },
+        }
+
+        appended = self._api_request("POST", f"/agent/worker/turns/{self.turn['turn_id']}/events", event, headers=headers)
+        listed = self._api_request("GET", f"/agent/turns/{self.turn['turn_id']}/events")
+
+        self.assertEqual(appended[0], 200)
+        self.assertEqual(listed[0], 200)
+        public_event = next(item for item in listed[1]["events"] if item["event_id"] == "evt-adapter-approval-public")
+        payload = public_event["payload"]
+        self.assertEqual(payload["browser_binding_id"], "bb-public")
+        self.assertEqual(payload["adapter_id"], "tmall-ops-assistant")
+        self.assertEqual(payload["version"], "2026.07.14")
+        self.assertEqual(payload["files"], ["manifest.yaml", "tmall-material-test.js"])
+        self.assertEqual(payload["content_hash"], "sha256:content-public")
+        serialized_public = json.dumps(public_event, ensure_ascii=False)
+        for forbidden in (
+            "artifact_hash",
+            "sha256:artifact-private",
+            "evidence_hash",
+            "sha256:evidence-private",
+            "target_id",
+            "target-private",
+            "runtime_generation",
+            "runtime-generation-private",
+            "target_generation",
+            "target-generation-private",
+            "browser_generation",
+            "browser-generation-private",
+            "nonce-private",
+            "credentials",
+            "api_key",
+            "sk-private",
+            "local_path",
+            "/Users/xingyicheng/private/adapter",
+            "webSocketDebuggerUrl",
+            "cdp_base_url",
+        ):
+            self.assertNotIn(forbidden, serialized_public)
 
     def test_worker_token_cannot_call_public_agent_api_and_api_token_cannot_call_worker_api(self):
         token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]

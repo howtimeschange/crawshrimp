@@ -91,6 +91,11 @@ const PUBLIC_APPROVAL_PAYLOAD_KEYS = new Set([
   'captured_at',
   'evidence',
   'evidence_unavailable',
+  'browser_binding_id',
+  'adapter_id',
+  'version',
+  'files',
+  'content_hash',
 ])
 const PUBLIC_EVIDENCE_KEYS = new Set([
   'mime',

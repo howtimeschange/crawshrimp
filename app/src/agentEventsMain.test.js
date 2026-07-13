@@ -3,6 +3,73 @@ const assert = require('node:assert/strict')
 
 const { createProtectAgentEventsForRenderer } = require('./agentEventsMain')
 
+test('main approval protection preserves public binding through reducer while filtering adapter audit fields', async () => {
+  const { emptyAgentWorkbenchState, reduceAgentEvents } = await import('./renderer/utils/agentWorkbenchState.js')
+  const protectAgentEventsForRenderer = createProtectAgentEventsForRenderer({
+    readApprovalEvidenceForApproval: async () => ({ mime: 'image/png', bytes: new Uint8Array([1]) }),
+  })
+  const approvalEvent = {
+    event_id: 'evt-approval-binding',
+    sequence: 12,
+    session_id: 'local-agent-session',
+    type: 'approval_required',
+    payload: {
+      approval_id: 'approval-binding',
+      session_id: 'local-agent-session',
+      canonical_tool: 'author.install_adapter',
+      browser_binding_id: 'bb-public',
+      adapter_id: 'tmall-ops-assistant',
+      version: '2026.07.14',
+      files: ['manifest.yaml', 'tmall-material-test.js'],
+      content_hash: 'sha256:content-public',
+      artifact_hash: 'sha256:artifact-private',
+      evidence_hash: 'sha256:evidence-private',
+      target_id: 'target-private',
+      runtime_generation: 'runtime-private',
+      target_generation: 'target-generation-private',
+      browser_generation: 'browser-generation-private',
+      nonce: 'nonce-private',
+      credentials: { api_key: 'sk-private' },
+      local_path: '/Users/xingyicheng/private/adapter',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/private',
+      cdp_base_url: 'http://127.0.0.1:9222',
+    },
+  }
+
+  const protectedEvents = await protectAgentEventsForRenderer([approvalEvent])
+  const state = reduceAgentEvents(emptyAgentWorkbenchState(), protectedEvents)
+
+  assert.equal(protectedEvents[0].payload.browser_binding_id, 'bb-public')
+  assert.equal(state.sessions['local-agent-session'].browser_binding_id, 'bb-public')
+  assert.equal(state.sessions['local-agent-session'].pendingApproval.browser_binding_id, 'bb-public')
+  assert.equal(protectedEvents[0].payload.adapter_id, 'tmall-ops-assistant')
+  assert.equal(protectedEvents[0].payload.version, '2026.07.14')
+  assert.deepEqual(protectedEvents[0].payload.files, ['manifest.yaml', 'tmall-material-test.js'])
+  assert.equal(protectedEvents[0].payload.content_hash, 'sha256:content-public')
+
+  const serialized = JSON.stringify(protectedEvents)
+  for (const forbidden of [
+    'artifact_hash',
+    'sha256:artifact-private',
+    'evidence_hash',
+    'sha256:evidence-private',
+    'target_id',
+    'target-private',
+    'runtime_generation',
+    'target-generation-private',
+    'browser-generation-private',
+    'nonce-private',
+    'credentials',
+    'sk-private',
+    'local_path',
+    '/Users/xingyicheng/private/adapter',
+    'webSocketDebuggerUrl',
+    'cdp_base_url',
+  ]) {
+    assert.doesNotMatch(serialized, new RegExp(forbidden.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  }
+})
+
 test('main approval protection fetches evidence bytes from public API approval event and returns renderer-safe payload', async () => {
   const evidenceRequests = []
   const protectAgentEventsForRenderer = createProtectAgentEventsForRenderer({
@@ -33,7 +100,7 @@ test('main approval protection fetches evidence bytes from public API approval e
       risk: { effect_level: 'remote_read', egress_level: 'business_detail' },
       evidence_hash: 'sha256-private',
       evidence_url: '/agent/approval-evidence/private.png',
-      browser_binding_id: 'bb-private',
+      browser_binding_id: 'bb-public',
       runtime_generation: 'runtime-private',
       target_id: 'target-private',
       nonce: 'nonce-private',
@@ -57,13 +124,12 @@ test('main approval protection fetches evidence bytes from public API approval e
   assert.equal(result[0].payload.evidence.captured_at, '2026-07-14T03:45:00+08:00')
 
   const serialized = JSON.stringify(result)
+  assert.equal(result[0].payload.browser_binding_id, 'bb-public')
   for (const forbidden of [
     'evidence_hash',
     'sha256-private',
     'evidence_url',
     'approval-evidence/private',
-    'browser_binding_id',
-    'bb-private',
     'runtime_generation',
     'runtime-private',
     'target_id',

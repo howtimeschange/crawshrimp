@@ -215,6 +215,27 @@ test('approval card keeps evidence gating except for adapter install approvals',
   assert.match(approval, /approvalAllowsSession\s*=\s*computed\(\(\)\s*=>\s*props\.approval\?\.canonical_tool\s*!==\s*'author\.install_adapter'\)/)
 })
 
+test('approval card renders neutral approval and bounded adapter audit details', () => {
+  const approval = read('app/src/renderer/components/AgentApprovalCard.vue')
+
+  assert.match(approval, /需要确认的操作/)
+  assert.match(approval, /范围未提供/)
+  assert.match(approval, /影响未提供/)
+  for (const label of ['适配器', '版本', '文件', '内容哈希']) {
+    assert.match(approval, new RegExp(label))
+  }
+  assert.match(approval, /adapterFiles\s*=\s*computed/)
+  assert.match(approval, /slice\(0,\s*20\)/)
+  assert.match(approval, /adapterFileOverflowCount\s*=\s*computed/)
+  assert.match(approval, /Math\.max\(0,\s*\(props\.approval\?\.files\?\.length\s*\|\|\s*0\)\s*-\s*20\)/)
+  assert.match(approval, /canonical_tool\s*===\s*'author\.install_adapter'/)
+  assert.match(approval, /v-for="file in adapterFiles"/)
+  assert.match(approval, /\+\{\{\s*adapterFileOverflowCount\s*\}\}/)
+  assert.match(approval, /approval\.content_hash/)
+  assert.doesNotMatch(approval, /:href="[^"]*content_hash|:src="[^"]*content_hash/)
+  assert.doesNotMatch(approval, /运行 Temu 商品数据导出|近 7 天；当前登录账号；预计生成 1 个 Excel 文件|读取业务数据，并写入本地数据目录/)
+})
+
 test('browser preview errors are translated without CDP engineering terms', async () => {
   const { browserPreviewErrorCopy } = await import('../app/src/renderer/utils/browserViewport.js')
   const viewport = read('app/src/renderer/components/BrowserViewport.vue')

@@ -95,6 +95,11 @@ PUBLIC_APPROVAL_PAYLOAD_KEYS = {
     "captured_at",
     "evidence",
     "evidence_unavailable",
+    "browser_binding_id",
+    "adapter_id",
+    "version",
+    "files",
+    "content_hash",
 }
 PUBLIC_EVIDENCE_KEYS = {
     "mime",

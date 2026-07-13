@@ -1,17 +1,42 @@
 <template>
   <article class="agent-approval-card" aria-label="需要确认后继续">
     <p class="agent-approval-kicker">需要确认后继续</p>
-    <h3>{{ approval.title || '运行 Temu 商品数据导出' }}</h3>
+    <h3>{{ approval.title || '需要确认的操作' }}</h3>
     <dl>
       <div>
         <dt>范围</dt>
-        <dd>{{ approval.scope || '近 7 天；当前登录账号；预计生成 1 个 Excel 文件' }}</dd>
+        <dd>{{ approval.scope || '范围未提供' }}</dd>
       </div>
       <div>
         <dt>影响</dt>
-        <dd>{{ approval.description || approval.summary || '读取业务数据，并写入本地数据目录' }}</dd>
+        <dd>{{ approval.description || approval.summary || '影响未提供' }}</dd>
       </div>
     </dl>
+    <div v-if="showsAdapterReview" class="agent-approval-adapter-review">
+      <dl>
+        <div v-if="approval.adapter_id">
+          <dt>适配器</dt>
+          <dd>{{ approval.adapter_id }}</dd>
+        </div>
+        <div v-if="approval.version">
+          <dt>版本</dt>
+          <dd>{{ approval.version }}</dd>
+        </div>
+        <div v-if="adapterFiles.length || adapterFileOverflowCount">
+          <dt>文件</dt>
+          <dd>
+            <ul>
+              <li v-for="file in adapterFiles" :key="file">{{ file }}</li>
+            </ul>
+            <span v-if="adapterFileOverflowCount" class="agent-approval-adapter-overflow">+{{ adapterFileOverflowCount }} 个文件</span>
+          </dd>
+        </div>
+        <div v-if="approval.content_hash">
+          <dt>内容哈希</dt>
+          <dd class="agent-approval-hash">{{ approval.content_hash }}</dd>
+        </div>
+      </dl>
+    </div>
     <div v-if="evidence" class="agent-approval-evidence">
       <img v-if="evidenceImageUrl" :src="evidenceImageUrl" alt="审批截图" loading="lazy">
       <div v-else class="agent-approval-evidence-placeholder">
@@ -65,6 +90,13 @@ const approvalRequiresEvidence = computed(() => props.approval?.canonical_tool !
 const approvalAllowsSession = computed(() => props.approval?.canonical_tool !== 'author.install_adapter')
 const approvalAllowDisabled = computed(() => approvalRequiresEvidence.value && (evidenceUnavailable.value || !evidenceHasBytes.value))
 const approvalAllowActionDisabled = computed(() => decisionPending.value || approvalAllowDisabled.value)
+const showsAdapterReview = computed(() => props.approval?.canonical_tool === 'author.install_adapter')
+const adapterFiles = computed(() => (
+  Array.isArray(props.approval?.files)
+    ? props.approval.files.map(String).filter(Boolean).slice(0, 20)
+    : []
+))
+const adapterFileOverflowCount = computed(() => Math.max(0, (props.approval?.files?.length || 0) - 20))
 
 function revokeEvidenceImageUrl() {
   if (!evidenceImageUrl.value) return
@@ -175,6 +207,37 @@ onBeforeUnmount(() => {
   padding: 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
+}
+
+.agent-approval-adapter-review {
+  margin: 0 0 14px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.agent-approval-adapter-review dl {
+  margin: 0;
+}
+
+.agent-approval-adapter-review ul {
+  display: grid;
+  gap: 3px;
+  margin: 0;
+  padding-left: 16px;
+}
+
+.agent-approval-adapter-review li,
+.agent-approval-adapter-overflow,
+.agent-approval-hash {
+  overflow-wrap: anywhere;
+}
+
+.agent-approval-adapter-overflow {
+  display: inline-block;
+  margin-top: 4px;
+  color: var(--text3);
 }
 
 .agent-approval-evidence img,

@@ -300,6 +300,68 @@ test('approval events keep screenshot evidence bytes while removing private evid
   assert.doesNotThrow(() => structuredClone(result))
 })
 
+test('approval install adapter events expose only public binding and adapter audit descriptor fields', () => {
+  const result = normalizeAgentEventForRenderer({
+    event_id: 'evt-adapter-approval',
+    sequence: 21,
+    session_id: 'session-public',
+    type: 'approval_required',
+    payload: {
+      approval_id: 'approval-adapter',
+      session_id: 'session-public',
+      canonical_tool: 'author.install_adapter',
+      browser_binding_id: 'bb-public',
+      adapter_id: 'tmall-ops-assistant',
+      version: '2026.07.14',
+      files: ['manifest.yaml', 'tools/audit.js'],
+      content_hash: 'sha256:content-public',
+      artifact_hash: 'sha256:artifact-private',
+      evidence_hash: 'sha256:evidence-private',
+      target_id: 'target-private',
+      runtime_generation: 'runtime-generation-private',
+      target_generation: 'target-generation-private',
+      browser_generation: 'browser-generation-private',
+      nonce: 'nonce-private',
+      credentials: { api_key: 'sk-private' },
+      local_path: '/Users/xingyicheng/private/adapter',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/private',
+      cdp_base_url: 'http://127.0.0.1:9222',
+    },
+  })
+
+  assert.equal(result.payload.browser_binding_id, 'bb-public')
+  assert.equal(result.payload.adapter_id, 'tmall-ops-assistant')
+  assert.equal(result.payload.version, '2026.07.14')
+  assert.deepEqual(result.payload.files, ['manifest.yaml', 'tools/audit.js'])
+  assert.equal(result.payload.content_hash, 'sha256:content-public')
+  const serialized = JSON.stringify(result)
+  for (const forbidden of [
+    'artifact_hash',
+    'sha256:artifact-private',
+    'evidence_hash',
+    'sha256:evidence-private',
+    'target_id',
+    'target-private',
+    'runtime_generation',
+    'runtime-generation-private',
+    'target_generation',
+    'target-generation-private',
+    'browser_generation',
+    'browser-generation-private',
+    'nonce-private',
+    'credentials',
+    'api_key',
+    'sk-private',
+    'local_path',
+    '/Users/xingyicheng/private/adapter',
+    'webSocketDebuggerUrl',
+    'cdp_base_url',
+  ]) {
+    assert.doesNotMatch(serialized, new RegExp(forbidden.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'))
+  }
+  assert.doesNotThrow(() => structuredClone(result))
+})
+
 test('event list normalization accepts array and envelope forms', () => {
   const event = {
     event_id: 'evt-envelope',
