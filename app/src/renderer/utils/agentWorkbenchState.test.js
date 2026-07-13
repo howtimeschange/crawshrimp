@@ -24,6 +24,17 @@ test('event reducer de-duplicates sequence and keeps approval pending', () => {
   assert.equal(state.messages.length, 1)
 })
 
+test('message deltas preserve streamed whitespace while appending to one message', () => {
+  const state = reduceAgentEvents(emptyAgentWorkbenchState(), [
+    { sequence: 1, turn_id: 'turn-text', type: 'message_delta', payload: { message_id: 'assistant-turn-text', delta: 'Hello' } },
+    { sequence: 2, turn_id: 'turn-text', type: 'message_delta', payload: { message_id: 'assistant-turn-text', delta: ' world' } },
+    { sequence: 3, turn_id: 'turn-text', type: 'message_delta', payload: { message_id: 'assistant-turn-text', delta: '\nNext line' } },
+  ])
+
+  assert.equal(state.messages.length, 1)
+  assert.equal(state.messages[0].text, 'Hello world\nNext line')
+})
+
 test('approval_required normalizes real backend evidence payload for the approval card', () => {
   const state = reduceAgentEvents(emptyAgentWorkbenchState(), [
     {

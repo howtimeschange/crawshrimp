@@ -53,6 +53,22 @@ function normalizeToolCallEvent(event) {
   return undefined
 }
 
+function firstStringField(event, fields) {
+  for (const field of fields) {
+    if (Object.prototype.hasOwnProperty.call(event || {}, field) && event[field] !== undefined && event[field] !== null) {
+      return String(event[field])
+    }
+  }
+  return undefined
+}
+
+function normalizeAssistantTextDeltaEvent(event) {
+  const type = String(event?.type || '')
+  if (type === 'text_delta') return firstStringField(event, ['delta', 'text', 'content'])
+  if (type === 'message' || type === 'assistant_message') return firstStringField(event, ['delta', 'text', 'content'])
+  return undefined
+}
+
 function validateCredentialSelection(input) {
   const credentials = Array.isArray(input.credentials) ? input.credentials : []
   const credentialRef = input.provider?.credentialRef
@@ -148,6 +164,8 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
 
     const toolResults = []
     let toolRounds = 0
+    let messageDeltaSequence = 0
+    const messageId = `assistant-${turnId}`
     const readAttachment = async (attachmentId, options = {}) => {
       const ref = safeBootstrap.attachments.find((item) => item.attachment_id === String(attachmentId || ''))
       if (!ref) throw new Error(`Attachment was not supplied by Gateway: ${attachmentId}`)
@@ -169,6 +187,26 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         let sawToolCall = false
         for await (const event of stream) {
           if (state.aborted) return { turnId, status: 'aborted', toolRounds }
+          const textDelta = normalizeAssistantTextDeltaEvent(event)
+          if (textDelta !== undefined && textDelta.length > 0) {
+            messageDeltaSequence += 1
+            const eventId = `${messageId}-delta-${messageDeltaSequence}`
+            await gateway.emit?.({
+              type: 'message_delta',
+              turnId,
+              event_id: eventId,
+              idempotency_key: eventId,
+              message_id: messageId,
+              role: 'assistant',
+              delta: textDelta,
+              payload: {
+                message_id: messageId,
+                role: 'assistant',
+                delta: textDelta,
+              },
+            }, { signal: controller.signal })
+            continue
+          }
           const toolCall = normalizeToolCallEvent(event)
           if (!toolCall) continue
           sawToolCall = true

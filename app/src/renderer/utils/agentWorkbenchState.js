@@ -282,7 +282,7 @@ export function currentTurnCursor(state, target = {}) {
 }
 
 function appendMessage(session, event, payload) {
-  const text = String(payload.text || payload.content || payload.delta || '').trim()
+  const text = readMessageText(payload)
   if (!text) return
   const id = String(payload.message_id || event.event_id || `msg-${event.sequence || session.messages.length + 1}`)
   const role = String(payload.role || 'assistant')
@@ -292,6 +292,15 @@ function appendMessage(session, event, payload) {
     return
   }
   session.messages.push({ id, role, text, sequence: Number(event.sequence || 0) || 0 })
+}
+
+function readMessageText(payload = {}) {
+  for (const field of ['delta', 'text', 'content']) {
+    if (Object.prototype.hasOwnProperty.call(payload, field) && payload[field] !== undefined && payload[field] !== null) {
+      return String(payload[field])
+    }
+  }
+  return ''
 }
 
 function appendStep(session, event, payload, type) {

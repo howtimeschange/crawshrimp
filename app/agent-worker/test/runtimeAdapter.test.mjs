@@ -287,6 +287,61 @@ test('runtime executes Pi native toolcall_end events', async () => {
   assert.deepEqual(executed.map((call) => call.id), ['pi-call-1'])
 })
 
+test('runtime emits normalized assistant text deltas through gateway with backpressure', async () => {
+  const order = []
+  let releaseFirstEmit
+  let markFirstEmitStarted
+  const firstEmitStarted = new Promise((resolve) => { markFirstEmitStarted = resolve })
+  const firstEmitReleased = new Promise((resolve) => { releaseFirstEmit = resolve })
+  const emitted = []
+  const runtime = createWorkerRuntime({
+    bootstrap: validateBootstrap({
+      turnId: 'turn-text',
+      workerToken: 'worker-token',
+      provider: { id: 'faux', model: 'faux-model', credentialRef: 'cred-1' },
+      credentials: [{ id: 'cred-1', apiKey: 'short-lived' }],
+      tools: [],
+    }),
+    provider: {
+      async *stream() {
+        yield { type: 'text_delta', delta: 'Hello ' }
+        order.push('provider-after-first-delta')
+        yield { type: 'message', content: 'world' }
+      },
+    },
+    gateway: {
+      async emit(event) {
+        emitted.push(event)
+        order.push(`emit:${event.delta || event.payload?.delta || ''}`)
+        if (emitted.length === 1) {
+          markFirstEmitStarted()
+          await firstEmitReleased
+        }
+      },
+    },
+  })
+
+  const turn = runtime.startTurn({ turnId: 'turn-text', messages: [] })
+  await firstEmitStarted
+  await new Promise(resolve => setTimeout(resolve, 1))
+  assert.deepEqual(order, ['emit:Hello '])
+  releaseFirstEmit()
+
+  const result = await turn
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(emitted.map(event => event.type), ['message_delta', 'message_delta'])
+  assert.deepEqual(emitted.map(event => event.message_id), ['assistant-turn-text', 'assistant-turn-text'])
+  assert.deepEqual(emitted.map(event => event.delta), ['Hello ', 'world'])
+  assert.deepEqual(emitted.map(event => event.payload), [
+    { message_id: 'assistant-turn-text', role: 'assistant', delta: 'Hello ' },
+    { message_id: 'assistant-turn-text', role: 'assistant', delta: 'world' },
+  ])
+  assert.deepEqual(emitted.map(event => event.event_id), ['assistant-turn-text-delta-1', 'assistant-turn-text-delta-2'])
+  assert.deepEqual(emitted.map(event => event.idempotency_key), ['assistant-turn-text-delta-1', 'assistant-turn-text-delta-2'])
+  assert.doesNotMatch(JSON.stringify(emitted), /short-lived|faux-model|apiKey|diagnostics|raw/i)
+})
+
 async function readJsonLine(stream, predicate, timeoutMs = 1000) {
   let buffer = ''
   return new Promise((resolve, reject) => {
