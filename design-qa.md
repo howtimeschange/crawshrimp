@@ -1,11 +1,11 @@
 # Task 10 Design QA
 
 source visual truth path:
-- `/var/folders/kk/y55jpfk113xcv1bjkn7ypr680000gn/T/codex-clipboard-f549eaba-d4e2-4581-8767-f24b53e45946.png`
-- `/var/folders/kk/y55jpfk113xcv1bjkn7ypr680000gn/T/codex-clipboard-3f2d7fda-ce62-4b3e-8697-6dc63d2b754a.png`
-- `/var/folders/kk/y55jpfk113xcv1bjkn7ypr680000gn/T/codex-clipboard-ce449cba-ee81-45e9-a294-f93c42fdb5d4.png`
-- `/var/folders/kk/y55jpfk113xcv1bjkn7ypr680000gn/T/codex-clipboard-15723068-aa47-4bfb-a358-d4032f166cce.png`
-- `/var/folders/kk/y55jpfk113xcv1bjkn7ypr680000gn/T/codex-clipboard-f16a2fbf-e78c-4df1-a88d-2cd26314a871.png`
+- `.superpowers/sdd/task-10-source-evidence/source-1.png`
+- `.superpowers/sdd/task-10-source-evidence/source-2.png`
+- `.superpowers/sdd/task-10-source-evidence/source-3.png`
+- `.superpowers/sdd/task-10-source-evidence/source-4.png`
+- `.superpowers/sdd/task-10-source-evidence/source-5.png`
 
 implementation screenshot path:
 - `.superpowers/sdd/task-10-render-expanded.png`
@@ -14,6 +14,11 @@ implementation screenshot path:
 - `.superpowers/sdd/task-10-render-attachment-remove.png`
 - `.superpowers/sdd/task-10-render-after-send.png`
 - `.superpowers/sdd/task-10-render-narrow.png`
+- `.superpowers/sdd/task-10-review-fix-render-expanded.png`
+- `.superpowers/sdd/task-10-review-fix-render-collapsed.png`
+- `.superpowers/sdd/task-10-review-fix-render-attachments.png`
+- `.superpowers/sdd/task-10-review-fix-render-after-send.png`
+- `.superpowers/sdd/task-10-review-fix-render-narrow.png`
 
 viewport:
 - Desktop expanded/collapsed: 1440 x 1024.
@@ -28,10 +33,18 @@ state:
 full-view comparison evidence:
 - `.superpowers/sdd/task-10-comparison-collapsed-full.png`
 - `.superpowers/sdd/task-10-comparison-attachments-full.png`
+- `.superpowers/sdd/task-10-review-fix-comparison-expanded-full.png`
+- `.superpowers/sdd/task-10-review-fix-comparison-collapsed-full.png`
+- `.superpowers/sdd/task-10-review-fix-comparison-attachments-full.png`
+- `.superpowers/sdd/task-10-review-fix-comparison-narrow-full.png`
 
 focused region comparison evidence:
 - `.superpowers/sdd/task-10-comparison-collapsed-focused.png`
 - `.superpowers/sdd/task-10-comparison-attachments-focused.png`
+- `.superpowers/sdd/task-10-review-fix-comparison-expanded-focused.png`
+- `.superpowers/sdd/task-10-review-fix-comparison-collapsed-focused.png`
+- `.superpowers/sdd/task-10-review-fix-comparison-attachments-focused.png`
+- `.superpowers/sdd/task-10-review-fix-comparison-narrow-focused.png`
 
 primary interactions tested:
 - Toggle Browser Workspace expanded/collapsed.
@@ -45,6 +58,8 @@ console errors checked:
 - No page errors.
 - Console contained Vite debug messages and the standard React DevTools informational message only.
 - Metrics evidence: header selectors `0`; footer order `添加附件`, `运行模式`, `模型`, `发送`; desktop rail width `860`; composer width `860`; after send attachment cards `0`; narrow body scroll width `390` equals viewport width `390`.
+- Review-fix metrics evidence: attachment cards `3`; image thumbnails `1`; structured errors include `folder.pdf: attachment must be a regular file` and `run.sh 文件类型不支持，未添加`; selected model value `custom::shared-model`; after-send cards `0`; narrow body scroll width `390` equals viewport width `390`; collapsed rail width `860`.
+- Review-fix console evidence: Vite debug messages, React DevTools informational message, and one static 404 asset request only; no Vue runtime/page errors after completing the local QA stub.
 
 **Findings**
 - No actionable P0/P1/P2 findings remain.
@@ -63,6 +78,9 @@ console errors checked:
 - Iteration 2 finding: Initial render QA automation saved screenshots but failed while writing metrics because a Node variable was referenced inside page context.
 - Fix made: Re-ran QA with metrics collected in page context and merged in Node.
 - Post-fix visual evidence: `.superpowers/sdd/task-10-render-console.json`.
+- Iteration 3 finding: Independent review found real attachment picker/API behavior was not represented by the previous stub-only QA: selected files over 10 could be silently truncated, unsupported files could fall back to document cards, image thumbnails lacked a safe real preview path, and duplicate model IDs lost provider identity.
+- Fix made: Added structured partial-success staging, safe image preview bytes through Main-controlled DTOs, renderer allowlisting/object URL previews, and provider+model combined identity.
+- Post-fix visual evidence: `.superpowers/sdd/task-10-review-fix-render-attachments.png`, `.superpowers/sdd/task-10-review-fix-render-collapsed.png`, `.superpowers/sdd/task-10-review-fix-render-narrow.png`, `.superpowers/sdd/task-10-review-fix-render-console.json`.
 
 **Follow-up Polish**
 - P3: The fixture session strip currently shows compact session chips with similar `新会话` labels; this matches the existing session-strip contract but could be differentiated later if product copy changes.

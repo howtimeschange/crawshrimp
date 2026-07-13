@@ -14,7 +14,7 @@ export function attachmentKind(item = {}) {
   if (IMAGE_TYPES.has(mediaType) || /\.(png|jpe?g|webp)$/.test(name)) return 'image'
   if (SHEET_TYPES.has(mediaType) || /\.(xlsx|xls|csv)$/.test(name)) return 'sheet'
   if (DOCUMENT_TYPES.has(mediaType) || /\.(pdf|txt|md)$/.test(name)) return 'document'
-  return 'document'
+  return 'unsupported'
 }
 
 export function formatAttachmentSize(size) {
@@ -25,12 +25,13 @@ export function formatAttachmentSize(size) {
   return `${trimUnit(kilobytes / 1024)} MB`
 }
 
-export function buildAttachmentPreviewState(dto = {}) {
+export function buildAttachmentPreviewState(dto = {}, objectUrlFactory = defaultObjectUrlFactory) {
   const attachmentId = String(dto.attachment_id || dto.attachmentId || dto.id || '').trim()
   const name = String(dto.sanitized_name || dto.name || '附件').trim() || '附件'
   const mediaType = String(dto.media_type || dto.mediaType || '').trim()
   const size = Math.max(0, Number(dto.size || 0) || 0)
-  const objectUrl = String(dto.preview_object_url || dto.objectUrl || '').trim()
+  const generatedObjectUrl = createPreviewObjectUrl(dto.preview, mediaType, objectUrlFactory)
+  const objectUrl = generatedObjectUrl || String(dto.preview_object_url || dto.objectUrl || '').trim()
   const previewUrl = objectUrl || String(dto.preview_url || dto.previewUrl || '').trim()
   const item = {
     id: attachmentId || name,
@@ -52,7 +53,7 @@ export function mergeAgentAttachmentSelection(currentItems = [], payload = {}) {
   const existing = normalizeCurrentItems(currentItems)
   const selected = Array.isArray(payload?.attachments) ? payload.attachments : []
   const items = [...existing]
-  const errors = []
+  const errors = normalizePayloadErrors(payload?.errors)
   const knownIds = new Set(items.map(item => item.attachmentId || item.id).filter(Boolean))
 
   for (const dto of selected) {
@@ -62,12 +63,19 @@ export function mergeAgentAttachmentSelection(currentItems = [], payload = {}) {
       errors.push(`${label} 上传失败，请重试`)
       continue
     }
+    if (next.kind === 'unsupported') {
+      errors.push(`${label} 文件类型不支持，未添加`)
+      revokeAttachmentPreviewUrls([next])
+      continue
+    }
     if (next.size > AGENT_ATTACHMENT_MAX_BYTES) {
       errors.push(`${label} 超过 20 MB，未添加`)
+      revokeAttachmentPreviewUrls([next])
       continue
     }
     if (items.length >= AGENT_ATTACHMENT_LIMIT) {
       errors.push(`最多 10 个附件，${label} 未添加`)
+      revokeAttachmentPreviewUrls([next])
       continue
     }
     if (knownIds.has(next.attachmentId)) continue
@@ -91,10 +99,54 @@ function normalizeCurrentItems(items) {
     .filter(item => item?.attachmentId || item?.id)
 }
 
+function normalizePayloadErrors(errors = []) {
+  return (Array.isArray(errors) ? errors : [])
+    .map(error => {
+      const name = String(error?.name || '').trim()
+      const message = String(error?.message || error?.detail || '').trim()
+      if (name && message) return `${name}: ${message}`
+      return message || name
+    })
+    .filter(Boolean)
+}
+
+function createPreviewObjectUrl(preview = {}, mediaType = '', objectUrlFactory = defaultObjectUrlFactory) {
+  const mime = String(preview?.mime || '').toLowerCase()
+  const bytes = String(preview?.bytes || '').trim()
+  if (!bytes || !IMAGE_TYPES.has(mime) || mime !== String(mediaType || '').toLowerCase()) return ''
+  const raw = decodeBase64(bytes)
+  if (!raw.length) return ''
+  return objectUrlFactory.createObjectURL(new Blob([raw], { type: mime }))
+}
+
+function decodeBase64(value) {
+  try {
+    if (typeof atob === 'function') {
+      const binary = atob(value)
+      return Uint8Array.from(binary, char => char.charCodeAt(0))
+    }
+    if (typeof Buffer !== 'undefined') {
+      return Uint8Array.from(Buffer.from(value, 'base64'))
+    }
+  } catch {
+    return new Uint8Array()
+  }
+  return new Uint8Array()
+}
+
 function trimUnit(value) {
   return Number.isInteger(value) ? String(value) : value.toFixed(1).replace(/\.0$/, '')
 }
 
 function defaultRevokeObjectUrl(url) {
-  if (typeof URL?.revokeObjectURL === 'function') URL.revokeObjectURL(url)
+  if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url)
+}
+
+const defaultObjectUrlFactory = {
+  createObjectURL(blob) {
+    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      return URL.createObjectURL(blob)
+    }
+    return ''
+  },
 }

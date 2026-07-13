@@ -38,6 +38,7 @@
           :busy="turnBusy"
           :session-id="state.selectedSessionId"
           :provider-label="providerLabel"
+          :provider-id="state.model.provider_id"
           :model-id="state.model.model_id"
           :providers="providers"
           :ensure-session="ensureSession"

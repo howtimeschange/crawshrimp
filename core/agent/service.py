@@ -221,6 +221,13 @@ class AgentService:
     def stage_attachments(self, session_id: str, paths: list[str | Path]) -> list[dict]:
         return self.attachments.stage_paths(session_id, paths)
 
+    def stage_attachments_structured(self, session_id: str, paths: list[str | Path]) -> dict:
+        payload = self.attachments.stage_paths_structured(session_id, paths)
+        return {
+            "attachments": [self.attachments.attach_preview_bytes(item) for item in payload["attachments"]],
+            "errors": payload["errors"],
+        }
+
     def inspect_attachment_for_worker(self, attachment_id: str, turn_id: str, token: str, max_bytes: int = 1048576) -> dict:
         return self.attachments.inspect_for_worker(attachment_id, turn_id, token, max_bytes=max_bytes)
 

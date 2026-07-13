@@ -35,6 +35,9 @@ const { buildAgentWorkerEnv } = require('./agentWorkerProcess')
 const { buildPublicDesktopStatus, buildPublicLaunchChromeResult } = require('./desktopStatus')
 const { BrowserMediaManager, resolveTargetWebSocket } = require('./browserMediaManager')
 const { createCdpSession } = require('./screencastPump')
+const {
+  protectAgentAttachmentSelectionForRenderer,
+} = require('./agentAttachmentsMain')
 const APP_METADATA = require('../package.json')
 
 const DEFAULT_API_PORT = parseInt(process.env.CRAWSHRIMP_PORT || '18765')
@@ -1366,23 +1369,6 @@ async function protectAgentEventsForRenderer(events = []) {
   return { ...events, events: protectedEvents }
 }
 
-function protectAgentAttachmentForRenderer(item = {}) {
-  return {
-    attachment_id: String(item.attachment_id || ''),
-    session_id: String(item.session_id || ''),
-    sanitized_name: String(item.sanitized_name || ''),
-    media_type: String(item.media_type || ''),
-    size: Number(item.size || 0) || 0,
-    sha256: String(item.sha256 || ''),
-    state: String(item.state || ''),
-  }
-}
-
-function protectAgentAttachmentsForRenderer(payload = {}) {
-  const attachments = Array.isArray(payload?.attachments) ? payload.attachments : []
-  return { attachments: attachments.map(protectAgentAttachmentForRenderer).filter(item => item.attachment_id) }
-}
-
 const browserMediaManager = new BrowserMediaManager({
   fetchMediaBootstrap: bindingId => mainApiCall('POST', `/browser/bindings/${encodeURIComponent(bindingId)}/media-bootstrap`, {}, {
     ensureReady: false,
@@ -2486,12 +2472,12 @@ secureHandle('agent:select-attachments', async (_, sessionId) => {
     ],
   })
   if (result.canceled || !Array.isArray(result.filePaths) || result.filePaths.length === 0) {
-    return { attachments: [] }
+    return { attachments: [], errors: [] }
   }
   const payload = await mainApiCall('POST', `/agent/sessions/${encodeURIComponent(safeSessionId)}/attachments`, {
-    paths: result.filePaths.slice(0, 10),
+    paths: result.filePaths,
   })
-  return protectAgentAttachmentsForRenderer(payload)
+  return protectAgentAttachmentSelectionForRenderer(payload, { selectedPaths: result.filePaths })
 })
 
 secureHandle('agent:cancel-turn', async (_, turnId) => {

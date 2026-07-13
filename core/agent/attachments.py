@@ -90,7 +90,7 @@ def _detect_media_type(suffix: str, head: bytes) -> str:
 
 
 def _public_attachment(record: dict) -> dict:
-    return {
+    item = {
         "attachment_id": record["attachment_id"],
         "session_id": record["session_id"],
         "sanitized_name": record["sanitized_name"],
@@ -99,6 +99,20 @@ def _public_attachment(record: dict) -> dict:
         "sha256": record["sha256"],
         "state": record["state"],
     }
+    preview = _safe_image_preview(record)
+    if preview:
+        item["preview"] = preview
+    return item
+
+
+def _safe_image_preview(record: dict) -> dict | None:
+    media_type = str(record.get("media_type") or "")
+    if not media_type.startswith("image/"):
+        return None
+    size = int(record.get("size") or 0)
+    if size > IMAGE_PREVIEW_MAX_BYTES:
+        return {"mime": media_type, "truncated": True}
+    return {"mime": media_type, "max_bytes": IMAGE_PREVIEW_MAX_BYTES}
 
 
 @dataclass
@@ -156,6 +170,83 @@ class AttachmentService:
                     os.close(item.fd)
                 except OSError:
                     pass
+
+    def stage_paths_structured(self, session_id: str, paths: list[str | Path]) -> dict:
+        safe_paths = list(paths or [])
+        self.store.get_session(session_id)
+        attachments: list[dict] = []
+        errors: list[dict] = []
+        for index, raw_path in enumerate(safe_paths):
+            source = Path(raw_path).expanduser()
+            if index >= MAX_ATTACHMENT_COUNT:
+                errors.append(self._attachment_error(source, "too_many_attachments", f"最多 10 个附件，{source.name or '附件'} 未添加"))
+                continue
+            validated = None
+            created_id = ""
+            created_path = None
+            try:
+                validated = self._validate_source(source)
+                public, destination = self._copy_validated(session_id, validated)
+                created_id = public["attachment_id"]
+                created_path = destination
+                attachments.append(public)
+            except Exception as exc:
+                if created_path:
+                    try:
+                        if created_path.is_file():
+                            created_path.unlink()
+                        self._rmdir_empty_contained(created_path.parent)
+                    except Exception:
+                        pass
+                if created_id and hasattr(self.store, "delete_attachments_for_rollback"):
+                    self.store.delete_attachments_for_rollback([created_id])
+                errors.append(self._attachment_error(source, self._error_code(exc), str(exc)))
+            finally:
+                if validated is not None:
+                    try:
+                        os.close(validated.fd)
+                    except OSError:
+                        pass
+        return {"attachments": attachments, "errors": errors}
+
+    def attach_preview_bytes(self, attachment: dict) -> dict:
+        media_type = str(attachment.get("media_type") or "")
+        if not media_type.startswith("image/"):
+            return attachment
+        record = self.store.get_attachment(attachment["attachment_id"])
+        path = self._resolve_relative(record["relative_path"])
+        if not path.is_file() or int(record.get("size") or 0) > IMAGE_PREVIEW_MAX_BYTES:
+            return attachment
+        return {
+            **attachment,
+            "preview": {
+                "mime": media_type,
+                "bytes": base64.b64encode(path.read_bytes()).decode("ascii"),
+            },
+        }
+
+    def _attachment_error(self, source: Path, code: str, message: str) -> dict:
+        return {
+            "name": sanitize_basename(source.name or "attachment"),
+            "code": code,
+            "message": str(message or "attachment rejected"),
+        }
+
+    def _error_code(self, exc: Exception) -> str:
+        message = str(exc)
+        if "regular file" in message:
+            return "not_regular_file"
+        if "20MiB" in message or "20 MB" in message:
+            return "too_large"
+        if "type is not allowed" in message:
+            return "unsupported_type"
+        if "does not exist" in message:
+            return "not_found"
+        if "symlink" in message:
+            return "symlink_not_allowed"
+        if "content does not match" in message or "content changed" in message:
+            return "content_mismatch"
+        return "attachment_rejected"
 
     def _validate_source(self, source: Path) -> _ValidatedSource:
         try:

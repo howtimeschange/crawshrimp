@@ -173,6 +173,21 @@ class AgentAttachmentTests(unittest.TestCase):
         staged_files = list((self.root / "agent-attachments").rglob("*"))
         self.assertFalse([path for path in staged_files if path.is_file()])
 
+    def test_structured_stage_keeps_valid_files_and_rolls_back_only_failed_file(self):
+        good = self.write_file("good.txt", b"good")
+        bad = self.write_file("bad.png", b"not really png")
+        image = self.write_file("preview.png", b"\x89PNG\r\n\x1a\n" + b"a" * 16)
+
+        result = self.service.stage_paths_structured(self.session["session_id"], [good, bad, image])
+
+        self.assertEqual([item["sanitized_name"] for item in result["attachments"]], ["good.txt", "preview.png"])
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertEqual(result["errors"][0]["name"], "bad.png")
+        self.assertNotIn(str(self.sources), json.dumps(result, ensure_ascii=False))
+        staged_records = self.store.list_session_attachments(self.session["session_id"])
+        self.assertEqual(len(staged_records), 2)
+        self.assertTrue(all(self.service._resolve_relative(record["relative_path"]).is_file() for record in staged_records))
+
     def test_batch_stage_rolls_back_copied_file_if_database_insert_fails(self):
         good = self.write_file("good.txt", b"good")
 

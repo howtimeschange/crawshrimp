@@ -72,6 +72,54 @@ test('attachment selection preserves valid files while surfacing per-file errors
   assert.ok(result.errors.some(error => error.includes('最多 10 个附件')))
 })
 
+test('attachment selection rejects unsupported renderer DTOs and keeps valid attachments', () => {
+  const result = mergeAgentAttachmentSelection([], {
+    errors: [{ name: 'folder', message: 'attachment must be a regular file' }],
+    attachments: [
+      {
+        attachment_id: 'script-1',
+        sanitized_name: 'run.sh',
+        media_type: 'text/x-shellscript',
+        size: 30,
+      },
+      {
+        attachment_id: 'image-1',
+        sanitized_name: 'safe.webp',
+        media_type: 'image/webp',
+        size: 2048,
+      },
+    ],
+  })
+
+  assert.deepEqual(result.items.map(item => item.id), ['image-1'])
+  assert.ok(result.errors.some(error => error.includes('folder') && error.includes('regular file')))
+  assert.ok(result.errors.some(error => error.includes('run.sh') && error.includes('不支持')))
+})
+
+test('image preview bytes become a renderer-owned object URL without retaining raw bytes', () => {
+  const created = []
+  const item = buildAttachmentPreviewState({
+    attachment_id: 'image-bytes',
+    sanitized_name: 'preview.png',
+    media_type: 'image/png',
+    size: 12,
+    preview: {
+      mime: 'image/png',
+      bytes: 'iVBORw0KGgo=',
+    },
+  }, {
+    createObjectURL(blob) {
+      created.push({ blob, type: blob.type })
+      return 'blob:preview'
+    },
+  })
+
+  assert.equal(item.previewUrl, 'blob:preview')
+  assert.equal(item.objectUrl, 'blob:preview')
+  assert.equal(item.preview?.bytes, undefined)
+  assert.deepEqual(created.map(entry => entry.type), ['image/png'])
+})
+
 test('attachment picker cancel and retry keep staged items stable', () => {
   const staged = [{
     id: 'existing',

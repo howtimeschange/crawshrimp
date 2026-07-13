@@ -44,6 +44,11 @@ import {
   mergeAgentAttachmentSelection,
   revokeAttachmentPreviewUrls,
 } from '../utils/agentAttachments.js'
+import {
+  buildCombinedModelOptions,
+  parseCombinedModelValue,
+  selectedCombinedModelValue,
+} from '../utils/agentComposerModels.js'
 
 const props = defineProps({
   draft: { type: String, default: '' },
@@ -51,6 +56,7 @@ const props = defineProps({
   mode: { type: String, default: 'auto' },
   sessionId: { type: String, default: '' },
   providerLabel: { type: String, default: '1XM' },
+  providerId: { type: String, default: '1xm' },
   modelId: { type: String, default: 'gpt-5.6-terra' },
   providers: { type: Array, default: () => [] },
   ensureSession: { type: Function, default: null },
@@ -61,21 +67,15 @@ const attachments = ref([])
 const attachmentErrors = ref([])
 const picking = ref(false)
 
-const modelValue = computed(() => `${selectedProviderId.value}::${props.modelId}`)
-const selectedProviderId = computed(() => {
-  const matched = props.providers.find(provider => (provider.models || []).some(model => model.id === props.modelId))
-  return matched?.id || props.providers[0]?.id || '1xm'
-})
-const modelOptions = computed(() => {
-  const options = []
-  for (const provider of props.providers) {
-    const label = provider.display_name || provider.id
-    for (const model of provider.models || []) {
-      options.push({ value: `${provider.id}::${model.id}`, label: `${label} · ${model.id}` })
-    }
-  }
-  return options.length ? options : [{ value: modelValue.value, label: `${props.providerLabel} · ${props.modelId}` }]
-})
+const modelValue = computed(() => selectedCombinedModelValue(props.providerId, props.modelId))
+const fallbackProviderModelLabel = computed(() => `${props.providerLabel} · ${props.modelId}`)
+const modelOptions = computed(() => buildCombinedModelOptions(
+  props.providers,
+  props.providerId,
+  props.modelId,
+  props.providerLabel,
+  fallbackProviderModelLabel.value,
+))
 
 watch(attachments, () => {
   emit('attachments-change', attachments.value.map(item => item.attachmentId).filter(Boolean))
@@ -122,7 +122,7 @@ function submitComposer() {
 }
 
 function selectCombinedModel(event) {
-  const [providerId, modelId] = String(event.target.value || '').split('::')
+  const { providerId, modelId } = parseCombinedModelValue(event.target.value)
   emit('select-provider-model', { providerId, modelId })
 }
 

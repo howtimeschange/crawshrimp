@@ -232,6 +232,38 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.assertEqual(inspected[1]["content"]["text"], "hello via api")
         self.assertNotIn(str(self.root), json.dumps(inspected[1], ensure_ascii=False))
 
+    def test_attachment_api_returns_partial_success_errors_and_safe_image_preview(self):
+        valid = self.root / "valid.txt"
+        valid.write_text("valid", encoding="utf-8")
+        image = self.root / "preview.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"a" * 16)
+        unsupported = self.root / "run.sh"
+        unsupported.write_text("#!/bin/sh\n", encoding="utf-8")
+        folder = self.root / "folder.pdf"
+        folder.mkdir()
+        large = self.root / "large.txt"
+        with large.open("wb") as handle:
+            handle.truncate(20 * 1024 * 1024 + 1)
+
+        staged = self._api_request(
+            "POST",
+            f"/agent/sessions/{self.session['session_id']}/attachments",
+            {"paths": [str(valid), str(unsupported), str(folder), str(large), str(image)]},
+            headers=[
+                (b"x-crawshrimp-token", b"public-token"),
+                (b"x-crawshrimp-main-token", b"main-token"),
+                (b"content-type", b"application/json"),
+            ],
+        )
+
+        self.assertEqual(staged[0], 200)
+        self.assertEqual([item["sanitized_name"] for item in staged[1]["attachments"]], ["valid.txt", "preview.png"])
+        self.assertGreaterEqual(len(staged[1]["errors"]), 3)
+        self.assertNotIn(str(self.root), json.dumps(staged[1], ensure_ascii=False))
+        image_payload = next(item for item in staged[1]["attachments"] if item["sanitized_name"] == "preview.png")
+        self.assertEqual(image_payload["preview"]["mime"], "image/png")
+        self.assertIn("bytes", image_payload["preview"])
+
     def test_attachment_api_rejects_cross_session_turn_binding(self):
         source = self.root / "owned.txt"
         source.write_text("owned", encoding="utf-8")
