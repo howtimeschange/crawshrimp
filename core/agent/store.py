@@ -488,6 +488,82 @@ class AgentStore:
             self.append_event(turn_id, "turn_created", {"status": "queued"}, conn=conn)
         return self.get_turn(turn_id)
 
+    def create_turn_with_attachments(
+        self,
+        session_id: str,
+        content: str,
+        mode: str,
+        model_ref: ModelRef | dict,
+        attachment_ids: list[str],
+    ) -> tuple[dict, list[dict]]:
+        model = _model_ref_dict(model_ref)
+        ids = [str(item or "").strip() for item in (attachment_ids or []) if str(item or "").strip()]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate attachment ids are not allowed")
+        if len(ids) > 10:
+            raise ValueError("at most 10 attachments are allowed")
+        turn_id = f"turn-{uuid4().hex}"
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            session = conn.execute("SELECT * FROM agent_sessions WHERE session_id=?", (session_id,)).fetchone()
+            if session is None:
+                raise KeyError(session_id)
+            if ids:
+                rows = conn.execute(
+                    f"SELECT * FROM agent_attachments WHERE attachment_id IN ({','.join('?' for _ in ids)})",
+                    ids,
+                ).fetchall()
+                by_id = {row["attachment_id"]: row for row in rows}
+                for attachment_id in ids:
+                    row = by_id.get(attachment_id)
+                    if row is None:
+                        raise KeyError(attachment_id)
+                    if row["session_id"] != session_id:
+                        raise PermissionError("attachment session mismatch")
+                    if row["state"] == "deleted":
+                        raise PermissionError("attachment has been deleted")
+                    if row["turn_id"]:
+                        raise PermissionError("attachment already bound to a turn")
+            conn.execute(
+                """
+                INSERT INTO agent_turns(
+                    turn_id, session_id, content, mode, provider_id, model_id,
+                    status, checkpoint_json, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    turn_id,
+                    session_id,
+                    content,
+                    mode,
+                    model["provider_id"],
+                    model["model_id"],
+                    "queued",
+                    "{}",
+                    now,
+                    now,
+                ),
+            )
+            self.append_event(turn_id, "turn_created", {"status": "queued"}, conn=conn)
+            if ids:
+                for attachment_id in ids:
+                    conn.execute(
+                        """
+                        UPDATE agent_attachments
+                        SET turn_id=?, state='bound', updated_at=?
+                        WHERE attachment_id=? AND session_id=? AND turn_id IS NULL AND state='staged'
+                        """,
+                        (turn_id, now, attachment_id, session_id),
+                    )
+                rows = conn.execute(
+                    f"SELECT * FROM agent_attachments WHERE attachment_id IN ({','.join('?' for _ in ids)})",
+                    ids,
+                ).fetchall()
+            else:
+                rows = []
+        return self.get_turn(turn_id), [self._attachment_from_row(row) for row in rows]
+
     def new_attachment_id(self) -> str:
         return f"att_{uuid4().hex}{uuid4().hex[:8]}"
 
@@ -665,6 +741,16 @@ class AgentStore:
             if cursor.rowcount == 0:
                 raise KeyError(attachment_id)
         return self.get_attachment(attachment_id)
+
+    def delete_attachments_for_rollback(self, attachment_ids: list[str]) -> None:
+        ids = [str(item or "").strip() for item in (attachment_ids or []) if str(item or "").strip()]
+        if not ids:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                f"DELETE FROM agent_attachments WHERE attachment_id IN ({','.join('?' for _ in ids)})",
+                ids,
+            )
 
     def get_turn(self, turn_id: str) -> dict:
         with self._connect() as conn:

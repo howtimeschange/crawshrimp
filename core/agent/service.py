@@ -130,15 +130,24 @@ class AgentService:
         attachment_ids: list[str] | None = None,
     ) -> dict:
         if attachment_ids:
-            self.attachments.validate_for_new_turn(session_id, attachment_ids)
-        turn = self.store.create_turn(session_id, content, mode, model_ref)
-        if attachment_ids:
-            turn["attachment_refs"] = self.attachments.bind_turn_attachments(
-                session_id,
-                turn["turn_id"],
-                attachment_ids,
-            )
+            try:
+                turn, records = self.store.create_turn_with_attachments(
+                    session_id,
+                    content,
+                    mode,
+                    model_ref,
+                    attachment_ids,
+                )
+            except (PermissionError, ValueError) as exc:
+                raise AttachmentValidationError(str(exc)) from exc
+            by_id = {record["attachment_id"]: record for record in records}
+            turn["attachment_refs"] = [
+                self.attachments._worker_ref(by_id[attachment_id])
+                for attachment_id in attachment_ids
+                if attachment_id in by_id
+            ]
         else:
+            turn = self.store.create_turn(session_id, content, mode, model_ref)
             turn["attachment_refs"] = []
         return turn
 

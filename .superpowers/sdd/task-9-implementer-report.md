@@ -21,6 +21,19 @@ Tests:
 - node --test app/agent-worker/src/runtimeAdapter.test.mjs tests/agent-workbench-navigation.test.js
 
 Concerns:
-- PDF and XLSX inspect currently returns metadata_only contracts; no text/table extraction is claimed.
-- Images are exposed via bounded base64 through inspect; no image understanding is claimed.
-- The backend staging route accepts absolute paths from Main; renderer access remains through IPC safe DTOs, not a direct exposed path API.
+- PDF and XLSX inspect now returns bounded previews, not full document understanding.
+- Images are exposed through bounded base64 previews; no image understanding is claimed.
+- The backend staging route accepts absolute paths only with Main token; renderer access remains through IPC safe DTOs, not a direct exposed path API.
+
+Review Fix 2026-07-13:
+- Added main-token requirement to staging endpoint and switched Electron Main to mainApiCall; renderer/API-token-only staging now returns 403.
+- Replaced recursive cleanup with target unlink plus contained empty-directory rmdir; same-session sibling attachments keep DB/FS consistency.
+- Made batch staging prevalidate all files and rollback copied files/DB rows on validation or insert failure.
+- Added single-transaction store.create_turn_with_attachments for turn creation and attachment binding; concurrent reuse leaves no queued unattached turn.
+- Added IMAGE_PREVIEW_MAX_BYTES and request-bound image inspect with truncation.
+- Implemented controlled PDF text extraction with PyMuPDF and XLSX read_only/data_only preview with zip-bomb limits.
+- Terminal cleanup deletes the staged file and subsequent worker inspect is rejected.
+
+Review Fix Tests:
+- PYTHONPATH=. python3 -m unittest tests.test_agent_store tests.test_agent_attachments tests.test_agent_api -v
+- node --test app/agent-worker/src/runtimeAdapter.test.mjs app/agent-worker/src/providerFetch.test.mjs tests/agent-workbench-navigation.test.js

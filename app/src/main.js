@@ -2488,7 +2488,7 @@ secureHandle('agent:select-attachments', async (_, sessionId) => {
   if (result.canceled || !Array.isArray(result.filePaths) || result.filePaths.length === 0) {
     return { attachments: [] }
   }
-  const payload = await apiCall('POST', `/agent/sessions/${encodeURIComponent(safeSessionId)}/attachments`, {
+  const payload = await mainApiCall('POST', `/agent/sessions/${encodeURIComponent(safeSessionId)}/attachments`, {
     paths: result.filePaths.slice(0, 10),
   })
   return protectAgentAttachmentsForRenderer(payload)

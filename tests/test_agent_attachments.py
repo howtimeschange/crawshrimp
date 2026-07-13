@@ -1,11 +1,15 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
+import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from core.agent.attachments import AttachmentService, AttachmentValidationError
 from core.agent.models import ModelRef
+from core.agent.service import AgentService
 from core.agent.store import AgentStore
 
 
@@ -143,3 +147,156 @@ class AgentAttachmentTests(unittest.TestCase):
         self.assertIn(bound["attachment_id"], terminal["removed"])
         self.assertEqual(self.service.get_attachment(bound["attachment_id"])["state"], "deleted")
 
+    def test_terminal_cleanup_does_not_delete_other_same_session_attachment_files(self):
+        turn_b = self.store.create_turn(self.session["session_id"], "other", "auto", self.session["model_ref"])
+        first = self.service.stage_paths(self.session["session_id"], [self.write_file("first.txt", b"first")])[0]
+        second = self.service.stage_paths(self.session["session_id"], [self.write_file("second.txt", b"second")])[0]
+        self.service.bind_turn_attachments(self.session["session_id"], self.turn["turn_id"], [first["attachment_id"]])
+        self.service.bind_turn_attachments(self.session["session_id"], turn_b["turn_id"], [second["attachment_id"]])
+        second_record = self.store.get_attachment(second["attachment_id"])
+        second_path = self.service._resolve_relative(second_record["relative_path"])
+
+        self.service.cleanup_terminal_turn(self.turn["turn_id"])
+
+        self.assertTrue(second_path.is_file())
+        self.assertEqual(second_path.read_bytes(), b"second")
+        self.assertEqual(self.store.get_attachment(second["attachment_id"])["state"], "bound")
+
+    def test_batch_stage_rolls_back_all_rows_and_files_when_any_file_is_invalid(self):
+        good = self.write_file("good.txt", b"good")
+        bad = self.write_file("bad.png", b"not really png")
+
+        with self.assertRaises(AttachmentValidationError):
+            self.service.stage_paths(self.session["session_id"], [good, bad])
+
+        self.assertEqual(self.store.list_session_attachments(self.session["session_id"]), [])
+        staged_files = list((self.root / "agent-attachments").rglob("*"))
+        self.assertFalse([path for path in staged_files if path.is_file()])
+
+    def test_batch_stage_rolls_back_copied_file_if_database_insert_fails(self):
+        good = self.write_file("good.txt", b"good")
+
+        with patch.object(self.store, "create_attachment", side_effect=RuntimeError("db down")):
+            with self.assertRaises(RuntimeError):
+                self.service.stage_paths(self.session["session_id"], [good])
+
+        staged_files = list((self.root / "agent-attachments").rglob("*"))
+        self.assertFalse([path for path in staged_files if path.is_file()])
+
+    def test_concurrent_create_turn_with_same_attachment_leaves_no_queued_unattached_turn(self):
+        staged = self.service.stage_paths(self.session["session_id"], [self.write_file("race.txt", b"race")])[0]
+        service = AgentService(self.store, data_root=self.root)
+        barrier = threading.Barrier(2)
+        original_validate = service.attachments.validate_for_new_turn
+        results = []
+        lock = threading.Lock()
+
+        def delayed_validate(session_id, attachment_ids):
+            original_validate(session_id, attachment_ids)
+            barrier.wait(timeout=5)
+
+        def create(index: int):
+            try:
+                turn = service.create_turn(
+                    self.session["session_id"],
+                    f"race {index}",
+                    "auto",
+                    self.session["model_ref"],
+                    [staged["attachment_id"]],
+                )
+                outcome = ("ok", turn["turn_id"])
+            except Exception as exc:
+                outcome = ("error", type(exc).__name__)
+            with lock:
+                results.append(outcome)
+
+        with patch.object(service.attachments, "validate_for_new_turn", side_effect=delayed_validate):
+            threads = [threading.Thread(target=create, args=(idx,)) for idx in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+
+        self.assertEqual([item[0] for item in results].count("ok"), 1)
+        turns = self.store.list_active_turns()
+        unattached_race_turns = [
+            turn for turn in turns
+            if str(turn["content"]).startswith("race") and not self.store.list_turn_attachments(turn["turn_id"])
+        ]
+        self.assertEqual(unattached_race_turns, [])
+
+    def test_image_inspect_is_bounded_and_reports_truncation(self):
+        png = self.write_file("image.png", b"\x89PNG\r\n\x1a\n" + b"a" * 2048)
+        staged = self.service.stage_paths(self.session["session_id"], [png])[0]
+        self.service.bind_turn_attachments(self.session["session_id"], self.turn["turn_id"], [staged["attachment_id"]])
+        token = "worker-image-token"
+        self.store.save_worker_token(token, self.session["session_id"], self.turn["turn_id"], "worker-1")
+
+        inspected = self.service.inspect_for_worker(staged["attachment_id"], self.turn["turn_id"], token, max_bytes=1)
+
+        self.assertEqual(inspected["content"]["kind"], "binary")
+        self.assertEqual(inspected["content"]["data"], "iQ==")
+        self.assertTrue(inspected["content"]["truncated"])
+
+    def test_pdf_and_xlsx_inspect_return_controlled_bounded_content(self):
+        import fitz
+        from openpyxl import Workbook
+
+        pdf_path = self.sources / "report.pdf"
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((72, 72), "PDF hello controlled extraction")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        xlsx_path = self.sources / "book.xlsx"
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Data"
+        ws["A1"] = "sku"
+        ws["B1"] = "qty"
+        ws["A2"] = "A100"
+        ws["B2"] = 3
+        ws["C2"] = "=1+1"
+        wb.save(xlsx_path)
+
+        staged = self.service.stage_paths(self.session["session_id"], [pdf_path, xlsx_path])
+        self.service.bind_turn_attachments(self.session["session_id"], self.turn["turn_id"], [item["attachment_id"] for item in staged])
+        token = "worker-doc-token"
+        self.store.save_worker_token(token, self.session["session_id"], self.turn["turn_id"], "worker-1")
+
+        pdf = self.service.inspect_for_worker(staged[0]["attachment_id"], self.turn["turn_id"], token, max_bytes=4096)
+        sheet = self.service.inspect_for_worker(staged[1]["attachment_id"], self.turn["turn_id"], token, max_bytes=4096)
+
+        self.assertEqual(pdf["content"]["kind"], "pdf_text")
+        self.assertIn("PDF hello controlled extraction", pdf["content"]["text"])
+        self.assertEqual(pdf["content"]["page_count"], 1)
+        self.assertEqual(sheet["content"]["kind"], "spreadsheet_preview")
+        self.assertEqual(sheet["content"]["sheets"][0]["name"], "Data")
+        self.assertEqual(sheet["content"]["sheets"][0]["rows"][1][:3], ["A100", 3, None])
+
+    def test_xlsx_zip_bomb_is_rejected_during_controlled_extract(self):
+        xlsx_path = self.sources / "bomb.xlsx"
+        with zipfile.ZipFile(xlsx_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("[Content_Types].xml", "<Types/>")
+            archive.writestr("xl/worksheets/sheet1.xml", "x" * (12 * 1024 * 1024))
+        staged = self.service.stage_paths(self.session["session_id"], [xlsx_path])[0]
+        self.service.bind_turn_attachments(self.session["session_id"], self.turn["turn_id"], [staged["attachment_id"]])
+        token = "worker-bomb-token"
+        self.store.save_worker_token(token, self.session["session_id"], self.turn["turn_id"], "worker-1")
+
+        inspected = self.service.inspect_for_worker(staged["attachment_id"], self.turn["turn_id"], token, max_bytes=4096)
+
+        self.assertEqual(inspected["content"]["kind"], "spreadsheet_preview")
+        self.assertTrue(inspected["content"]["truncated"])
+        self.assertIn("zip", inspected["content"]["reason"])
+
+    def test_terminal_turn_rejects_new_worker_inspect_after_cleanup(self):
+        staged = self.service.stage_paths(self.session["session_id"], [self.write_file("done.txt", b"done")])[0]
+        self.service.bind_turn_attachments(self.session["session_id"], self.turn["turn_id"], [staged["attachment_id"]])
+        token = "worker-terminal-token"
+        self.store.save_worker_token(token, self.session["session_id"], self.turn["turn_id"], "worker-1")
+        self.service.cleanup_terminal_turn(self.turn["turn_id"])
+
+        with self.assertRaises(PermissionError):
+            self.service.inspect_for_worker(staged["attachment_id"], self.turn["turn_id"], token, max_bytes=64)

@@ -4,8 +4,10 @@ import base64
 import hashlib
 import os
 import re
-import shutil
 import stat
+import time
+import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -13,6 +15,16 @@ from tempfile import NamedTemporaryFile
 MAX_ATTACHMENT_COUNT = 10
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 TEXT_PREVIEW_LIMIT = 1024 * 1024
+IMAGE_PREVIEW_MAX_BYTES = 1024 * 1024
+PDF_MAX_PAGES = 8
+PDF_MAX_CHARS = 20000
+PDF_MAX_SECONDS = 2.0
+XLSX_MAX_ZIP_ENTRIES = 200
+XLSX_MAX_UNCOMPRESSED_BYTES = 10 * 1024 * 1024
+XLSX_MAX_SHEETS = 4
+XLSX_MAX_ROWS_PER_SHEET = 50
+XLSX_MAX_CELLS = 1000
+XLSX_MAX_CHARS = 20000
 
 
 class AttachmentValidationError(ValueError):
@@ -89,6 +101,16 @@ def _public_attachment(record: dict) -> dict:
     }
 
 
+@dataclass
+class _ValidatedSource:
+    source: Path
+    fd: int
+    size: int
+    suffix: str
+    media_type: str
+    sanitized_name: str
+
+
 class AttachmentService:
     def __init__(self, store, data_root: str | Path):
         self.store = store
@@ -103,9 +125,37 @@ class AttachmentService:
         if len(safe_paths) > MAX_ATTACHMENT_COUNT:
             raise AttachmentValidationError("at most 10 attachments are allowed")
         self.store.get_session(session_id)
-        return [self._stage_one(session_id, Path(path).expanduser()) for path in safe_paths]
+        validated: list[_ValidatedSource] = []
+        created_ids: list[str] = []
+        created_files: list[Path] = []
+        try:
+            validated = [self._validate_source(Path(path).expanduser()) for path in safe_paths]
+            result = []
+            for item in validated:
+                public, destination = self._copy_validated(session_id, item)
+                created_ids.append(public["attachment_id"])
+                created_files.append(destination)
+                result.append(public)
+            return result
+        except Exception:
+            for path in created_files:
+                try:
+                    if path.is_file():
+                        path.unlink()
+                    self._rmdir_empty_contained(path.parent)
+                except Exception:
+                    pass
+            if created_ids and hasattr(self.store, "delete_attachments_for_rollback"):
+                self.store.delete_attachments_for_rollback(created_ids)
+            raise
+        finally:
+            for item in validated:
+                try:
+                    os.close(item.fd)
+                except OSError:
+                    pass
 
-    def _stage_one(self, session_id: str, source: Path) -> dict:
+    def _validate_source(self, source: Path) -> _ValidatedSource:
         try:
             lst = source.lstat()
         except FileNotFoundError as exc:
@@ -136,34 +186,54 @@ class AttachmentService:
             media_type = _detect_media_type(suffix, head)
             if media_type != ALLOWED_EXTENSIONS[suffix]:
                 raise AttachmentValidationError("attachment content does not match its extension")
-            attachment_id = self.store.new_attachment_id()
-            extension = ".jpg" if suffix == ".jpeg" else suffix
-            relative_path = f"{session_id}/{attachment_id}{extension}"
-            destination = self._resolve_relative(relative_path)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            digest = hashlib.sha256()
-            with NamedTemporaryFile("wb", delete=False, dir=str(destination.parent), prefix=f".{attachment_id}.") as tmp:
-                tmp_path = Path(tmp.name)
-                os.lseek(fd, 0, os.SEEK_SET)
-                while True:
-                    chunk = os.read(fd, 1024 * 1024)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-                    tmp.write(chunk)
+            return _ValidatedSource(
+                source=source,
+                fd=fd,
+                size=int(opened.st_size),
+                suffix=suffix,
+                media_type=media_type,
+                sanitized_name=sanitize_basename(source.name),
+            )
+        except Exception:
+            os.close(fd)
+            raise
+
+    def _copy_validated(self, session_id: str, item: _ValidatedSource) -> tuple[dict, Path]:
+        attachment_id = self.store.new_attachment_id()
+        extension = ".jpg" if item.suffix == ".jpeg" else item.suffix
+        relative_path = f"{session_id}/{attachment_id}{extension}"
+        destination = self._resolve_relative(relative_path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256()
+        tmp_path = None
+        with NamedTemporaryFile("wb", delete=False, dir=str(destination.parent), prefix=f".{attachment_id}.") as tmp:
+            tmp_path = Path(tmp.name)
+            os.lseek(item.fd, 0, os.SEEK_SET)
+            while True:
+                chunk = os.read(item.fd, 1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                tmp.write(chunk)
+        try:
             os.replace(tmp_path, destination)
             record = self.store.create_attachment(
                 attachment_id=attachment_id,
                 session_id=session_id,
-                sanitized_name=sanitize_basename(source.name),
-                media_type=media_type,
-                size=int(opened.st_size),
+                sanitized_name=item.sanitized_name,
+                media_type=item.media_type,
+                size=item.size,
                 sha256=digest.hexdigest(),
                 relative_path=relative_path,
             )
-            return _public_attachment(record)
-        finally:
-            os.close(fd)
+            return _public_attachment(record), destination
+        except Exception:
+            if tmp_path and tmp_path.is_file():
+                tmp_path.unlink()
+            if destination.is_file():
+                destination.unlink()
+            self._rmdir_empty_contained(destination.parent)
+            raise
 
     def _resolve_relative(self, relative_path: str) -> Path:
         rel = Path(str(relative_path or ""))
@@ -228,7 +298,9 @@ class AttachmentService:
         if media.startswith("text/"):
             return min(int(record.get("size") or 0), TEXT_PREVIEW_LIMIT)
         if media in {"application/pdf", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}:
-            return 0
+            return TEXT_PREVIEW_LIMIT
+        if media.startswith("image/"):
+            return min(int(record.get("size") or 0), IMAGE_PREVIEW_MAX_BYTES)
         return min(int(record.get("size") or 0), MAX_ATTACHMENT_BYTES)
 
     def inspect_for_worker(self, attachment_id: str, turn_id: str, token: str, max_bytes: int = TEXT_PREVIEW_LIMIT) -> dict:
@@ -254,17 +326,113 @@ class AttachmentService:
                 "truncated": int(record.get("size") or 0) > len(raw),
             }
         if media_type.startswith("image/"):
+            image_limit = max(0, min(int(max_bytes or 0), IMAGE_PREVIEW_MAX_BYTES, int(record.get("size") or 0)))
+            raw = path.read_bytes()[:image_limit]
             return {
                 "kind": "binary",
                 "encoding": "base64",
-                "data": base64.b64encode(path.read_bytes()[:MAX_ATTACHMENT_BYTES]).decode("ascii"),
-                "truncated": False,
+                "data": base64.b64encode(raw).decode("ascii"),
+                "truncated": int(record.get("size") or 0) > len(raw),
             }
         if media_type == "application/pdf":
-            return {"kind": "metadata_only", "reason": "pdf_text_extraction_not_implemented"}
+            return self._extract_pdf_text(path, max_bytes=max_bytes)
         if media_type.endswith("spreadsheetml.sheet"):
-            return {"kind": "metadata_only", "reason": "xlsx_extraction_not_implemented"}
+            return self._extract_xlsx_preview(path, max_bytes=max_bytes)
         return {"kind": "metadata_only", "reason": "unsupported_extraction"}
+
+    def _extract_pdf_text(self, path: Path, max_bytes: int) -> dict:
+        try:
+            import fitz
+            started = time.monotonic()
+            text_parts = []
+            truncated = False
+            with fitz.open(str(path)) as doc:
+                page_count = int(doc.page_count)
+                for index in range(min(page_count, PDF_MAX_PAGES)):
+                    if time.monotonic() - started > PDF_MAX_SECONDS:
+                        truncated = True
+                        break
+                    page_text = doc.load_page(index).get_text("text") or ""
+                    text_parts.append(page_text)
+                    if sum(len(part) for part in text_parts) >= PDF_MAX_CHARS:
+                        truncated = True
+                        break
+                if page_count > PDF_MAX_PAGES:
+                    truncated = True
+            text = "".join(text_parts)
+            char_limit = max(0, min(int(max_bytes or 0), PDF_MAX_CHARS))
+            if len(text) > char_limit:
+                text = text[:char_limit]
+                truncated = True
+            return {"kind": "pdf_text", "text": text, "page_count": page_count, "truncated": truncated}
+        except Exception as exc:
+            return {"kind": "pdf_text", "text": "", "page_count": 0, "truncated": True, "error": str(exc)}
+
+    def _extract_xlsx_preview(self, path: Path, max_bytes: int) -> dict:
+        zip_check = self._check_xlsx_zip_limits(path)
+        if zip_check:
+            return zip_check
+        try:
+            from openpyxl import load_workbook
+            wb = load_workbook(filename=str(path), read_only=True, data_only=True, keep_links=False)
+            sheets = []
+            total_cells = 0
+            total_chars = 0
+            truncated = False
+            char_limit = max(0, min(int(max_bytes or 0), XLSX_MAX_CHARS))
+            try:
+                for ws in wb.worksheets[:XLSX_MAX_SHEETS]:
+                    rows = []
+                    for row_index, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                        if row_index > XLSX_MAX_ROWS_PER_SHEET or total_cells >= XLSX_MAX_CELLS or total_chars >= char_limit:
+                            truncated = True
+                            break
+                        values = []
+                        for value in row:
+                            if total_cells >= XLSX_MAX_CELLS:
+                                truncated = True
+                                break
+                            safe_value = self._safe_cell_value(value)
+                            total_cells += 1
+                            total_chars += len(str(safe_value or ""))
+                            values.append(safe_value)
+                            if total_chars >= char_limit:
+                                truncated = True
+                                break
+                        rows.append(values)
+                        if truncated:
+                            break
+                    sheets.append({"name": str(ws.title or ""), "rows": rows})
+                    if truncated:
+                        break
+                if len(wb.worksheets) > XLSX_MAX_SHEETS:
+                    truncated = True
+            finally:
+                wb.close()
+            return {"kind": "spreadsheet_preview", "sheets": sheets, "truncated": truncated}
+        except Exception as exc:
+            return {"kind": "spreadsheet_preview", "sheets": [], "truncated": True, "error": str(exc)}
+
+    def _check_xlsx_zip_limits(self, path: Path) -> dict | None:
+        try:
+            with zipfile.ZipFile(path) as archive:
+                infos = archive.infolist()
+                total = sum(int(info.file_size or 0) for info in infos)
+                if len(infos) > XLSX_MAX_ZIP_ENTRIES or total > XLSX_MAX_UNCOMPRESSED_BYTES:
+                    return {
+                        "kind": "spreadsheet_preview",
+                        "sheets": [],
+                        "truncated": True,
+                        "reason": "xlsx zip limits exceeded",
+                    }
+        except zipfile.BadZipFile:
+            return {"kind": "spreadsheet_preview", "sheets": [], "truncated": True, "reason": "invalid xlsx zip"}
+        return None
+
+    def _safe_cell_value(self, value):
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        return str(value)
 
     def cleanup_session_staging(self, session_id: str, keep_turn_ids: list[str] | None = None) -> dict:
         removed = []
@@ -294,9 +462,16 @@ class AttachmentService:
             path = self._resolve_relative(record["relative_path"])
             if path.is_file():
                 path.unlink()
-            try:
-                shutil.rmtree(path.parent, ignore_errors=True)
-            except Exception:
-                pass
+            self._rmdir_empty_contained(path.parent)
         except Exception:
             pass
+
+    def _rmdir_empty_contained(self, directory: Path) -> None:
+        root = self.staging_root.resolve()
+        current = directory.resolve(strict=False)
+        while current != root and root in current.parents:
+            try:
+                current.rmdir()
+            except OSError:
+                break
+            current = current.parent

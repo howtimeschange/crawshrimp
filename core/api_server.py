@@ -6800,7 +6800,7 @@ def create_agent_turn(req: AgentTurnCreateRequest):
 
 
 @app.post("/agent/sessions/{session_id}/attachments")
-def stage_agent_attachments(session_id: str, req: AgentAttachmentStageRequest):
+def stage_agent_attachments(session_id: str, req: AgentAttachmentStageRequest, _: None = Depends(require_main_token)):
     try:
         return {"attachments": _get_agent_service().stage_attachments(session_id, req.paths)}
     except KeyError as exc:

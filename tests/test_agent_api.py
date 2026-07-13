@@ -89,7 +89,7 @@ class AgentWorkerApiTests(unittest.TestCase):
             response_body = b"".join(item.get("body", b"") for item in messages if item["type"] == "http.response.body")
             return status, json.loads(response_body.decode("utf-8") or "{}")
 
-        with patch.dict(os.environ, {"CRAWSHRIMP_API_TOKEN": "public-token"}, clear=False):
+        with patch.dict(os.environ, {"CRAWSHRIMP_API_TOKEN": "public-token", "CRAWSHRIMP_MAIN_TOKEN": "main-token"}, clear=False):
             return asyncio.run(run_request())
 
     def test_duplicate_worker_event_is_idempotent(self):
@@ -177,10 +177,22 @@ class AgentWorkerApiTests(unittest.TestCase):
         source = self.root / "safe upload.txt"
         source.write_text("hello via api", encoding="utf-8")
 
+        renderer_only = self._api_request(
+            "POST",
+            f"/agent/sessions/{self.session['session_id']}/attachments",
+            {"paths": [str(source)]},
+        )
+        self.assertEqual(renderer_only[0], 403)
+
         staged = self._api_request(
             "POST",
             f"/agent/sessions/{self.session['session_id']}/attachments",
             {"paths": [str(source)]},
+            headers=[
+                (b"x-crawshrimp-token", b"public-token"),
+                (b"x-crawshrimp-main-token", b"main-token"),
+                (b"content-type", b"application/json"),
+            ],
         )
         self.assertEqual(staged[0], 200)
         self.assertEqual(len(staged[1]["attachments"]), 1)
@@ -227,6 +239,11 @@ class AgentWorkerApiTests(unittest.TestCase):
             "POST",
             f"/agent/sessions/{self.session['session_id']}/attachments",
             {"paths": [str(source)]},
+            headers=[
+                (b"x-crawshrimp-token", b"public-token"),
+                (b"x-crawshrimp-main-token", b"main-token"),
+                (b"content-type", b"application/json"),
+            ],
         )
         other_session = self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
 
