@@ -17,6 +17,7 @@ from core.agent.service import AgentService
 from core.agent.store import AgentStore
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire
 from core.agent.capabilities.scripts import CapabilityBindingError, ScriptCapabilities
+from core.agent.capabilities import scripts as scripts_module
 from core.models import AdapterManifest, TaskDefinition
 
 
@@ -115,6 +116,22 @@ class AgentC1ToolTests(unittest.TestCase):
         self.assertEqual(claimed["adapter_id"], "temu")
         self.assertEqual(claimed["task_id"], "goods_data")
         self.assertEqual(claimed["params"], {"time_range": "近7日", "limit": 20})
+        self.assertEqual(claimed["risk"], {
+            "effect_level": "remote_mutate",
+            "egress_level": "business_detail",
+        })
+        self.assertRegex(claimed["task_execution_fingerprint"], r"^[0-9a-f]{64}$")
+        with self.store._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM agent_capability_refs WHERE capability_ref=?",
+                (ref,),
+            ).fetchone()
+        persisted = json.loads(row["payload_json"])
+        self.assertEqual(
+            persisted["task_execution_fingerprint"],
+            claimed["task_execution_fingerprint"],
+        )
+        self.assertEqual(persisted["risk"], claimed["risk"])
         with self.assertRaises(CapabilityBindingError):
             scripts.inspect(self.session_a["session_id"], token, "temu", "goods_data")
         self.store.release_capability_ref_claim(ref, "call-claim-run")
@@ -145,6 +162,58 @@ class AgentC1ToolTests(unittest.TestCase):
                 ref,
                 {"time_range": "近7日", "__task_instance_uid": "escape"},
             )
+
+    def test_catalog_revision_and_task_fingerprint_bind_execution_definition(self):
+        base_task = {
+            "id": "goods_data",
+            "name": "商品数据",
+            "script": "goods.js",
+            "entry_url": "https://agentseller.temu.com/goods",
+            "browser_workspace": True,
+            "browser_concurrency": {
+                "mode": "read_safe",
+                "site_scope": "temu-seller",
+                "requires_foreground": False,
+            },
+            "params": [{"id": "time_range", "type": "text", "required": True}],
+            "risk": {"effect_level": "irreversible", "egress_level": "business_detail"},
+        }
+        base_adapter = {
+            "id": "temu",
+            "version": "1.0.0",
+            "entry_url": "https://agentseller.temu.com",
+            "tab_match_prefixes": ["https://agentseller.temu.com/goods"],
+            "tasks": [base_task],
+        }
+        base_fingerprint = scripts_module.task_execution_fingerprint(base_adapter, base_task)
+        base_revision = scripts_module._catalog_revision([base_adapter])
+        mutations = {
+            "risk": {"risk": {"effect_level": "local_read", "egress_level": "none"}},
+            "script": {"script": "goods-v2.js"},
+            "entry-url": {"entry_url": "https://agentseller.temu.com/goods-v2"},
+            "browser-workspace": {"browser_workspace": False},
+            "browser-concurrency": {"browser_concurrency": {"mode": "exclusive", "site_scope": "temu-seller"}},
+        }
+
+        for label, change in mutations.items():
+            with self.subTest(label=label):
+                changed_task = {**base_task, **change}
+                changed_adapter = {**base_adapter, "tasks": [changed_task]}
+                self.assertNotEqual(
+                    scripts_module.task_execution_fingerprint(changed_adapter, changed_task),
+                    base_fingerprint,
+                )
+                self.assertNotEqual(scripts_module._catalog_revision([changed_adapter]), base_revision)
+
+        changed_adapter = {
+            **base_adapter,
+            "tab_match_prefixes": ["https://agentseller.temu.com/orders"],
+        }
+        self.assertNotEqual(
+            scripts_module.task_execution_fingerprint(changed_adapter, base_task),
+            base_fingerprint,
+        )
+        self.assertNotEqual(scripts_module._catalog_revision([changed_adapter]), base_revision)
 
 
 class AgentC1ApiTests(unittest.TestCase):
@@ -359,8 +428,16 @@ class FakeRuntimeBridge:
         self.evidence = []
         self.dispatched = []
         self.cancelled = []
+        self.expected_task_fingerprints = []
 
-    async def prepare_run(self, adapter_id: str, task_id: str, params: dict) -> dict:
+    async def prepare_run(
+        self,
+        adapter_id: str,
+        task_id: str,
+        params: dict,
+        expected_task_execution_fingerprint: str = "",
+    ) -> dict:
+        self.expected_task_fingerprints.append(str(expected_task_execution_fingerprint or ""))
         descriptor = {
             "prepared_id": f"prepared-{len(self.prepared) + 1}",
             "run_uid": f"{adapter_id}::{task_id}",

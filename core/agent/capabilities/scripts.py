@@ -7,6 +7,7 @@ import secrets
 from typing import Callable, Iterable
 
 from core import adapter_loader
+from core.agent.policy import task_risk
 from core.agent.store import AgentStore, CapabilityRefInProgress
 
 
@@ -40,22 +41,67 @@ def normalize_run_status(payload: dict | None) -> dict:
     return result
 
 
+def _item_value(item: object, key: str, default=None):
+    if isinstance(item, dict):
+        return item.get(key, default)
+    return getattr(item, key, default)
+
+
+def _json_ready(value):
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    if isinstance(value, dict):
+        return {str(key): _json_ready(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_ready(item) for item in value]
+    return value
+
+
+def task_execution_definition(adapter: object, task: object) -> dict:
+    task_entry_url = str(_item_value(task, "entry_url", "") or "").strip()
+    adapter_entry_url = str(_item_value(adapter, "entry_url", "") or "").strip()
+    return {
+        "adapter_id": str(_item_value(adapter, "id", "") or ""),
+        "adapter_version": str(_item_value(adapter, "version", "") or ""),
+        "adapter_auth": _json_ready(_item_value(adapter, "auth")),
+        "adapter_tab_match_prefixes": _json_ready(_item_value(adapter, "tab_match_prefixes") or []),
+        "task_id": str(_item_value(task, "id", "") or ""),
+        "script": str(_item_value(task, "script", "") or ""),
+        "param_probe_script": str(_item_value(task, "param_probe_script", "") or ""),
+        "entry_url": task_entry_url or adapter_entry_url,
+        "tab_match_prefixes": _json_ready(_item_value(task, "tab_match_prefixes") or []),
+        "skip_auth": bool(_item_value(task, "skip_auth", False)),
+        "browser_workspace": bool(_item_value(task, "browser_workspace", False)),
+        "browser_concurrency": _json_ready(_item_value(task, "browser_concurrency")),
+        "params": _task_params_schema(task),
+        "output": _json_ready(_item_value(task, "output") or []),
+        "risk": task_risk(task).model_dump(mode="json"),
+    }
+
+
+def task_execution_fingerprint(adapter: object, task: object) -> str:
+    body = json.dumps(
+        task_execution_definition(adapter, task),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(body).hexdigest()
+
+
 def _catalog_revision(adapters: Iterable[object]) -> str:
     payload = []
     for adapter in adapters:
-        tasks = getattr(adapter, "tasks", None) or adapter.get("tasks", []) if isinstance(adapter, dict) else getattr(adapter, "tasks", [])
-        task_payload = []
-        for task in tasks:
-            if isinstance(task, dict):
-                task_payload.append({"id": task.get("id"), "params": task.get("params", [])})
-            else:
-                params = getattr(task, "params", [])
-                task_payload.append({"id": getattr(task, "id", ""), "params": [getattr(item, "model_dump", lambda: item)() for item in params]})
-        if isinstance(adapter, dict):
-            payload.append({"id": adapter.get("id"), "version": adapter.get("version"), "tasks": task_payload})
-        else:
-            payload.append({"id": getattr(adapter, "id", ""), "version": getattr(adapter, "version", ""), "tasks": task_payload})
-    body = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        tasks = sorted(_adapter_tasks(adapter), key=_task_id)
+        payload.append({
+            "id": _adapter_id(adapter),
+            "version": str(_item_value(adapter, "version", "") or ""),
+            "entry_url": str(_item_value(adapter, "entry_url", "") or ""),
+            "auth": _json_ready(_item_value(adapter, "auth")),
+            "tasks": [task_execution_definition(adapter, task) for task in tasks],
+        })
+    payload.sort(key=lambda item: item["id"])
+    body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(body).hexdigest()
 
 
@@ -149,11 +195,13 @@ class ScriptCapabilities:
         adapters = list(self.catalog_provider() or [])
         if _catalog_revision(adapters) != token["catalog_revision"]:
             raise CapabilityBindingError("script catalog changed after search")
-        task = self._find_task(adapters, adapter_id, task_id)
+        adapter, task = self._find_adapter_task(adapters, adapter_id, task_id)
         if task is None:
             raise CapabilityBindingError("script capability no longer exists")
         ref = secrets.token_urlsafe(32)
         params_schema = _task_params_schema(task)
+        normalized_risk = task_risk(task).model_dump(mode="json")
+        execution_fingerprint = task_execution_fingerprint(adapter, task)
         self.store.save_capability_ref(
             ref,
             session_id=session_id,
@@ -164,6 +212,8 @@ class ScriptCapabilities:
                 "task_id": task_id,
                 "params_schema": params_schema,
                 "params_schema_hash": self._hash_payload(params_schema),
+                "risk": normalized_risk,
+                "task_execution_fingerprint": execution_fingerprint,
             },
             expires_in=600,
         )
@@ -172,6 +222,8 @@ class ScriptCapabilities:
             "adapter_id": adapter_id,
             "task_id": task_id,
             "params": params_schema,
+            "risk": normalized_risk,
+            "task_execution_fingerprint": execution_fingerprint,
         }
 
     async def run(self, session_id: str, turn_id: str, tool_call_id: str, capability_ref: str, params: dict) -> dict:
@@ -189,8 +241,10 @@ class ScriptCapabilities:
             adapters = list(self.catalog_provider() or [])
             if _catalog_revision(adapters) != ref["catalog_revision"]:
                 raise CapabilityBindingError("script catalog changed before run")
-            self._validate_params_schema_hash(ref["payload"])
-            self._validate_params(ref["payload"].get("params_schema") or [], params or {})
+            payload = ref["payload"]
+            self._validate_params_schema_hash(payload)
+            self._validate_task_execution_snapshot(adapters, payload)
+            self._validate_params(payload.get("params_schema") or [], params or {})
         finally:
             self.store.release_capability_ref_claim(capability_ref, claim_owner)
         raise CapabilityBindingError("direct script start is disabled; use prepared approval")
@@ -212,6 +266,7 @@ class ScriptCapabilities:
                 raise CapabilityBindingError("script catalog changed before run")
             payload = ref["payload"]
             self._validate_params_schema_hash(payload)
+            snapshot = self._validate_task_execution_snapshot(adapters, payload)
             validated = self._validate_params(payload.get("params_schema") or [], params or {})
             return {
                 "capability_ref": capability_ref,
@@ -219,6 +274,9 @@ class ScriptCapabilities:
                 "adapter_id": payload["adapter_id"],
                 "task_id": payload["task_id"],
                 "params": validated,
+                "risk": snapshot["risk"],
+                "task_execution_fingerprint": snapshot["task_execution_fingerprint"],
+                "catalog_revision": ref["catalog_revision"],
             }
         except Exception:
             self.store.release_capability_ref_claim(capability_ref, claim_owner)
@@ -253,14 +311,18 @@ class ScriptCapabilities:
             result = await result
         return dict(result or {})
 
-    def _find_task(self, adapters: list, adapter_id: str, task_id: str):
+    def _find_adapter_task(self, adapters: list, adapter_id: str, task_id: str):
         for adapter in adapters:
             if _adapter_id(adapter) != adapter_id:
                 continue
             for task in _adapter_tasks(adapter):
                 if _task_id(task) == task_id:
-                    return task
-        return None
+                    return adapter, task
+        return None, None
+
+    def _find_task(self, adapters: list, adapter_id: str, task_id: str):
+        _adapter, task = self._find_adapter_task(adapters, adapter_id, task_id)
+        return task
 
     def _hash_payload(self, payload: object) -> str:
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
@@ -272,6 +334,26 @@ class ScriptCapabilities:
         actual = self._hash_payload(params_schema)
         if not expected or actual != expected:
             raise CapabilityBindingError("script params schema hash mismatch")
+
+    def _validate_task_execution_snapshot(self, adapters: list, payload: dict) -> dict:
+        adapter, task = self._find_adapter_task(
+            adapters,
+            str(payload.get("adapter_id") or ""),
+            str(payload.get("task_id") or ""),
+        )
+        if task is None:
+            raise CapabilityBindingError("script capability no longer exists")
+        actual_fingerprint = task_execution_fingerprint(adapter, task)
+        expected_fingerprint = str(payload.get("task_execution_fingerprint") or "")
+        if not expected_fingerprint or actual_fingerprint != expected_fingerprint:
+            raise CapabilityBindingError("script task execution definition changed before run")
+        normalized_risk = task_risk(task).model_dump(mode="json")
+        if payload.get("risk") != normalized_risk:
+            raise CapabilityBindingError("script task risk changed before run")
+        return {
+            "risk": normalized_risk,
+            "task_execution_fingerprint": actual_fingerprint,
+        }
 
     def _validate_params(self, params_schema: list[dict], params: dict) -> dict:
         supplied = dict(params or {})

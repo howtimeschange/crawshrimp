@@ -530,21 +530,7 @@ class AgentService:
         prepared_id = ""
         approval_id = ""
         try:
-            catalog = list(scripts.catalog_provider() or [])
-            claimed_task = None
-            for adapter in catalog:
-                adapter_id = str(adapter.get("id") if isinstance(adapter, dict) else getattr(adapter, "id", ""))
-                if adapter_id != claimed["adapter_id"]:
-                    continue
-                tasks = adapter.get("tasks", []) if isinstance(adapter, dict) else getattr(adapter, "tasks", [])
-                claimed_task = next((
-                    task for task in tasks
-                    if str(task.get("id") if isinstance(task, dict) else getattr(task, "id", "")) == claimed["task_id"]
-                ), None)
-                break
-            if claimed_task is None:
-                raise CapabilityBindingError("script capability no longer exists")
-            claimed_risk = task_risk(claimed_task)
+            claimed_risk = task_risk({"risk": claimed["risk"]})
             reserved = self.store.reserve_run_ref(
                 session_id=session_id,
                 turn_id=turn_id,
@@ -553,7 +539,12 @@ class AgentService:
             )
             reserved_run_ref = reserved["run_ref"]
             prepared = dict(await self._maybe_await(
-                self.runtime_bridge.prepare_run(claimed["adapter_id"], claimed["task_id"], claimed["params"])
+                self.runtime_bridge.prepare_run(
+                    claimed["adapter_id"],
+                    claimed["task_id"],
+                    claimed["params"],
+                    claimed["task_execution_fingerprint"],
+                )
             ) or {})
             prepared_id = str(prepared.get("prepared_id") or "")
             if not prepared_id:
@@ -1133,12 +1124,22 @@ class AgentService:
                 reason,
                 clear_cleanup=True,
             )
+            turn_target = target if target in TERMINAL_TURN_STATUSES else "interrupted"
+            turn_reason_key = {
+                "cancelled": "cancel_reason",
+                "expired": "expire_reason",
+                "failed": "error",
+            }.get(turn_target, "interrupt_reason")
             try:
                 self.store.transition_turn(
                     finalized["turn_id"],
                     {"queued", "running", "awaiting_approval"},
-                    target,
-                    {"interrupt_reason": reason, "approval_id": finalized["approval_id"]},
+                    turn_target,
+                    {
+                        turn_reason_key: reason,
+                        "approval_id": finalized["approval_id"],
+                        "prepared_intent_state": target,
+                    },
                     revoke_worker_tokens=True,
                 )
             except AgentStateConflict:
@@ -1148,7 +1149,11 @@ class AgentService:
                 turn_id=finalized["turn_id"],
                 event_id=f"prepared-recovered-{finalized['intent_id']}",
                 event_type="prepared_intent_recovered",
-                payload={"intent_id": finalized["intent_id"], "status": target},
+                payload={
+                    "intent_id": finalized["intent_id"],
+                    "status": target,
+                    "turn_status": turn_target,
+                },
                 idempotency_key=f"prepared-recovered:{finalized['intent_id']}",
             )
             recovered.append(self.store.get_prepared_intent(finalized["intent_id"]))

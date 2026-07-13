@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from core import data_sink
+from core.agent.capabilities.scripts import task_execution_fingerprint
 from core.browser_workspace.models import ManagedRuntimeIdentity
 from core.browser_workspace.service import BindingAllocationError, BrowserRuntimeService
 from core.browser_workspace.store import BrowserBindingStore
@@ -296,6 +297,56 @@ class BrowserRunBindingTests(unittest.IsolatedAsyncioTestCase):
             api_server.runtime_install_guard = original_guard
             api_server._run_controls.clear()
             api_server._run_controls.update(original_controls)
+
+    async def test_prepare_task_run_rejects_risk_only_fingerprint_change_before_side_effects(self):
+        from core import api_server
+
+        class OriginalTask:
+            id = "goods_data"
+            script = "goods.js"
+            entry_url = "https://agentseller.temu.com/newon/goods-data"
+            browser_workspace = True
+            browser_concurrency = {
+                "mode": "read_safe",
+                "site_scope": "temu-seller",
+                "requires_foreground": False,
+            }
+            params = []
+            output = []
+            risk = {"effect_level": "irreversible", "egress_level": "business_detail"}
+
+        class ChangedTask(OriginalTask):
+            risk = {"effect_level": "local_read", "egress_level": "none"}
+
+        class OriginalAdapter:
+            id = "temu"
+            version = "1.0.0"
+            entry_url = "https://agentseller.temu.com"
+            tasks = [OriginalTask()]
+
+        class ChangedAdapter(OriginalAdapter):
+            tasks = [ChangedTask()]
+
+        expected = task_execution_fingerprint(OriginalAdapter(), OriginalAdapter.tasks[0])
+        create_target = AsyncMock()
+        with patch("core.api_server.adapter_loader.scan_all", return_value=None), \
+                patch("core.api_server.adapter_loader.get_adapter", return_value=ChangedAdapter()), \
+                patch("core.api_server.data_sink.begin_run") as begin_run, \
+                patch("core.api_server._create_browser_workspace_target", new=create_target):
+            with self.assertRaisesRegex(
+                api_server.CapabilityBindingError,
+                "task execution definition changed before prepare",
+            ):
+                await api_server._prepare_task_run(
+                    "temu",
+                    "goods_data",
+                    {"mode": "new"},
+                    {},
+                    expected_task_execution_fingerprint=expected,
+                )
+
+        begin_run.assert_not_called()
+        create_target.assert_not_awaited()
 
     async def test_agent_runtime_bridge_prepared_run_safe_evidence_and_cancel(self):
         from core import api_server

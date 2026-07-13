@@ -171,5 +171,107 @@ Commit message: `fix(agent): serialize approval decisions and risk policy`
 
 - No blocking concern in Task 4 scope.
 - The renderer test emits the pre-existing Node `MODULE_TYPELESS_PACKAGE_JSON` warning for `browserViewport.js`; all 14 assertions pass.
-- `ScriptCapabilities.validate_and_claim_run` currently returns adapter/task identity but not the task object, so service performs a second synchronous exact catalog lookup for risk. Any lookup failure is compensated and releases the capability claim; changing that interface was outside the brief.
+- The independent review later invalidated the second-catalog-lookup design; the review-fix section below supersedes that implementation detail.
 - The two isolated runtime directories remain untracked and were not staged, deleted, or cleaned.
+
+## Independent Review Fix: Execution Snapshot Binding and Reject Recovery
+
+STATUS: PASS
+
+### Review Findings Closed
+
+1. **Catalog/risk TOCTOU:** `_catalog_revision()` previously ignored risk and execution fields, and `AgentService` performed an unbound second catalog scan for risk. An approval could therefore describe a lower-risk task than the inspected or prepared execution.
+2. **Reject cleanup recovery:** a durable `cleanup_target='rejected'` was reused as the turn state after restart, even though `rejected` is not a legal terminal turn status.
+
+### Review-Fix RED Evidence
+
+The prior fixer added the fingerprint/risk-snapshot and reject-cleanup recovery regressions before the production changes. The controller retained and confirmed that the following tests failed for the intended reviewer findings:
+
+- `test_catalog_revision_and_task_fingerprint_bind_execution_definition`
+- `test_claimed_task_risk_uses_one_bound_catalog_snapshot`
+- `test_risk_only_change_before_prepare_fails_closed_and_compensates_claim`
+- `test_prepare_task_run_rejects_risk_only_fingerprint_change_before_side_effects`
+- `test_reject_cleanup_failure_recovers_rejected_intent_to_interrupted_turn_idempotently` (actual turn status `rejected`, expected `interrupted`)
+
+The exact original RED shell transcript was not retained, so this report does not invent command-level details that cannot be independently proved. One later single-test rerun used a misspelled test-class selector and errored before collection; the complete 91-test module run below is the authoritative GREEN evidence.
+
+The independent review itself retained concrete baseline reproductions:
+
+- risk-only catalog changes produced the same revision, and a lower-risk second snapshot could persist and consume `allow_session`;
+- failed reject cleanup followed by restart finalized the turn as unsupported status `rejected`.
+
+Takeover self-review found one additional execution field omitted from the draft fingerprint: adapter-level `tab_match_prefixes`, which production uses when task-level prefixes are absent.
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_c1_tools.AgentC1ToolTests.test_catalog_revision_and_task_fingerprint_bind_execution_definition -v
+```
+
+RED result: 1 test, 1 expected failure. Changing only adapter-level `tab_match_prefixes` left `task_execution_fingerprint()` unchanged (`d1ac9892...` on both sides).
+
+### Implementation
+
+- `core/agent/capabilities/scripts.py`
+  - canonicalizes the task execution definition, including normalized risk, script/probe paths, effective entry URL, task and adapter target prefixes, auth, workspace/concurrency policy, params, and outputs;
+  - includes those definitions in `_catalog_revision()` and persists per-task risk/fingerprint in the capability ref;
+  - returns risk, task fingerprint, and catalog revision from the same snapshot validated and claimed by `validate_and_claim_run()`.
+- `core/agent/service.py`
+  - removes the unbound second catalog scan;
+  - builds approval risk from the claimed snapshot and passes the expected task fingerprint into runtime preparation;
+  - maps non-turn prepared terminal states such as `rejected` to legal turn terminal state `interrupted`, while preserving `prepared_intent_state='rejected'` and the cleanup reason in the checkpoint/event.
+- `core/api_server.py`
+  - keeps an empty expected fingerprint backward-compatible for existing non-Agent callers;
+  - the Agent bridge passes the expected fingerprint into production `_prepare_task_run()`;
+  - `_prepare_task_run()` compares the actual freshly scanned task before any run, target, approval, or binding side effect and fails closed on mismatch.
+- Tests prove one catalog snapshot in `AgentService`, persisted risk/fingerprint, risk/execution revision changes, production risk-only mismatch before side effects, full compensation without approvals/intents/grants, legacy empty-fingerprint preparation, and idempotent reject cleanup recovery to `turn=interrupted` with intent/approval still `rejected`.
+
+### Review-Fix GREEN Evidence
+
+Focused approval/capability/runtime/policy regression:
+
+```bash
+PYTHONPATH=. python3 -m unittest -v tests.test_agent_approval_orchestration tests.test_agent_c1_tools tests.test_browser_run_binding tests.test_agent_policy
+```
+
+Result: 91 tests, 91 pass.
+
+Approval/store/manifest compatibility regression:
+
+```bash
+PYTHONPATH=. python3 -m unittest -v tests.test_adapter_loader tests.test_agent_approvals tests.test_agent_store tests.test_agent_approval_screenshot tests.test_temu_manifest tests.test_tmall_ops_manifest tests.test_semir_cloud_drive_manifest tests.test_vipshop_ops_manifest
+```
+
+Result: 57 tests, 57 pass.
+
+Expanded Agent API and production task-lifecycle regression:
+
+```bash
+PYTHONPATH=. python3 -m unittest -v tests.test_agent_api tests.test_api_task_lifecycle
+```
+
+Result: 59 tests, 59 pass.
+
+Additional adapter-prefix RED after the minimal fingerprint correction:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_c1_tools.AgentC1ToolTests.test_catalog_revision_and_task_fingerprint_bind_execution_definition -v
+```
+
+Result: 1 test, 1 pass.
+
+```bash
+git diff --check
+```
+
+Result: PASS.
+
+Fresh verification total for this review-fix takeover: 207 passing test executions across the three non-overlapping suites above, plus the one focused post-fix rerun.
+
+### Security and Compatibility Result
+
+- Approval risk and session-grant policy are derived from the exact capability snapshot, not a later mutable catalog lookup.
+- Any risk or execution-definition change before production preparation fails closed before approval persistence or runtime resource allocation; capability claims and reserved run refs are compensated.
+- Existing direct/manual/scheduled preparation remains compatible because an empty expected fingerprint preserves legacy behavior.
+- Restart recovery keeps the rejected business decision durable while using the legal `interrupted` turn terminal state; a second recovery performs no work.
+- No blocking concern remains in the two independent-review findings. The isolated runtime directories remain untouched and excluded from staging.
+
+Review-fix commit message: `fix(agent): bind approvals to task execution snapshot`.

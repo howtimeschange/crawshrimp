@@ -46,7 +46,7 @@ from core.agent.approvals import (
     ApprovalStateConflict,
 )
 from core.agent.attachments import AttachmentValidationError
-from core.agent.capabilities.scripts import CapabilityBindingError
+from core.agent.capabilities.scripts import CapabilityBindingError, task_execution_fingerprint
 from core.agent.models import AgentStateConflict, ModelRef, ToolInvocation
 from core.agent.providers import ProviderNetworkError, UnknownProviderError
 from core.agent.service import AgentService
@@ -153,8 +153,20 @@ class AgentRuntimeBridge:
             return {**_stop_run_jid(jid), "run_id": jid}
         raise ValueError("scripts.control action must be pause, resume, or stop")
 
-    async def prepare_run(self, adapter_id: str, task_id: str, params: dict) -> dict:
-        prepared = await _prepare_task_run(adapter_id, task_id, params or {}, {})
+    async def prepare_run(
+        self,
+        adapter_id: str,
+        task_id: str,
+        params: dict,
+        expected_task_execution_fingerprint: str = "",
+    ) -> dict:
+        prepared = await _prepare_task_run(
+            adapter_id,
+            task_id,
+            params or {},
+            {},
+            expected_task_execution_fingerprint=expected_task_execution_fingerprint,
+        )
         if not prepared.browser_enabled or not prepared.binding_id:
             await _cancel_prepared_task_run(
                 prepared,
@@ -8391,7 +8403,13 @@ def _browser_task_has_durable_run_conflict(adapter_id: str, task_id: str, instan
     ))
 
 
-async def _prepare_task_run(adapter_id: str, task_id: str, params: Optional[dict] = None, runtime_options: Optional[dict] = None):
+async def _prepare_task_run(
+    adapter_id: str,
+    task_id: str,
+    params: Optional[dict] = None,
+    runtime_options: Optional[dict] = None,
+    expected_task_execution_fingerprint: str = "",
+):
     adapter_loader.scan_all()
     m = adapter_loader.get_adapter(adapter_id)
     if not m:
@@ -8399,6 +8417,10 @@ async def _prepare_task_run(adapter_id: str, task_id: str, params: Optional[dict
     task = next((t for t in m.tasks if t.id == task_id), None)
     if not task:
         raise HTTPException(404, f"Task not found: {task_id}")
+    actual_task_execution_fingerprint = task_execution_fingerprint(m, task)
+    expected_fingerprint = str(expected_task_execution_fingerprint or "").strip()
+    if expected_fingerprint and actual_task_execution_fingerprint != expected_fingerprint:
+        raise CapabilityBindingError("task execution definition changed before prepare")
 
     run_params = dict(params or {})
     instance_uid = str(run_params.get("__task_instance_uid") or "").strip()

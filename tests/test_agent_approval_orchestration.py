@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core.agent.models import ApprovalStateConflict, ModelRef
+from core.agent.capabilities.scripts import task_execution_fingerprint
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
 from core.models import AdapterManifest, TaskDefinition
@@ -30,8 +31,17 @@ class PreparedRuntimeBridge:
         self.next_descriptor_overrides = {}
         self.next_evidence_overrides = {}
         self.stop_error = None
+        self.cancel_error = None
+        self.actual_task_fingerprint = ""
+        self.expected_task_fingerprints = []
 
-    async def prepare_run(self, adapter_id, task_id, params):
+    async def prepare_run(self, adapter_id, task_id, params, expected_task_execution_fingerprint=""):
+        self.expected_task_fingerprints.append(str(expected_task_execution_fingerprint or ""))
+        if (
+            self.actual_task_fingerprint
+            and self.actual_task_fingerprint != str(expected_task_execution_fingerprint or "")
+        ):
+            raise RuntimeError("task execution definition changed before prepare")
         descriptor = {
             "prepared_id": f"prepared-{len(self.prepared) + 1}",
             "run_uid": "run_uid_1",
@@ -76,6 +86,8 @@ class PreparedRuntimeBridge:
 
     async def cancel_prepared_run(self, prepared_id, status="cancelled", error="cancelled"):
         self.cancelled.append((prepared_id, status, error))
+        if self.cancel_error is not None:
+            raise self.cancel_error
         return {"ok": True}
 
     async def stop_dispatched_run(self, runtime_handle, reason="cancelled"):
@@ -422,26 +434,70 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(legacy_bridge.start_calls, [])
         self.assertEqual(self.store.get_tool_call("call-run-legacy")["status"], "failed")
 
-    async def test_task_risk_catalog_refresh_failure_releases_capability_claim(self):
-        ref = await self._capability_ref(suffix="risk-catalog-failure")
-
+    async def test_claimed_task_risk_uses_one_bound_catalog_snapshot(self):
+        ref = await self._capability_ref(suffix="single-risk-snapshot")
         with patch(
             "core.agent.capabilities.scripts.adapter_loader.scan_all",
-            side_effect=[[self.adapter], RuntimeError("risk catalog refresh failed")],
-        ):
-            with self.assertRaisesRegex(RuntimeError, "risk catalog refresh failed"):
-                await self.service.execute_tool(
+            return_value=[self.adapter],
+        ) as scan:
+            pending = asyncio.create_task(
+                self.service.execute_tool(
                     self.turn["turn_id"],
-                    "call-run-risk-catalog-failure",
+                    "call-run-single-risk-snapshot",
                     "scripts_run",
                     {"capability_ref": ref, "params": {"time_range": "近7日"}},
-                    "idem-run-risk-catalog-failure",
+                    "idem-run-single-risk-snapshot",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        await self.service.decide_approval(approval["approval_id"], "reject")
+        with self.assertRaises(RuntimeError):
+            await asyncio.wait_for(pending, timeout=1)
+        self.assertEqual(scan.call_count, 1)
+
+    async def test_risk_only_change_before_prepare_fails_closed_and_compensates_claim(self):
+        original = AdapterManifest.model_validate({
+            **self.adapter.model_dump(),
+            "tasks": [{
+                **self.adapter.tasks[0].model_dump(),
+                "risk": {"effect_level": "irreversible", "egress_level": "business_detail"},
+            }],
+        })
+        changed = AdapterManifest.model_validate({
+            **original.model_dump(),
+            "tasks": [{
+                **original.tasks[0].model_dump(),
+                "risk": {"effect_level": "local_read", "egress_level": "none"},
+            }],
+        })
+        ref = await self._capability_ref(suffix="risk-prepare-toctou", adapters=[original])
+        expected_fingerprint = task_execution_fingerprint(original, original.tasks[0])
+        self.bridge.actual_task_fingerprint = task_execution_fingerprint(changed, changed.tasks[0])
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[original]):
+            with self.assertRaisesRegex(RuntimeError, "task execution definition changed before prepare"):
+                await self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-risk-prepare-toctou",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-risk-prepare-toctou",
                 )
 
-        row = self._capability_row(ref)
-        self.assertIsNone(row["claimed_at"])
-        self.assertIsNone(row["claim_owner"])
+        self.assertEqual(self.bridge.expected_task_fingerprints, [expected_fingerprint])
         self.assertEqual(self.bridge.prepared, [])
+        self.assertEqual(self.bridge.cancelled, [])
+        self.assertEqual(self.store.list_approvals_for_turn(self.turn["turn_id"]), [])
+        self.assertEqual(self.store.list_prepared_intents_for_turn(self.turn["turn_id"]), [])
+        run_ref = self.store.get_run_ref_by_tool_call("call-run-risk-prepare-toctou")
+        self.assertEqual(run_ref["state"], "failed")
+        claim = self._capability_row(ref)
+        self.assertIsNone(claim["claimed_at"])
+        self.assertIsNone(claim["claim_owner"])
+        with self.store._connect() as conn:
+            grant_count = conn.execute("SELECT COUNT(*) FROM agent_approval_grants").fetchone()[0]
+        self.assertEqual(grant_count, 0)
 
     async def test_allow_dispatch_failure_compensates_intent_waiter_and_reserved_run_ref(self):
         ref = await self._capability_ref()
@@ -1098,6 +1154,58 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.cancelled, [("prepared-1", "interrupted", "gateway_recovered")])
         self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "interrupted")
         self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "interrupted")
+
+    async def test_reject_cleanup_failure_recovers_rejected_intent_to_interrupted_turn_idempotently(self):
+        ref = await self._capability_ref(suffix="reject-cleanup-recovery")
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-reject-cleanup-recovery",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-reject-cleanup-recovery",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        self.bridge.cancel_error = RuntimeError("cancel cleanup failed")
+        with self.assertRaisesRegex(RuntimeError, "cancel cleanup failed"):
+            await self.service.decide_approval(approval["approval_id"], "reject")
+
+        retryable = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        self.assertEqual(retryable["state"], "terminal_cleanup")
+        self.assertEqual(retryable["cleanup_target"], "rejected")
+        self.assertEqual(retryable["cleanup_reason"], "approval_rejected")
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "rejected")
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "awaiting_approval")
+
+        replacement = AgentService(self.store, runtime_bridge=self.bridge)
+        self.bridge.cancel_error = None
+        try:
+            recovered = await replacement.recover_prepared_intents()
+            recovered_again = await replacement.recover_prepared_intents()
+        finally:
+            replacement.close()
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered_again, [])
+        self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "rejected")
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "rejected")
+        turn = self.store.get_turn(self.turn["turn_id"])
+        self.assertEqual(turn["status"], "interrupted")
+        self.assertEqual(turn["checkpoint"]["interrupt_reason"], "approval_rejected")
+        self.assertEqual(turn["checkpoint"]["prepared_intent_state"], "rejected")
+        self.assertEqual(
+            self.bridge.cancelled,
+            [
+                ("prepared-1", "rejected", "approval_rejected"),
+                ("prepared-1", "rejected", "approval_rejected"),
+            ],
+        )
 
     async def test_recovery_operational_claim_error_propagates(self):
         ref = await self._capability_ref()
