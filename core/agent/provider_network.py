@@ -13,6 +13,9 @@ class ProviderNetworkError(RuntimeError):
     pass
 
 
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+
+
 @dataclass(frozen=True)
 class ProviderNetworkRoute:
     mode: str
@@ -38,7 +41,12 @@ class ProviderNetworkRoute:
 
 def is_forbidden_internet_ip(address: str) -> bool:
     ip = ipaddress.ip_address(address)
-    return not ip.is_global or ip.is_multicast
+    if not ip.is_global or ip.is_multicast:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip in _NAT64_WELL_KNOWN_PREFIX:
+        embedded = ipaddress.IPv4Address(ip.packed[-4:])
+        return not embedded.is_global or embedded.is_multicast
+    return False
 
 
 def resolve_addresses(host: str, port: int, resolver=socket.getaddrinfo) -> list[str]:

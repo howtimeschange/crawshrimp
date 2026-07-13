@@ -60,6 +60,45 @@ class AgentProviderNetworkRouteTests(unittest.TestCase):
         self.assertFalse(is_forbidden_internet_ip("8.8.8.8"))
         self.assertFalse(is_forbidden_internet_ip("2606:4700:4700::1111"))
 
+    def test_internet_direct_rejects_nat64_embedded_forbidden_targets(self):
+        for address in [
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::100.64.1.2",
+            "64:ff9b::198.18.1.10",
+            "64:ff9b::224.0.0.1",
+        ]:
+            with self.subTest(address=address):
+                self.assertTrue(is_forbidden_internet_ip(address))
+                with self.assertRaisesRegex(ProviderNetworkError, "literal"):
+                    resolve_provider_route(
+                        f"https://[{address}]/v1",
+                        "internet",
+                        {},
+                        resolver=resolver_for({}),
+                    )
+                with self.assertRaisesRegex(ProviderNetworkError, "forbidden address"):
+                    resolve_provider_route(
+                        "https://api.1xm.ai/v1",
+                        "internet",
+                        {},
+                        resolver=resolver_for({"api.1xm.ai": address}),
+                    )
+
+    def test_internet_direct_allows_public_nat64_targets(self):
+        self.assertFalse(is_forbidden_internet_ip("64:ff9b::8.8.8.8"))
+
+        route = resolve_provider_route(
+            "https://api.1xm.ai/v1",
+            "internet",
+            {},
+            resolver=resolver_for({"api.1xm.ai": "64:ff9b::8.8.8.8"}),
+        )
+
+        self.assertEqual(route.mode, "direct")
+        self.assertEqual(route.addresses, ["64:ff9b::8.8.8.8"])
+
     def test_internet_direct_rejects_global_multicast_literal_targets(self):
         for url in ["https://224.0.0.1/v1", "https://239.255.255.250/v1", "https://[ff0e::1]/v1"]:
             with self.subTest(url=url), self.assertRaisesRegex(ProviderNetworkError, "literal"):
@@ -84,7 +123,7 @@ class AgentProviderNetworkRouteTests(unittest.TestCase):
                     resolver=resolver_for({"api.1xm.ai": address}),
                 )
 
-    def test_loopback_proxy_mode_skips_cgnat_target_dns_resolution(self):
+    def test_loopback_proxy_mode_skips_cgnat_and_nat64_target_dns_resolution(self):
         calls = []
 
         def proxy_only_resolver(host, port, *args, **kwargs):
@@ -92,7 +131,7 @@ class AgentProviderNetworkRouteTests(unittest.TestCase):
             if host == "127.0.0.1":
                 return [(None, None, None, None, ("127.0.0.1", port))]
             if host == "api.1xm.ai":
-                raise AssertionError("proxy route must not resolve target host locally")
+                raise AssertionError("proxy route must not resolve private NAT64 target host locally")
             raise AssertionError(f"unexpected DNS lookup: {host}")
 
         route = resolve_provider_route(
