@@ -43,6 +43,8 @@ import AgentAttachmentTray from './AgentAttachmentTray.vue'
 import {
   attachmentIdsFromSelection,
   clearAgentAttachmentSelection,
+  cleanupStagedAgentAttachment,
+  cleanupStagedAgentAttachmentSelection,
   mergeAgentAttachmentSelection,
   revokeAttachmentPreviewUrls,
 } from '../utils/agentAttachments.js'
@@ -68,6 +70,7 @@ const emit = defineEmits(['update:draft', 'update:mode', 'select-provider-model'
 const attachments = ref([])
 const attachmentErrors = ref([])
 const picking = ref(false)
+const submittedAttachmentIds = ref(new Set())
 
 const modelValue = computed(() => selectedCombinedModelValue(props.providerId, props.modelId))
 const fallbackProviderModelLabel = computed(() => `${props.providerLabel} · ${props.modelId}`)
@@ -104,23 +107,42 @@ function retryAttachment() {
   pickAttachments()
 }
 
-function removeAttachment(id) {
+async function removeAttachment(id) {
   const target = attachments.value.find(item => item.id === id)
-  if (target) revokeAttachmentPreviewUrls([target])
   attachments.value = attachments.value.filter(item => item.id !== id)
+  if (!target) return
+  if (submittedAttachmentIds.value.has(target.attachmentId)) {
+    revokeAttachmentPreviewUrls([target])
+    return
+  }
+  const cleanup = await cleanupStagedAgentAttachment(props.sessionId, target)
+  if (cleanup.error) attachmentErrors.value = [cleanup.error]
 }
 
-function clearAttachments() {
-  const next = clearAgentAttachmentSelection(attachments.value)
+async function clearAttachments() {
+  const submitted = submittedAttachmentIds.value
+  const staged = attachments.value.filter(item => !submitted.has(item.attachmentId))
+  const submittedItems = attachments.value.filter(item => submitted.has(item.attachmentId))
+  revokeAttachmentPreviewUrls(submittedItems)
+  const next = staged.length
+    ? await cleanupStagedAgentAttachmentSelection(props.sessionId, staged)
+    : clearAgentAttachmentSelection([])
   attachments.value = next.items
   attachmentErrors.value = next.errors
+  submittedAttachmentIds.value = new Set()
 }
 
 function submitComposer() {
+  const attachmentIds = attachmentIdsFromSelection(attachments.value)
+  submittedAttachmentIds.value = new Set(attachmentIds)
   emit('submit', {
     content: props.draft,
-    attachmentIds: attachmentIdsFromSelection(attachments.value),
+    attachmentIds,
   })
+}
+
+function markSubmitFailed() {
+  submittedAttachmentIds.value = new Set()
 }
 
 function selectCombinedModel(event) {
@@ -129,10 +151,14 @@ function selectCombinedModel(event) {
 }
 
 onBeforeUnmount(() => {
-  revokeAttachmentPreviewUrls(attachments.value)
+  const submitted = submittedAttachmentIds.value
+  const staged = attachments.value.filter(item => !submitted.has(item.attachmentId))
+  const submittedItems = attachments.value.filter(item => submitted.has(item.attachmentId))
+  revokeAttachmentPreviewUrls(submittedItems)
+  cleanupStagedAgentAttachmentSelection(props.sessionId, staged)
 })
 
-defineExpose({ clearAttachments, pickAttachments })
+defineExpose({ clearAttachments, pickAttachments, markSubmitFailed })
 </script>
 
 <style scoped>

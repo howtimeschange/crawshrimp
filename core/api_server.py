@@ -6862,6 +6862,16 @@ def stage_agent_attachments(session_id: str, req: AgentAttachmentStageRequest, _
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.delete("/agent/sessions/{session_id}/attachments/{attachment_id}")
+def delete_agent_staged_attachment(session_id: str, attachment_id: str, _: None = Depends(require_main_token)):
+    try:
+        return _get_agent_service().delete_staged_attachment(session_id, attachment_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent attachment not found") from exc
+    except AttachmentValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/agent/turns/{turn_id}")
 def get_agent_turn(turn_id: str):
     try:

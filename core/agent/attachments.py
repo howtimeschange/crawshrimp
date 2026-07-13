@@ -12,10 +12,13 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from datetime import datetime, timedelta, timezone
 
 
 MAX_ATTACHMENT_COUNT = 10
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+STAGED_ATTACHMENT_TTL_SECONDS = 24 * 60 * 60
+STAGED_ATTACHMENT_GC_LIMIT = 100
 TEXT_PREVIEW_LIMIT = 1024 * 1024
 IMAGE_PREVIEW_MAX_BYTES = 1024 * 1024
 PDF_MAX_PAGES = 8
@@ -396,6 +399,34 @@ class AttachmentService:
             self.store.validate_staged_attachments_for_session(session_id, attachment_ids)
         except (PermissionError, ValueError) as exc:
             raise AttachmentValidationError(str(exc)) from exc
+
+    def delete_staged_attachment(self, session_id: str, attachment_id: str) -> dict:
+        try:
+            record = self.store.claim_staged_attachment_delete(session_id, attachment_id)
+        except (PermissionError, ValueError) as exc:
+            raise AttachmentValidationError(str(exc)) from exc
+        if record.get("state") == "staged" or (record.get("state") == "deleted" and not record.get("turn_id")):
+            self._delete_record_file(record)
+        return _public_attachment(self.store.get_attachment(attachment_id))
+
+    def cleanup_old_staged_attachments(
+        self,
+        ttl_seconds: int = STAGED_ATTACHMENT_TTL_SECONDS,
+        limit: int = STAGED_ATTACHMENT_GC_LIMIT,
+    ) -> dict:
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max(0, int(ttl_seconds)))).isoformat()
+        candidates = self.store.list_old_staged_attachments(cutoff, limit=max(0, int(limit)))
+        removed = []
+        for record in candidates:
+            try:
+                claimed = self.store.claim_staged_attachment_delete(record["session_id"], record["attachment_id"])
+            except (KeyError, PermissionError, ValueError):
+                continue
+            if claimed.get("state") != "staged":
+                continue
+            self._delete_record_file(claimed)
+            removed.append(claimed["attachment_id"])
+        return {"removed": removed}
 
     def list_turn_refs(self, turn_id: str, worker_token_ref: str = "") -> list[dict]:
         return [self._worker_ref(item, worker_token_ref=worker_token_ref) for item in self.store.list_turn_attachments(turn_id)]

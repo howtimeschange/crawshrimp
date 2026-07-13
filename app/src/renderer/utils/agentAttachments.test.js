@@ -238,3 +238,53 @@ test('composer attachment workflow stages ids for submit and clears cards plus e
   assert.deepEqual(cleared.errors, [])
   assert.deepEqual(revoked, ['blob:att-1'])
 })
+
+test('single staged attachment removal deletes server id before revoking preview', async () => {
+  const calls = []
+  const revoked = []
+  const item = buildAttachmentPreviewState({
+    attachment_id: 'att-remove',
+    sanitized_name: 'remove.png',
+    media_type: 'image/png',
+    size: 20,
+    preview_object_url: 'blob:remove',
+  })
+
+  assert.equal(typeof agentAttachments.cleanupStagedAgentAttachment, 'function')
+  const result = await agentAttachments.cleanupStagedAgentAttachment('session-1', item, {
+    deleteAttachment: (sessionId, attachmentId) => {
+      calls.push([sessionId, attachmentId])
+      return Promise.resolve({ attachment_id: attachmentId, state: 'deleted' })
+    },
+    revoke: url => revoked.push(url),
+  })
+
+  assert.equal(result.ok, true)
+  assert.deepEqual(calls, [['session-1', 'att-remove']])
+  assert.deepEqual(revoked, ['blob:remove'])
+})
+
+test('clear and unmount cleanup deletes only staged server ids and tolerates already-deleted retries', async () => {
+  const calls = []
+  const revoked = []
+  const items = [
+    buildAttachmentPreviewState({ attachment_id: 'att-one', sanitized_name: 'one.png', media_type: 'image/png', size: 10, preview_object_url: 'blob:one' }),
+    buildAttachmentPreviewState({ attachment_id: 'att-two', sanitized_name: 'two.md', media_type: 'text/markdown', size: 10 }),
+    buildAttachmentPreviewState({ sanitized_name: 'local-only.png', media_type: 'image/png', size: 10, preview_object_url: 'blob:local' }),
+  ]
+
+  assert.equal(typeof agentAttachments.cleanupStagedAgentAttachmentSelection, 'function')
+  const result = await agentAttachments.cleanupStagedAgentAttachmentSelection('session-1', items, {
+    deleteAttachment: async (sessionId, attachmentId) => {
+      calls.push([sessionId, attachmentId])
+      if (attachmentId === 'att-two') return { attachment_id: attachmentId, state: 'deleted' }
+      return { attachment_id: attachmentId, state: 'deleted' }
+    },
+    revoke: url => revoked.push(url),
+  })
+
+  assert.deepEqual(result.items, [])
+  assert.deepEqual(result.errors, [])
+  assert.deepEqual(calls, [['session-1', 'att-one'], ['session-1', 'att-two']])
+  assert.deepEqual(revoked, ['blob:one', 'blob:local'])
+})

@@ -302,6 +302,146 @@ class AgentWorkerApiTests(unittest.TestCase):
 
         self.assertEqual(created[0], 400)
 
+    def test_attachment_api_deletes_only_owned_staged_attachment_by_id(self):
+        source = self.root / "remove-api.txt"
+        source.write_text("delete via api", encoding="utf-8")
+        staged = self._api_request(
+            "POST",
+            f"/agent/sessions/{self.session['session_id']}/attachments",
+            {"paths": [str(source)]},
+            headers=[
+                (b"x-crawshrimp-token", b"public-token"),
+                (b"x-crawshrimp-main-token", b"main-token"),
+                (b"content-type", b"application/json"),
+            ],
+        )
+        attachment = staged[1]["attachments"][0]
+        record = self.store.get_attachment(attachment["attachment_id"])
+        staged_path = self.service.attachments._resolve_relative(record["relative_path"])
+
+        renderer_only = self._api_request(
+            "DELETE",
+            f"/agent/sessions/{self.session['session_id']}/attachments/{attachment['attachment_id']}",
+        )
+        first = self._api_request(
+            "DELETE",
+            f"/agent/sessions/{self.session['session_id']}/attachments/{attachment['attachment_id']}",
+            headers=[
+                (b"x-crawshrimp-token", b"public-token"),
+                (b"x-crawshrimp-main-token", b"main-token"),
+                (b"content-type", b"application/json"),
+            ],
+        )
+        retry = self._api_request(
+            "DELETE",
+            f"/agent/sessions/{self.session['session_id']}/attachments/{attachment['attachment_id']}",
+            headers=[
+                (b"x-crawshrimp-token", b"public-token"),
+                (b"x-crawshrimp-main-token", b"main-token"),
+                (b"content-type", b"application/json"),
+            ],
+        )
+
+        self.assertEqual(renderer_only[0], 403)
+        self.assertEqual(first[0], 200)
+        self.assertEqual(retry[0], 200)
+        self.assertEqual(first[1]["attachment_id"], attachment["attachment_id"])
+        self.assertEqual(retry[1]["state"], "deleted")
+        self.assertFalse(staged_path.exists())
+        self.assertNotIn(str(self.root), json.dumps(first[1], ensure_ascii=False))
+
+    def test_attachment_api_rejects_cross_session_and_bound_delete(self):
+        source = self.root / "keep-api.txt"
+        source.write_text("keep", encoding="utf-8")
+        staged = self._api_request(
+            "POST",
+            f"/agent/sessions/{self.session['session_id']}/attachments",
+            {"paths": [str(source)]},
+            headers=[
+                (b"x-crawshrimp-token", b"public-token"),
+                (b"x-crawshrimp-main-token", b"main-token"),
+                (b"content-type", b"application/json"),
+            ],
+        )
+        attachment = staged[1]["attachments"][0]
+        other_session = self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        cross_session = self._api_request(
+            "DELETE",
+            f"/agent/sessions/{other_session['session_id']}/attachments/{attachment['attachment_id']}",
+            headers=[
+                (b"x-crawshrimp-token", b"public-token"),
+                (b"x-crawshrimp-main-token", b"main-token"),
+                (b"content-type", b"application/json"),
+            ],
+        )
+        created = self._api_request(
+            "POST",
+            "/agent/turns",
+            {
+                "session_id": self.session["session_id"],
+                "content": "bind",
+                "mode": "auto",
+                "model": self.session["model_ref"],
+                "attachment_ids": [attachment["attachment_id"]],
+            },
+        )
+        bound_delete = self._api_request(
+            "DELETE",
+            f"/agent/sessions/{self.session['session_id']}/attachments/{attachment['attachment_id']}",
+            headers=[
+                (b"x-crawshrimp-token", b"public-token"),
+                (b"x-crawshrimp-main-token", b"main-token"),
+                (b"content-type", b"application/json"),
+            ],
+        )
+
+        self.assertEqual(cross_session[0], 400)
+        self.assertEqual(created[0], 200)
+        self.assertEqual(bound_delete[0], 400)
+        self.assertEqual(self.store.get_attachment(attachment["attachment_id"])["state"], "bound")
+
+    def test_attachment_api_rejects_staged_delete_after_bound_terminal_cleanup(self):
+        source = self.root / "terminal-bound-api.txt"
+        source.write_text("terminal", encoding="utf-8")
+        staged = self._api_request(
+            "POST",
+            f"/agent/sessions/{self.session['session_id']}/attachments",
+            {"paths": [str(source)]},
+            headers=[
+                (b"x-crawshrimp-token", b"public-token"),
+                (b"x-crawshrimp-main-token", b"main-token"),
+                (b"content-type", b"application/json"),
+            ],
+        )
+        attachment = staged[1]["attachments"][0]
+        created = self._api_request(
+            "POST",
+            "/agent/turns",
+            {
+                "session_id": self.session["session_id"],
+                "content": "bind terminal",
+                "mode": "auto",
+                "model": self.session["model_ref"],
+                "attachment_ids": [attachment["attachment_id"]],
+            },
+        )
+        self.assertEqual(created[0], 200)
+        self.service.settle_turn(created[1]["turn_id"], "failed", {})
+        self.assertEqual(self.store.get_attachment(attachment["attachment_id"])["state"], "deleted")
+
+        deleted_bound = self._api_request(
+            "DELETE",
+            f"/agent/sessions/{self.session['session_id']}/attachments/{attachment['attachment_id']}",
+            headers=[
+                (b"x-crawshrimp-token", b"public-token"),
+                (b"x-crawshrimp-main-token", b"main-token"),
+                (b"content-type", b"application/json"),
+            ],
+        )
+
+        self.assertEqual(deleted_bound[0], 400)
+        self.assertEqual(self.store.get_attachment(attachment["attachment_id"])["state"], "deleted")
+
     def test_bootstrap_includes_only_selected_provider_runtime_config_and_plaintext_credential(self):
         self.service.store_credential("1xm", "sk-onexm-secret")
         token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]

@@ -748,6 +748,54 @@ class AgentStore:
                 raise KeyError(attachment_id)
         return self.get_attachment(attachment_id)
 
+    def claim_staged_attachment_delete(self, session_id: str, attachment_id: str) -> dict:
+        safe_session_id = str(session_id or "").strip()
+        safe_attachment_id = str(attachment_id or "").strip()
+        if not safe_session_id or not safe_attachment_id:
+            raise ValueError("session id and attachment id are required")
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM agent_attachments WHERE attachment_id=?",
+                (safe_attachment_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(safe_attachment_id)
+            if row["session_id"] != safe_session_id:
+                raise PermissionError("attachment session mismatch")
+            if row["state"] == "deleted":
+                if row["turn_id"]:
+                    raise PermissionError("attachment is not staged")
+                return self._attachment_from_row(row)
+            if row["state"] != "staged" or row["turn_id"]:
+                raise PermissionError("attachment is not staged")
+            conn.execute(
+                """
+                UPDATE agent_attachments
+                SET state='deleted', updated_at=?
+                WHERE attachment_id=? AND session_id=? AND state='staged' AND turn_id IS NULL
+                """,
+                (now, safe_attachment_id, safe_session_id),
+            )
+        return self._attachment_from_row(row)
+
+    def list_old_staged_attachments(self, cutoff_iso: str, limit: int = 100) -> list[dict]:
+        safe_limit = max(0, min(int(limit or 0), 1000))
+        if safe_limit <= 0:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM agent_attachments
+                WHERE state='staged' AND turn_id IS NULL AND created_at < ?
+                ORDER BY created_at ASC
+                LIMIT ?
+                """,
+                (str(cutoff_iso or ""), safe_limit),
+            ).fetchall()
+        return [self._attachment_from_row(row) for row in rows]
+
     def delete_attachments_for_rollback(self, attachment_ids: list[str]) -> None:
         ids = [str(item or "").strip() for item in (attachment_ids or []) if str(item or "").strip()]
         if not ids:

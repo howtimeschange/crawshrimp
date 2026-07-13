@@ -70,6 +70,22 @@ test('Agent workbench sends cloneable DTOs and uses local approval events withou
   assert.doesNotMatch(source, /sequence:\s*\(state\.lastSequence\s*\|\|\s*0\)\s*\+\s*1/)
 })
 
+test('Agent workbench resets composer submitted attachment guard when startTurn fails', () => {
+  const workbench = read('app/src/renderer/views/AgentWorkbench.vue')
+  const composer = read('app/src/renderer/components/AgentComposer.vue')
+  const submitTurn = workbench.match(/async function submitTurn\(payload = \{\}\) \{[\s\S]*?\n}\n\nasync function pollEvents/)?.[0] || ''
+  const catchBlock = submitTurn.match(/} catch \(error\) \{[\s\S]*?connection\.error = error\?\.message \|\| '启动智能体失败'[\s\S]*?\n  \}/)?.[0] || ''
+
+  assert.match(composer, /function markSubmitFailed\(\)/)
+  assert.match(composer, /submittedAttachmentIds\.value = new Set\(\)/)
+  assert.match(composer, /defineExpose\(\{ clearAttachments, pickAttachments, markSubmitFailed \}\)/)
+  assert.match(catchBlock, /composerRef\.value\?\.\s*markSubmitFailed\?\.\(\)/)
+  assert.ok(
+    catchBlock.indexOf('markSubmitFailed') < catchBlock.indexOf('connection.error'),
+    'failed startTurn must restore staged cleanup eligibility before showing the failed submit state',
+  )
+})
+
 test('Agent workbench approval decisions capture the original session and poll the original turn', () => {
   const source = read('app/src/renderer/views/AgentWorkbench.vue')
 

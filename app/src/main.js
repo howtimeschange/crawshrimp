@@ -2491,6 +2491,20 @@ secureHandle('agent:select-attachments', async (_, sessionId) => {
   return protectAgentAttachmentSelectionForRenderer(payload, { selectedPaths: result.filePaths })
 })
 
+secureHandle('agent:delete-staged-attachment', async (_, sessionId, attachmentId) => {
+  const safeSessionId = assertShortText(sessionId, 'sessionId', 160)
+  const safeAttachmentId = assertShortText(attachmentId, 'attachmentId', 160)
+  const payload = await mainApiCall(
+    'DELETE',
+    `/agent/sessions/${encodeURIComponent(safeSessionId)}/attachments/${encodeURIComponent(safeAttachmentId)}`,
+  )
+  return {
+    attachment_id: String(payload?.attachment_id || safeAttachmentId),
+    session_id: String(payload?.session_id || safeSessionId),
+    state: String(payload?.state || ''),
+  }
+})
+
 secureHandle('agent:cancel-turn', async (_, turnId) => {
   const safeTurnId = assertShortText(turnId, 'turnId', 160)
   return agentWorkerSupervisor.abortTurn(safeTurnId)

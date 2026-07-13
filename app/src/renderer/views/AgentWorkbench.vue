@@ -207,6 +207,7 @@ async function submitTurn(payload = {}) {
     await pollEvents()
   } catch (error) {
     state.composer.submitting = false
+    composerRef.value?.markSubmitFailed?.()
     connection.error = error?.message || '启动智能体失败'
   }
 }

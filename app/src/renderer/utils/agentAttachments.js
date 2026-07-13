@@ -27,6 +27,7 @@ export function formatAttachmentSize(size) {
 
 export function buildAttachmentPreviewState(dto = {}, objectUrlFactory = defaultObjectUrlFactory) {
   const attachmentId = String(dto.attachment_id || dto.attachmentId || dto.id || '').trim()
+  const sessionId = String(dto.session_id || dto.sessionId || '').trim()
   const name = String(dto.sanitized_name || dto.name || '附件').trim() || '附件'
   const mediaType = String(dto.media_type || dto.mediaType || '').trim()
   const size = Math.max(0, Number(dto.size || 0) || 0)
@@ -36,6 +37,7 @@ export function buildAttachmentPreviewState(dto = {}, objectUrlFactory = default
   const item = {
     id: attachmentId || name,
     attachmentId,
+    sessionId,
     name,
     mediaType,
     size,
@@ -101,6 +103,33 @@ export function clearAgentAttachmentSelection(items = [], revoke = defaultRevoke
   return { items: [], errors: [] }
 }
 
+export async function cleanupStagedAgentAttachment(sessionId, item = {}, options = {}) {
+  const deleteAttachment = options.deleteAttachment || defaultDeleteStagedAttachment
+  const revoke = options.revoke || defaultRevokeObjectUrl
+  const attachmentId = String(item?.attachmentId || item?.attachment_id || '').trim()
+  const safeSessionId = String(sessionId || item?.sessionId || item?.session_id || '').trim()
+  let error = ''
+  if (safeSessionId && attachmentId) {
+    try {
+      await deleteAttachment(safeSessionId, attachmentId)
+    } catch (exc) {
+      error = exc?.message || '附件清理失败'
+    }
+  }
+  revokeAttachmentPreviewUrls([item], revoke)
+  return { ok: !error, error, attachmentId }
+}
+
+export async function cleanupStagedAgentAttachmentSelection(sessionId, items = [], options = {}) {
+  const safeItems = Array.isArray(items) ? items : []
+  const errors = []
+  for (const item of safeItems) {
+    const result = await cleanupStagedAgentAttachment(sessionId, item, options)
+    if (result.error) errors.push(result.error)
+  }
+  return { items: [], errors }
+}
+
 export function revokeAttachmentPreviewUrls(items = [], revoke = defaultRevokeObjectUrl) {
   for (const item of Array.isArray(items) ? items : []) {
     const url = String(item?.objectUrl || '').trim()
@@ -155,6 +184,11 @@ function trimUnit(value) {
 
 function defaultRevokeObjectUrl(url) {
   if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url)
+}
+
+function defaultDeleteStagedAttachment(sessionId, attachmentId) {
+  if (typeof window === 'undefined') return undefined
+  return window?.cs?.agent?.deleteStagedAttachment?.(sessionId, attachmentId)
 }
 
 const defaultObjectUrlFactory = {

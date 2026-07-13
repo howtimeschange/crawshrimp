@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -196,6 +197,74 @@ doc.close()
         self.assertTrue(second_path.is_file())
         self.assertEqual(second_path.read_bytes(), b"second")
         self.assertEqual(self.store.get_attachment(second["attachment_id"])["state"], "bound")
+
+    def test_delete_staged_attachment_removes_file_and_is_idempotent_for_same_session(self):
+        staged = self.service.stage_paths(self.session["session_id"], [self.write_file("remove.txt", b"remove me")])[0]
+        record = self.store.get_attachment(staged["attachment_id"])
+        path = self.service._resolve_relative(record["relative_path"])
+        self.assertTrue(path.is_file())
+
+        first = self.service.delete_staged_attachment(self.session["session_id"], staged["attachment_id"])
+        second = self.service.delete_staged_attachment(self.session["session_id"], staged["attachment_id"])
+
+        self.assertEqual(first["state"], "deleted")
+        self.assertEqual(second["state"], "deleted")
+        self.assertFalse(path.exists())
+        self.assertEqual(self.store.get_attachment(staged["attachment_id"])["state"], "deleted")
+
+    def test_delete_staged_attachment_rejects_cross_session_and_bound_attachments(self):
+        other = self.store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        staged = self.service.stage_paths(self.session["session_id"], [self.write_file("owned.txt", b"owned")])[0]
+        owned_path = self.service._resolve_relative(self.store.get_attachment(staged["attachment_id"])["relative_path"])
+
+        with self.assertRaises(AttachmentValidationError):
+            self.service.delete_staged_attachment(other["session_id"], staged["attachment_id"])
+
+        self.assertTrue(owned_path.is_file())
+        self.service.bind_turn_attachments(self.session["session_id"], self.turn["turn_id"], [staged["attachment_id"]])
+        with self.assertRaises(AttachmentValidationError):
+            self.service.delete_staged_attachment(self.session["session_id"], staged["attachment_id"])
+
+        self.assertTrue(owned_path.is_file())
+        self.assertEqual(self.store.get_attachment(staged["attachment_id"])["state"], "bound")
+
+    def test_delete_staged_attachment_rejects_bound_row_after_terminal_cleanup(self):
+        staged = self.service.stage_paths(self.session["session_id"], [self.write_file("terminal-bound.txt", b"bound")])[0]
+        attachment_id = staged["attachment_id"]
+        self.service.bind_turn_attachments(self.session["session_id"], self.turn["turn_id"], [attachment_id])
+        terminal = self.service.cleanup_terminal_turn(self.turn["turn_id"])
+        self.assertIn(attachment_id, terminal["removed"])
+        self.assertEqual(self.store.get_attachment(attachment_id)["state"], "deleted")
+
+        with self.assertRaises(AttachmentValidationError):
+            self.service.delete_staged_attachment(self.session["session_id"], attachment_id)
+
+    def test_cleanup_old_staged_attachments_deletes_only_expired_staged_rows(self):
+        old = self.service.stage_paths(self.session["session_id"], [self.write_file("old.txt", b"old")])[0]
+        fresh = self.service.stage_paths(self.session["session_id"], [self.write_file("fresh.txt", b"fresh")])[0]
+        bound = self.service.stage_paths(self.session["session_id"], [self.write_file("bound-gc.txt", b"bound")])[0]
+        self.service.bind_turn_attachments(self.session["session_id"], self.turn["turn_id"], [bound["attachment_id"]])
+        old_path = self.service._resolve_relative(self.store.get_attachment(old["attachment_id"])["relative_path"])
+        fresh_path = self.service._resolve_relative(self.store.get_attachment(fresh["attachment_id"])["relative_path"])
+        bound_path = self.service._resolve_relative(self.store.get_attachment(bound["attachment_id"])["relative_path"])
+        with sqlite3.connect(self.root / "agent-runtime.db") as conn:
+            conn.execute(
+                "UPDATE agent_attachments SET created_at=?, updated_at=? WHERE attachment_id=?",
+                ("2000-01-01T00:00:00+00:00", "2000-01-01T00:00:00+00:00", old["attachment_id"]),
+            )
+            conn.execute(
+                "UPDATE agent_attachments SET created_at=?, updated_at=? WHERE attachment_id=?",
+                ("2000-01-01T00:00:00+00:00", "2000-01-01T00:00:00+00:00", bound["attachment_id"]),
+            )
+
+        removed = self.service.cleanup_old_staged_attachments(ttl_seconds=60, limit=10)
+
+        self.assertEqual(removed["removed"], [old["attachment_id"]])
+        self.assertFalse(old_path.exists())
+        self.assertTrue(fresh_path.is_file())
+        self.assertTrue(bound_path.is_file())
+        self.assertEqual(self.store.get_attachment(old["attachment_id"])["state"], "deleted")
+        self.assertEqual(self.store.get_attachment(bound["attachment_id"])["state"], "bound")
 
     def test_batch_stage_rolls_back_all_rows_and_files_when_any_file_is_invalid(self):
         good = self.write_file("good.txt", b"good")

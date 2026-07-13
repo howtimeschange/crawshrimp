@@ -99,6 +99,7 @@ class AgentService:
         else:
             self.providers = ProviderService(store, self.data_root, resolver=resolver, environ=provider_environ)
         self.attachments = AttachmentService(store, self.data_root)
+        self.attachments.cleanup_old_staged_attachments()
 
     def close(self) -> None:
         self.store.close()
@@ -228,6 +229,9 @@ class AgentService:
             "attachments": [self.attachments.attach_preview_bytes(item) for item in payload["attachments"]],
             "errors": payload["errors"],
         }
+
+    def delete_staged_attachment(self, session_id: str, attachment_id: str) -> dict:
+        return self.attachments.delete_staged_attachment(session_id, attachment_id)
 
     def inspect_attachment_for_worker(self, attachment_id: str, turn_id: str, token: str, max_bytes: int = 1048576) -> dict:
         return self.attachments.inspect_for_worker(attachment_id, turn_id, token, max_bytes=max_bytes)
