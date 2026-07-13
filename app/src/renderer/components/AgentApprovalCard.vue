@@ -30,7 +30,7 @@
     </div>
     <div class="agent-approval-actions">
       <button type="button" class="agent-primary" :disabled="approvalAllowActionDisabled" @click="decideApproval('allow_once')">允许一次</button>
-      <button type="button" class="agent-secondary" :disabled="approvalAllowActionDisabled" @click="decideApproval('allow_session')">本会话允许同类操作</button>
+      <button type="button" class="agent-secondary" :disabled="approvalAllowActionDisabled" @click="decideApproval('allow_session')">本会话允许当前目标同类操作</button>
       <button type="button" class="agent-danger" :disabled="decisionPending" @click="decideApproval('reject')">拒绝</button>
     </div>
   </article>

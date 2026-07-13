@@ -18,7 +18,7 @@ from core.agent.capabilities.browser import BrowserCapabilities
 from core.agent.capabilities.knowledge import KnowledgeCapabilities
 from core.agent.capabilities.scripts import CapabilityBindingError, ScriptCapabilities, normalize_run_status
 from core.agent.models import AgentStateConflict, ApprovalStateConflict, ModelRef, ToolInvocation
-from core.agent.policy import canonical_args_hash
+from core.agent.policy import canonical_args_hash, task_risk
 from core.agent.providers import ProviderService
 from core.agent.store import AgentStore
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire
@@ -530,6 +530,21 @@ class AgentService:
         prepared_id = ""
         approval_id = ""
         try:
+            catalog = list(scripts.catalog_provider() or [])
+            claimed_task = None
+            for adapter in catalog:
+                adapter_id = str(adapter.get("id") if isinstance(adapter, dict) else getattr(adapter, "id", ""))
+                if adapter_id != claimed["adapter_id"]:
+                    continue
+                tasks = adapter.get("tasks", []) if isinstance(adapter, dict) else getattr(adapter, "tasks", [])
+                claimed_task = next((
+                    task for task in tasks
+                    if str(task.get("id") if isinstance(task, dict) else getattr(task, "id", "")) == claimed["task_id"]
+                ), None)
+                break
+            if claimed_task is None:
+                raise CapabilityBindingError("script capability no longer exists")
+            claimed_risk = task_risk(claimed_task)
             reserved = self.store.reserve_run_ref(
                 session_id=session_id,
                 turn_id=turn_id,
@@ -557,6 +572,7 @@ class AgentService:
                 prepared=prepared,
                 evidence=evidence,
                 evidence_hash=evidence_hash,
+                risk=claimed_risk,
             )
             loop = asyncio.get_running_loop()
             waiter = loop.create_future()
@@ -582,7 +598,7 @@ class AgentService:
                     turn_id=turn_id,
                     event_id=f"approval-required-{approval_id}",
                     event_type="approval_required",
-                    payload=self._public_approval_payload(approval_id, session_id, prepared, evidence),
+                    payload=self._public_approval_payload(approval_id, session_id, prepared, evidence, claimed_risk),
                     idempotency_key=f"approval-required:{approval_id}",
                 )
                 try:
@@ -676,6 +692,7 @@ class AgentService:
         prepared: dict,
         evidence: dict,
         evidence_hash: str,
+        risk,
     ) -> str:
         now = datetime.now(timezone.utc)
         ttl_seconds = float(getattr(self, "prepared_approval_ttl_seconds", 30 * 60))
@@ -695,7 +712,7 @@ class AgentService:
             args=canonical_args,
             artifact_hash=evidence_hash,
             evidence_hash=evidence_hash,
-            risk={"effect_level": "remote_mutate", "egress_level": "business_detail"},
+            risk=risk,
             browser_generation=prepared.get("browser_generation"),
             browser_binding_id=str(prepared.get("browser_binding_id") or ""),
             runtime_generation=str(prepared.get("runtime_generation") or ""),
@@ -744,7 +761,15 @@ class AgentService:
             )
             return approval["approval_id"]
 
-    def _public_approval_payload(self, approval_id: str, session_id: str, prepared: dict, evidence: dict) -> dict:
+    def _public_approval_payload(
+        self,
+        approval_id: str,
+        session_id: str,
+        prepared: dict,
+        evidence: dict,
+        risk=None,
+    ) -> dict:
+        normalized_risk = task_risk({"risk": risk}) if risk else task_risk({})
         return {
             "approval_id": approval_id,
             "session_id": session_id,
@@ -758,7 +783,10 @@ class AgentService:
             "evidence_url": evidence.get("evidence_url") or evidence.get("safe_evidence_url"),
             "url": evidence.get("url"),
             "captured_at": evidence.get("captured_at"),
-            "risk": {"effect_level": "remote_mutate", "egress_level": "business_detail"},
+            "risk": {
+                "effect_level": normalized_risk.effect_level,
+                "egress_level": normalized_risk.egress_level,
+            },
             "scope": "tool_call",
         }
 
@@ -772,16 +800,15 @@ class AgentService:
             "canonical_tool": approval.get("canonical_tool", ""),
         }
 
-    def _prepared_session_grant_identity(self, intent: dict) -> dict:
+    def _prepared_session_grant_identity(self, intent: dict, approval: dict) -> dict:
         canonical_args = intent.get("canonical_args") if isinstance(intent.get("canonical_args"), dict) else {}
         params = canonical_args.get("params") if isinstance(canonical_args.get("params"), dict) else {}
         payload = {
             "adapter_id": intent.get("adapter_id") or "",
             "task_id": intent.get("task_id") or "",
             "params": params,
-            "artifact_hash": intent.get("evidence_hash") or "",
-            "risk_effect_level": "remote_mutate",
-            "risk_egress_level": "business_detail",
+            "risk_effect_level": approval["risk_effect_level"],
+            "risk_egress_level": approval["risk_egress_level"],
             "browser_binding_id": intent.get("browser_binding_id") or "",
             "runtime_generation": intent.get("runtime_generation") or "",
             "target_generation": intent.get("target_generation"),
@@ -800,7 +827,7 @@ class AgentService:
             grant = self.store.find_active_approval_grant(
                 ticket,
                 conn=conn,
-                identity=self._prepared_session_grant_identity(intent),
+                identity=self._prepared_session_grant_identity(intent, ticket),
             )
             if grant is None:
                 return None
@@ -874,8 +901,19 @@ class AgentService:
         if intent is None:
             return ApprovalService(self.store).decide(approval_id, normalized)
         if normalized == "reject":
-            await self._terminalize_prepared_intent(intent, "rejected", "approval_rejected")
-            return self._public_approval_decision_payload(self.store.get_approval(approval_id), normalized)
+            rejected = self.store.reject_pending_prepared_approval(approval_id, "approval_rejected")
+            claimed_intent = rejected["intent"]
+            claimed_intent["_previous_state"] = "awaiting_approval"
+            await self._finish_claimed_terminal_cleanup(claimed_intent, "rejected", "approval_rejected")
+            finalized = self.store.update_prepared_intent_state(
+                claimed_intent["intent_id"],
+                {PREPARED_CLEANUP_STATE},
+                "rejected",
+                "approval_rejected",
+                clear_cleanup=True,
+            )
+            self._notify_terminal_waiter(finalized, "approval_rejected")
+            return self._public_approval_decision_payload(rejected["approval"], normalized)
         if normalized not in {"allow_once", "allow_session"}:
             raise ValueError("approval decision must be allow_once, allow_session, or reject")
         with self.store.transaction(immediate=True) as conn:
@@ -898,7 +936,7 @@ class AgentService:
                     self.store.create_approval_grant(
                         approved,
                         conn=conn,
-                        identity=self._prepared_session_grant_identity(intent),
+                        identity=self._prepared_session_grant_identity(intent, approved),
                     )
                 consumed = self.store.mark_approval_consumed(approval_id, conn=conn)
                 claimed_intent = self.store.update_prepared_intent_state(

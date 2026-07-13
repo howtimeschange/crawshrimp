@@ -6,6 +6,8 @@ from enum import Enum
 
 
 SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+RISK_EFFECT_LEVELS = {"local_read", "local_write", "remote_mutate", "irreversible"}
+RISK_EGRESS_LEVELS = {"none", "metadata", "business_summary", "business_detail", "sensitive_forbidden"}
 
 
 def _validate_slug(value: str, label: str) -> str:
@@ -129,6 +131,7 @@ class TaskDefinition(BaseModel):
     skip_auth: bool = False           # 可选：跳过 adapter 级 auth_check
     browser_workspace: bool = False   # 可选：是否需要 Browser Workspace 绑定；Task 11 起按 manifest 显式 opt-in
     browser_concurrency: Optional[dict[str, Any]] = None
+    risk: Optional[dict[str, Any]] = None
     params: List[TaskParam] = []       # 脚本声明的 UI 输入参数
     trigger: TaskTrigger = TaskTrigger()
     output: List[TaskOutput] = []
@@ -137,6 +140,23 @@ class TaskDefinition(BaseModel):
     @classmethod
     def validate_task_id(cls, value: str) -> str:
         return _validate_slug(value, "task id")
+
+    @field_validator("risk", mode="before")
+    @classmethod
+    def validate_task_risk(cls, value):
+        if value is None:
+            return None
+        if hasattr(value, "model_dump"):
+            value = value.model_dump(mode="json")
+        if not isinstance(value, dict):
+            raise ValueError("task risk must be an object")
+        effect_level = str(value.get("effect_level") or "")
+        egress_level = str(value.get("egress_level") or "")
+        if effect_level not in RISK_EFFECT_LEVELS:
+            raise ValueError(f"unsupported task risk effect_level: {effect_level}")
+        if egress_level not in RISK_EGRESS_LEVELS:
+            raise ValueError(f"unsupported task risk egress_level: {egress_level}")
+        return dict(value)
 
 
 class AdapterAuth(BaseModel):

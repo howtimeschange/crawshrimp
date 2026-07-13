@@ -28,6 +28,8 @@ def task_risk(task: Any) -> Risk:
         declared = task.get("risk")
     if not declared:
         return CONSERVATIVE_RISK
+    if hasattr(declared, "model_dump"):
+        declared = declared.model_dump(mode="json")
     return Risk.model_validate(declared)
 
 

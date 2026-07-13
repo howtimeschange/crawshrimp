@@ -1937,6 +1937,29 @@ class AgentStore:
             if owned:
                 conn.close()
 
+    def reject_pending_prepared_approval(self, approval_id: str, reason: str = "approval_rejected") -> dict:
+        with self.transaction(immediate=True) as conn:
+            approval = self.get_approval(approval_id, conn=conn)
+            if approval["state"] != "pending":
+                raise ApprovalStateConflict(approval_id, approval["state"], {"pending"})
+            intent = self.get_prepared_intent_by_approval(approval_id, conn=conn)
+            if intent is None:
+                raise KeyError(approval_id)
+            if intent["state"] != "awaiting_approval":
+                raise ApprovalStateConflict(approval_id, intent["state"], {"awaiting_approval"})
+            claimed = self.update_prepared_intent_state(
+                intent["intent_id"],
+                {"awaiting_approval"},
+                "terminal_cleanup",
+                reason,
+                cleanup_target="rejected",
+                cleanup_reason=reason,
+                cleanup_previous_state="awaiting_approval",
+                conn=conn,
+            )
+            rejected = self.update_approval_state(approval_id, "rejected", conn=conn)
+            return {"approval": rejected, "intent": claimed}
+
     def update_prepared_intent_state(
         self,
         intent_id: str,

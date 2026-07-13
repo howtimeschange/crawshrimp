@@ -28,6 +28,7 @@ class PreparedRuntimeBridge:
         self.terminal_error = None
         self.recover_error = None
         self.next_descriptor_overrides = {}
+        self.next_evidence_overrides = {}
         self.stop_error = None
 
     async def prepare_run(self, adapter_id, task_id, params):
@@ -53,6 +54,8 @@ class PreparedRuntimeBridge:
             "url": "https://agentseller.temu.com/goods",
             "captured_at": "2026-07-13T00:00:00+00:00",
         }
+        payload.update(self.next_evidence_overrides)
+        self.next_evidence_overrides = {}
         self.evidence.append((prepared_id, payload))
         return payload
 
@@ -308,6 +311,99 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(pending, timeout=1)
         self.assertEqual(self.store.get_tool_call("call-run-reject")["status"], "failed")
 
+    async def test_reject_after_allow_reaches_dispatching_returns_conflict_without_stopping_run(self):
+        ref = await self._capability_ref(suffix="reject-after-dispatching")
+        self.bridge.block_dispatch = True
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-reject-after-dispatching",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-reject-after-dispatching",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        allow = asyncio.create_task(self.service.decide_approval(approval["approval_id"], "allow_once"))
+        await asyncio.wait_for(self.bridge.dispatch_entered.wait(), timeout=1)
+        reject_error = None
+        try:
+            await self.service.decide_approval(approval["approval_id"], "reject")
+        except Exception as exc:  # asserted after releasing the blocked dispatcher
+            reject_error = exc
+        self.bridge.dispatch_release.set()
+        allow_result = (await asyncio.gather(allow, return_exceptions=True))[0]
+        self.bridge.terminal.set()
+        pending_result = (await asyncio.gather(pending, return_exceptions=True))[0]
+
+        self.assertIsInstance(reject_error, ApprovalStateConflict)
+        self.assertIsInstance(allow_result, dict)
+        self.assertIsInstance(pending_result, dict)
+        self.assertEqual(self.bridge.dispatched, ["prepared-1"])
+        self.assertEqual(self.bridge.cancelled, [])
+        self.assertEqual(self.bridge.stopped, [])
+        self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "completed")
+
+    async def test_reject_after_allow_reaches_dispatched_returns_conflict_without_stopping_run(self):
+        ref = await self._capability_ref(suffix="reject-after-dispatched")
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-reject-after-dispatched",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-reject-after-dispatched",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        allowed = await self.service.decide_approval(approval["approval_id"], "allow_once")
+        self.assertEqual(allowed["state"], "consumed")
+        self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "dispatched")
+        reject_error = None
+        try:
+            await self.service.decide_approval(approval["approval_id"], "reject")
+        except Exception as exc:
+            reject_error = exc
+        self.bridge.terminal.set()
+        pending_result = (await asyncio.gather(pending, return_exceptions=True))[0]
+
+        self.assertIsInstance(reject_error, ApprovalStateConflict)
+        self.assertIsInstance(pending_result, dict)
+        self.assertEqual(self.bridge.dispatched, ["prepared-1"])
+        self.assertEqual(self.bridge.cancelled, [])
+        self.assertEqual(self.bridge.stopped, [])
+
+    async def test_concurrent_allow_and_reject_have_exactly_one_winner(self):
+        ref = await self._capability_ref(suffix="concurrent-decision")
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-concurrent-decision",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-concurrent-decision",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        outcomes = await asyncio.gather(
+            self.service.decide_approval(approval["approval_id"], "allow_once"),
+            self.service.decide_approval(approval["approval_id"], "reject"),
+            return_exceptions=True,
+        )
+        self.bridge.terminal.set()
+        await asyncio.gather(pending, return_exceptions=True)
+
+        winners = [outcome for outcome in outcomes if isinstance(outcome, dict)]
+        conflicts = [outcome for outcome in outcomes if isinstance(outcome, ApprovalStateConflict)]
+        self.assertEqual(len(winners), 1, outcomes)
+        self.assertEqual(len(conflicts), 1, outcomes)
+
     async def test_scripts_run_fails_closed_when_runtime_bridge_lacks_prepared_interface(self):
         ref = await self._capability_ref()
         legacy_bridge = LegacyRuntimeBridge()
@@ -325,6 +421,27 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(legacy_bridge.start_calls, [])
         self.assertEqual(self.store.get_tool_call("call-run-legacy")["status"], "failed")
+
+    async def test_task_risk_catalog_refresh_failure_releases_capability_claim(self):
+        ref = await self._capability_ref(suffix="risk-catalog-failure")
+
+        with patch(
+            "core.agent.capabilities.scripts.adapter_loader.scan_all",
+            side_effect=[[self.adapter], RuntimeError("risk catalog refresh failed")],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "risk catalog refresh failed"):
+                await self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-risk-catalog-failure",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-risk-catalog-failure",
+                )
+
+        row = self._capability_row(ref)
+        self.assertIsNone(row["claimed_at"])
+        self.assertIsNone(row["claim_owner"])
+        self.assertEqual(self.bridge.prepared, [])
 
     async def test_allow_dispatch_failure_compensates_intent_waiter_and_reserved_run_ref(self):
         ref = await self._capability_ref()
@@ -383,6 +500,10 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(first, timeout=1)
 
         ref_b = await self._capability_ref(suffix="session-b", adapters=catalog)
+        self.bridge.next_evidence_overrides = {
+            "evidence_hash": "sha256:evidence-2",
+            "evidence_url": "/agent/evidence/evidence-2.png",
+        }
         with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=catalog):
             reused = await asyncio.wait_for(
                 self.service.execute_tool(
@@ -404,6 +525,7 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             ("params", await self._capability_ref(suffix="session-other-params", adapters=catalog), {"time_range": "近30日"}, {}),
             ("binding", await self._capability_ref(suffix="session-other-binding", adapters=catalog), {"time_range": "近7日"}, {"browser_binding_id": "binding-2"}),
             ("generation", await self._capability_ref(suffix="session-other-generation", adapters=catalog), {"time_range": "近7日"}, {"runtime_generation": "runtime-gen-2"}),
+            ("target-generation", await self._capability_ref(suffix="session-other-target-generation", adapters=catalog), {"time_range": "近7日"}, {"target_generation": 8}),
         ]
         for label, ref, params, descriptor_overrides in mismatch_cases:
             with self.subTest(label=label):
@@ -424,6 +546,68 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 await self.service.decide_approval(new_approval["approval_id"], "reject")
                 with self.assertRaises(RuntimeError):
                     await asyncio.wait_for(pending, timeout=1)
+
+    async def test_declared_irreversible_task_risk_rejects_session_allow_but_permits_once(self):
+        catalog = [
+            {
+                "id": "temu",
+                "name": "Temu",
+                "version": "1.0.0",
+                "tasks": [
+                    {
+                        "id": "goods_data",
+                        "name": "商品数据",
+                        "script": "goods.js",
+                        "params": [
+                            {"id": "time_range", "label": "时间范围", "type": "text", "required": True},
+                            {"id": "limit", "label": "条数", "type": "number", "default": 20},
+                        ],
+                        "risk": {"effect_level": "irreversible", "egress_level": "business_detail"},
+                    }
+                ],
+            }
+        ]
+        ref = await self._capability_ref(suffix="irreversible-risk", adapters=catalog)
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=catalog):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-irreversible-risk",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-irreversible-risk",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        events = [
+            event for event in self.store.list_events(self.turn["turn_id"], 0)
+            if event["type"] == "approval_required"
+        ]
+        session_error = None
+        try:
+            await self.service.decide_approval(approval["approval_id"], "allow_session")
+        except Exception as exc:
+            session_error = exc
+        if session_error is None:
+            self.bridge.terminal.set()
+            await asyncio.gather(pending, return_exceptions=True)
+        self.assertEqual(approval["risk_effect_level"], "irreversible")
+        self.assertEqual(approval["risk_egress_level"], "business_detail")
+        self.assertEqual(events[-1]["payload"]["risk"], {
+            "effect_level": "irreversible",
+            "egress_level": "business_detail",
+        })
+        self.assertIsInstance(session_error, ValueError)
+        self.assertIn("irreversible", str(session_error))
+        self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "awaiting_approval")
+        self.assertEqual(self.bridge.dispatched, [])
+
+        allowed = await self.service.decide_approval(approval["approval_id"], "allow_once")
+        self.assertEqual(allowed["state"], "consumed")
+        self.bridge.terminal.set()
+        result = await asyncio.wait_for(pending, timeout=1)
+        self.assertEqual(result["status"], "completed")
 
     async def test_wait_failure_preserves_original_error_when_stop_cleanup_fails_retryably(self):
         ref = await self._capability_ref()

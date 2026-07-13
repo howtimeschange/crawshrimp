@@ -5,6 +5,7 @@ from pathlib import Path
 from core.agent.models import Risk
 from core.agent.policy import AgentPolicy, canonical_args_hash, task_risk
 from core.agent.store import AgentStore
+from core.models import AdapterManifest, TaskDefinition
 
 
 class AgentPolicyTests(unittest.TestCase):
@@ -35,6 +36,38 @@ class AgentPolicyTests(unittest.TestCase):
         risk = task_risk({"risk": {"effect_level": "local_read", "egress_level": "metadata"}})
 
         self.assertEqual(risk, Risk(effect_level="local_read", egress_level="metadata"))
+
+    def test_manifest_task_model_preserves_declared_risk_for_policy(self):
+        manifest = AdapterManifest(
+            id="orders",
+            name="订单",
+            entry_url="https://seller.example.com",
+            tasks=[{
+                "id": "submit_order",
+                "name": "提交订单",
+                "script": "submit-order.js",
+                "risk": {"effect_level": "irreversible", "egress_level": "business_detail"},
+            }],
+        )
+        task = manifest.tasks[0]
+
+        self.assertEqual(task.model_dump()["risk"], {
+            "effect_level": "irreversible",
+            "egress_level": "business_detail",
+        })
+        self.assertEqual(task_risk(task), Risk(
+            effect_level="irreversible",
+            egress_level="business_detail",
+        ))
+
+    def test_manifest_task_model_rejects_unknown_risk_axis(self):
+        with self.assertRaisesRegex(ValueError, "unsupported task risk effect_level"):
+            TaskDefinition(
+                id="submit_order",
+                name="提交订单",
+                script="submit-order.js",
+                risk={"effect_level": "delete_everything", "egress_level": "business_detail"},
+            )
 
     def test_business_detail_requires_approval_and_provider_switch_rechecks_egress(self):
         detail = self.policy.authorize_egress("turn-1", "1xm", "business_detail", row_count=50)
