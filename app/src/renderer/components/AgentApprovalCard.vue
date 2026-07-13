@@ -61,8 +61,9 @@ const evidence = computed(() => {
 
 const evidenceHasBytes = computed(() => evidenceBytesToBlobPart(evidence.value?.bytes).byteLength > 0)
 const evidenceUnavailable = computed(() => Boolean(props.approval?.evidence_unavailable || evidence.value?.evidence_unavailable))
+const approvalRequiresEvidence = computed(() => props.approval?.canonical_tool !== 'author.install_adapter')
 const approvalAllowsSession = computed(() => props.approval?.canonical_tool !== 'author.install_adapter')
-const approvalAllowDisabled = computed(() => Boolean(evidence.value) && (evidenceUnavailable.value || !evidenceHasBytes.value))
+const approvalAllowDisabled = computed(() => approvalRequiresEvidence.value && (evidenceUnavailable.value || !evidenceHasBytes.value))
 const approvalAllowActionDisabled = computed(() => decisionPending.value || approvalAllowDisabled.value)
 
 function revokeEvidenceImageUrl() {

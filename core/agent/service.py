@@ -274,11 +274,34 @@ class AgentService:
                 },
                 revoke_worker_tokens=True,
             )
+            self._terminalize_pending_adapter_install_approvals_for_turn(turn_id, target, reason)
             self.attachments.cleanup_terminal_turn(turn_id)
             return result
         except AgentStateConflict:
             self.store.revoke_worker_tokens_for_turn(turn_id)
+            self._terminalize_pending_adapter_install_approvals_for_turn(turn_id, target, reason)
             return self.store.get_turn(turn_id)
+
+    def _terminalize_pending_adapter_install_approvals_for_turn(self, turn_id: str, target: str, reason: str) -> list[dict]:
+        pending = [
+            approval
+            for approval in self.store.list_approvals_for_turn(turn_id)
+            if approval["state"] == "pending" and approval["canonical_tool"] == "author.install_adapter"
+        ]
+        finalized = []
+        if not pending:
+            return finalized
+        with self.store.transaction(immediate=True) as conn:
+            for approval in pending:
+                current = self.store.get_approval(approval["approval_id"], conn=conn)
+                if current["state"] != "pending" or current["canonical_tool"] != "author.install_adapter":
+                    continue
+                finalized.append(self.store.set_approval_terminal_state(approval["approval_id"], target, conn=conn))
+        for approval in finalized:
+            waiter = self._approval_waiters.pop(approval["approval_id"], None)
+            if waiter is not None and not waiter.done():
+                waiter.set_exception(RuntimeError(reason))
+        return finalized
 
     def settle_turn(self, turn_id: str, status: str, checkpoint: dict | None = None) -> dict:
         target = str(status or "").strip()
@@ -603,6 +626,7 @@ class AgentService:
                 pass
             raise
         self._approval_waiters.pop(approval["approval_id"], None)
+        self._raise_if_turn_terminal_before_adapter_install(turn_id)
         ticket = self.store.get_approval(approval["approval_id"])
         consumed = ApprovalService(self.store).consume(
             approval["approval_id"],
@@ -616,6 +640,7 @@ class AgentService:
         )
         if consumed["state"] != "consumed" or decided.get("state") not in {"approved", "consumed"}:
             raise RuntimeError("approval_not_usable")
+        self._raise_if_turn_terminal_before_adapter_install(turn_id)
         result = author.install_validated_adapter(session_id, descriptor)
         try:
             self.store.transition_turn(
@@ -627,6 +652,16 @@ class AgentService:
         except Exception:
             pass
         return result
+
+    def _raise_if_turn_terminal_before_adapter_install(self, turn_id: str) -> None:
+        turn = self.store.get_turn(turn_id)
+        if turn["status"] in TERMINAL_TURN_STATUSES:
+            reason = (
+                turn.get("checkpoint", {}).get("cancel_reason")
+                or turn.get("checkpoint", {}).get("interrupt_reason")
+                or turn["status"]
+            )
+            raise RuntimeError(str(reason or turn["status"]))
 
     async def _run_script_with_prepared_approval(
         self,

@@ -18,7 +18,7 @@ from core.agent.capabilities.author import (
 )
 from core.models import JSResult
 from core.agent.capabilities.knowledge import KnowledgeCapabilities
-from core.agent.models import ModelRef
+from core.agent.models import ApprovalStateConflict, ModelRef
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
 from core.agent.tool_registry import build_tool_specs
@@ -473,6 +473,36 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         self.assertFalse(self._runtime_adapter_dir("session-policy-agent").exists())
+
+    async def test_cancel_turn_terminalizes_pending_install_approval_before_late_allow(self):
+        draft = await self._draft_valid_adapter("product-cancel-agent")
+        task, approval = await self._start_install(draft, call_id="call-install-product-cancel", idem="idem-install-product-cancel")
+
+        cancelled = await self.service.cancel_turn(self.turn["turn_id"])
+
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertNotIn(approval["approval_id"], self.service._approval_waiters)
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "cancelled")
+        with self.assertRaises(ApprovalStateConflict):
+            await self.service.decide_approval(approval["approval_id"], "allow_once")
+        with self.assertRaisesRegex(RuntimeError, "user_cancelled"):
+            await asyncio.wait_for(task, timeout=1)
+        self.assertFalse(self._runtime_adapter_dir("product-cancel-agent").exists())
+
+    async def test_interrupt_turn_terminalizes_pending_install_approval_before_late_allow(self):
+        draft = await self._draft_valid_adapter("product-interrupt-agent")
+        task, approval = await self._start_install(draft, call_id="call-install-product-interrupt", idem="idem-install-product-interrupt")
+
+        interrupted = await self.service.interrupt_turn(self.turn["turn_id"], "operator_stop")
+
+        self.assertEqual(interrupted["status"], "interrupted")
+        self.assertNotIn(approval["approval_id"], self.service._approval_waiters)
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "interrupted")
+        with self.assertRaises(ApprovalStateConflict):
+            await self.service.decide_approval(approval["approval_id"], "allow_once")
+        with self.assertRaisesRegex(RuntimeError, "operator_stop"):
+            await asyncio.wait_for(task, timeout=1)
+        self.assertFalse(self._runtime_adapter_dir("product-interrupt-agent").exists())
 
 
 class AgentAuthorToolServiceTests(unittest.TestCase):

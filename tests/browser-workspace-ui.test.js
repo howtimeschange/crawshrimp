@@ -207,6 +207,14 @@ test('approval card uses one in-flight decision state for all actions', async ()
   assert.doesNotMatch(approval, /\$emit\('decide'/)
 })
 
+test('approval card keeps evidence gating except for adapter install approvals', () => {
+  const approval = read('app/src/renderer/components/AgentApprovalCard.vue')
+
+  assert.match(approval, /approvalRequiresEvidence\s*=\s*computed\(\(\)\s*=>\s*props\.approval\?\.canonical_tool\s*!==\s*'author\.install_adapter'\)/)
+  assert.match(approval, /approvalAllowDisabled\s*=\s*computed\(\(\)\s*=>\s*approvalRequiresEvidence\.value\s*&&\s*\(evidenceUnavailable\.value\s*\|\|\s*!evidenceHasBytes\.value\)\)/)
+  assert.match(approval, /approvalAllowsSession\s*=\s*computed\(\(\)\s*=>\s*props\.approval\?\.canonical_tool\s*!==\s*'author\.install_adapter'\)/)
+})
+
 test('browser preview errors are translated without CDP engineering terms', async () => {
   const { browserPreviewErrorCopy } = await import('../app/src/renderer/utils/browserViewport.js')
   const viewport = read('app/src/renderer/components/BrowserViewport.vue')

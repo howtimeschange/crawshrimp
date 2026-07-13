@@ -147,7 +147,8 @@ test('Approval evidence is loaded through preload bytes instead of naked localho
 
   assert.match(card, /currentEvidence\?\.bytes/)
   assert.match(card, /evidenceUnavailable/)
-  assert.match(card, /approvalAllowDisabled\s*=\s*computed\(\(\)\s*=>\s*Boolean\(evidence\.value\)\s*&&\s*\(evidenceUnavailable\.value\s*\|\|\s*!evidenceHasBytes\.value\)\)/)
+  assert.match(card, /approvalRequiresEvidence\s*=\s*computed\(\(\)\s*=>\s*props\.approval\?\.canonical_tool\s*!==\s*'author\.install_adapter'\)/)
+  assert.match(card, /approvalAllowDisabled\s*=\s*computed\(\(\)\s*=>\s*approvalRequiresEvidence\.value\s*&&\s*\(evidenceUnavailable\.value\s*\|\|\s*!evidenceHasBytes\.value\)\)/)
   assert.match(card, /approvalAllowsSession\s*=\s*computed\(\(\)\s*=>\s*props\.approval\?\.canonical_tool\s*!==\s*'author\.install_adapter'\)/)
   assert.match(card, /approvalAllowActionDisabled\s*=\s*computed\(\(\)\s*=>\s*decisionPending\.value\s*\|\|\s*approvalAllowDisabled\.value\)/)
   assert.match(card, /:disabled="approvalAllowActionDisabled"/)
