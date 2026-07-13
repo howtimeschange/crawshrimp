@@ -233,6 +233,7 @@ class AgentStore:
                     browser_binding_id TEXT NOT NULL DEFAULT '',
                     runtime_generation TEXT NOT NULL DEFAULT '',
                     target_generation INTEGER,
+                    task_execution_fingerprint TEXT NOT NULL DEFAULT '',
                     evidence_hash TEXT NOT NULL DEFAULT '',
                     consumed_at TEXT,
                     created_at TEXT NOT NULL,
@@ -258,6 +259,7 @@ class AgentStore:
                     browser_binding_id TEXT NOT NULL DEFAULT '',
                     runtime_generation TEXT NOT NULL DEFAULT '',
                     target_generation INTEGER,
+                    task_execution_fingerprint TEXT NOT NULL DEFAULT '',
                     state TEXT NOT NULL,
                     expires_at TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -341,6 +343,7 @@ class AgentStore:
                     capability_ref TEXT NOT NULL,
                     adapter_id TEXT NOT NULL,
                     task_id TEXT NOT NULL,
+                    task_execution_fingerprint TEXT NOT NULL DEFAULT '',
                     canonical_args_json TEXT NOT NULL DEFAULT '{}',
                     args_hash TEXT NOT NULL,
                     prepared_id TEXT NOT NULL,
@@ -391,6 +394,7 @@ class AgentStore:
             self._ensure_column(conn, "agent_approvals", "browser_binding_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approvals", "runtime_generation", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approvals", "target_generation", "INTEGER")
+            self._ensure_column(conn, "agent_approvals", "task_execution_fingerprint", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approvals", "evidence_hash", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approval_grants", "schema_version", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(conn, "agent_approval_grants", "adapter_id", "TEXT NOT NULL DEFAULT ''")
@@ -402,6 +406,8 @@ class AgentStore:
             self._ensure_column(conn, "agent_approval_grants", "browser_binding_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approval_grants", "runtime_generation", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approval_grants", "target_generation", "INTEGER")
+            self._ensure_column(conn, "agent_approval_grants", "task_execution_fingerprint", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_prepared_intents", "task_execution_fingerprint", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_prepared_intents", "runtime_handle_json", "TEXT NOT NULL DEFAULT '{}'")
             self._ensure_column(conn, "agent_prepared_intents", "cleanup_target", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_prepared_intents", "cleanup_reason", "TEXT NOT NULL DEFAULT ''")
@@ -1820,9 +1826,9 @@ class AgentStore:
                     canonical_tool, schema_version, args_hash, artifact_hash,
                     risk_effect_level, risk_egress_level, scope, state,
                     expires_at, nonce, browser_generation, browser_binding_id,
-                    runtime_generation, target_generation, evidence_hash, consumed_at,
+                    runtime_generation, target_generation, task_execution_fingerprint, evidence_hash, consumed_at,
                     created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     approval_id,
@@ -1844,6 +1850,7 @@ class AgentStore:
                     ticket.get("browser_binding_id") or "",
                     ticket.get("runtime_generation") or "",
                     ticket.get("target_generation"),
+                    ticket.get("task_execution_fingerprint") or "",
                     ticket.get("evidence_hash") or ticket.get("artifact_hash") or "",
                     ticket.get("consumed_at"),
                     ticket["created_at"],
@@ -1867,11 +1874,11 @@ class AgentStore:
                 """
                 INSERT INTO agent_prepared_intents(
                     intent_id, process_generation, session_id, turn_id, tool_call_id,
-                    run_ref, capability_ref, adapter_id, task_id, canonical_args_json,
+                    run_ref, capability_ref, adapter_id, task_id, task_execution_fingerprint, canonical_args_json,
                     args_hash, prepared_id, run_uid, task_run_id, browser_binding_id,
                     runtime_generation, target_generation, approval_id, evidence_hash,
                     evidence_url, runtime_handle_json, state, terminal_reason, expires_at, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     intent_id,
@@ -1883,6 +1890,7 @@ class AgentStore:
                     intent["capability_ref"],
                     intent["adapter_id"],
                     intent["task_id"],
+                    str(intent.get("task_execution_fingerprint") or ""),
                     json.dumps(intent.get("canonical_args") or {}, ensure_ascii=False, sort_keys=True),
                     intent["args_hash"],
                     intent["prepared_id"],
@@ -2136,9 +2144,9 @@ class AgentStore:
                     args_hash, artifact_hash,
                     risk_effect_level, risk_egress_level,
                     browser_generation, browser_binding_id, runtime_generation, target_generation,
-                    state,
+                    task_execution_fingerprint, state,
                     expires_at, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     grant_id,
@@ -2157,6 +2165,7 @@ class AgentStore:
                     ticket.get("browser_binding_id") or "",
                     ticket.get("runtime_generation") or "",
                     ticket.get("target_generation"),
+                    identity.get("task_execution_fingerprint") or ticket.get("task_execution_fingerprint") or "",
                     "active",
                     ticket["expires_at"],
                     now,
@@ -2202,6 +2211,7 @@ class AgentStore:
                   AND COALESCE(browser_generation, '')=COALESCE(?, '')
                   AND browser_binding_id=?
                   AND runtime_generation=?
+                  AND task_execution_fingerprint=?
                   AND (
                     (target_generation IS NULL AND ? IS NULL)
                     OR target_generation=?
@@ -2225,6 +2235,7 @@ class AgentStore:
                     ticket.get("browser_generation"),
                     ticket.get("browser_binding_id") or "",
                     ticket.get("runtime_generation") or "",
+                    identity.get("task_execution_fingerprint") or ticket.get("task_execution_fingerprint") or "",
                     ticket.get("target_generation"),
                     ticket.get("target_generation"),
                     _now_iso(),
@@ -2400,6 +2411,7 @@ class AgentStore:
             "browser_binding_id": row["browser_binding_id"] if "browser_binding_id" in row.keys() else "",
             "runtime_generation": row["runtime_generation"] if "runtime_generation" in row.keys() else "",
             "target_generation": row["target_generation"] if "target_generation" in row.keys() else None,
+            "task_execution_fingerprint": row["task_execution_fingerprint"] if "task_execution_fingerprint" in row.keys() else "",
             "evidence_hash": row["evidence_hash"] if "evidence_hash" in row.keys() else row["artifact_hash"],
             "consumed_at": row["consumed_at"],
             "created_at": row["created_at"],
@@ -2417,6 +2429,7 @@ class AgentStore:
             "capability_ref": row["capability_ref"],
             "adapter_id": row["adapter_id"],
             "task_id": row["task_id"],
+            "task_execution_fingerprint": row["task_execution_fingerprint"] if "task_execution_fingerprint" in row.keys() else "",
             "canonical_args": _json_loads(row["canonical_args_json"]),
             "args_hash": row["args_hash"],
             "prepared_id": row["prepared_id"],

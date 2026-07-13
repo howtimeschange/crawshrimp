@@ -4,11 +4,15 @@ import hashlib
 import inspect
 import json
 import secrets
+from dataclasses import dataclass
 from typing import Callable, Iterable
+
+import yaml
 
 from core import adapter_loader
 from core.agent.policy import task_risk
 from core.agent.store import AgentStore, CapabilityRefInProgress
+from core.models import AdapterManifest
 
 
 class CapabilityBindingError(RuntimeError):
@@ -89,6 +93,126 @@ def task_execution_fingerprint(adapter: object, task: object) -> str:
     return hashlib.sha256(body).hexdigest()
 
 
+@dataclass(frozen=True)
+class TaskExecutionSnapshot:
+    fingerprint: str
+    adapter_manifest_json: str
+    manifest_sha256: str
+    executable_files: tuple[tuple[str, bytes], ...]
+
+    def materialize_adapter(self) -> AdapterManifest:
+        return AdapterManifest.model_validate_json(self.adapter_manifest_json)
+
+    def executable_bytes(self, relative_path: str) -> bytes:
+        wanted = str(relative_path or "").replace("\\", "/")
+        for path, content in self.executable_files:
+            if path == wanted:
+                return bytes(content)
+        raise KeyError(wanted)
+
+
+def _snapshot_fingerprint(snapshot: object) -> str:
+    if isinstance(snapshot, dict):
+        return str(snapshot.get("fingerprint") or "")
+    return str(getattr(snapshot, "fingerprint", "") or "")
+
+
+def build_task_execution_snapshot(
+    adapter: object,
+    task: object,
+    *,
+    manifest_bytes: bytes | None = None,
+    executable_files: dict[str, bytes] | None = None,
+) -> TaskExecutionSnapshot:
+    if hasattr(adapter, "model_dump"):
+        manifest_payload = adapter.model_dump(mode="json")
+    elif isinstance(adapter, dict):
+        manifest_payload = dict(adapter)
+    else:
+        manifest_payload = {
+            "id": _adapter_id(adapter),
+            "name": _adapter_name(adapter) or _adapter_id(adapter),
+            "version": str(_item_value(adapter, "version", "1.0.0") or "1.0.0"),
+            "entry_url": str(_item_value(adapter, "entry_url", "") or ""),
+            "tasks": [task_execution_definition(adapter, item) for item in _adapter_tasks(adapter)],
+        }
+    canonical_manifest = json.dumps(
+        manifest_payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    frozen_manifest_bytes = bytes(manifest_bytes) if manifest_bytes is not None else canonical_manifest.encode("utf-8")
+    frozen_files = tuple(sorted(
+        (
+            str(path or "").replace("\\", "/"),
+            bytes(content),
+        )
+        for path, content in (executable_files or {}).items()
+    ))
+    digest_payload = {
+        "task": task_execution_definition(adapter, task),
+        "manifest_sha256": hashlib.sha256(frozen_manifest_bytes).hexdigest(),
+        "executable_files": [
+            {"path": path, "sha256": hashlib.sha256(content).hexdigest()}
+            for path, content in frozen_files
+        ],
+    }
+    digest_body = json.dumps(
+        digest_payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return TaskExecutionSnapshot(
+        fingerprint=hashlib.sha256(digest_body).hexdigest(),
+        adapter_manifest_json=canonical_manifest,
+        manifest_sha256=digest_payload["manifest_sha256"],
+        executable_files=frozen_files,
+    )
+
+
+def capture_installed_task_execution_snapshot(adapter: object, task: object) -> TaskExecutionSnapshot:
+    adapter_id = _adapter_id(adapter)
+    task_id = _task_id(task)
+    adapter_dir = adapter_loader.get_adapter_dir(adapter_id)
+    if not adapter_dir:
+        raise CapabilityBindingError(f"adapter directory is unavailable for execution snapshot: {adapter_id}")
+    manifest_path = adapter_loader.resolve_adapter_relative_file(
+        adapter_dir,
+        "manifest.yaml",
+        allowed_suffixes=None,
+    )
+    manifest_bytes = manifest_path.read_bytes()
+    raw_manifest = yaml.safe_load(manifest_bytes.decode("utf-8"))
+    frozen_adapter = AdapterManifest.model_validate(raw_manifest)
+    if frozen_adapter.id != adapter_id:
+        raise CapabilityBindingError("adapter manifest identity changed during execution snapshot")
+    frozen_task = next((item for item in frozen_adapter.tasks if item.id == task_id), None)
+    if frozen_task is None:
+        raise CapabilityBindingError("script capability no longer exists")
+    executable_paths = [str(frozen_task.script or "").strip()]
+    if frozen_task.param_probe_script:
+        executable_paths.append(str(frozen_task.param_probe_script).strip())
+    if frozen_adapter.auth and frozen_adapter.auth.check_script:
+        executable_paths.append(str(frozen_adapter.auth.check_script).strip())
+    executable_files = {}
+    for relative_path in dict.fromkeys(path for path in executable_paths if path):
+        resolved = adapter_loader.resolve_adapter_relative_file(
+            adapter_dir,
+            relative_path,
+            allowed_suffixes=adapter_loader.SCRIPT_SUFFIXES,
+        )
+        executable_files[relative_path.replace("\\", "/")] = resolved.read_bytes()
+    return build_task_execution_snapshot(
+        frozen_adapter,
+        frozen_task,
+        manifest_bytes=manifest_bytes,
+        executable_files=executable_files,
+    )
+
+
 def _catalog_revision(adapters: Iterable[object]) -> str:
     payload = []
     for adapter in adapters:
@@ -145,14 +269,39 @@ class ScriptCapabilities:
         catalog_provider: Callable[[], list] | None = None,
         run_dispatcher: Callable[[str, str, dict], dict] | None = None,
         runtime_bridge=None,
+        execution_snapshot_provider: Callable[[object, object], object] | None = None,
     ):
         self.store = store
         self.catalog_provider = catalog_provider or adapter_loader.scan_all
         self.run_dispatcher = run_dispatcher
         self.runtime_bridge = runtime_bridge
+        if execution_snapshot_provider is not None:
+            self.execution_snapshot_provider = execution_snapshot_provider
+        elif catalog_provider is None:
+            self.execution_snapshot_provider = capture_installed_task_execution_snapshot
+        else:
+            self.execution_snapshot_provider = lambda adapter, task: build_task_execution_snapshot(adapter, task)
+
+    def _capture_catalog(self, adapters: list) -> tuple[str, dict[tuple[str, str], object]]:
+        snapshots = {}
+        payload = []
+        for adapter in adapters:
+            adapter_id = _adapter_id(adapter)
+            for task in _adapter_tasks(adapter):
+                task_id = _task_id(task)
+                snapshot = self.execution_snapshot_provider(adapter, task)
+                fingerprint = _snapshot_fingerprint(snapshot)
+                if not fingerprint:
+                    raise CapabilityBindingError("task execution snapshot fingerprint is required")
+                snapshots[(adapter_id, task_id)] = snapshot
+                payload.append({"adapter_id": adapter_id, "task_id": task_id, "fingerprint": fingerprint})
+        payload.sort(key=lambda item: (item["adapter_id"], item["task_id"]))
+        body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(body).hexdigest(), snapshots
 
     def search(self, session_id: str, query: str = "") -> dict:
         adapters = list(self.catalog_provider() or [])
+        revision, _snapshots = self._capture_catalog(adapters)
         term = str(query or "").strip().lower()
         results = []
         for adapter in adapters:
@@ -171,7 +320,6 @@ class ScriptCapabilities:
                         "task_name": _task_name(task),
                     }
                 )
-        revision = _catalog_revision(adapters)
         token = secrets.token_urlsafe(32)
         result_ids = [f"{item['adapter_id']}:{item['task_id']}" for item in results]
         self.store.save_capability_token(
@@ -193,7 +341,8 @@ class ScriptCapabilities:
         if result_id not in set(token["payload"].get("result_ids") or []):
             raise CapabilityBindingError("script capability is outside search results")
         adapters = list(self.catalog_provider() or [])
-        if _catalog_revision(adapters) != token["catalog_revision"]:
+        revision, snapshots = self._capture_catalog(adapters)
+        if revision != token["catalog_revision"]:
             raise CapabilityBindingError("script catalog changed after search")
         adapter, task = self._find_adapter_task(adapters, adapter_id, task_id)
         if task is None:
@@ -201,7 +350,7 @@ class ScriptCapabilities:
         ref = secrets.token_urlsafe(32)
         params_schema = _task_params_schema(task)
         normalized_risk = task_risk(task).model_dump(mode="json")
-        execution_fingerprint = task_execution_fingerprint(adapter, task)
+        execution_fingerprint = _snapshot_fingerprint(snapshots[(adapter_id, task_id)])
         self.store.save_capability_ref(
             ref,
             session_id=session_id,
@@ -239,11 +388,12 @@ class ScriptCapabilities:
             raise CapabilityBindingError(str(exc)) from exc
         try:
             adapters = list(self.catalog_provider() or [])
-            if _catalog_revision(adapters) != ref["catalog_revision"]:
+            revision, snapshots = self._capture_catalog(adapters)
+            if revision != ref["catalog_revision"]:
                 raise CapabilityBindingError("script catalog changed before run")
             payload = ref["payload"]
             self._validate_params_schema_hash(payload)
-            self._validate_task_execution_snapshot(adapters, payload)
+            self._validate_task_execution_snapshot(adapters, payload, snapshots)
             self._validate_params(payload.get("params_schema") or [], params or {})
         finally:
             self.store.release_capability_ref_claim(capability_ref, claim_owner)
@@ -262,11 +412,12 @@ class ScriptCapabilities:
             raise CapabilityBindingError(str(exc)) from exc
         try:
             adapters = list(self.catalog_provider() or [])
-            if _catalog_revision(adapters) != ref["catalog_revision"]:
+            revision, snapshots = self._capture_catalog(adapters)
+            if revision != ref["catalog_revision"]:
                 raise CapabilityBindingError("script catalog changed before run")
             payload = ref["payload"]
             self._validate_params_schema_hash(payload)
-            snapshot = self._validate_task_execution_snapshot(adapters, payload)
+            snapshot = self._validate_task_execution_snapshot(adapters, payload, snapshots)
             validated = self._validate_params(payload.get("params_schema") or [], params or {})
             return {
                 "capability_ref": capability_ref,
@@ -335,7 +486,12 @@ class ScriptCapabilities:
         if not expected or actual != expected:
             raise CapabilityBindingError("script params schema hash mismatch")
 
-    def _validate_task_execution_snapshot(self, adapters: list, payload: dict) -> dict:
+    def _validate_task_execution_snapshot(
+        self,
+        adapters: list,
+        payload: dict,
+        snapshots: dict[tuple[str, str], object] | None = None,
+    ) -> dict:
         adapter, task = self._find_adapter_task(
             adapters,
             str(payload.get("adapter_id") or ""),
@@ -343,7 +499,10 @@ class ScriptCapabilities:
         )
         if task is None:
             raise CapabilityBindingError("script capability no longer exists")
-        actual_fingerprint = task_execution_fingerprint(adapter, task)
+        snapshot = (snapshots or {}).get((_adapter_id(adapter), _task_id(task)))
+        if snapshot is None:
+            snapshot = self.execution_snapshot_provider(adapter, task)
+        actual_fingerprint = _snapshot_fingerprint(snapshot)
         expected_fingerprint = str(payload.get("task_execution_fingerprint") or "")
         if not expected_fingerprint or actual_fingerprint != expected_fingerprint:
             raise CapabilityBindingError("script task execution definition changed before run")

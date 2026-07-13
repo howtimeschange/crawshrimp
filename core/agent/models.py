@@ -28,6 +28,7 @@ class ToolInvocation(BaseModel):
     browser_binding_id: str = ""
     runtime_generation: str = ""
     target_generation: int | None = None
+    task_execution_fingerprint: str = ""
     approval_scope: str | None = None
     approval_nonce: str | None = None
 

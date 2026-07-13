@@ -84,6 +84,7 @@ class AgentService:
     ):
         self.store = store
         self.runtime_bridge = runtime_bridge
+        self.script_execution_snapshot_provider = None
         self.table_reader = table_reader
         self.output_path_checker = output_path_checker
         self.data_root = Path(data_root) if data_root is not None else runtime_paths.data_root()
@@ -423,7 +424,11 @@ class AgentService:
         }
 
     async def _dispatch_c1_tool(self, canonical: str, session_id: str, turn_id: str, tool_call_id: str, args: dict) -> dict:
-        scripts = ScriptCapabilities(self.store, runtime_bridge=self.runtime_bridge)
+        scripts = ScriptCapabilities(
+            self.store,
+            runtime_bridge=self.runtime_bridge,
+            execution_snapshot_provider=self.script_execution_snapshot_provider,
+        )
         if canonical == "scripts.search":
             return scripts.search(session_id, args.get("query", ""))
         if canonical == "scripts.inspect":
@@ -549,6 +554,9 @@ class AgentService:
             prepared_id = str(prepared.get("prepared_id") or "")
             if not prepared_id:
                 raise RuntimeError("prepared runtime descriptor missing prepared_id")
+            prepared_fingerprint = str(prepared.get("task_execution_fingerprint") or "")
+            if prepared_fingerprint != str(claimed["task_execution_fingerprint"] or ""):
+                raise CapabilityBindingError("prepared runtime execution snapshot mismatch")
             evidence = dict(await self._maybe_await(self.runtime_bridge.capture_approval_evidence(prepared_id)) or {})
             evidence_hash = str(evidence.get("evidence_hash") or evidence.get("artifact_hash") or "")
             if not evidence_hash:
@@ -708,6 +716,7 @@ class AgentService:
             browser_binding_id=str(prepared.get("browser_binding_id") or ""),
             runtime_generation=str(prepared.get("runtime_generation") or ""),
             target_generation=prepared.get("target_generation"),
+            task_execution_fingerprint=claimed["task_execution_fingerprint"],
             approval_scope="tool_call",
             approval_nonce=nonce,
         )
@@ -732,6 +741,7 @@ class AgentService:
                     "capability_ref": capability_ref,
                     "adapter_id": claimed["adapter_id"],
                     "task_id": claimed["task_id"],
+                    "task_execution_fingerprint": claimed["task_execution_fingerprint"],
                     "canonical_args": canonical_args,
                     "args_hash": canonical_args_hash("scripts.run", 1, canonical_args),
                     "prepared_id": prepared["prepared_id"],
@@ -803,10 +813,12 @@ class AgentService:
             "browser_binding_id": intent.get("browser_binding_id") or "",
             "runtime_generation": intent.get("runtime_generation") or "",
             "target_generation": intent.get("target_generation"),
+            "task_execution_fingerprint": intent.get("task_execution_fingerprint") or "",
         }
         return {
             "adapter_id": payload["adapter_id"],
             "task_id": payload["task_id"],
+            "task_execution_fingerprint": payload["task_execution_fingerprint"],
             "stable_invocation_hash": canonical_args_hash("scripts.run.session_grant", 1, payload),
         }
 

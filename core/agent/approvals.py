@@ -121,6 +121,7 @@ class ApprovalService:
             "browser_binding_id",
             "runtime_generation",
             "target_generation",
+            "task_execution_fingerprint",
             "evidence_hash",
         ]
         for field in fields:
@@ -147,5 +148,6 @@ class ApprovalService:
             "browser_binding_id": str(item.browser_binding_id or ""),
             "runtime_generation": str(item.runtime_generation or ""),
             "target_generation": item.target_generation,
+            "task_execution_fingerprint": str(item.task_execution_fingerprint or ""),
             "evidence_hash": str(item.evidence_hash or item.artifact_hash or ""),
         }

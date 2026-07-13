@@ -215,6 +215,62 @@ class AgentC1ToolTests(unittest.TestCase):
         )
         self.assertNotEqual(scripts_module._catalog_revision([changed_adapter]), base_revision)
 
+    def test_installed_execution_snapshot_freezes_manifest_task_probe_and_auth_bytes(self):
+        adapter_root = self.root / "installed-temu"
+        adapter_root.mkdir()
+        manifest = {
+            "id": "temu",
+            "name": "Temu",
+            "version": "1.0.0",
+            "entry_url": "https://agentseller.temu.com",
+            "auth": {"check_script": "auth.js", "login_url": "https://agentseller.temu.com/login"},
+            "tasks": [{
+                "id": "goods_data",
+                "name": "商品数据",
+                "script": "goods.js",
+                "param_probe_script": "probe.js",
+                "browser_workspace": True,
+                "risk": {"effect_level": "remote_mutate", "egress_level": "business_detail"},
+                "params": [],
+                "output": [],
+            }],
+        }
+        manifest_path = adapter_root / "manifest.yaml"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        sources = {
+            "goods.js": b"window.__taskVersion = 'a';",
+            "probe.js": b"window.__probeVersion = 'a';",
+            "auth.js": b"window.__authVersion = 'a';",
+        }
+        for relative_path, content in sources.items():
+            (adapter_root / relative_path).write_bytes(content)
+
+        capture = getattr(scripts_module, "capture_installed_task_execution_snapshot", None)
+        self.assertIsNotNone(capture)
+        with patch("core.agent.capabilities.scripts.adapter_loader.get_adapter_dir", return_value=adapter_root):
+            original = capture(self.adapter, self.adapter.tasks[0])
+            self.assertEqual(original.executable_bytes("goods.js"), sources["goods.js"])
+
+            for relative_path in ("goods.js", "probe.js", "auth.js"):
+                with self.subTest(relative_path=relative_path):
+                    path = adapter_root / relative_path
+                    path.write_bytes(sources[relative_path] + b"// replacement")
+                    changed = capture(self.adapter, self.adapter.tasks[0])
+                    self.assertNotEqual(changed.fingerprint, original.fingerprint)
+                    path.write_bytes(sources[relative_path])
+
+            changed_manifest = json.loads(json.dumps(manifest))
+            changed_manifest["tasks"][0]["risk"] = {
+                "effect_level": "irreversible",
+                "egress_level": "business_detail",
+            }
+            manifest_path.write_text(json.dumps(changed_manifest), encoding="utf-8")
+            changed = capture(self.adapter, self.adapter.tasks[0])
+            self.assertNotEqual(changed.fingerprint, original.fingerprint)
+
+        (adapter_root / "goods.js").write_bytes(b"window.__taskVersion = 'after';")
+        self.assertEqual(original.executable_bytes("goods.js"), sources["goods.js"])
+
 
 class AgentC1ApiTests(unittest.TestCase):
     def setUp(self):
@@ -449,6 +505,7 @@ class FakeRuntimeBridge:
             "task_id": task_id,
             "adapter_label": adapter_id,
             "task_label": task_id,
+            "task_execution_fingerprint": str(expected_task_execution_fingerprint or ""),
         }
         self.prepared.append((adapter_id, task_id, dict(params or {}), descriptor))
         return descriptor
@@ -497,6 +554,9 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.store = AgentStore(self.root / "agent-runtime.db")
         self.bridge = FakeRuntimeBridge()
         self.service = AgentService(self.store, runtime_bridge=self.bridge)
+        self.service.script_execution_snapshot_provider = (
+            lambda adapter, task: scripts_module.build_task_execution_snapshot(adapter, task)
+        )
         self.session = self.service.create_session("执行", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         self.turn = self.service.create_turn(self.session["session_id"], "run temu", "执行", self.session["model_ref"])
         self.adapter = AdapterManifest(

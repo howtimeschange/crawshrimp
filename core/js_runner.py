@@ -2470,11 +2470,18 @@ class JSRunner:
             result = await self.evaluate(expression)
         return result
 
-    async def run_script_file(self, script_path: Path, params: dict = None, control_hook=None) -> List[dict]:
+    async def run_script_file(
+        self,
+        script_path: Path,
+        params: dict = None,
+        control_hook=None,
+        *,
+        script_source: str | None = None,
+    ) -> List[dict]:
         """执行脚本文件，支持自动分页 + 多阶段重入，返回合并后的所有 data 记录
         params: 用户填写的参数，注入为 window.__CRAWSHRIMP_PARAMS__
         """
-        script = script_path.read_text(encoding="utf-8")
+        script = script_path.read_text(encoding="utf-8") if script_source is None else str(script_source)
         all_data: List[dict] = []
         params_json = json.dumps(params or {}, ensure_ascii=False)
         run_token = f"{int(time.time() * 1000)}-{secrets.token_hex(4)}"

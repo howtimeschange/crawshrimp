@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import sqlite3
 import tempfile
 import unittest
@@ -51,6 +52,7 @@ class PreparedRuntimeBridge:
             "target_generation": 7,
             "adapter_label": "Temu",
             "task_label": "商品数据",
+            "task_execution_fingerprint": str(expected_task_execution_fingerprint or ""),
         }
         descriptor.update(self.next_descriptor_overrides)
         self.next_descriptor_overrides = {}
@@ -127,6 +129,8 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.store = AgentStore(self.root / "agent-runtime.db")
         self.bridge = PreparedRuntimeBridge()
         self.service = AgentService(self.store, runtime_bridge=self.bridge)
+        self.script_sources = {}
+        self.service.script_execution_snapshot_provider = self._execution_snapshot
         self.session = self.service.create_session("执行", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         self.turn = self.service.create_turn(self.session["session_id"], "run temu", "执行", self.session["model_ref"])
         self.store.transition_turn(self.turn["turn_id"], {"queued"}, "running", {})
@@ -171,6 +175,14 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 )
             ],
         )
+
+    def _execution_snapshot(self, adapter, task):
+        adapter_id = str(getattr(adapter, "id", "") or adapter.get("id", "")) if isinstance(adapter, dict) else str(adapter.id)
+        task_script = str(getattr(task, "script", "") or task.get("script", "")) if isinstance(task, dict) else str(task.script)
+        source = self.script_sources.get((adapter_id, task_script), f"// frozen {adapter_id}/{task_script}".encode())
+        manifest_fingerprint = task_execution_fingerprint(adapter, task)
+        fingerprint = hashlib.sha256(manifest_fingerprint.encode() + b"\0" + bytes(source)).hexdigest()
+        return {"fingerprint": fingerprint}
 
     def tearDown(self):
         self.service.close()
@@ -472,8 +484,8 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             }],
         })
         ref = await self._capability_ref(suffix="risk-prepare-toctou", adapters=[original])
-        expected_fingerprint = task_execution_fingerprint(original, original.tasks[0])
-        self.bridge.actual_task_fingerprint = task_execution_fingerprint(changed, changed.tasks[0])
+        expected_fingerprint = self._execution_snapshot(original, original.tasks[0])["fingerprint"]
+        self.bridge.actual_task_fingerprint = self._execution_snapshot(changed, changed.tasks[0])["fingerprint"]
 
         with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[original]):
             with self.assertRaisesRegex(RuntimeError, "task execution definition changed before prepare"):
@@ -602,6 +614,60 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 await self.service.decide_approval(new_approval["approval_id"], "reject")
                 with self.assertRaises(RuntimeError):
                     await asyncio.wait_for(pending, timeout=1)
+
+    async def test_allow_session_does_not_reuse_after_same_path_script_bytes_change(self):
+        catalog = [self.adapter]
+        self.script_sources[("temu", "goods.js")] = b"window.__approvedVersion = 'a';"
+        ref_a = await self._capability_ref(suffix="content-grant-a", adapters=catalog)
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=catalog):
+            first = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-content-grant-a",
+                    "scripts_run",
+                    {"capability_ref": ref_a, "params": {"time_range": "近7日"}},
+                    "idem-run-content-grant-a",
+                )
+            )
+            first_approval = await self._wait_for_approval_for_tool_call("call-run-content-grant-a")
+        await self.service.decide_approval(first_approval["approval_id"], "allow_session")
+        self.bridge.terminal.set()
+        await asyncio.wait_for(first, timeout=1)
+
+        first_intent = self.store.get_prepared_intent_by_approval(first_approval["approval_id"])
+        self.assertIn("task_execution_fingerprint", first_approval)
+        self.assertIn("task_execution_fingerprint", first_intent)
+        self.assertRegex(first_approval["task_execution_fingerprint"], r"^[0-9a-f]{64}$")
+        self.assertEqual(first_intent["task_execution_fingerprint"], first_approval["task_execution_fingerprint"])
+
+        self.script_sources[("temu", "goods.js")] = b"window.__approvedVersion = 'b';"
+        ref_b = await self._capability_ref(suffix="content-grant-b", adapters=catalog)
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=catalog):
+            second = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-content-grant-b",
+                    "scripts_run",
+                    {"capability_ref": ref_b, "params": {"time_range": "近7日"}},
+                    "idem-run-content-grant-b",
+                )
+            )
+            second_approval = await self._wait_for_approval_for_tool_call("call-run-content-grant-b")
+
+        self.assertFalse(second.done())
+        self.assertNotEqual(
+            second_approval["task_execution_fingerprint"],
+            first_approval["task_execution_fingerprint"],
+        )
+        approval_events = [
+            event for event in self.store.list_events(self.turn["turn_id"], 0)
+            if event["type"] == "approval_required"
+            and event["payload"].get("approval_id") == second_approval["approval_id"]
+        ]
+        self.assertEqual(len(approval_events), 1)
+        await self.service.decide_approval(second_approval["approval_id"], "reject")
+        with self.assertRaises(RuntimeError):
+            await asyncio.wait_for(second, timeout=1)
 
     async def test_declared_irreversible_task_risk_rejects_session_allow_but_permits_once(self):
         catalog = [

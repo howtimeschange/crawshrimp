@@ -1319,7 +1319,7 @@ class ApiTaskLifecycleTests(unittest.IsolatedAsyncioTestCase):
         original_logs = dict(api_server._run_logs)
         original_controls = dict(api_server._run_controls)
 
-        async def fake_background_run(*args):
+        async def fake_background_run(*args, **_kwargs):
             if len(args) >= 6:
                 api_server.runtime_install_guard.end_operation(args[5])
 
@@ -1363,6 +1363,7 @@ class ApiTaskLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertTrue(result["ok"])
                 background_run.assert_awaited_once()
+                self.assertTrue(api_server.runtime_install_guard.readiness()["ready"])
         finally:
             adapter_loader._adapters.clear()
             adapter_loader._adapter_dirs.clear()

@@ -275,3 +275,78 @@ Fresh verification total for this review-fix takeover: 207 passing test executio
 - No blocking concern remains in the two independent-review findings. The isolated runtime directories remain untouched and excluded from staging.
 
 Review-fix commit message: `fix(agent): bind approvals to task execution snapshot`.
+
+## Takeover Fix: Runtime Readiness Order-Dependent Failure
+
+STATUS: PASS
+
+### Root Cause
+
+The remaining expanded-suite failure was order-dependent, not a production readiness regression. The single test
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_api_task_lifecycle.ApiTaskLifecycleTests.test_runtime_install_readiness_and_drain_gate_mutations -v
+```
+
+passed by itself. The required expanded order failed with `response.json()["ready"] is False` because the immediately preceding `test_run_task_scans_installed_adapters_before_initial_lookup` patched `_run_task_background` with `fake_background_run(*args)`. The snapshot fix added the production dispatch keyword `execution_snapshot=...`; the test double rejected that keyword with `TypeError` before releasing the runtime install operation token. That leaked token made the next readiness probe report a busy runtime.
+
+### RED Evidence
+
+```bash
+PYTHONPATH=. python3 -m unittest -v tests.test_agent_api tests.test_api_task_lifecycle tests.test_js_runner
+```
+
+RED result before this patch: 83 tests, 82 pass, 1 failure. The failure was `test_runtime_install_readiness_and_drain_gate_mutations`; the preceding output showed an unhandled `TypeError: fake_background_run() got an unexpected keyword argument 'execution_snapshot'`.
+
+### Implementation
+
+- `tests/test_api_task_lifecycle.py`: widened the patched background coroutine to accept unused keyword arguments and added an assertion that its runtime install guard token is released before the test exits.
+- No production code was changed for this order-dependent leak. The production `_run_task_background` already accepts `execution_snapshot` and releases controls/tokens in its `finally` path.
+
+### GREEN Evidence
+
+Targeted order regression:
+
+```bash
+PYTHONPATH=. python3 -m unittest -v tests.test_api_task_lifecycle.ApiTaskLifecycleTests.test_run_task_scans_installed_adapters_before_initial_lookup tests.test_api_task_lifecycle.ApiTaskLifecycleTests.test_runtime_install_readiness_and_drain_gate_mutations
+```
+
+Result: 2 tests, 2 pass.
+
+Expanded Agent API / task lifecycle / JS runner regression:
+
+```bash
+PYTHONPATH=. python3 -m unittest -v tests.test_agent_api tests.test_api_task_lifecycle tests.test_js_runner
+```
+
+Result: 83 tests, 83 pass.
+
+Focused approval/capability/runtime/policy regression:
+
+```bash
+PYTHONPATH=. python3 -m unittest -v tests.test_agent_approval_orchestration tests.test_agent_c1_tools tests.test_browser_run_binding tests.test_agent_policy
+```
+
+Result: 94 tests, 94 pass.
+
+Approval/store/manifest compatibility regression:
+
+```bash
+PYTHONPATH=. python3 -m unittest -v tests.test_adapter_loader tests.test_agent_approvals tests.test_agent_store tests.test_agent_approval_screenshot tests.test_temu_manifest tests.test_tmall_ops_manifest tests.test_semir_cloud_drive_manifest tests.test_vipshop_ops_manifest
+```
+
+Result: 57 tests, 57 pass.
+
+```bash
+git diff --check
+```
+
+Result: PASS.
+
+### Final Self-Review
+
+- Snapshot mismatch after prepare fails closed before background execution and compensates prepared resources.
+- Binding, run, target, concurrency lease, and runtime operation cleanup paths remain covered by the focused browser binding suite.
+- Background execution receives the frozen execution snapshot and runs frozen task/auth bytes through `JSRunner.run_script_file(..., script_source=...)`.
+- Approval, prepared intent, stable grant hash, and grant matching all carry `task_execution_fingerprint`; a same-target script-byte change requires a fresh approval.
+- Empty expected fingerprints keep legacy/manual/scheduled preparation compatible.

@@ -46,7 +46,12 @@ from core.agent.approvals import (
     ApprovalStateConflict,
 )
 from core.agent.attachments import AttachmentValidationError
-from core.agent.capabilities.scripts import CapabilityBindingError, task_execution_fingerprint
+from core.agent.capabilities.scripts import (
+    CapabilityBindingError,
+    TaskExecutionSnapshot,
+    capture_installed_task_execution_snapshot,
+    task_execution_fingerprint,
+)
 from core.agent.models import AgentStateConflict, ModelRef, ToolInvocation
 from core.agent.providers import ProviderNetworkError, UnknownProviderError
 from core.agent.service import AgentService
@@ -191,6 +196,7 @@ class AgentRuntimeBridge:
             "task_id": prepared.task_id,
             "adapter_label": adapter_label,
             "task_label": task_label,
+            "task_execution_fingerprint": prepared.execution_snapshot.fingerprint if prepared.execution_snapshot else "",
         }
 
     def _prepared_labels(self, adapter_id: str, task_id: str) -> tuple[str, str]:
@@ -4353,6 +4359,7 @@ async def _execute_task(
     run_id: int | None = None,
     run_uid: str = "",
     binding_id: str = "",
+    execution_snapshot: TaskExecutionSnapshot | None = None,
 ):
     """
     Core task execution pipeline:
@@ -4604,15 +4611,22 @@ async def _execute_task(
 
         _set_live_status(live_jids, {'status': 'running', **base_status})
 
-    # 任务执行前重扫一次适配包，确保磁盘上的 manifest 改动立即生效
-    adapter_loader.scan_all()
-    m = adapter_loader.get_adapter(adapter_id)
-    if not m:
-        raise ValueError(f"Adapter not found: {adapter_id}")
-
-    task = next((t for t in m.tasks if t.id == task_id), None)
-    if not task:
-        raise ValueError(f"Task not found: {task_id}")
+    if execution_snapshot is not None:
+        m = execution_snapshot.materialize_adapter()
+        if m.id != adapter_id:
+            raise CapabilityBindingError("frozen adapter identity mismatch")
+        task = next((t for t in m.tasks if t.id == task_id), None)
+        if not task:
+            raise CapabilityBindingError("frozen task identity mismatch")
+    else:
+        # Legacy/manual execution keeps live-manifest behavior. Agent-approved runs always carry a frozen snapshot.
+        adapter_loader.scan_all()
+        m = adapter_loader.get_adapter(adapter_id)
+        if not m:
+            raise ValueError(f"Adapter not found: {adapter_id}")
+        task = next((t for t in m.tasks if t.id == task_id), None)
+        if not task:
+            raise ValueError(f"Task not found: {task_id}")
 
     run_params = dict(params or {})
     run_started_at = datetime.now().isoformat()
@@ -5160,15 +5174,21 @@ async def _execute_task(
 
         # 可选登录检测：若 manifest 配置了 auth.check_script，则最多等 5 分钟
         if not task.skip_auth and m.auth and m.auth.check_script:
-            try:
-                auth_path = adapter_loader.resolve_adapter_file(adapter_id, m.auth.check_script)
-            except FileNotFoundError:
-                auth_path = None
-            if auth_path:
+            auth_source = None
+            if execution_snapshot is not None:
+                auth_source = execution_snapshot.executable_bytes(m.auth.check_script).decode("utf-8")
+            else:
+                try:
+                    auth_path = adapter_loader.resolve_adapter_file(adapter_id, m.auth.check_script)
+                except FileNotFoundError:
+                    auth_path = None
+                if auth_path:
+                    auth_source = auth_path.read_text(encoding="utf-8")
+            if auth_source is not None:
                 await recover_temu_no_auth("登录检测前")
                 await wait_for_control()
                 log(f"运行登录检测：{m.auth.check_script}")
-                auth_result = await runner.evaluate(auth_path.read_text(encoding='utf-8'))
+                auth_result = await runner.evaluate(auth_source)
                 logged_in = False
                 if auth_result.success:
                     if isinstance(auth_result.meta, dict):
@@ -5194,7 +5214,7 @@ async def _execute_task(
                     wait_seconds = 300
                     for i in range(wait_seconds):
                         await wait_for_control({"records": 0})
-                        auth_result = await runner.evaluate(auth_path.read_text(encoding='utf-8'))
+                        auth_result = await runner.evaluate(auth_source)
                         ok = False
                         if auth_result.success:
                             if isinstance(auth_result.meta, dict):
@@ -5245,7 +5265,12 @@ async def _execute_task(
             await asyncio.sleep(3)
             await recover_temu_no_auth("导航业务入口后")
 
-        script_path = adapter_loader.resolve_adapter_file(adapter_id, task.script)
+        script_source = None
+        if execution_snapshot is not None:
+            script_path = Path(task.script)
+            script_source = execution_snapshot.executable_bytes(task.script).decode("utf-8")
+        else:
+            script_path = adapter_loader.resolve_adapter_file(adapter_id, task.script)
 
         await wait_for_control({"records": 0})
         log(f"Injecting script: {task.script}")
@@ -5261,11 +5286,27 @@ async def _execute_task(
                 item_nav = await runner.navigate(item_url, wait_seconds=2 if item_index == 1 else 1.5)
                 if not item_nav.success:
                     raise RuntimeError(item_nav.error or f"无法导航到商品页：{item_url}")
-                item_rows = await runner.run_script_file(script_path, params=item_params, control_hook=wait_for_control)
+                if script_source is None:
+                    item_rows = await runner.run_script_file(script_path, params=item_params, control_hook=wait_for_control)
+                else:
+                    item_rows = await runner.run_script_file(
+                        script_path,
+                        params=item_params,
+                        control_hook=wait_for_control,
+                        script_source=script_source,
+                    )
                 aggregated_data.extend(item_rows)
             data = aggregated_data
         else:
-            data = await runner.run_script_file(script_path, params=run_params, control_hook=wait_for_control)
+            if script_source is None:
+                data = await runner.run_script_file(script_path, params=run_params, control_hook=wait_for_control)
+            else:
+                data = await runner.run_script_file(
+                    script_path,
+                    params=run_params,
+                    control_hook=wait_for_control,
+                    script_source=script_source,
+                )
         raw_count = len(data)
         data = _apply_final_export_guards(adapter_id, task_id, data)
         if adapter_id == 'tiktok-ops-assistant' and task_id == 'creator_video_download':
@@ -8151,6 +8192,7 @@ async def _run_task_background(
     run_uid: str = "",
     binding_id: str = "",
     concurrency_lease=None,
+    execution_snapshot: TaskExecutionSnapshot | None = None,
 ):
     instance_uid = str((params or {}).get("__task_instance_uid") or "").strip()
     jid = _run_jid(adapter_id, task_id, instance_uid)
@@ -8167,6 +8209,7 @@ async def _run_task_background(
                 run_id=run_id,
                 run_uid=run_uid,
                 binding_id=binding_id,
+                execution_snapshot=execution_snapshot,
             )
     except Exception as exc:
         live = dict(_run_status.get(jid) or {})
@@ -8300,6 +8343,7 @@ class _PreparedTaskRun:
     primary_jid: str
     instance_uid: str
     browser_enabled: bool
+    execution_snapshot: TaskExecutionSnapshot | None = None
     policy: BrowserConcurrencyPolicy | None = None
     run_id: int | None = None
     run_uid: str = ""
@@ -8419,8 +8463,16 @@ async def _prepare_task_run(
         raise HTTPException(404, f"Task not found: {task_id}")
     actual_task_execution_fingerprint = task_execution_fingerprint(m, task)
     expected_fingerprint = str(expected_task_execution_fingerprint or "").strip()
-    if expected_fingerprint and actual_task_execution_fingerprint != expected_fingerprint:
-        raise CapabilityBindingError("task execution definition changed before prepare")
+    execution_snapshot = None
+    if expected_fingerprint:
+        execution_snapshot = capture_installed_task_execution_snapshot(m, task)
+        actual_task_execution_fingerprint = execution_snapshot.fingerprint
+        if actual_task_execution_fingerprint != expected_fingerprint:
+            raise CapabilityBindingError("task execution definition changed before prepare")
+        m = execution_snapshot.materialize_adapter()
+        task = next((item for item in m.tasks if item.id == task_id), None)
+        if task is None:
+            raise CapabilityBindingError("frozen task identity mismatch")
 
     run_params = dict(params or {})
     instance_uid = str(run_params.get("__task_instance_uid") or "").strip()
@@ -8442,6 +8494,7 @@ async def _prepare_task_run(
         primary_jid=primary_jid,
         instance_uid=instance_uid,
         browser_enabled=browser_enabled,
+        execution_snapshot=execution_snapshot,
     )
     if browser_enabled:
         prepared.run_uid = f"run_{uuid.uuid4().hex}"
@@ -8471,6 +8524,22 @@ async def _dispatch_prepared_task_run(prepared: _PreparedTaskRun):
     async with prepared._lock:
         if prepared.state != "prepared":
             raise RuntimeError(f"prepared task run already {prepared.state}")
+        if prepared.execution_snapshot is not None:
+            try:
+                frozen_adapter = prepared.execution_snapshot.materialize_adapter()
+                frozen_task = next(item for item in frozen_adapter.tasks if item.id == prepared.task_id)
+                current_snapshot = capture_installed_task_execution_snapshot(frozen_adapter, frozen_task)
+                if current_snapshot.fingerprint != prepared.execution_snapshot.fingerprint:
+                    raise CapabilityBindingError("task execution snapshot changed before dispatch")
+            except BaseException as exc:
+                await _cleanup_cancelled_prepared_task_run(
+                    prepared,
+                    status="error",
+                    error="task execution snapshot changed before dispatch",
+                )
+                if isinstance(exc, CapabilityBindingError):
+                    raise
+                raise CapabilityBindingError("task execution snapshot changed before dispatch") from exc
         prepared.state = "dispatching"
 
         binding = None
@@ -8516,6 +8585,7 @@ async def _dispatch_prepared_task_run(prepared: _PreparedTaskRun):
                 prepared.run_uid,
                 prepared.binding_id,
                 prepared.concurrency_lease,
+                execution_snapshot=prepared.execution_snapshot,
             )
             try:
                 task_handle = asyncio.create_task(background_coro)

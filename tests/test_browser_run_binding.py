@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from core import data_sink
 from core.agent.capabilities.scripts import task_execution_fingerprint
+from core.agent.capabilities import scripts as scripts_module
 from core.browser_workspace.models import ManagedRuntimeIdentity
 from core.browser_workspace.service import BindingAllocationError, BrowserRuntimeService
 from core.browser_workspace.store import BrowserBindingStore
@@ -327,10 +328,21 @@ class BrowserRunBindingTests(unittest.IsolatedAsyncioTestCase):
         class ChangedAdapter(OriginalAdapter):
             tasks = [ChangedTask()]
 
-        expected = task_execution_fingerprint(OriginalAdapter(), OriginalAdapter.tasks[0])
+        original_snapshot = scripts_module.build_task_execution_snapshot(
+            OriginalAdapter(),
+            OriginalAdapter.tasks[0],
+            executable_files={"goods.js": b"window.__risk = 'original';"},
+        )
+        changed_snapshot = scripts_module.build_task_execution_snapshot(
+            ChangedAdapter(),
+            ChangedAdapter.tasks[0],
+            executable_files={"goods.js": b"window.__risk = 'original';"},
+        )
+        expected = original_snapshot.fingerprint
         create_target = AsyncMock()
         with patch("core.api_server.adapter_loader.scan_all", return_value=None), \
                 patch("core.api_server.adapter_loader.get_adapter", return_value=ChangedAdapter()), \
+                patch("core.api_server.capture_installed_task_execution_snapshot", return_value=changed_snapshot), \
                 patch("core.api_server.data_sink.begin_run") as begin_run, \
                 patch("core.api_server._create_browser_workspace_target", new=create_target):
             with self.assertRaisesRegex(
@@ -347,6 +359,108 @@ class BrowserRunBindingTests(unittest.IsolatedAsyncioTestCase):
 
         begin_run.assert_not_called()
         create_target.assert_not_awaited()
+
+    async def test_dispatch_fails_closed_for_post_prepare_risk_or_script_byte_change(self):
+        from core import api_server
+
+        class FakeTask:
+            id = "goods_data"
+            name = "商品数据"
+            script = "goods.js"
+            param_probe_script = "probe.js"
+            entry_url = "https://agentseller.temu.com/newon/goods-data"
+            browser_workspace = True
+            browser_concurrency = {"mode": "read_safe", "site_scope": "temu-seller", "requires_foreground": False}
+            params = []
+            output = []
+            risk = {"effect_level": "remote_mutate", "egress_level": "business_detail"}
+            skip_auth = False
+            tab_match_prefixes = []
+
+        class FakeAdapter:
+            id = "temu"
+            name = "Temu"
+            version = "1.0.0"
+            entry_url = "https://agentseller.temu.com"
+            auth = None
+            tab_match_prefixes = []
+            tasks = [FakeTask()]
+
+        class FakeSnapshot:
+            def __init__(self, fingerprint):
+                self.fingerprint = fingerprint
+
+            def materialize_adapter(self):
+                return FakeAdapter()
+
+            def executable_bytes(self, relative_path):
+                return b"window.__approvedVersion = 'a';"
+
+        expected = task_execution_fingerprint(FakeAdapter(), FakeAdapter.tasks[0])
+        original_workspace = api_server.browser_workspace
+        original_concurrency = api_server.run_concurrency
+        original_guard = api_server.runtime_install_guard
+        original_controls = dict(api_server._run_controls)
+
+        try:
+            for mutation in ("risk", "script-bytes"):
+                with self.subTest(mutation=mutation):
+                    api_server.browser_workspace = self.service
+                    api_server.run_concurrency = api_server.RunConcurrency(global_limit=2)
+                    api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
+                    api_server._run_controls.clear()
+                    bridge = api_server.AgentRuntimeBridge()
+                    background = AsyncMock()
+                    capture = AsyncMock(return_value={
+                        "artifact_hash": f"sha256:evidence-{mutation}",
+                        "artifact_url": f"/agent/approval-evidence/{mutation}.png",
+                        "url": FakeTask.entry_url,
+                        "runtime_generation": self.identity().runtime_generation,
+                        "target_generation": 1,
+                    })
+                    with patch("core.api_server.adapter_loader.scan_all", return_value=None), \
+                            patch("core.api_server.adapter_loader.get_adapter", return_value=FakeAdapter()), \
+                            patch(
+                                "core.api_server.capture_installed_task_execution_snapshot",
+                                side_effect=[FakeSnapshot(expected), FakeSnapshot(f"changed-{mutation}")],
+                                create=True,
+                            ), \
+                            patch("core.api_server._run_task_background", new=background), \
+                            patch.object(self.service, "capture_approval_evidence", new=capture), \
+                            patch("core.api_server._create_browser_workspace_target", new=AsyncMock(return_value={"id": f"target-{mutation}", "url": FakeTask.entry_url})):
+                        prepared = await bridge.prepare_run(
+                            "temu",
+                            "goods_data",
+                            {"mode": "new", "__task_instance_uid": f"snapshot-{mutation}"},
+                            expected_task_execution_fingerprint=expected,
+                        )
+                        await bridge.capture_approval_evidence(prepared["prepared_id"])
+                        dispatch_error = None
+                        try:
+                            await bridge.dispatch_prepared_run(prepared["prepared_id"])
+                        except api_server.CapabilityBindingError as exc:
+                            dispatch_error = exc
+                        if dispatch_error is None:
+                            await self.service.release_binding_resources(
+                                prepared["browser_binding_id"],
+                                prepared["run_uid"],
+                                AsyncMock(),
+                            )
+                            data_sink.mark_run_terminal(prepared["task_run_id"], "error", "red cleanup")
+                            api_server._run_controls.clear()
+                        self.assertIsNotNone(dispatch_error)
+                        self.assertIn("task execution snapshot changed before dispatch", str(dispatch_error))
+
+                    background.assert_not_called()
+                    self.assertEqual(self.store.get_binding(prepared["browser_binding_id"])["state"], "released")
+                    self.assertEqual(data_sink.get_run(prepared["task_run_id"])["status"], "error")
+                    self.assertEqual(api_server._run_controls, {})
+        finally:
+            api_server.browser_workspace = original_workspace
+            api_server.run_concurrency = original_concurrency
+            api_server.runtime_install_guard = original_guard
+            api_server._run_controls.clear()
+            api_server._run_controls.update(original_controls)
 
     async def test_agent_runtime_bridge_prepared_run_safe_evidence_and_cancel(self):
         from core import api_server
