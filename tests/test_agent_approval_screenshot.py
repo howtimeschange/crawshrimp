@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core import data_sink
+from core.agent.service import AgentService
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
 from core.browser_workspace.service import (
     ApprovalEvidenceCaptureError,
@@ -90,6 +91,39 @@ class AgentApprovalScreenshotTests(unittest.TestCase):
         self.assertNotIn(str(self.root), evidence["artifact_path"])
         self.assertTrue(evidence["artifact_url"].startswith("/agent/approval-evidence/"))
         self.assertTrue((self.root / evidence["artifact_path"]).exists())
+
+    def test_public_approval_payload_excludes_runtime_and_target_identifiers(self):
+        payload = AgentService.__new__(AgentService)._public_approval_payload(
+            "approval-a",
+            {
+                "adapter_id": "tmall",
+                "task_id": "write-task",
+                "adapter_label": "天猫",
+                "task_label": "写入商品",
+                "browser_binding_id": self.binding.binding_id,
+                "runtime_generation": "g1",
+                "target_generation": 1,
+                "target_id": "target-a",
+            },
+            {
+                "evidence_hash": "sha256:abc123",
+                "safe_evidence_url": "/agent/approval-evidence/sha256-abc123.png",
+                "url": "https://seller.example.test/item",
+                "captured_at": "2026-07-13T12:00:00Z",
+            },
+        )
+        serialized = repr(payload)
+
+        self.assertEqual(payload["browser_binding_id"], self.binding.binding_id)
+        self.assertEqual(payload["evidence_hash"], "sha256:abc123")
+        self.assertEqual(payload["evidence_url"], "/agent/approval-evidence/sha256-abc123.png")
+        self.assertEqual(payload["task_label"], "写入商品")
+        self.assertEqual(payload["risk"], {"effect_level": "remote_mutate", "egress_level": "business_detail"})
+        self.assertNotIn("runtime_generation", payload)
+        self.assertNotIn("target_generation", payload)
+        self.assertNotIn("target_id", payload)
+        self.assertNotIn("g1", serialized)
+        self.assertNotIn("target-a", serialized)
 
     def test_capture_fails_closed_when_runtime_or_target_is_stale(self):
         self.service.invalidate_generation("managed-chrome-9222", "g1")

@@ -68,7 +68,7 @@
             </article>
             <article class="status-card">
               <div>
-                <span>Chrome CDP (端口 {{ props.status?.cdpPort || 9222 }})</span>
+                <span>Chrome CDP</span>
                 <strong>浏览器连接</strong>
               </div>
               <span :class="['badge', props.status?.chrome ? 'on' : 'off']">
@@ -88,7 +88,7 @@
                 Chrome：{{ props.status.chromeDiagnostic.message }}
               </p>
               <p v-if="props.status?.dataDirRecovery?.recovered" class="inline-msg ok">
-                数据目录已自动恢复到：{{ props.status.dataDirRecovery.to }}
+                数据目录已自动恢复
               </p>
               <div class="action-strip">
                 <button class="btn-orange" :disabled="backendRepairing" @click="doRepairBackend">
@@ -103,7 +103,6 @@
             <div class="side-note">
               <strong>连接策略</strong>
               <p>核心服务会重新检查数据目录和端口。Chrome 修复只会关闭身份确认属于抓虾的专用实例，不会结束未知进程。</p>
-              <p v-if="props.status?.dataDir">当前数据目录：{{ props.status.dataDir }}</p>
             </div>
           </div>
         </section>
@@ -1259,7 +1258,7 @@ async function doRepairBackend() {
   try {
     const result = await window.cs.restartBackend()
     backendMsg.value = result?.dataDirRecovery?.recovered
-      ? `核心服务已恢复，数据目录已切换到 ${result.dataDir}`
+      ? '核心服务已恢复，数据目录已自动切换'
       : '核心服务已重新启动并通过健康检查'
     backendMsgOk.value = true
     emit('runtime-refresh')

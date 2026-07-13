@@ -1810,14 +1810,18 @@ const restartBackend = createSingleFlightRecovery(async () => {
   }
   const result = {
     ok: true,
-    api: true,
-    apiState: backendController.getState(),
-    apiPort,
-    apiBase: `http://127.0.0.1:${apiPort}`,
-    apiToken: getApiToken(),
-    dataDir: getCrawshrimpDataDir(),
-    apiDiagnostic: backendController.getDiagnostics(),
-    dataDirRecovery: { ...dataDirRecoveryInfo },
+    ...buildPublicDesktopStatus({
+      backendAvailability: { compatible: true, reachable: true },
+      apiState: backendController.getState(),
+      apiDiagnostic: backendController.getDiagnostics(),
+      chromeAvailable: (await probeChromeCdp()).ok,
+      chromeDiagnostic: lastChromeDiagnostic,
+      apiPort,
+      apiBase: `http://127.0.0.1:${apiPort}`,
+      apiToken: getApiToken(),
+      dataDirRecovery: { ...dataDirRecoveryInfo },
+      dev: IS_DEV,
+    }),
   }
   log(`[api] manual recovery complete on port ${apiPort}`)
   return result
@@ -2151,8 +2155,8 @@ async function getDesktopStatus() {
   const chromeAvailable = (await probeChromeCdp()).ok
   return buildPublicDesktopStatus({
     backendAvailability,
-    backendState: backendController.getState(),
-    backendDiagnostic: backendController.getDiagnostics(),
+    apiState: backendController.getState(),
+    apiDiagnostic: backendController.getDiagnostics(),
     chromeAvailable,
     chromeDiagnostic: lastChromeDiagnostic,
     apiPort,
@@ -2160,7 +2164,7 @@ async function getDesktopStatus() {
     cdpPort: CDP_PORT,
     pythonBin: getPythonBin(),
     dataDir: getCrawshrimpDataDir(),
-    dataDirRecovery: dataDirRecoveryInfo,
+    dataDirRecovery: { ...dataDirRecoveryInfo },
     dev: IS_DEV,
   })
 }

@@ -27,7 +27,7 @@
           <i></i>核心
         </span>
         <span class="dot" :class="status.chrome ? 'on' : 'off'">
-          <i></i>Chrome {{ status.cdpPort || 9222 }}
+          <i></i>Chrome
         </span>
       </div>
       <BrowserPanelToggle
@@ -216,10 +216,8 @@ const status = ref({
   apiState: 'starting',
   apiPort: 18765,
   apiDiagnostic: { state: 'starting', lastError: '', launchAttempt: 0 },
-  dataDir: '',
-  dataDirRecovery: { recovered: false, from: '', to: '', errors: [] },
+  dataDirRecovery: { recovered: false, hasErrors: false },
   chrome: false,
-  cdpPort: 9222,
   chromeDiagnostic: { kind: 'unknown', message: '' },
 })
 const activeScript = ref(null)   // { adapter_id, adapter_name, tasks[] }
@@ -528,7 +526,7 @@ onMounted(async () => {
   refreshNarrowBrowserWorkspace()
   window.addEventListener('resize', refreshNarrowBrowserWorkspace)
   if (fixtureCleanMode.value) {
-    applyRuntimeStatus({ api: true, chrome: true, cdpPort: 9222 })
+    applyRuntimeStatus({ api: true, chrome: true })
     return
   }
   window.cs.onStatus(({ key, value }) => { status.value[key] = value })

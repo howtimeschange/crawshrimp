@@ -644,8 +644,6 @@ class AgentService:
             "adapter_label": prepared.get("adapter_label"),
             "task_label": prepared.get("task_label"),
             "browser_binding_id": prepared.get("browser_binding_id"),
-            "runtime_generation": prepared.get("runtime_generation"),
-            "target_generation": prepared.get("target_generation"),
             "evidence_hash": evidence.get("evidence_hash"),
             "evidence_url": evidence.get("evidence_url") or evidence.get("safe_evidence_url"),
             "url": evidence.get("url"),
