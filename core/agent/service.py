@@ -363,7 +363,11 @@ class AgentService:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.store.fail_tool_call(tool_call_id, str(exc))
+            try:
+                self.store.fail_tool_call(tool_call_id, str(exc))
+            except Exception as cleanup_exc:
+                if hasattr(exc, "add_note"):
+                    exc.add_note(f"tool call failure persistence failed: {cleanup_exc}")
             raise
         return {
             "tool_call_id": stored["tool_call_id"],
@@ -510,26 +514,35 @@ class AgentService:
             loop = asyncio.get_running_loop()
             waiter = loop.create_future()
             self._approval_waiters[approval_id] = waiter
-            self.store.transition_turn(
-                turn_id,
-                {"queued", "running", "awaiting_approval"},
-                "awaiting_approval",
-                {"awaiting_approval_id": approval_id, "tool_call_id": tool_call_id},
-            )
-            self.store.append_worker_event(
-                turn_id=turn_id,
-                event_id=f"approval-required-{approval_id}",
-                event_type="approval_required",
-                payload=self._public_approval_payload(approval_id, session_id, prepared, evidence),
-                idempotency_key=f"approval-required:{approval_id}",
-            )
             intent = self.store.get_prepared_intent_by_approval(approval_id)
             timeout = max(0.0, (_parse_dt(intent["expires_at"]) - datetime.now(timezone.utc)).total_seconds())
+            auto_consumed = None
             try:
-                runtime_handle = await asyncio.wait_for(asyncio.shield(waiter), timeout=timeout)
-            except asyncio.TimeoutError as exc:
-                await self._terminalize_prepared_intent(intent, "expired", "approval_expired")
-                raise RuntimeError("approval_expired") from exc
+                auto_consumed = self._consume_matching_prepared_session_grant(approval_id, intent)
+            except ApprovalStateConflict:
+                auto_consumed = None
+            if auto_consumed is not None:
+                self._approval_waiters.pop(approval_id, None)
+                runtime_handle = await self._dispatch_claimed_prepared_intent(auto_consumed["intent"], approval_id)
+            else:
+                self.store.transition_turn(
+                    turn_id,
+                    {"queued", "running", "awaiting_approval"},
+                    "awaiting_approval",
+                    {"awaiting_approval_id": approval_id, "tool_call_id": tool_call_id},
+                )
+                self.store.append_worker_event(
+                    turn_id=turn_id,
+                    event_id=f"approval-required-{approval_id}",
+                    event_type="approval_required",
+                    payload=self._public_approval_payload(approval_id, session_id, prepared, evidence),
+                    idempotency_key=f"approval-required:{approval_id}",
+                )
+                try:
+                    runtime_handle = await asyncio.wait_for(asyncio.shield(waiter), timeout=timeout)
+                except asyncio.TimeoutError as exc:
+                    await self._terminalize_prepared_intent(intent, "expired", "approval_expired")
+                    raise RuntimeError("approval_expired") from exc
             try:
                 terminal = normalize_run_status(dict(await self._maybe_await(
                     self.runtime_bridge.wait_run_terminal(runtime_handle)
@@ -555,13 +568,14 @@ class AgentService:
             except Exception as exc:
                 latest_intent = self.store.get_prepared_intent_by_approval(approval_id)
                 if latest_intent is not None:
-                    await self._terminalize_prepared_intent(latest_intent, "failed", str(exc) or exc.__class__.__name__)
+                    await self._terminalize_preserving_original(latest_intent, "failed", str(exc) or exc.__class__.__name__, exc)
                 raise
         except asyncio.CancelledError:
             if approval_id:
                 intent = self.store.get_prepared_intent_by_approval(approval_id)
                 if intent is not None:
-                    await self._terminalize_prepared_intent(intent, "cancelled", "worker_request_cancelled")
+                    cancel_exc = asyncio.CancelledError()
+                    await self._terminalize_preserving_original(intent, "cancelled", "worker_request_cancelled", cancel_exc)
             else:
                 if prepared_id:
                     try:
@@ -584,7 +598,7 @@ class AgentService:
                 self._approval_waiters.pop(approval_id, None)
                 intent = self.store.get_prepared_intent_by_approval(approval_id)
                 if intent is not None and intent["state"] in NONTERMINAL_PREPARED_STATES:
-                    await self._terminalize_prepared_intent(intent, "failed", "prepared approval failed")
+                    await self._terminalize_preserving_original(intent, "failed", "prepared approval failed", RuntimeError("prepared approval failed"))
                 raise
             if prepared_id:
                 try:
@@ -711,6 +725,102 @@ class AgentService:
             "canonical_tool": approval.get("canonical_tool", ""),
         }
 
+    def _prepared_session_grant_identity(self, intent: dict) -> dict:
+        canonical_args = intent.get("canonical_args") if isinstance(intent.get("canonical_args"), dict) else {}
+        params = canonical_args.get("params") if isinstance(canonical_args.get("params"), dict) else {}
+        payload = {
+            "adapter_id": intent.get("adapter_id") or "",
+            "task_id": intent.get("task_id") or "",
+            "params": params,
+            "artifact_hash": intent.get("evidence_hash") or "",
+            "risk_effect_level": "remote_mutate",
+            "risk_egress_level": "business_detail",
+            "browser_binding_id": intent.get("browser_binding_id") or "",
+            "runtime_generation": intent.get("runtime_generation") or "",
+            "target_generation": intent.get("target_generation"),
+        }
+        return {
+            "adapter_id": payload["adapter_id"],
+            "task_id": payload["task_id"],
+            "stable_invocation_hash": canonical_args_hash("scripts.run.session_grant", 1, payload),
+        }
+
+    def _consume_matching_prepared_session_grant(self, approval_id: str, intent: dict) -> dict | None:
+        with self.store.transaction(immediate=True) as conn:
+            ticket = self.store.get_approval(approval_id, conn=conn)
+            if ticket["state"] != "pending":
+                return None
+            grant = self.store.find_active_approval_grant(
+                ticket,
+                conn=conn,
+                identity=self._prepared_session_grant_identity(intent),
+            )
+            if grant is None:
+                return None
+            self.store.update_approval_state(approval_id, "approved", conn=conn)
+            consumed = self.store.mark_approval_consumed(approval_id, conn=conn)
+            claimed_intent = self.store.update_prepared_intent_state(
+                intent["intent_id"],
+                {"awaiting_approval"},
+                "dispatching",
+                "",
+                conn=conn,
+            )
+        return {"approval": consumed, "intent": claimed_intent}
+
+    async def _terminalize_preserving_original(self, intent: dict, target: str, reason: str, original: BaseException) -> None:
+        try:
+            await self._terminalize_prepared_intent(intent, target, reason)
+        except Exception as cleanup_exc:
+            if hasattr(original, "add_note"):
+                original.add_note(f"prepared intent cleanup failed: {cleanup_exc}")
+
+    async def _dispatch_claimed_prepared_intent(self, claimed_intent: dict, approval_id: str) -> dict:
+        self.store.transition_turn(
+            claimed_intent["turn_id"],
+            {"awaiting_approval", "running"},
+            "running",
+            {"approval_id": approval_id, "tool_call_id": claimed_intent["tool_call_id"]},
+        )
+        try:
+            runtime_handle = dict(await self._maybe_await(
+                self.runtime_bridge.dispatch_prepared_run(claimed_intent["prepared_id"])
+            ) or {})
+        except Exception as exc:
+            await self._terminalize_preserving_original(
+                claimed_intent,
+                "failed",
+                str(exc) or "prepared dispatch failed",
+                exc,
+            )
+            waiter = self._approval_waiters.pop(approval_id, None)
+            if waiter is not None and not waiter.done():
+                waiter.set_exception(RuntimeError(str(exc) or "prepared dispatch failed"))
+            raise RuntimeError(f"prepared dispatch failed: {str(exc) or 'prepared dispatch failed'}") from exc
+        try:
+            self.store.update_prepared_intent_state(
+                claimed_intent["intent_id"],
+                {"dispatching"},
+                "dispatched",
+                "",
+                runtime_handle=runtime_handle,
+            )
+        except Exception:
+            raced = self.store.get_prepared_intent(claimed_intent["intent_id"])
+            if raced["state"] in {"cancelled", "interrupted"} and hasattr(self.runtime_bridge, "stop_dispatched_run"):
+                await self._maybe_await(self.runtime_bridge.stop_dispatched_run(runtime_handle, reason=raced["state"]))
+                waiter = self._approval_waiters.pop(approval_id, None)
+                if waiter is not None and not waiter.done():
+                    waiter.set_exception(RuntimeError(raced["terminal_reason"] or raced["state"]))
+                raise RuntimeError(raced["terminal_reason"] or raced["state"])
+            raise
+        current_intent = self.store.get_prepared_intent(claimed_intent["intent_id"])
+        if self.store.get_turn(claimed_intent["turn_id"])["status"] in {"cancelled", "interrupted"}:
+            terminal_status = self.store.get_turn(claimed_intent["turn_id"])["status"]
+            await self._terminalize_prepared_intent(current_intent, terminal_status, "turn_already_terminal")
+            raise RuntimeError("turn_already_terminal")
+        return runtime_handle
+
     async def decide_approval(self, approval_id: str, decision: str) -> dict:
         normalized = str(decision or "").strip()
         intent = self.store.get_prepared_intent_by_approval(approval_id)
@@ -738,7 +848,11 @@ class AgentService:
                     raise ValueError("irreversible approvals can only be allowed once")
                 approved = self.store.update_approval_state(approval_id, "approved", conn=conn)
                 if normalized == "allow_session":
-                    self.store.create_approval_grant(approved, conn=conn)
+                    self.store.create_approval_grant(
+                        approved,
+                        conn=conn,
+                        identity=self._prepared_session_grant_identity(intent),
+                    )
                 consumed = self.store.mark_approval_consumed(approval_id, conn=conn)
                 claimed_intent = self.store.update_prepared_intent_state(
                     intent["intent_id"],
@@ -750,74 +864,7 @@ class AgentService:
         if consumed is None and claimed_intent["state"] == "expired":
             await self._finish_claimed_terminal_cleanup(claimed_intent, "expired", "approval_expired")
             raise RuntimeError("approval_expired")
-        self.store.transition_turn(
-            claimed_intent["turn_id"],
-            {"awaiting_approval", "running"},
-            "running",
-            {"approval_id": approval_id, "tool_call_id": claimed_intent["tool_call_id"]},
-        )
-        try:
-            runtime_handle = dict(await self._maybe_await(
-                self.runtime_bridge.dispatch_prepared_run(claimed_intent["prepared_id"])
-            ) or {})
-        except Exception as exc:
-            failure = str(exc) or "prepared dispatch failed"
-            with self.store.transaction(immediate=True) as conn:
-                self.store.update_prepared_intent_state(
-                    claimed_intent["intent_id"],
-                    {"dispatching"},
-                    "failed",
-                    failure,
-                    conn=conn,
-                )
-            try:
-                self.store.mark_run_ref_failed(claimed_intent["run_ref"], "failed")
-            except Exception:
-                pass
-            try:
-                await self._maybe_await(self.runtime_bridge.cancel_prepared_run(
-                    claimed_intent["prepared_id"],
-                    status="error",
-                    error=failure,
-                ))
-            except Exception:
-                pass
-            waiter = self._approval_waiters.pop(approval_id, None)
-            if waiter is not None and not waiter.done():
-                waiter.set_exception(RuntimeError(failure))
-            try:
-                self.store.fail_tool_call(claimed_intent["tool_call_id"], failure)
-            except Exception:
-                pass
-            try:
-                self.store.release_capability_ref_claim(
-                    claimed_intent["capability_ref"],
-                    claimed_intent["tool_call_id"],
-                )
-            except Exception:
-                pass
-            raise RuntimeError(f"prepared dispatch failed: {failure}") from exc
-        try:
-            self.store.update_prepared_intent_state(
-                claimed_intent["intent_id"],
-                {"dispatching"},
-                "dispatched",
-                "",
-                runtime_handle=runtime_handle,
-            )
-        except Exception:
-            raced = self.store.get_prepared_intent(claimed_intent["intent_id"])
-            if raced["state"] in {"cancelled", "interrupted"} and hasattr(self.runtime_bridge, "stop_dispatched_run"):
-                await self._maybe_await(self.runtime_bridge.stop_dispatched_run(runtime_handle, reason=raced["state"]))
-                waiter = self._approval_waiters.pop(approval_id, None)
-                if waiter is not None and not waiter.done():
-                    waiter.set_exception(RuntimeError(raced["terminal_reason"] or raced["state"]))
-                raise RuntimeError(raced["terminal_reason"] or raced["state"])
-            raise
-        current_intent = self.store.get_prepared_intent(claimed_intent["intent_id"])
-        if self.store.get_turn(claimed_intent["turn_id"])["status"] in {"cancelled", "interrupted"}:
-            await self._terminalize_prepared_intent(current_intent, self.store.get_turn(claimed_intent["turn_id"])["status"], "turn_already_terminal")
-            raise RuntimeError("turn_already_terminal")
+        runtime_handle = await self._dispatch_claimed_prepared_intent(claimed_intent, approval_id)
         waiter = self._approval_waiters.get(approval_id)
         if waiter is None:
             try:

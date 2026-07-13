@@ -247,6 +247,9 @@ class AgentStore:
                     session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
                     canonical_tool TEXT NOT NULL,
                     schema_version INTEGER NOT NULL DEFAULT 1,
+                    adapter_id TEXT NOT NULL DEFAULT '',
+                    task_id TEXT NOT NULL DEFAULT '',
+                    stable_invocation_hash TEXT NOT NULL DEFAULT '',
                     args_hash TEXT NOT NULL DEFAULT '',
                     artifact_hash TEXT NOT NULL DEFAULT '',
                     risk_effect_level TEXT NOT NULL,
@@ -371,6 +374,9 @@ class AgentStore:
             self._ensure_column(conn, "agent_approvals", "target_generation", "INTEGER")
             self._ensure_column(conn, "agent_approvals", "evidence_hash", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approval_grants", "schema_version", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(conn, "agent_approval_grants", "adapter_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_approval_grants", "task_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_approval_grants", "stable_invocation_hash", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approval_grants", "args_hash", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approval_grants", "artifact_hash", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approval_grants", "browser_generation", "TEXT")
@@ -1804,22 +1810,29 @@ class AgentStore:
             if owned:
                 conn.close()
 
-    def create_approval_grant(self, ticket: dict, conn: sqlite3.Connection | None = None) -> dict:
+    def create_approval_grant(
+        self,
+        ticket: dict,
+        conn: sqlite3.Connection | None = None,
+        identity: dict | None = None,
+    ) -> dict:
         owned = conn is None
         conn = conn or self._connect()
         now = _now_iso()
         grant_id = f"approval-grant-{uuid4().hex}"
+        identity = identity or {}
         try:
             conn.execute(
                 """
                 INSERT INTO agent_approval_grants(
                     grant_id, approval_id, session_id, canonical_tool,
-                    schema_version, args_hash, artifact_hash,
+                    schema_version, adapter_id, task_id, stable_invocation_hash,
+                    args_hash, artifact_hash,
                     risk_effect_level, risk_egress_level,
                     browser_generation, browser_binding_id, runtime_generation, target_generation,
                     state,
                     expires_at, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     grant_id,
@@ -1827,6 +1840,9 @@ class AgentStore:
                     ticket["session_id"],
                     ticket["canonical_tool"],
                     int(ticket.get("schema_version") or 1),
+                    identity.get("adapter_id") or "",
+                    identity.get("task_id") or "",
+                    identity.get("stable_invocation_hash") or "",
                     ticket.get("args_hash") or "",
                     ticket.get("artifact_hash") or "",
                     ticket["risk_effect_level"],
@@ -1852,9 +1868,15 @@ class AgentStore:
             if owned:
                 conn.close()
 
-    def find_active_approval_grant(self, ticket: dict, conn: sqlite3.Connection | None = None) -> dict | None:
+    def find_active_approval_grant(
+        self,
+        ticket: dict,
+        conn: sqlite3.Connection | None = None,
+        identity: dict | None = None,
+    ) -> dict | None:
         owned = conn is None
         conn = conn or self._connect()
+        identity = identity or {}
         try:
             row = conn.execute(
                 """
@@ -1862,8 +1884,13 @@ class AgentStore:
                 WHERE session_id=?
                   AND canonical_tool=?
                   AND schema_version=?
-                  AND args_hash=?
-                  AND artifact_hash=?
+                  AND adapter_id=?
+                  AND task_id=?
+                  AND stable_invocation_hash=?
+                  AND (
+                    stable_invocation_hash != ''
+                    OR (args_hash=? AND artifact_hash=?)
+                  )
                   AND risk_effect_level=?
                   AND risk_egress_level=?
                   AND COALESCE(browser_generation, '')=COALESCE(?, '')
@@ -1882,6 +1909,9 @@ class AgentStore:
                     ticket["session_id"],
                     ticket["canonical_tool"],
                     int(ticket.get("schema_version") or 1),
+                    identity.get("adapter_id") or "",
+                    identity.get("task_id") or "",
+                    identity.get("stable_invocation_hash") or "",
                     ticket.get("args_hash") or "",
                     ticket.get("artifact_hash") or "",
                     ticket["risk_effect_level"],

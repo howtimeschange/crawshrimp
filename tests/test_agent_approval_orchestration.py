@@ -27,6 +27,8 @@ class PreparedRuntimeBridge:
         self.terminal_payload = {"status": "completed", "success": True, "terminal": True}
         self.terminal_error = None
         self.recover_error = None
+        self.next_descriptor_overrides = {}
+        self.stop_error = None
 
     async def prepare_run(self, adapter_id, task_id, params):
         descriptor = {
@@ -39,6 +41,8 @@ class PreparedRuntimeBridge:
             "adapter_label": "Temu",
             "task_label": "商品数据",
         }
+        descriptor.update(self.next_descriptor_overrides)
+        self.next_descriptor_overrides = {}
         self.prepared.append((adapter_id, task_id, dict(params or {}), descriptor))
         return descriptor
 
@@ -73,6 +77,8 @@ class PreparedRuntimeBridge:
 
     async def stop_dispatched_run(self, runtime_handle, reason="cancelled"):
         self.stopped.append((dict(runtime_handle or {}), reason))
+        if self.stop_error is not None:
+            raise self.stop_error
         self.terminal_payload = {"status": reason, "success": False, "terminal": True}
         self.terminal.set()
         return dict(self.terminal_payload)
@@ -125,30 +131,69 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 )
             ],
         )
+        self.activity_task = TaskDefinition(
+            id="activity_data",
+            name="活动数据",
+            script="activity.js",
+            params=[
+                {"id": "time_range", "label": "时间范围", "type": "text", "required": True},
+                {"id": "limit", "label": "条数", "type": "number", "default": 20},
+            ],
+        )
+        self.other_adapter = AdapterManifest(
+            id="shein",
+            name="SHEIN",
+            entry_url="https://seller.shein.com",
+            tasks=[
+                TaskDefinition(
+                    id="goods_data",
+                    name="商品数据",
+                    script="goods.js",
+                    params=[
+                        {"id": "time_range", "label": "时间范围", "type": "text", "required": True},
+                        {"id": "limit", "label": "条数", "type": "number", "default": 20},
+                    ],
+                )
+            ],
+        )
 
     def tearDown(self):
         self.service.close()
         self.temp_dir.cleanup()
 
-    async def _capability_ref(self) -> str:
-        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+    def _extended_catalog(self) -> list[AdapterManifest]:
+        return [AdapterManifest.model_validate({
+            **self.adapter.model_dump(),
+            "tasks": [task.model_dump() for task in [*self.adapter.tasks, self.activity_task]],
+        }), self.other_adapter]
+
+    async def _capability_ref(
+        self,
+        adapter_id: str = "temu",
+        task_id: str = "goods_data",
+        suffix: str = "",
+        adapters: list[AdapterManifest] | None = None,
+    ) -> str:
+        adapters = adapters or [self.adapter]
+        suffix = suffix or f"{adapter_id}-{task_id}"
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=adapters):
             search = await self.service.execute_tool(
                 self.turn["turn_id"],
-                "call-search",
+                f"call-search-{suffix}",
                 "scripts_search",
-                {"query": "temu"},
-                "idem-search",
+                {"query": adapter_id},
+                f"idem-search-{suffix}",
             )
             inspect = await self.service.execute_tool(
                 self.turn["turn_id"],
-                "call-inspect",
+                f"call-inspect-{suffix}",
                 "scripts_inspect",
                 {
                     "search_token": search["output"]["search_token"],
-                    "adapter_id": "temu",
-                    "task_id": "goods_data",
+                    "adapter_id": adapter_id,
+                    "task_id": task_id,
                 },
-                "idem-inspect",
+                f"idem-inspect-{suffix}",
             )
         return inspect["output"]["capability_ref"]
 
@@ -164,6 +209,26 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 return approvals[0]
             await asyncio.sleep(0.01)
         self.fail("timed out waiting for prepared approval")
+
+    async def _wait_for_approval_for_tool_call(self, tool_call_id: str):
+        for _ in range(50):
+            with self.store._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM agent_approvals WHERE tool_call_id=? ORDER BY created_at ASC LIMIT 1",
+                    (tool_call_id,),
+                ).fetchone()
+            if row:
+                return self.store._approval_from_row(row)
+            await asyncio.sleep(0.01)
+        self.fail(f"timed out waiting for prepared approval for {tool_call_id}")
+
+    def _capability_row(self, capability_ref: str) -> dict:
+        with self.store._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_capability_refs WHERE capability_ref=?",
+                (capability_ref,),
+            ).fetchone()
+        return dict(row)
 
     async def test_scripts_run_waits_for_exact_approval_before_dispatch_and_terminal_success(self):
         ref = await self._capability_ref()
@@ -286,13 +351,165 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
         self.assertEqual(intent["state"], "failed")
         self.assertIn("dispatch exploded", intent["terminal_reason"])
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "consumed")
         self.assertEqual(self.store.get_run_ref_by_tool_call("call-run-dispatch-fail")["state"], "failed")
         self.assertEqual(self.store.get_tool_call("call-run-dispatch-fail")["status"], "failed")
         self.assertEqual(self.bridge.dispatched, ["prepared-1"])
+        self.assertEqual(self.bridge.cancelled, [("prepared-1", "failed", "dispatch exploded")])
+        self.assertIsNotNone(self._capability_row(ref)["consumed_at"])
+        with self.assertRaises(Exception):
+            self.store.claim_capability_ref(ref, self.session["session_id"], "script_run", "second-owner")
 
         with self.assertRaises(Exception):
             await self.service.decide_approval(approval["approval_id"], "allow_once")
         self.assertEqual(self.bridge.dispatched, ["prepared-1"])
+
+    async def test_allow_session_reuses_fresh_capability_ref_only_for_same_stable_prepared_identity(self):
+        catalog = self._extended_catalog()
+        ref_a = await self._capability_ref(suffix="session-a", adapters=catalog)
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=catalog):
+            first = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-session-a",
+                    "scripts_run",
+                    {"capability_ref": ref_a, "params": {"time_range": "近7日"}},
+                    "idem-run-session-a",
+                )
+            )
+            approval = await self._wait_for_approval()
+        await self.service.decide_approval(approval["approval_id"], "allow_session")
+        self.bridge.terminal.set()
+        await asyncio.wait_for(first, timeout=1)
+
+        ref_b = await self._capability_ref(suffix="session-b", adapters=catalog)
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=catalog):
+            reused = await asyncio.wait_for(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-session-b",
+                    "scripts_run",
+                    {"capability_ref": ref_b, "params": {"time_range": "近7日"}},
+                    "idem-run-session-b",
+                ),
+                timeout=1,
+            )
+        self.assertEqual(reused["status"], "completed")
+        self.assertEqual(self.bridge.dispatched[-1], "prepared-2")
+        self.assertIsNotNone(self._capability_row(ref_b)["consumed_at"])
+
+        mismatch_cases = [
+            ("adapter", await self._capability_ref(adapter_id="shein", task_id="goods_data", suffix="session-other-adapter", adapters=catalog), {"time_range": "近7日"}, {}),
+            ("task", await self._capability_ref(adapter_id="temu", task_id="activity_data", suffix="session-other-task", adapters=catalog), {"time_range": "近7日"}, {}),
+            ("params", await self._capability_ref(suffix="session-other-params", adapters=catalog), {"time_range": "近30日"}, {}),
+            ("binding", await self._capability_ref(suffix="session-other-binding", adapters=catalog), {"time_range": "近7日"}, {"browser_binding_id": "binding-2"}),
+            ("generation", await self._capability_ref(suffix="session-other-generation", adapters=catalog), {"time_range": "近7日"}, {"runtime_generation": "runtime-gen-2"}),
+        ]
+        for label, ref, params, descriptor_overrides in mismatch_cases:
+            with self.subTest(label=label):
+                self.bridge.next_descriptor_overrides = descriptor_overrides
+                with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=catalog):
+                    pending = asyncio.create_task(
+                        self.service.execute_tool(
+                            self.turn["turn_id"],
+                            f"call-run-session-mismatch-{label}",
+                            "scripts_run",
+                            {"capability_ref": ref, "params": params},
+                            f"idem-run-session-mismatch-{label}",
+                        )
+                    )
+                    new_approval = await self._wait_for_approval_for_tool_call(f"call-run-session-mismatch-{label}")
+                self.assertNotEqual(new_approval["approval_id"], approval["approval_id"])
+                self.assertFalse(pending.done())
+                await self.service.decide_approval(new_approval["approval_id"], "reject")
+                with self.assertRaises(RuntimeError):
+                    await asyncio.wait_for(pending, timeout=1)
+
+    async def test_wait_failure_preserves_original_error_when_stop_cleanup_fails_retryably(self):
+        ref = await self._capability_ref()
+        self.bridge.terminal_error = RuntimeError("wait exploded")
+        self.bridge.stop_error = RuntimeError("stop cleanup failed")
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-wait-stop-cleanup-fail",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-wait-stop-cleanup-fail",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        self.bridge.terminal.set()
+        with self.assertRaisesRegex(RuntimeError, "wait exploded"):
+            await asyncio.wait_for(pending, timeout=1)
+
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        self.assertEqual(intent["state"], "terminal_cleanup")
+        self.assertEqual(intent["cleanup_target"], "failed")
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "consumed")
+
+    async def test_attach_failure_preserves_original_error_when_ref_tool_and_capability_cleanup_fail(self):
+        ref = await self._capability_ref()
+        cleanup_failures = {
+            "mark_run_ref_failed": RuntimeError("ref cleanup failed"),
+            "fail_tool_call": RuntimeError("tool cleanup failed"),
+            "consume_claimed_capability_ref": RuntimeError("capability cleanup failed"),
+        }
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-attach-cleanup-fail",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-attach-cleanup-fail",
+                )
+            )
+            approval = await self._wait_for_approval()
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        self.bridge.terminal.set()
+
+        with patch.object(self.store, "attach_reserved_run_ref", side_effect=KeyError("attach failed")), \
+                patch.object(self.store, "mark_run_ref_failed", side_effect=cleanup_failures["mark_run_ref_failed"]), \
+                patch.object(self.store, "fail_tool_call", side_effect=cleanup_failures["fail_tool_call"]), \
+                patch.object(self.store, "consume_claimed_capability_ref", side_effect=cleanup_failures["consume_claimed_capability_ref"]):
+            with self.assertRaisesRegex(KeyError, "attach failed"):
+                await asyncio.wait_for(pending, timeout=1)
+
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        self.assertEqual(intent["state"], "terminal_cleanup")
+        self.assertEqual(intent["cleanup_target"], "failed")
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "consumed")
+
+    async def test_cancelled_error_is_preserved_when_terminal_cleanup_fails_after_dispatch(self):
+        ref = await self._capability_ref()
+        self.bridge.stop_error = RuntimeError("stop cleanup failed")
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-cancel-cleanup-fail",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-cancel-cleanup-fail",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        self.assertEqual(intent["state"], "terminal_cleanup")
+        self.assertEqual(intent["cleanup_target"], "cancelled")
 
     async def test_wait_terminal_failure_terminalizes_consumed_approval_once_and_seals_capability(self):
         ref = await self._capability_ref()
