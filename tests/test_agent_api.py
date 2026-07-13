@@ -361,6 +361,26 @@ class AgentWorkerApiTests(unittest.TestCase):
         issued = self._api_request("POST", f"/agent/turns/{self.turn['turn_id']}/worker-token", {"process_id": "late"})
         self.assertIn(issued[0], {403, 409})
 
+    def test_settle_checkpoint_redacts_structured_keys_bearer_and_known_credential(self):
+        marker = "known-selected-secret"
+        self.service.store_credential("1xm", marker)
+        payload = {
+            "status": "failed",
+            "checkpoint": {
+                "error": 'failed {"apiKey":"sk-short","api_key":"short-secret"} Authorization: Bearer bearer-secret known-selected-secret',
+            },
+        }
+
+        settled = self._api_request("POST", f"/agent/turns/{self.turn['turn_id']}/settle", payload)
+
+        self.assertEqual(settled[0], 200)
+        serialized_response = json.dumps(settled[1], ensure_ascii=False)
+        db_bytes = (self.root / "agent-runtime.db").read_bytes().decode("latin-1", errors="ignore")
+        for leaked in ("sk-short", "short-secret", "bearer-secret", marker):
+            self.assertNotIn(leaked, serialized_response)
+            self.assertNotIn(leaked, db_bytes)
+        self.assertIn("[redacted]", serialized_response)
+
     def test_worker_event_idempotency_is_bound_to_turn(self):
         token_one = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]
         other = self.service.create_turn(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,6 +28,38 @@ TERMINAL_TURN_STATUSES = {"completed", "failed", "cancelled", "interrupted", "ex
 PREPARED_CLEANUP_STATE = "terminal_cleanup"
 CLAIMABLE_PREPARED_STATES = {"awaiting_approval", "dispatching", "dispatched"}
 NONTERMINAL_PREPARED_STATES = CLAIMABLE_PREPARED_STATES | {PREPARED_CLEANUP_STATE}
+
+
+def _redact_text(value: str, known_secrets: list[str] | None = None) -> str:
+    result = str(value or "")
+    for secret in known_secrets or []:
+        text = str(secret or "")
+        if text:
+            result = result.replace(text, "[redacted]")
+    result = re.sub(r"Bearer\s+[^\s,;}\"']+", "Bearer [redacted]", result, flags=re.IGNORECASE)
+    result = re.sub(
+        r"([\"']?(?:api[_-]?key|token|authorization)[\"']?\s*[:=]\s*[\"']?)([^\"',;}\s]+)",
+        r"\1[redacted]",
+        result,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\bsk-[A-Za-z0-9_-]+\b", "[redacted]", result)
+
+
+def _redact_secret(value, known_secrets: list[str] | None = None):
+    if isinstance(value, str):
+        return _redact_text(value, known_secrets)
+    if isinstance(value, list):
+        return [_redact_secret(item, known_secrets) for item in value]
+    if isinstance(value, dict):
+        redacted = {}
+        for key, item in value.items():
+            if re.search(r"api[_-]?key|token|authorization", str(key), flags=re.IGNORECASE):
+                redacted[key] = "[redacted]" if isinstance(item, str) and item else _redact_secret(item, known_secrets)
+            else:
+                redacted[key] = _redact_secret(item, known_secrets)
+        return redacted
+    return value
 
 
 def _parse_dt(value: str) -> datetime:
@@ -207,13 +240,26 @@ class AgentService:
             return turn
         if target == "completed":
             self._assert_turn_script_runs_terminal_success(turn_id)
+        known_secrets = self._known_provider_secrets(turn)
         return self.store.transition_turn(
             turn_id,
             {"queued", "running", "awaiting_approval"},
             target,
-            {**turn.get("checkpoint", {}), **(checkpoint or {})},
+            _redact_secret({**turn.get("checkpoint", {}), **(checkpoint or {})}, known_secrets),
             revoke_worker_tokens=True,
         )
+
+    def _known_provider_secrets(self, turn: dict) -> list[str]:
+        try:
+            model_ref = turn.get("model_ref") or {}
+            provider_id = str(model_ref.get("provider_id") or "")
+            model_id = str(model_ref.get("model_id") or "")
+            runtime_provider = self.providers.runtime_provider_for_worker(provider_id, model_id)
+            credential = runtime_provider.get("selected_credential") or {}
+            api_key = str(credential.get("apiKey") or "")
+            return [api_key] if api_key else []
+        except Exception:
+            return []
 
     def _assert_turn_script_runs_terminal_success(self, turn_id: str) -> None:
         for run_ref in self.store.list_run_refs_for_turn(turn_id):

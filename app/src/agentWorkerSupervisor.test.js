@@ -201,6 +201,28 @@ test('worker settled message writes exactly one gateway terminal state', async (
   assert.equal(fake.gatewayCalls.filter(item => item.path === '/agent/turns/turn-done/settle').length, 1)
 })
 
+test('worker settled diagnostics redact structured keys, bearer tokens, and known short secrets', async () => {
+  const fake = fakeOptions()
+  const supervisor = createAgentWorkerSupervisor(fake.options)
+  const failed = once(supervisor, 'failed')
+  const start = supervisor.startTurn('turn-redact')
+  fake.workers[0].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
+  await start
+
+  fake.workers[0].sendMessage({
+    type: 'turn_settled',
+    turnId: 'turn-redact',
+    status: 'error',
+    error: 'upstream failed {"apiKey":"sk-short","api_key":"short-secret"} Authorization: Bearer bearer-secret known-selected-secret',
+    knownSecrets: ['known-selected-secret'],
+  })
+  await failed
+
+  const serialized = JSON.stringify(fake.gatewayCalls.at(-1))
+  assert.doesNotMatch(serialized, /sk-short|short-secret|bearer-secret|known-selected-secret/)
+  assert.match(serialized, /\[redacted\]/)
+})
+
 test('worker turn_status cannot locally terminalize without gateway settlement', async () => {
   const fake = fakeOptions()
   const supervisor = createAgentWorkerSupervisor(fake.options)

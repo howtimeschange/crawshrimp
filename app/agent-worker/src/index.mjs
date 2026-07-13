@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { GatewayClient } from './gatewayClient.mjs'
 import { MAX_MESSAGE_BYTES, MESSAGE_TYPES, makeHello, encodeMessage, parseMessage } from './protocol.mjs'
+import { installProviderFetch, redactSecret } from './providerFetch.mjs'
 import { configureProviders } from './providerRegistry.mjs'
 import { adaptProviderPayload, createWorkerRuntime, validateBootstrap } from './runtimeAdapter.mjs'
 
@@ -15,10 +16,8 @@ function writeMessage(message) {
   return writeQueue
 }
 
-function publicErrorMessage(error) {
-  return String(error?.message || error || 'Worker error')
-    .replace(/Bearer\s+[^\s]+/gi, 'Bearer [redacted]')
-    .replace(/(api[_-]?key|token|authorization)([=:]\s*)[^\s,;]+/gi, '$1$2[redacted]')
+function publicErrorMessage(error, knownSecrets = []) {
+  return String(redactSecret(error?.message || error || 'Worker error', knownSecrets))
 }
 
 function isAbortError(error) {
@@ -71,14 +70,19 @@ export async function startTurn({ turnId, messages = [], gateway: gatewayConfig 
     baseUrl: gatewayConfig.baseUrl || process.env.AGENT_WORKER_GATEWAY_URL,
     workerToken: gatewayConfig.workerToken,
   })
-  const state = { controller, runtime: undefined, aborted: false, gateway: turnGateway }
+  const state = { controller, runtime: undefined, aborted: false, gateway: turnGateway, knownSecrets: [], restoreProviderFetch: undefined }
   activeTurns.set(turnId, state)
 
   try {
     const bootstrap = validateBootstrap(await turnGateway.bootstrap(turnId, { signal: controller.signal }))
+    state.knownSecrets = [
+      bootstrap.selectedCredential?.apiKey,
+      ...(Array.isArray(bootstrap.credentials) ? bootstrap.credentials.map(credential => credential?.apiKey) : []),
+    ].filter(Boolean)
     if (state.aborted || controller.signal.aborted) return await settleAborted(turnId)
 
     const testProvider = makeTestProvider(bootstrap)
+    if (!testProvider) state.restoreProviderFetch = installProviderFetch(bootstrap.provider.networkRoute)
     const configuredModels = testProvider ? undefined : configureProviders([{ ...bootstrap.provider, credential: bootstrap.selectedCredential }])
     const provider = testProvider || makeProviderFromModels(configuredModels, bootstrap)
     const runtime = createWorkerRuntime({ bootstrap, provider, gateway: turnGateway })
@@ -93,8 +97,9 @@ export async function startTurn({ turnId, messages = [], gateway: gatewayConfig 
     if (state.aborted || controller.signal.aborted || isAbortError(error)) {
       return await settleAborted(turnId)
     }
-    throw error
+    throw new Error(publicErrorMessage(error, state.knownSecrets))
   } finally {
+    state.restoreProviderFetch?.()
     activeTurns.delete(turnId)
   }
 }

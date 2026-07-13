@@ -2,13 +2,14 @@
 
 const { EventEmitter } = require('events')
 const crypto = require('crypto')
+const { redactSecret } = require('./secretRedaction')
 
 const AGENT_WORKER_PROTOCOL_VERSION = 'agent-worker.v1'
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted'])
 const MAX_STDOUT_FRAME_BYTES = 1024 * 1024
 
 function sanitizeDiagnostic(value) {
-  return String(value || '')
+  return String(redactSecret(value || ''))
     .replace(/[A-Za-z0-9_-]{24,}/g, '[redacted]')
     .slice(0, 240)
 }
@@ -117,11 +118,12 @@ function createAgentWorkerSupervisor({
     pendingTerminals.add(turnId)
     try {
       if (TERMINAL_STATUSES.has(turns.get(turnId)?.status)) return
+      const knownSecrets = Array.isArray(message.knownSecrets) ? message.knownSecrets : []
       await postGateway(`/agent/turns/${turnId}/settle`, {
         status,
         checkpoint: {
           ...(message.toolRounds !== undefined ? { toolRounds: message.toolRounds } : {}),
-          ...(message.error ? { error: sanitizeDiagnostic(message.error) } : {}),
+          ...(message.error ? { error: sanitizeDiagnostic(redactSecret(message.error, knownSecrets)) } : {}),
         },
       })
       terminalizeTurn(turnId, status, 'worker_settled')
