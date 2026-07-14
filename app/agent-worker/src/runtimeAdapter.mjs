@@ -559,7 +559,10 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     let didRun = false
     let executeNudgeCount = 0
     const executeIntent = isExecuteIntent(messages)
-    const taskIntent = parseTaskIntent(messages)
+    const taskIntent = parseTaskIntent(messages, {
+      sessionId: safeBootstrap.session_id || safeBootstrap.sessionId || safeBootstrap.session?.session_id,
+      turnId,
+    })
     let lastCapabilityFit = null
     const analysisIntent = parseAnalysisIntent(messages)
     const messageId = `assistant-${turnId}`
@@ -711,7 +714,19 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     const autoContinueExecuteChain = async () => {
       if (!executeIntent || !lastSearchResult || state.aborted) return { continued: false }
       if (didRun) return { continued: false }
-      const brokerPreferred = lastCapabilityFit && ['fully_satisfies', 'partially_satisfies'].includes(lastCapabilityFit.fit)
+      if (lastCapabilityFit?.fit === 'partially_satisfies') {
+        await emitAssistantText(
+          `${lastCapabilityFit.reason || '现有能力只能完成部分目标。'}\n\n请确认是先执行可完成部分，还是进入探查/编写模式补齐剩余能力。`,
+        )
+        return { continued: true }
+      }
+      if (lastCapabilityFit?.fit === 'no_match') {
+        await emitAssistantText(
+          `${lastCapabilityFit.reason || '现有脚本没有匹配该目标。'}\n\n可以进入探查/编写模式：先观察当前网页，再生成一次性自动化方案，确认后可固化为抓虾脚本。`,
+        )
+        return { continued: true }
+      }
+      const brokerPreferred = lastCapabilityFit && lastCapabilityFit.fit === 'fully_satisfies'
         ? pickHitFromFit(lastSearchResult, lastCapabilityFit)
         : null
       const preferred = brokerPreferred || pickPreferredSearchHit(lastSearchResult, messages)

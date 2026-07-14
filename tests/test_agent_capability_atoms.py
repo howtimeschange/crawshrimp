@@ -35,6 +35,9 @@ class CapabilityAtomTests(unittest.TestCase):
         self.assertIn("cloud_path", required)
         self.assertIn("item_codes", required)
         self.assertIn("file_folder", [item["type"] for item in atom["output_atoms"]])
+        self.assertTrue(atom["catalog_revision"])
+        self.assertTrue(atom["examples"])
+        self.assertIn("208326102205", " ".join(atom["examples"]))
 
     def test_temu_goods_atom_has_export_spreadsheet_shape(self):
         atoms = catalog_capability_atoms()

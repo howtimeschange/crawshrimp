@@ -69,6 +69,8 @@ export function resolveCapabilityFit(intent = {}, searchResult = {}) {
     : hasPlatform && best.actionMatches.length > 0
       ? 'partially_satisfies'
       : 'no_match'
+  const displayCapability = capabilityId || `${best.hit.adapter_id}/${best.hit.task_id}`
+  const missingText = best.missing.length ? `，但缺少 ${best.missing.join('、')} 能力` : ''
   return {
     fit,
     capability_id: fit === 'no_match' ? '' : capabilityId,
@@ -83,8 +85,14 @@ export function resolveCapabilityFit(intent = {}, searchResult = {}) {
     requires_approval: String(best.atom.risk || 'L2') !== 'L0',
     reason: fit === 'no_match'
       ? '现有搜索命中与任务平台或动作不匹配。'
-      : `已匹配 ${capabilityId || `${best.hit.adapter_id}/${best.hit.task_id}`}，平台和动作与用户目标一致。`,
-    next_action: fit === 'no_match' ? 'enter_observe_author_mode' : 'inspect_script',
+      : fit === 'partially_satisfies'
+        ? `已部分匹配 ${displayCapability}${missingText}，需要用户确认先执行可完成部分，或进入探查/编写补齐。`
+        : `已匹配 ${displayCapability}，平台和动作与用户目标一致。`,
+    next_action: fit === 'no_match'
+      ? 'enter_observe_author_mode'
+      : fit === 'partially_satisfies'
+        ? 'ask_user'
+        : 'inspect_script',
   }
 }
 

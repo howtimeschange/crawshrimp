@@ -18,6 +18,30 @@ function attachmentRef({ id, turnId = 'turn-1', name, mediaType, size = 16, maxB
   }
 }
 
+function temuGoodsAtom() {
+  return {
+    capability_id: 'script:temu/goods_data',
+    platform_atoms: ['temu', 'temu-seller'],
+    action_atoms: ['export'],
+    object_atoms: ['product', 'spreadsheet'],
+    input_atoms: [],
+    output_atoms: [{ type: 'spreadsheet', delivery: ['chat_attachment', 'data_tool'] }],
+    risk: 'L2',
+  }
+}
+
+function semirDownloadAtom() {
+  return {
+    capability_id: 'script:semir-cloud-drive/batch_image_download',
+    platform_atoms: ['semir-cloud-drive', '森马云盘'],
+    action_atoms: ['search', 'download'],
+    object_atoms: ['item_code', 'image_folder'],
+    input_atoms: [{ id: 'cloud_path', required: true }, { id: 'item_codes', required: true }],
+    output_atoms: [{ type: 'file_folder', delivery: ['chat_attachment'] }],
+    risk: 'L2',
+  }
+}
+
 test('validateBootstrap accepts only safe turn-scoped attachment refs without paths', () => {
   const bootstrap = validateBootstrap({
     turnId: 'turn-1',
@@ -819,8 +843,14 @@ test('execute intent after search auto-chains inspect and run', async () => {
             search_token: 'tok',
             result_count: 1,
             returned_count: 1,
-            top_hits: [{ adapter_id: 'temu', task_id: 'goods_data', adapter_name: 'Temu', task_name: '商品数据' }],
-            results: [{ adapter_id: 'temu', task_id: 'goods_data' }],
+            top_hits: [{
+              adapter_id: 'temu',
+              task_id: 'goods_data',
+              adapter_name: 'Temu',
+              task_name: '商品数据',
+              capability_atom: temuGoodsAtom(),
+            }],
+            results: [{ adapter_id: 'temu', task_id: 'goods_data', capability_atom: temuGoodsAtom() }],
           }
         }
         if (toolCall.name === 'scripts_inspect') {
@@ -887,7 +917,12 @@ test('auto execute delegates missing required params to Gateway input pause', as
       callTool: async toolCall => {
         callNames.push(toolCall.name)
         if (toolCall.name === 'scripts_search') {
-          return { search_token: 'tok-required', result_count: 1, returned_count: 1, top_hits: [{ adapter_id: 'temu', task_id: 'goods_data' }] }
+          return {
+            search_token: 'tok-required',
+            result_count: 1,
+            returned_count: 1,
+            top_hits: [{ adapter_id: 'temu', task_id: 'goods_data', capability_atom: temuGoodsAtom() }],
+          }
         }
         if (toolCall.name === 'scripts_inspect') {
           return {
@@ -967,6 +1002,7 @@ test('semir style-code request carries extracted item code into the input-pause 
               task_id: 'batch_image_download',
               adapter_name: '森马云盘图片工具',
               task_name: '批量下载图片并打包',
+              capability_atom: semirDownloadAtom(),
             }],
           }
         }
@@ -1120,6 +1156,7 @@ test('plan-first broker selects Semir download hit over higher keyword-score upl
   const runtime = createWorkerRuntime({
     bootstrap: {
       turnId: 'turn-plan-first-semir',
+      session_id: 'session-plan-first',
       provider: { id: '1xm', model: 'gpt-5.6-terra' },
       credentials: [],
       tools: [
@@ -1196,14 +1233,86 @@ test('plan-first broker selects Semir download hit over higher keyword-score upl
 
   const result = await runtime.startTurn({
     turnId: 'turn-plan-first-semir',
-    messages: [{ role: 'user', content: '帮我在森马云盘找款号 208326102205，下载模拍原图和平拍原图两个文件夹' }],
+    messages: [{ id: 'msg-plan-first', role: 'user', content: '帮我在森马云盘找款号 208326102205，下载模拍原图和平拍原图两个文件夹' }],
   })
 
   assert.equal(result.status, 'completed')
   assert.deepEqual(callNames, ['scripts_search', 'scripts_inspect', 'scripts_run'])
   assert.equal(inspected.length, 1)
-  assert.equal(emits.some(event => event.type === 'intent_plan'), true)
+  const intentEvent = emits.find(event => event.type === 'intent_plan')
+  assert.equal(Boolean(intentEvent), true)
+  assert.equal(intentEvent.payload.intent.intent_id, 'intent-turn-plan-first-semir')
+  assert.equal(intentEvent.payload.intent.session_id, 'session-plan-first')
+  assert.equal(intentEvent.payload.intent.turn_id, 'turn-plan-first-semir')
+  assert.deepEqual(intentEvent.payload.intent.source_message_ids, ['msg-plan-first'])
   assert.equal(emits.some(event => event.type === 'capability_match'), true)
+})
+
+test('plan-first broker does not auto-run partially satisfied capabilities', async () => {
+  const callNames = []
+  const emits = []
+  const provider = {
+    async *stream({ toolResults }) {
+      if (toolResults.length === 0) {
+        yield {
+          type: 'tool_call',
+          id: 'call-search-partial',
+          name: 'scripts_search',
+          arguments: { query: '下载森马云盘款号 208326102205 并生成评分报告' },
+        }
+        return
+      }
+      yield { type: 'done' }
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-plan-partial',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [
+        { name: 'scripts_search', description: 'Search', parameters: { type: 'object' } },
+        { name: 'scripts_inspect', description: 'Inspect', parameters: { type: 'object' } },
+        { name: 'scripts_run', description: 'Run', parameters: { type: 'object' } },
+      ],
+      attachments: [],
+    },
+    provider,
+    gateway: {
+      emit: async event => { emits.push(event) },
+      callTool: async toolCall => {
+        callNames.push(toolCall.name)
+        if (toolCall.name === 'scripts_search') {
+          return {
+            search_token: 'tok-partial',
+            result_count: 1,
+            returned_count: 1,
+            top_hits: [{
+              adapter_id: 'semir-cloud-drive',
+              task_id: 'batch_image_download',
+              score: 10,
+              capability_atom: {
+                ...semirDownloadAtom(),
+              },
+            }],
+          }
+        }
+        throw new Error(`partial fit must not call ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-plan-partial',
+    messages: [{ role: 'user', content: '下载森马云盘款号 208326102205 的模拍原图，并自动生成主图评分报告' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(callNames, ['scripts_search'])
+  const match = emits.find(event => event.type === 'capability_match')
+  assert.equal(match.payload.fit.fit, 'partially_satisfies')
+  assert.equal(match.payload.fit.next_action, 'ask_user')
+  assert.equal(emits.some(event => event.type === 'message_delta' && /部分|探查|确认/.test(event.delta)), true)
 })
 
 test('pending awaiting_input routes item code to approval params without scripts_search', async () => {
@@ -1296,5 +1405,50 @@ test('pending awaiting_approval routes continue to approval decision without scr
     turnId: 'turn-pending-approval',
     approvalId: 'ap-pending-approval',
     decision: 'allow_once',
+  }])
+})
+
+test('pending awaiting_approval routes parameter changes to update params without scripts_search', async () => {
+  const updates = []
+  const provider = {
+    async *stream() {
+      throw new Error('provider must not be called for pending approval param update')
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-pending-approval-edit',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [{ name: 'scripts_search', description: 'Search', parameters: { type: 'object' } }],
+      attachments: [],
+      pending_intent: {
+        state: 'awaiting_approval',
+        approval_id: 'ap-pending-approval-edit',
+      },
+    },
+    provider,
+    gateway: {
+      emit: async () => {},
+      updateApprovalParamsForTurn: async (turnId, approvalId, params) => {
+        updates.push({ turnId, approvalId, params })
+        return { message: '参数已更新' }
+      },
+      callTool: async toolCall => {
+        throw new Error(`scripts_search must not run for pending continuation: ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-pending-approval-edit',
+    messages: [{ role: 'user', content: '改成款号 208326102206' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(updates, [{
+    turnId: 'turn-pending-approval-edit',
+    approvalId: 'ap-pending-approval-edit',
+    params: { item_codes: '208326102206' },
   }])
 })

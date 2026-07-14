@@ -19,6 +19,13 @@ export function collectUserText(messages) {
     .join('\n')
 }
 
+function collectSourceMessageIds(messages) {
+  return (Array.isArray(messages) ? messages : [])
+    .filter(message => String(message?.role || '').toLowerCase() === 'user')
+    .map(message => String(message?.id || message?.message_id || '').trim())
+    .filter(Boolean)
+}
+
 function unique(values) {
   return [...new Set(values.map(value => String(value || '').trim()).filter(Boolean))]
 }
@@ -83,6 +90,13 @@ function buildGoal(platforms, actions) {
 
 export function parseTaskIntent(messages, options = {}) {
   const text = collectUserText(messages)
+  const sessionId = String(options.sessionId || options.session_id || '').trim()
+  const turnId = String(options.turnId || options.turn_id || '').trim()
+  const sourceMessageIds = unique([
+    ...(Array.isArray(options.sourceMessageIds) ? options.sourceMessageIds : []),
+    ...(Array.isArray(options.source_message_ids) ? options.source_message_ids : []),
+    ...collectSourceMessageIds(messages),
+  ])
   const platforms = classifyPlatform(text)
   const actions = classifyActions(text)
   const itemCodes = extractItemCodes(text)
@@ -117,6 +131,9 @@ export function parseTaskIntent(messages, options = {}) {
   if (folderTargets.length) entities.push({ type: 'folder_name', values: folderTargets, confidence: 0.8 })
 
   return {
+    intent_id: turnId ? `intent-${turnId}` : '',
+    session_id: sessionId,
+    turn_id: turnId,
     goal: hasTaskSignal ? buildGoal(platforms, actions) : '',
     continuation: Boolean(options.pendingIntent && itemCodes.length),
     platforms,
@@ -131,6 +148,7 @@ export function parseTaskIntent(messages, options = {}) {
       egress: actions.some(action => ['download', 'export'].includes(action)) ? 'local_file' : 'none',
     },
     requires_clarification: hasTaskSignal && (missing.includes('action') || (!platforms.length && !actions.length)),
+    source_message_ids: sourceMessageIds,
     source_text: text,
   }
 }
@@ -140,6 +158,12 @@ export function parseContinuationDecision(text, pendingIntent = {}) {
   const state = String(pendingIntent?.state || '')
   if (!state) return { action: 'new_intent', reason: 'no pending intent' }
   if (/(取消|拒绝|不要了|停止)/.test(source)) return { action: 'decide_approval', decision: 'reject', reason: 'user rejected pending intent' }
+  const params = extractParams(source)
+  const itemCodes = extractItemCodes(source)
+  if (itemCodes.length) params.item_codes = itemCodes.join('\n')
+  if (state === 'awaiting_approval' && Object.keys(params).length) {
+    return { action: 'update_params', params, reason: 'user changed pending approval params' }
+  }
   if (state === 'awaiting_approval' && /(继续|确认|执行|开始|可以)/.test(source)) {
     return { action: 'decide_approval', decision: 'allow_once', reason: 'user allowed pending intent' }
   }
@@ -147,9 +171,6 @@ export function parseContinuationDecision(text, pendingIntent = {}) {
     return { action: 'decide_approval', decision: 'allow_session', reason: 'user allowed this session' }
   }
   if (state === 'awaiting_input') {
-    const params = extractParams(source)
-    const itemCodes = extractItemCodes(source)
-    if (itemCodes.length) params.item_codes = itemCodes.join('\n')
     if (Object.keys(params).length) return { action: 'update_params', params, reason: 'user supplied pending params' }
     if (/(默认|当前登录|当前页面)/.test(source)) return { action: 'update_params', params, reason: 'user accepted defaults' }
   }

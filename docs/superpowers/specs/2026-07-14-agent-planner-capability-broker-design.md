@@ -5,7 +5,7 @@
 | 文档 ID | `agent-planner-capability-broker` |
 | 日期 | 2026-07-14 |
 | 分支 | `codex/agent-browser-workspace` |
-| 状态 | **设计待用户评审**；评审通过后进入实施计划 |
+| 状态 | **实施对齐中**；Phase 0-3 的 L0/L1 回归已落地，L2 真实 Electron 验收仍 gated |
 | 主方案 | [2026-07-12-crawshrimp-agent-runtime-design.md](./2026-07-12-crawshrimp-agent-runtime-design.md) |
 | 关联路线图 | [2026-07-14-agent-script-first-roadmap.md](../plans/2026-07-14-agent-script-first-roadmap.md) |
 | 读者 | 产品、工程、接手 Agent、代码审查者 |
@@ -19,6 +19,20 @@
 > `pi-agent-core + pi-ai` 继续负责模型循环和 Provider 适配；抓虾 Gateway 继续拥有审批、凭证、浏览器绑定、任务执行和结果文件权威；中间新增 `Task Planner + Capability Broker`，先把用户目标拆成结构化意图，再用原子能力索引匹配脚本、SDK、Skill、数据分析或探查/编写能力。
 
 这个方案不把完整 Pi agent/CLI monorepo 打包进抓虾，也不启用 Pi 内置文件、Shell、代码工具。Pi 是 loop 层，抓虾是能力和安全边界。
+
+### 1.1 2026-07-14 实现复核结论
+
+本轮对照当前代码后修正了以下偏差：
+
+- `TaskIntent` 事件补齐 `intent_id`、`session_id`、`turn_id`、`source_message_ids`，让 `intent_plan` 不只是可读文本，也能被 UI 和审计回放。
+- `CapabilityAtom` 补齐 `catalog_revision` 和 `examples`，保证能力索引可 diff、可校准、可解释。
+- `CapabilityFit=partially_satisfies` 时不再自动进入 `scripts.inspect/run`，而是先询问用户是否执行可完成部分或进入探查/编写。
+- `awaiting_approval` 状态下用户说“改成款号 ...”会走参数更新，不重新搜索、不直接审批。
+
+仍未在本轮声明完成：
+
+- Phase 4 Observe/Author Mode 只保留既有工具面和建议路径，尚未做端到端真实验收。
+- L2 真实 Electron Browser Workspace 验收必须等待安全账号、allowlist、活跃 session、browser binding 和 Electron window identity 明确后运行。
 
 ---
 

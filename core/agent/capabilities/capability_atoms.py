@@ -115,6 +115,29 @@ def _output_atoms(task: object) -> list[dict]:
     return result
 
 
+def _catalog_revision(adapter: object, task: object) -> str:
+    adapter_id = str(_get(adapter, "id") or "").strip()
+    adapter_version = str(_get(adapter, "version") or "unversioned").strip()
+    task_id = str(_get(task, "id") or "").strip()
+    script = str(_get(task, "script") or "").strip()
+    return ":".join(part for part in [adapter_id, adapter_version, task_id, script] if part)
+
+
+def _examples(adapter: object, task: object) -> list[str]:
+    adapter_id = str(_get(adapter, "id") or "").strip()
+    task_id = str(_get(task, "id") or "").strip()
+    examples: list[str] = []
+    if adapter_id == "semir-cloud-drive" and task_id == "batch_image_download":
+        examples.append("下载款号 208326102205 的模拍原图和平拍原图")
+    name = str(_get(task, "name") or "").strip()
+    description = str(_get(task, "description") or "").strip()
+    if name:
+        examples.append(name)
+    if description:
+        examples.append(description)
+    return _uniq(examples)
+
+
 def task_to_capability_atom(adapter: object, task: object) -> dict:
     adapter_id = str(_get(adapter, "id") or "").strip()
     task_id = str(_get(task, "id") or "").strip()
@@ -132,6 +155,8 @@ def task_to_capability_atom(adapter: object, task: object) -> dict:
         "preconditions": ["logged_in_browser_session"] if not bool(_get(task, "skip_auth", False)) else [],
         "side_effects": ["read_remote", "download_local"] if "download" in _action_atoms(adapter, task) else ["read_remote"],
         "risk": _risk(task),
+        "examples": _examples(adapter, task),
+        "catalog_revision": _catalog_revision(adapter, task),
     }
 
 

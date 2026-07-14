@@ -9,9 +9,12 @@ import {
 
 test('parseTaskIntent extracts Semir cloud-drive download intent', () => {
   const intent = parseTaskIntent([
-    { role: 'user', content: '帮我在森马云盘找款号 208326102205，下载这个款的模拍原图和平拍原图两个文件夹' },
-  ])
+    { id: 'msg-1', role: 'user', content: '帮我在森马云盘找款号 208326102205，下载这个款的模拍原图和平拍原图两个文件夹' },
+  ], { sessionId: 'session-1', turnId: 'turn-1' })
 
+  assert.equal(intent.intent_id, 'intent-turn-1')
+  assert.equal(intent.session_id, 'session-1')
+  assert.equal(intent.turn_id, 'turn-1')
   assert.equal(intent.goal, '下载森马云盘中指定款号的图片文件夹')
   assert.deepEqual(intent.platforms, ['semir-cloud-drive'])
   assert.deepEqual(intent.actions, ['search', 'download'])
@@ -20,6 +23,7 @@ test('parseTaskIntent extracts Semir cloud-drive download intent', () => {
   assert.deepEqual(intent.missing_inputs, ['cloud_path'])
   assert.equal(intent.risk.side_effect, 'read_download')
   assert.equal(intent.requires_clarification, false)
+  assert.deepEqual(intent.source_message_ids, ['msg-1'])
 })
 
 test('parseTaskIntent asks for action when user only sends an item code', () => {
@@ -70,6 +74,16 @@ test('parseContinuationDecision turns continue text into approval', () => {
 
   assert.equal(decision.action, 'decide_approval')
   assert.equal(decision.decision, 'allow_once')
+})
+
+test('parseContinuationDecision updates params while awaiting approval when user changes item code', () => {
+  const decision = parseContinuationDecision('改成款号 208326102206', {
+    state: 'awaiting_approval',
+    approval_id: 'ap-1',
+  })
+
+  assert.equal(decision.action, 'update_params')
+  assert.deepEqual(decision.params, { item_codes: '208326102206' })
 })
 
 test('collectUserText accepts mixed message content blocks', () => {

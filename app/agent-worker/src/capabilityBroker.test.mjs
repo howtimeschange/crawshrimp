@@ -54,6 +54,8 @@ test('resolveCapabilityFit returns partially_satisfies when one action is missin
 
   assert.equal(fit.fit, 'partially_satisfies')
   assert.deepEqual(fit.missing_capabilities, ['analyze'])
+  assert.equal(fit.next_action, 'ask_user')
+  assert.match(fit.reason, /缺少|无法完成|部分/)
 })
 
 test('resolveCapabilityFit returns no_match when platform does not match', () => {
