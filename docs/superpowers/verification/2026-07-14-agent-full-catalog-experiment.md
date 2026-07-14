@@ -4,8 +4,10 @@
 |---|---|
 | 日期 | 2026-07-14 |
 | 分支 | `codex/agent-browser-workspace` |
-| 自动化入口 | `tests/test_agent_full_catalog_matrix.py` |
-| 机器报告 | `docs/superpowers/verification/2026-07-14-agent-full-catalog-matrix.json`（测试运行后生成） |
+| L0/L1 自动化入口 | `tests/test_agent_full_catalog_matrix.py` |
+| L0/L1 机器报告 | `docs/superpowers/verification/2026-07-14-agent-full-catalog-matrix.json`（测试运行后生成） |
+| L2 入口 | `scripts/agent-l2-experience-smoke.py`（显式 opt-in，默认不运行） |
+| L2 schema | `docs/superpowers/verification/agent-l2-experience-report.schema.json` |
 
 ## 1. 产品双能力（固化目标）
 
@@ -32,6 +34,8 @@ PYTHONPATH=. python3 -m pytest tests/test_agent_full_catalog_matrix.py -v --tb=l
 | **Analysis** | 注册 result 文件 → list_outputs / summarize | 工具可调用 |
 | **Author** | development_zone draft + validate | 工具可调用 |
 
+> L0/L1 报告固定写入 `execution_kind: "fake_runtime"`、Adapter/任务数量、`parameter_fixture_source` 与 `browser_workspace_request_count`。其中 `__agent_matrix__` 只是不缺参时的声明式 schema fixture，**不能**用作真实用户体验或真实站点成功证据。
+
 > L1 **不**登录真实站点；runtime 用 Fake 隔离。真机登录导出仍需人工/E2E。
 
 ## 3. 全仓规模（运行时）
@@ -44,9 +48,27 @@ PYTHONPATH=. python3 -m pytest tests/test_agent_full_catalog_matrix.py -v --tb=l
 2. **探查/编写**：skill 打包断言 + author tools；真机 NL 探查仍依赖模型 + Chrome。
 3. **数据分析**：data.* 工具接线 + 输出 ref。
 
-## 5. 后续真机清单
+## 5. L2：受控本地 Chrome 冒烟
 
-1. 重启 Electron（新 worker + backend）。
-2. 「导出 Temu 近7天商品数据」→ search/inspect/run → 预览展开 → 附件。
-3. 无脚本任务 → 探查说明 → 可选固化。
-4. 对导出文件「做分析报告」。
+只有在操作者已确认测试账号已经登录、目标页面可安全检查、且同一会话存在一个可暂停的浏览器 Binding 时，才可以运行 L2。它仅执行：Gateway/Chrome 预检、allowlist 内任务的 `scripts.search → scripts.inspect`、只读 Screencast frame bootstrap，以及 control lease 的申请与释放。它不会调用 `scripts.run`、不会下发输入事件、不会输出 CDP/文件路径/Profile/Token。
+
+```bash
+CRAWSHRIMP_AGENT_L2=1 python scripts/agent-l2-experience-smoke.py \
+  --allow temu/goods_data \
+  --profile-ready \
+  --session-id '<active-agent-session>' \
+  --binding-id '<active-browser-binding>' \
+  --window-id '<electron-window-id>'
+```
+
+`CRAWSHRIMP_MAIN_TOKEN` 必须已在本地环境中可用，供 trusted Main-only lease 路径使用；不要把它写入命令历史、报告或聊天。默认报告位于 `docs/superpowers/verification/agent-l2-experience-report.json`，其 schema 为上表文件。
+
+结果统一为 `status: passed|blocked`，并用 `outcome` 区分 `passed`、`blocked_login`、`blocked_captcha`、`business_failure` 与 `agent_failure`。`blocked_login` 不是脚本失败。租约释放后需要由已有工作流显式确认恢复，因此通过的 L2 会记录 `resume_required: true`。
+
+## 6. 后续真机清单
+
+1. 由操作者确认已认证测试账号与目标后运行 L2；未确认时保持 L2 不执行。
+2. 重启 Electron（新 worker + backend）。
+3. 「导出 Temu 近7天商品数据」→ search/inspect/run → 预览展开 → 附件。
+4. 无脚本任务 → 探查说明 → 可选固化。
+5. 对导出文件「做分析报告」。

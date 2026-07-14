@@ -8,7 +8,10 @@ Also solidifies dual capabilities:
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import inspect
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +34,19 @@ from core.agent.tool_registry import build_tool_specs
 
 
 REPORT_PATH = Path("docs/superpowers/verification/2026-07-14-agent-full-catalog-matrix.json")
+L2_RUNNER_PATH = Path("scripts/agent-l2-experience-smoke.py")
+
+
+def load_l2_runner():
+    """Load the opt-in smoke runner without making the scripts directory a package."""
+    if not L2_RUNNER_PATH.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("agent_l2_experience_smoke", L2_RUNNER_PATH)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class FakeRuntimeBridge:
@@ -296,9 +312,22 @@ class FullCatalogMatrixTests(unittest.IsolatedAsyncioTestCase):
                     failures.append(f"{adapter_id}:{task_id}: {exc}")
                 rows.append(record)
 
+        browser_workspace_request_count = sum(
+            1
+            for event in self.store.list_events(self.turn["turn_id"], 0)
+            if (event.get("type") or event.get("event_type")) == "browser_workspace_request"
+        )
         report = {
+            "execution_kind": "fake_runtime",
             "catalog_size": len(self.catalog),
             "adapter_count": len({r["adapter_id"] for r in self.catalog}),
+            "parameter_fixture_source": {
+                "source": "declared_schema_matrix_fixture",
+                "helper": "core.agent.catalog_matrix.default_params_from_schema",
+                "synthetic_placeholder_prefix": "__agent_matrix__",
+                "represents_user_experience": False,
+            },
+            "browser_workspace_request_count": browser_workspace_request_count,
             "l0_search_ok": sum(1 for r in rows if r["search_ok"]),
             "l0_inspect_ok": sum(1 for r in rows if r["inspect_ok"]),
             "l1_run_ok": sum(1 for r in rows if r.get("run_ok")),
@@ -313,6 +342,11 @@ class FullCatalogMatrixTests(unittest.IsolatedAsyncioTestCase):
         REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
         REPORT_PATH.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+        fixture_source = report.get("parameter_fixture_source") or {}
+        self.assertEqual(report.get("execution_kind"), "fake_runtime")
+        self.assertEqual(fixture_source.get("source"), "declared_schema_matrix_fixture")
+        self.assertFalse(fixture_source.get("represents_user_experience"))
+        self.assertGreaterEqual(int(report.get("browser_workspace_request_count") or 0), len(self.catalog))
         self.assertEqual(report["l0_search_ok"], len(self.catalog), "L0 search incomplete:\n" + "\n".join(failures[:15]))
         self.assertEqual(report["l0_inspect_ok"], len(self.catalog), "L0 inspect incomplete:\n" + "\n".join(failures[:15]))
         self.assertEqual(report["l1_run_ok"], len(self.catalog), "L1 run incomplete:\n" + "\n".join(failures[:15]))
@@ -449,6 +483,83 @@ class DefaultParamsHelperTests(unittest.TestCase):
         self.assertEqual(params["mode"], "new")
         self.assertTrue(params["cloud_path"].startswith("__agent_matrix__"))
         self.assertTrue(params["item_codes"].startswith("__agent_matrix__"))
+
+
+class L2ExperienceSmokeTests(unittest.TestCase):
+    def test_l2_runner_blocks_missing_login_without_private_state_leakage(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner, "Task 8 requires scripts/agent-l2-experience-smoke.py")
+        with patch.dict(os.environ, {"CRAWSHRIMP_AGENT_L2": "1"}, clear=False):
+            result = runner.run_l2(profile_ready=False, allowlist=["temu/goods_data"])
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["reason"], "login_required")
+        self.assertNotIn("chrome-profile", json.dumps(result, ensure_ascii=False))
+
+    def test_l2_runner_uses_only_non_destructive_search_inspect_and_lease_checks(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner, "Task 8 requires scripts/agent-l2-experience-smoke.py")
+        parameters = inspect.signature(runner.run_l2).parameters
+        self.assertTrue(
+            {"client", "session_id", "binding_id", "window_id"} <= set(parameters),
+            "L2 runner must accept an injected Gateway client and the explicit active binding context",
+        )
+        if not {"client", "session_id", "binding_id", "window_id"} <= set(parameters):
+            return
+
+        class RecordingClient:
+            def __init__(self):
+                self.calls = []
+
+            def health(self):
+                self.calls.append("health")
+                return {"chrome": True, "runtime": {"profile_path": "/private/chrome-profile"}}
+
+            def search(self, adapter_id, task_id):
+                self.calls.append(f"search:{adapter_id}/{task_id}")
+                return {"search_token": "search-private"}
+
+            def inspect(self, search_token, adapter_id, task_id):
+                self.calls.append(f"inspect:{adapter_id}/{task_id}")
+                return {"capability_ref": "capability-private"}
+
+            def media_bootstrap(self, binding_id):
+                self.calls.append("media_bootstrap")
+                return {"target_generation": 7, "browser_ws_url": "ws://private-cdp"}
+
+            def request_control(self, binding_id, session_id, window_id, viewport_revision):
+                self.calls.append(f"request_control:{viewport_revision}")
+                return {"lease_id": "lease-private", "state": "active"}
+
+            def release_control(self, lease_id, binding_id, session_id, window_id):
+                self.calls.append("release_control")
+                return {"state": "released"}
+
+        client = RecordingClient()
+        with patch.dict(os.environ, {"CRAWSHRIMP_AGENT_L2": "1"}, clear=False):
+            result = runner.run_l2(
+                profile_ready=True,
+                allowlist=["temu/goods_data"],
+                client=client,
+                session_id="session-l2",
+                binding_id="bb_l2",
+                window_id="window-l2",
+            )
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["execution_kind"], "local_chrome")
+        self.assertEqual(result["checks"], ["preflight", "search_inspect", "browser_frame", "control_lease"])
+        self.assertEqual(
+            client.calls,
+            [
+                "health",
+                "search:temu/goods_data",
+                "inspect:temu/goods_data",
+                "media_bootstrap",
+                "request_control:7",
+                "release_control",
+            ],
+        )
+        self.assertNotIn("private", json.dumps(result, ensure_ascii=False))
+        self.assertNotIn("ws://", json.dumps(result, ensure_ascii=False))
 
 
 if __name__ == "__main__":

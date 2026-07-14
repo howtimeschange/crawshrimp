@@ -1,6 +1,14 @@
 {
+  "execution_kind": "fake_runtime",
   "catalog_size": 66,
   "adapter_count": 20,
+  "parameter_fixture_source": {
+    "source": "declared_schema_matrix_fixture",
+    "helper": "core.agent.catalog_matrix.default_params_from_schema",
+    "synthetic_placeholder_prefix": "__agent_matrix__",
+    "represents_user_experience": false
+  },
+  "browser_workspace_request_count": 132,
   "l0_search_ok": 66,
   "l0_inspect_ok": 66,
   "l1_run_ok": 66,

@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Crawshrimp Agent L2 Experience Report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "outcome", "execution_kind"],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["passed", "blocked"]
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["passed", "blocked_login", "blocked_captcha", "business_failure", "agent_failure"]
+    },
+    "reason": {
+      "type": "string",
+      "enum": [
+        "opt_in_required",
+        "allowlist_required",
+        "invalid_allowlist",
+        "login_required",
+        "gateway_client_required",
+        "lease_context_required",
+        "browser_not_ready",
+        "search_failed",
+        "inspect_failed",
+        "browser_frame_unavailable",
+        "control_lease_unavailable",
+        "control_release_failed",
+        "captcha_required",
+        "agent_preflight_failed",
+        "main_token_required",
+        "gateway_unavailable",
+        "gateway_invalid_response",
+        "model_required",
+        "turn_creation_failed",
+        "invalid_local_configuration"
+      ]
+    },
+    "execution_kind": {
+      "const": "local_chrome"
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["preflight", "search_inspect", "browser_frame", "control_lease"]
+      }
+    },
+    "checked_tasks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,79}/[A-Za-z0-9][A-Za-z0-9_-]{0,119}$"
+      }
+    },
+    "resume_required": {
+      "type": "boolean"
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "status": { "const": "passed" } } },
+      "then": { "required": ["checks", "checked_tasks", "resume_required"] },
+      "else": { "required": ["reason"] }
+    }
+  ]
+}
