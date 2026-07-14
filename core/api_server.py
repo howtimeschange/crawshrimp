@@ -5590,7 +5590,11 @@ async def lifespan(app: FastAPI):
 
     if owns_backend_instance:
         try:
-            await _get_agent_service().recover_prepared_intents()
+            agent = _get_agent_service()
+            await agent.recover_prepared_intents()
+            recovered_turns = agent.recover_interrupted_turns()
+            if hasattr(recovered_turns, "__await__"):
+                await recovered_turns
         except Exception:
             app.state.owns_backend_instance = False
             instance_lock.close()

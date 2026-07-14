@@ -33,6 +33,7 @@ const { createUpdateCheckScheduler } = require('./updateCheckScheduler')
 const { evaluateUpdatePlatform, resolveUpdateFeedUrl } = require('./updatePlatform')
 const { createAgentWorkerSupervisor } = require('./agentWorkerSupervisor')
 const { buildAgentWorkerEnv } = require('./agentWorkerProcess')
+const { startAgentTurn } = require('./agentStartTurn')
 const { createProtectAgentEventsForRenderer } = require('./agentEventsMain')
 const { buildPublicDesktopStatus, buildPublicLaunchChromeResult } = require('./desktopStatus')
 const { BrowserMediaManager, resolveTargetWebSocket } = require('./browserMediaManager')
@@ -2429,27 +2430,12 @@ secureHandle('agent:create-session', async (_, payload = {}) => {
 
 secureHandle('agent:start-turn', async (_, sessionId, payload = {}) => {
   const run = async () => {
-    const body = assertPlainObject(payload, 'payload')
-    const safeSessionId = assertShortText(sessionId, 'sessionId', 160)
-    const model = assertPlainObject(body.model || { provider_id: '1xm', model_id: 'gpt-5.6-terra' }, 'model')
-    const turn = await apiCall('POST', '/agent/turns', {
-      session_id: safeSessionId,
-      content: assertShortText(body.content || body.message || 'start', 'content', 20000),
-      mode: String(body.mode || 'auto'),
-      model,
-      attachment_ids: Array.isArray(body.attachment_ids) ? body.attachment_ids.map(item => String(item || '').trim()).filter(Boolean) : [],
-    })
-    const processId = crypto.randomUUID()
-    const issued = await apiCall('POST', `/agent/turns/${encodeURIComponent(turn.turn_id)}/worker-token`, {
-      process_id: processId,
-      expires_in: 300,
-    })
-    await agentWorkerSupervisor.startTurn(turn.turn_id, {
-      messages: Array.isArray(body.messages) ? body.messages : [{ role: 'user', content: turn.content }],
-      gatewayUrl: `http://127.0.0.1:${apiPort}`,
-      workerToken: issued.token,
-    })
-    return { ...turn, worker: agentWorkerSupervisor.diagnostics() }
+    return startAgentTurn({
+      apiCall,
+      agentWorkerSupervisor,
+      apiPort,
+      randomUUID: () => crypto.randomUUID(),
+    }, sessionId, payload)
   }
   const queued = agentTurnStartQueue.then(run, run)
   agentTurnStartQueue = queued.catch(() => {})

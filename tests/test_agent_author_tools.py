@@ -597,6 +597,22 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(task, timeout=1)
         self.assertFalse(self._runtime_adapter_dir("product-interrupt-agent").exists())
 
+    async def test_startup_recovery_terminalizes_pending_install_approval_before_late_allow(self):
+        draft = await self._draft_valid_adapter("product-recovered-agent")
+        task, approval = await self._start_install(draft, call_id="call-install-product-recovered", idem="idem-install-product-recovered")
+
+        recovered = await self.service.recover_interrupted_turns()
+
+        self.assertEqual([item["turn_id"] for item in recovered], [self.turn["turn_id"]])
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "interrupted")
+        self.assertNotIn(approval["approval_id"], self.service._approval_waiters)
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "interrupted")
+        with self.assertRaises(ApprovalStateConflict):
+            await self.service.decide_approval(approval["approval_id"], "allow_once")
+        with self.assertRaisesRegex(RuntimeError, "backend_restarted"):
+            await asyncio.wait_for(task, timeout=1)
+        self.assertFalse(self._runtime_adapter_dir("product-recovered-agent").exists())
+
 
 class AgentAuthorToolServiceTests(unittest.TestCase):
     def setUp(self):

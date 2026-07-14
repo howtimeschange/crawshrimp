@@ -1090,7 +1090,7 @@ class AgentStore:
                 """
                 SELECT *
                 FROM agent_turns
-                WHERE status IN ('queued', 'running')
+                WHERE status IN ('queued', 'running', 'awaiting_approval')
                 ORDER BY created_at ASC
                 """
             ).fetchall()
@@ -1107,6 +1107,7 @@ class AgentStore:
                     """,
                     (json.dumps(checkpoint, ensure_ascii=False), now, row["turn_id"]),
                 )
+                self.revoke_worker_tokens_for_turn(row["turn_id"], conn=conn)
                 self.append_event(
                     row["turn_id"],
                     "turn_status",

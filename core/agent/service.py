@@ -159,8 +159,16 @@ class AgentService:
     def list_events(self, turn_id: str, after_sequence: int = 0) -> list[dict]:
         return self.store.list_events(turn_id, after_sequence)
 
-    def recover_interrupted_turns(self) -> list[dict]:
-        return self.store.recover_interrupted_turns()
+    async def recover_interrupted_turns(self) -> list[dict]:
+        recovered = self.store.recover_interrupted_turns()
+        for turn in recovered:
+            self._terminalize_pending_adapter_install_approvals_for_turn(
+                turn["turn_id"],
+                "interrupted",
+                "backend_restarted",
+            )
+            self.attachments.cleanup_terminal_turn(turn["turn_id"])
+        return recovered
 
     def list_active_turns(self) -> list[dict]:
         return self.store.list_active_turns()

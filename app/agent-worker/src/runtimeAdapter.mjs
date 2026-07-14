@@ -19,6 +19,8 @@ const FORBIDDEN_TOOL_NAMES = new Set([
   'pi_coding_agent',
 ])
 const TOOL_ROUND_LIMIT = 12
+const ATTACHMENT_TEXT_LIMIT = 64 * 1024
+const ATTACHMENT_TOTAL_TEXT_LIMIT = 256 * 1024
 
 function normalizeToolName(name) {
   return String(name || '').normalize('NFKC').trim().toLowerCase()
@@ -122,6 +124,55 @@ function validateAttachmentRef(ref = {}, turnId = '') {
   }
 }
 
+function providerAcceptsImages(provider = {}) {
+  const caps = provider.input_capabilities || provider.inputCapabilities || provider.capabilities || {}
+  return caps.images === true || caps.image === true || caps.vision === true || /vision|image/i.test(String(provider.model || provider.model_id || ''))
+}
+
+function boundedTextBlock(name, text, { truncated = false } = {}) {
+  const prefix = name ? `附件 ${name}:\n` : '附件:\n'
+  return { type: 'text', text: `${prefix}${text || '(无可用文本内容)'}${truncated ? '\n[内容已截断]' : ''}` }
+}
+
+async function materializeAttachmentMessages({ messages, attachments, readAttachment, provider }) {
+  if (!attachments.length) return Array.isArray(messages) ? messages : []
+  const blocks = []
+  let totalTextBytes = 0
+  const allowImages = providerAcceptsImages(provider)
+  for (const attachment of attachments) {
+    const name = attachment.sanitized_name || attachment.attachment_id
+    try {
+      const remaining = Math.max(0, ATTACHMENT_TOTAL_TEXT_LIMIT - totalTextBytes)
+      const inspected = await readAttachment(attachment.attachment_id, {
+        maxBytes: Math.min(attachment.read.max_bytes || ATTACHMENT_TEXT_LIMIT, ATTACHMENT_TEXT_LIMIT, remaining || ATTACHMENT_TEXT_LIMIT),
+      })
+      const content = inspected?.content && typeof inspected.content === 'object' ? inspected.content : {}
+      const kind = String(content.kind || '')
+      if (kind === 'image' && allowImages && content.data) {
+        blocks.push({ type: 'image', data: String(content.data), mimeType: String(content.mimeType || content.mime || attachment.media_type || 'image/png') })
+        continue
+      }
+      if (kind === 'image' && content.data) {
+        blocks.push(boundedTextBlock(name, `图片附件 ${name} 已省略；当前模型不声明图片输入能力。`))
+        continue
+      }
+      const text = String(content.text || content.preview || content.error || '')
+      const allowed = Math.max(0, ATTACHMENT_TOTAL_TEXT_LIMIT - totalTextBytes)
+      const clipped = text.slice(0, allowed)
+      totalTextBytes += Buffer.byteLength(clipped, 'utf8')
+      blocks.push(boundedTextBlock(name, clipped, { truncated: Boolean(content.truncated) || clipped.length < text.length }))
+    } catch (error) {
+      blocks.push(boundedTextBlock(name, `附件读取失败：${String(error?.message || error || 'unknown error').slice(0, 160)}`))
+    }
+  }
+  const base = (Array.isArray(messages) ? messages : []).filter(message => message?.role !== 'user' || String(message.content || '').trim())
+  const firstUser = (Array.isArray(messages) ? messages : []).find(message => message?.role === 'user' && String(message.content || '').trim())
+  const content = []
+  if (firstUser) content.push({ type: 'text', text: String(firstUser.content || '') })
+  content.push(...blocks)
+  return [{ role: 'user', content }, ...base.filter(message => message !== firstUser)]
+}
+
 export function adaptProviderPayload(provider, payload) {
   const compat = provider?.compat || {}
   if (compat.tool_choice_style !== 'flat_name') return payload
@@ -175,10 +226,16 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       return gateway.inspectAttachment(ref.attachment_id, { maxBytes, endpoint: ref.read.endpoint })
     }
     try {
+      const materializedMessages = await materializeAttachmentMessages({
+        messages,
+        attachments: safeBootstrap.attachments,
+        readAttachment,
+        provider: safeBootstrap.provider,
+      })
       while (!state.aborted) {
         const stream = provider.stream({
           model: safeBootstrap.provider,
-          messages,
+          messages: materializedMessages,
           tools: safeBootstrap.tools,
           toolResults: [...toolResults],
           attachments: safeBootstrap.attachments,

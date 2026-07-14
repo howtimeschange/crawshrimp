@@ -222,6 +222,7 @@ class ProviderService:
             "networkProfile": provider.get("network_profile", "internet"),
             "compat": provider.get("compat") or {},
             "models": provider.get("models") or [],
+            "input_capabilities": self._input_capabilities_for_model(provider, str(model_id or "")),
         }
         runtime["networkRoute"] = resolve_provider_route(
             provider["base_url"],
@@ -351,12 +352,25 @@ class ProviderService:
             return list(EXPECTED_1XM_MODELS)
         return remote_models
 
+    def _input_capabilities_for_model(self, provider: dict, model_id: str) -> dict:
+        for model in provider.get("models") or []:
+            if str(model.get("id") or "") != str(model_id or ""):
+                continue
+            caps = model.get("input_capabilities") or model.get("inputCapabilities") or {}
+            if isinstance(caps, dict):
+                return {"text": True, "images": bool(caps.get("images") or caps.get("image") or caps.get("vision"))}
+            inputs = model.get("input") or []
+            if isinstance(inputs, list):
+                return {"text": True, "images": any(str(item).lower() in {"image", "images", "vision"} for item in inputs)}
+        return {"text": True, "images": provider.get("id") == "1xm"}
+
     def _model_infos_for_refresh(self, provider_id: str, model_ids: list[str], remote_models: set[str]) -> list[dict]:
         if provider_id == "1xm":
             return [
                 {
                     "id": model_id,
                     "supports_tools": True,
+                    "input_capabilities": {"text": True, "images": True},
                     "verified": True,
                     "available": model_id in remote_models,
                 }
@@ -375,5 +389,13 @@ class ProviderService:
             "network_profile": "internet",
             "compat": {"tool_choice_style": "flat_name"},
             "models_source": "list_endpoint",
-            "models": [{"id": model_id, "supports_tools": True, "verified": True} for model_id in EXPECTED_1XM_MODELS],
+            "models": [
+                {
+                    "id": model_id,
+                    "supports_tools": True,
+                    "input_capabilities": {"text": True, "images": True},
+                    "verified": True,
+                }
+                for model_id in EXPECTED_1XM_MODELS
+            ],
         }

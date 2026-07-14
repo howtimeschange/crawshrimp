@@ -99,6 +99,7 @@ test('configureProviders consumes the Gateway bootstrap runtime config and selec
       apiProtocol: 'openai-completions',
       networkProfile: 'internet',
       compat: { tool_choice_style: 'flat_name' },
+      input_capabilities: { text: true, images: true },
       credentialRef: 'credential-1xm',
     },
     credentials: [{
@@ -113,6 +114,7 @@ test('configureProviders consumes the Gateway bootstrap runtime config and selec
   const onexmModel = onexmModels.getModel('1xm', 'gpt-5.6-terra')
   assert.equal(onexmModel.baseUrl, 'https://api.1xm.ai/v1')
   assert.deepEqual(onexmModel.compat, { tool_choice_style: 'flat_name' })
+  assert.deepEqual(onexmModel.input, ['text', 'image'])
   assert.deepEqual(
     await onexmModels.providers.get('1xm').auth.apiKey.resolve(),
     { auth: { apiKey: 'sk-onexm-secret' } },
@@ -128,6 +130,7 @@ test('configureProviders consumes the Gateway bootstrap runtime config and selec
       apiProtocol: 'openai-completions',
       networkProfile: 'local',
       compat: { tool_choice_style: 'openai_nested' },
+      input_capabilities: { text: true, images: false },
       credentialRef: 'credential-custom_runtime',
     },
     credentials: [{
@@ -140,6 +143,7 @@ test('configureProviders consumes the Gateway bootstrap runtime config and selec
   })
   const customModels = configureProviders([{ ...custom.provider, credential: custom.selectedCredential }])
   assert.equal(customModels.getModel('custom_runtime', 'custom-model').baseUrl, 'http://127.0.0.1:11434/v1')
+  assert.deepEqual(customModels.getModel('custom_runtime', 'custom-model').input, ['text'])
   assert.deepEqual(
     await customModels.providers.get('custom_runtime').auth.apiKey.resolve(),
     { auth: { apiKey: 'sk-custom-secret' } },

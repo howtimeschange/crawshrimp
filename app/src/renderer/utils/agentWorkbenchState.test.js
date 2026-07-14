@@ -151,6 +151,24 @@ test('queued turn update projects one accepted user message after start succeeds
   }])
 })
 
+test('queued turn update projects deterministic attachment-only user message', () => {
+  const state = selectAgentSession(emptyAgentWorkbenchState(), 'session-a')
+
+  const next = applyTurnQueued(
+    state,
+    'session-a',
+    { turn_id: 'turn-attachments', status: 'queued', attachment_summary: { count: 2 } },
+    '',
+  )
+
+  assert.deepEqual(next.sessions['session-a'].messages, [{
+    id: 'user-turn-attachments',
+    role: 'user',
+    text: '已发送 2 个附件',
+    sequence: 0,
+  }])
+})
+
 test('start turn DTO is structured-cloneable and only carries allowed primitive fields', () => {
   const reactiveLikeState = {
     mode: 'auto',

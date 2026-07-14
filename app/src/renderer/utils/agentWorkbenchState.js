@@ -120,7 +120,8 @@ export function applyTurnQueued(state, sessionId, turn = {}, userContent) {
   const current = cloneSession(sessions[safeSessionId] || createSessionState(safeSessionId))
   current.turnId = String(turn.turn_id || turn.turnId || current.turnId || '')
   current.runStatus = String(turn.status || turn.state || 'queued')
-  const text = String(userContent || '').trim()
+  const attachmentCount = Math.max(0, Number(turn.attachment_summary?.count || turn.attachmentSummary?.count || 0) || 0)
+  const text = String(userContent || '').trim() || (attachmentCount > 0 ? `已发送 ${attachmentCount} 个附件` : '')
   if (text && current.turnId) {
     const id = `user-${current.turnId}`
     if (!current.messages.some(message => message.id === id)) {

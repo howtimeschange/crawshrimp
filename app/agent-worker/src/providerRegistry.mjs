@@ -8,6 +8,7 @@ function normalizeOrigin(value) {
 function normalizeModel(providerConfig) {
   const modelId = providerConfig.model || providerConfig.modelId || providerConfig.id
   const baseUrl = providerConfig.baseUrl || providerConfig.base_url
+  const inputCapabilities = providerConfig.input_capabilities || providerConfig.inputCapabilities || {}
   if (!modelId) throw new Error('Provider model is required')
   return {
     id: modelId,
@@ -16,7 +17,7 @@ function normalizeModel(providerConfig) {
     provider: providerConfig.id,
     baseUrl,
     reasoning: Boolean(providerConfig.reasoning),
-    input: providerConfig.input || ['text'],
+    input: providerConfig.input || (inputCapabilities.images ? ['text', 'image'] : ['text']),
     cost: providerConfig.cost || { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: providerConfig.contextWindow || 128000,
     maxTokens: providerConfig.maxTokens || 32000,

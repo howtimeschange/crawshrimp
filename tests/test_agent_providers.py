@@ -53,6 +53,28 @@ class AgentProviderTests(unittest.TestCase):
         self.assertEqual([model["id"] for model in onexm["models"]], EXPECTED_1XM_MODELS)
         self.assertEqual(self.service.default_model_ref(), DEFAULT_AGENT_MODEL_REF)
 
+    def test_runtime_provider_declares_image_input_only_for_capable_models(self):
+        self.service.store_credential("1xm", "sk-unit-secret")
+        onexm = self.service.runtime_provider_for_worker("1xm", "gpt-5.6-terra")["provider"]
+
+        self.assertEqual(onexm["input_capabilities"], {"text": True, "images": True})
+
+        self.store.upsert_agent_provider_config("custom", {
+            "id": "custom",
+            "type": "openai_compatible",
+            "display_name": "Custom",
+            "enabled": True,
+            "base_url": "https://custom.example/v1",
+            "api_protocol": "openai-completions",
+            "network_profile": "internet",
+            "models_source": "manual",
+            "models": [{"id": "text-only"}],
+        })
+        self.service.store_credential("custom", "sk-custom-secret")
+        custom = self.service.runtime_provider_for_worker("custom", "text-only")["provider"]
+
+        self.assertEqual(custom["input_capabilities"], {"text": True, "images": False})
+
     def test_builtin_1xm_upsert_is_rejected_and_persisted_override_is_ignored(self):
         override = {
             "id": "1xm",

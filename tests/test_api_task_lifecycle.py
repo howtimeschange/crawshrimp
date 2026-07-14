@@ -479,6 +479,41 @@ class ApiTaskLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(calls, ["init_db", "recover", "lock.close"])
 
+    async def test_lifespan_recovers_prepared_intents_before_orphaned_agent_turns(self):
+        calls = []
+
+        class FakeLock:
+            acquired = True
+
+            def close(self):
+                calls.append("lock.close")
+
+        class FakeAgentService:
+            async def recover_prepared_intents(self):
+                calls.append("recover_prepared")
+                return []
+
+            async def recover_interrupted_turns(self):
+                calls.append("recover_turns")
+                return []
+
+        with patch("core.api_server.data_sink.init_db", side_effect=lambda: calls.append("init_db")):
+            with patch("core.api_server._acquire_backend_instance_lock", return_value=FakeLock(), create=True):
+                with patch("core.api_server._get_agent_service", return_value=FakeAgentService()):
+                    with patch("core.api_server.data_sink.list_active_runs", return_value=[]):
+                        with patch("core.api_server.data_sink.stop_orphaned_active_runs", return_value=0):
+                            with patch("core.api_server.adapter_loader.iter_manifest_dirs", return_value=[]):
+                                with patch("core.api_server.adapter_loader.scan_all"):
+                                    with patch("core.api_server.ensure_knowledge_index"):
+                                        with patch("core.api_server.adapter_loader.list_all", return_value=[]):
+                                            with patch("core.api_server.sched_module.start"):
+                                                with patch("core.api_server.sched_module.shutdown"):
+                                                    async with api_server.lifespan(api_server.app):
+                                                        calls.append("yielded")
+
+        self.assertEqual(calls[:3], ["init_db", "recover_prepared", "recover_turns"])
+        self.assertIn("yielded", calls)
+
     async def test_lifespan_skips_inaccessible_builtin_adapter_entry(self):
         calls = []
 

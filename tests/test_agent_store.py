@@ -65,20 +65,32 @@ class AgentStoreTests(unittest.TestCase):
         session = store.create_session("auto", ModelRef(provider_id="codex", model_id="gpt-5"))
         queued = store.create_turn(session["session_id"], "queued", "auto", session["model_ref"])
         running = store.create_turn(session["session_id"], "running", "auto", session["model_ref"])
+        awaiting = store.create_turn(session["session_id"], "awaiting", "auto", session["model_ref"])
         completed = store.create_turn(session["session_id"], "completed", "auto", session["model_ref"])
         store.transition_turn(running["turn_id"], {"queued"}, "running", {"worker_generation": "w1"})
+        store.transition_turn(awaiting["turn_id"], {"queued"}, "awaiting_approval", {"approval_id": "approval-old"})
         store.transition_turn(completed["turn_id"], {"queued"}, "completed", {"ok": True})
+        store.save_worker_token("queued-token", session["session_id"], queued["turn_id"], "worker-queued")
+        store.save_worker_token("running-token", session["session_id"], running["turn_id"], "worker-running")
+        store.save_worker_token("awaiting-token", session["session_id"], awaiting["turn_id"], "worker-awaiting")
         store.close()
 
         reopened = AgentStore(self.db_path)
         recovered = reopened.recover_interrupted_turns()
 
-        self.assertEqual({item["turn_id"] for item in recovered}, {queued["turn_id"], running["turn_id"]})
+        self.assertEqual({item["turn_id"] for item in recovered}, {queued["turn_id"], running["turn_id"], awaiting["turn_id"]})
         self.assertEqual(reopened.get_turn(queued["turn_id"])["status"], "interrupted")
         self.assertEqual(reopened.get_turn(running["turn_id"])["status"], "interrupted")
+        self.assertEqual(reopened.get_turn(awaiting["turn_id"])["status"], "interrupted")
         self.assertEqual(reopened.get_turn(completed["turn_id"])["status"], "completed")
         self.assertEqual(reopened.list_events(queued["turn_id"], 1)[-1]["payload"]["status"], "interrupted")
         self.assertEqual(reopened.list_events(running["turn_id"], 2)[-1]["payload"]["status"], "interrupted")
+        self.assertEqual(reopened.list_events(awaiting["turn_id"], 2)[-1]["payload"]["status"], "interrupted")
+        self.assertEqual(reopened.list_active_turns(), [])
+        for token, turn in [("queued-token", queued), ("running-token", running), ("awaiting-token", awaiting)]:
+            with self.assertRaisesRegex(PermissionError, "revoked"):
+                reopened.validate_worker_token(token, turn["turn_id"])
+        self.assertEqual(reopened.recover_interrupted_turns(), [])
 
     def test_idempotency_key_is_dispatched_once_across_store_connections(self):
         store = AgentStore(self.db_path)
