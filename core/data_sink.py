@@ -295,6 +295,28 @@ def init_db():
         _ensure_column(conn, "browser_child_targets", "claimed_at", "TEXT")
         _ensure_column(conn, "browser_child_targets", "closed_at", "TEXT")
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS browser_control_leases (
+                lease_id TEXT PRIMARY KEY,
+                binding_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                window_id TEXT NOT NULL,
+                viewport_revision INTEGER NOT NULL,
+                issued_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                state TEXT NOT NULL,
+                released_at TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_active_browser_control_lease
+            ON browser_control_leases(binding_id)
+            WHERE state = 'active'
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_browser_control_leases_binding
+            ON browser_control_leases(binding_id, state, expires_at)
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS ai_image_jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_uid TEXT NOT NULL UNIQUE,

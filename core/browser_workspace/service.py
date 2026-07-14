@@ -8,7 +8,8 @@ import subprocess
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from math import isfinite
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -65,6 +66,22 @@ class BindingAllocationError(BrowserWorkspaceError):
 
 class ApprovalEvidenceCaptureError(BrowserWorkspaceError):
     code = "approval_evidence_capture_error"
+
+
+class BrowserControlLeaseDenied(BrowserWorkspaceError):
+    code = "browser_control_lease_denied"
+
+
+class BrowserControlLeaseExpired(BrowserWorkspaceError):
+    code = "browser_control_lease_expired"
+
+
+class BrowserControlLeaseConflict(BrowserWorkspaceError):
+    code = "browser_control_lease_conflict"
+
+
+class BrowserControlInputRejected(BrowserWorkspaceError):
+    code = "browser_control_input_rejected"
 
 
 @dataclass(frozen=True)
@@ -151,10 +168,27 @@ class ProcessIdentityVerifier:
 
 
 class BrowserRuntimeService:
-    def __init__(self, store: BrowserBindingStore | None = None, process_verifier=None, cdp_client=None):
+    CONTROL_METHODS = {
+        "Input.dispatchMouseEvent",
+        "Input.dispatchKeyEvent",
+        "Input.dispatchWheelEvent",
+        "Input.insertText",
+    }
+
+    def __init__(
+        self,
+        store: BrowserBindingStore | None = None,
+        process_verifier=None,
+        cdp_client=None,
+        *,
+        control_session_authorizer=None,
+        now=None,
+    ):
         self.store = store or BrowserBindingStore()
         self.process_verifier = process_verifier or (lambda identity: ProcessIdentityVerifier().verify(identity))
         self.cdp_client = cdp_client
+        self.control_session_authorizer = control_session_authorizer
+        self.now = now or (lambda: datetime.now(timezone.utc))
 
     def ensure_runtime(self, identity: ManagedRuntimeIdentity) -> dict:
         self._validate_identity(identity, self.process_verifier)
@@ -398,6 +432,134 @@ class BrowserRuntimeService:
         if not row:
             raise BindingStaleGeneration("browser binding is not in the active runtime generation")
         return self.store.row_to_private_bootstrap(row)
+
+    def request_control(
+        self,
+        binding_id: str,
+        *,
+        session_id: str,
+        window_id: str,
+        viewport_revision: int,
+        lease_seconds: int = 90,
+    ) -> dict:
+        binding = self.get_current(binding_id)
+        safe_session_id = str(session_id or "").strip()
+        safe_window_id = str(window_id or "").strip()
+        safe_revision = int(viewport_revision or 0)
+        if not safe_session_id or not safe_window_id or safe_revision <= 0:
+            raise BrowserControlLeaseDenied("browser control owner is invalid")
+        if self.control_session_authorizer is not None and not self.control_session_authorizer(binding, safe_session_id):
+            raise BrowserControlLeaseDenied("browser control session does not own this binding")
+        issued = self.now()
+        if issued.tzinfo is None:
+            issued = issued.replace(tzinfo=timezone.utc)
+        duration = max(5, min(int(lease_seconds or 90), 300))
+        issued_at = issued.astimezone(timezone.utc).isoformat()
+        expires_at = (issued + timedelta(seconds=duration)).astimezone(timezone.utc).isoformat()
+        row = self.store.issue_control_lease(
+            binding_id=binding.binding_id,
+            session_id=safe_session_id,
+            window_id=safe_window_id,
+            viewport_revision=safe_revision,
+            issued_at=issued_at,
+            expires_at=expires_at,
+        )
+        if not row:
+            raise BrowserControlLeaseConflict("browser binding already has an active control lease")
+        return self._public_control_lease(row)
+
+    def validate_control_input(
+        self,
+        lease_id: str,
+        *,
+        binding_id: str,
+        session_id: str,
+        window_id: str,
+        viewport_revision: int,
+        method: str,
+        params: dict,
+        viewport: dict,
+    ) -> dict:
+        now = self.now()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        row = self.store.get_current_control_lease(str(lease_id or ""), now.astimezone(timezone.utc).isoformat())
+        if not row:
+            raise BrowserControlLeaseDenied("browser control lease was not found")
+        if row["state"] == "expired":
+            raise BrowserControlLeaseExpired("browser control lease has expired")
+        if row["state"] != "active":
+            raise BrowserControlLeaseDenied("browser control lease is not active")
+        if (
+            row["binding_id"] != str(binding_id or "")
+            or row["session_id"] != str(session_id or "")
+            or row["window_id"] != str(window_id or "")
+            or int(row["viewport_revision"] or 0) != int(viewport_revision or 0)
+        ):
+            raise BrowserControlLeaseDenied("browser control lease owner or viewport does not match")
+        binding = self.get_current(str(binding_id or ""))
+        if binding.state != "human_controlled":
+            raise BrowserControlLeaseDenied("browser binding is not under user control")
+        if self.control_session_authorizer is not None and not self.control_session_authorizer(binding, str(session_id or "")):
+            raise BrowserControlLeaseDenied("browser control session does not own this binding")
+        safe_method = str(method or "")
+        if safe_method not in self.CONTROL_METHODS:
+            raise BrowserControlInputRejected("browser control method is not allowed")
+        if not isinstance(params, dict):
+            raise BrowserControlInputRejected("browser control parameters are invalid")
+        self._validate_control_coordinates(safe_method, params, viewport)
+        return self._public_control_lease(row)
+
+    def release_control(
+        self,
+        lease_id: str,
+        binding_id: str,
+        *,
+        session_id: str,
+        window_id: str,
+    ) -> dict:
+        now = self.now()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        row = self.store.release_control_lease(
+            str(lease_id or ""),
+            binding_id=str(binding_id or ""),
+            session_id=str(session_id or ""),
+            window_id=str(window_id or ""),
+            now=now.astimezone(timezone.utc).isoformat(),
+        )
+        if not row or row.get("owner_mismatch"):
+            raise BrowserControlLeaseDenied("browser control lease owner does not match")
+        return self._public_control_lease(row)
+
+    @classmethod
+    def _validate_control_coordinates(cls, method: str, params: dict, viewport: dict) -> None:
+        if method not in {"Input.dispatchMouseEvent", "Input.dispatchWheelEvent"}:
+            return
+        if not isinstance(viewport, dict):
+            raise BrowserControlInputRejected("browser viewport is invalid")
+        try:
+            width = float(viewport.get("width"))
+            height = float(viewport.get("height"))
+            x = float(params.get("x"))
+            y = float(params.get("y"))
+        except (TypeError, ValueError):
+            raise BrowserControlInputRejected("browser input coordinates are invalid") from None
+        if not all(isfinite(value) for value in (width, height, x, y)) or width <= 0 or height <= 0:
+            raise BrowserControlInputRejected("browser input coordinates are invalid")
+        if x < 0 or y < 0 or x > width or y > height:
+            raise BrowserControlInputRejected("browser input coordinates are outside the current viewport")
+
+    @staticmethod
+    def _public_control_lease(row: dict) -> dict:
+        return {
+            "lease_id": str(row.get("lease_id") or ""),
+            "browser_binding_id": str(row.get("binding_id") or ""),
+            "viewport_revision": int(row.get("viewport_revision") or 0),
+            "issued_at": str(row.get("issued_at") or ""),
+            "expires_at": str(row.get("expires_at") or ""),
+            "state": str(row.get("state") or ""),
+        }
 
     def release_binding(self, binding_id: str, owner: str) -> BrowserBinding:
         row = self.store.release_binding(binding_id, owner)

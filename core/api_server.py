@@ -77,6 +77,7 @@ from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeI
 from core.browser_workspace.concurrency import BrowserConcurrencyBusy, BrowserConcurrencyPolicy, RunConcurrency
 from core.browser_workspace.service import (
     ApprovalEvidenceCaptureError,
+    BrowserControlLeaseDenied,
     BindingNotFound,
     BindingNotActive,
     BindingNotOwned,
@@ -5798,6 +5799,33 @@ class BrowserRuntimeInvalidateRequest(BaseModel):
     old_generation: str
 
 
+class BrowserControlLeaseRequest(BaseModel):
+    session_id: str
+    window_id: str
+    viewport_revision: int
+    lease_seconds: int = 90
+
+
+class BrowserControlInputRequest(BaseModel):
+    binding_id: str
+    session_id: str
+    window_id: str
+    viewport_revision: int
+    method: str
+    params: dict = Field(default_factory=dict)
+    viewport: dict = Field(default_factory=dict)
+
+
+class BrowserControlReleaseRequest(BaseModel):
+    binding_id: str
+    session_id: str
+    window_id: str
+
+
+class BrowserRealWindowHandoffRequest(BaseModel):
+    reason: str
+
+
 WORKER_TOKEN_HEADER = "x-crawshrimp-worker-token"
 
 
@@ -5825,6 +5853,21 @@ def _browser_workspace_http_error(exc: BrowserWorkspaceError) -> HTTPException:
     elif isinstance(exc, ApprovalEvidenceCaptureError):
         status = 409
     return HTTPException(status_code=status, detail={"code": exc.code, "message": str(exc)})
+
+
+def _agent_session_owns_browser_binding(binding_id: str, session_id: str) -> bool:
+    safe_binding_id = str(binding_id or "").strip()
+    safe_session_id = str(session_id or "").strip()
+    if not safe_binding_id or not safe_session_id:
+        return False
+    try:
+        return bool(_get_agent_service().store.get_active_prepared_intent_for_binding_session(
+            safe_binding_id,
+            safe_session_id,
+        ))
+    except Exception:
+        logger.debug("browser control session lookup failed", exc_info=True)
+        return False
 
 
 @app.post("/browser/runtime/ensure")
@@ -5883,9 +5926,84 @@ def browser_binding_media_bootstrap(binding_id: str, _: None = Depends(require_m
         raise _browser_workspace_http_error(exc) from exc
 
 
-@app.post("/browser/bindings/{binding_id}/real-window-handoff")
-def browser_binding_real_window_handoff(binding_id: str, _: None = Depends(require_main_token)):
+@app.post("/browser/bindings/{binding_id}/control-lease")
+def request_browser_control_lease(
+    binding_id: str,
+    req: BrowserControlLeaseRequest,
+    _: None = Depends(require_main_token),
+):
     try:
+        if not _agent_session_owns_browser_binding(binding_id, req.session_id):
+            raise BrowserControlLeaseDenied("browser control session does not own this binding")
+        binding = browser_workspace.get_current(binding_id)
+        jid = _run_jid(binding.adapter_id, binding.task_id, binding.instance_uid)
+        pause_result = _pause_run_jid(jid)
+        pause_status = str((pause_result or {}).get("status") or "").strip()
+        if pause_status not in {"paused", "pausing"}:
+            raise BrowserControlLeaseDenied("binding owner run did not enter paused state")
+        return browser_workspace.request_control(
+            binding_id,
+            session_id=req.session_id,
+            window_id=req.window_id,
+            viewport_revision=req.viewport_revision,
+            lease_seconds=req.lease_seconds,
+        )
+    except BrowserWorkspaceError as exc:
+        raise _browser_workspace_http_error(exc) from exc
+
+
+@app.post("/browser/control-leases/{lease_id}/authorize-input")
+def authorize_browser_control_input(
+    lease_id: str,
+    req: BrowserControlInputRequest,
+    _: None = Depends(require_main_token),
+):
+    try:
+        if not _agent_session_owns_browser_binding(req.binding_id, req.session_id):
+            raise BrowserControlLeaseDenied("browser control session does not own this binding")
+        return browser_workspace.validate_control_input(
+            lease_id,
+            binding_id=req.binding_id,
+            session_id=req.session_id,
+            window_id=req.window_id,
+            viewport_revision=req.viewport_revision,
+            method=req.method,
+            params=req.params,
+            viewport=req.viewport,
+        )
+    except BrowserWorkspaceError as exc:
+        raise _browser_workspace_http_error(exc) from exc
+
+
+@app.post("/browser/control-leases/{lease_id}/release")
+def release_browser_control_lease(
+    lease_id: str,
+    req: BrowserControlReleaseRequest,
+    _: None = Depends(require_main_token),
+):
+    try:
+        if not _agent_session_owns_browser_binding(req.binding_id, req.session_id):
+            raise BrowserControlLeaseDenied("browser control session does not own this binding")
+        released = browser_workspace.release_control(
+            lease_id,
+            req.binding_id,
+            session_id=req.session_id,
+            window_id=req.window_id,
+        )
+        return {**released, "resume_required": True}
+    except BrowserWorkspaceError as exc:
+        raise _browser_workspace_http_error(exc) from exc
+
+
+@app.post("/browser/bindings/{binding_id}/real-window-handoff")
+def browser_binding_real_window_handoff(
+    binding_id: str,
+    req: BrowserRealWindowHandoffRequest,
+    _: None = Depends(require_main_token),
+):
+    try:
+        if str(req.reason or "").strip() not in {"file_chooser", "os_permission", "captcha", "complex_ime", "site_blocked"}:
+            raise HTTPException(status_code=400, detail="unsupported browser takeover reason")
         bootstrap = browser_workspace.media_bootstrap(binding_id)
         jid = _run_jid(
             str(bootstrap.get("adapter_id") or ""),
@@ -5903,7 +6021,7 @@ def browser_binding_real_window_handoff(binding_id: str, _: None = Depends(requi
             or str(current.get("target_id") or "") != str(bootstrap.get("target_id") or "")
         ):
             raise HTTPException(status_code=409, detail="browser binding changed during handoff")
-        return {**current, "pause_status": pause_status}
+        return {**current, "pause_status": pause_status, "takeover_reason": str(req.reason)}
     except BrowserWorkspaceError as exc:
         raise _browser_workspace_http_error(exc) from exc
 

@@ -323,12 +323,12 @@ function postPort(message, targetPort = activePort) {
   } catch {}
 }
 
-async function pauseAndOpenRealWindow(bindingId) {
+async function pauseAndOpenRealWindow(bindingId, reason) {
   const safeBindingId = String(bindingId || activeFocusedBindingId.value || '')
+  const safeReason = String(reason || '')
   if (!safeBindingId || typeof window.cs?.openBrowserRealWindow !== 'function') return
   try {
-    await window.cs.openBrowserRealWindow(safeBindingId)
-    await stopActiveWatch()
+    await window.cs.openBrowserRealWindow(safeBindingId, safeReason)
   } catch (error) {
     watchState.status = 'error'
     watchState.error = error?.message || '打开真实 Chrome 失败'

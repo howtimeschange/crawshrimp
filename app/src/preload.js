@@ -325,7 +325,10 @@ contextBridge.exposeInMainWorld('cs', {
   getCurrentChromeTab: () => ipcRenderer.invoke('get-current-chrome-tab'),
   startBrowserWatch: bindingId => ipcRenderer.invoke('browser:start-watch', bindingId),
   stopBrowserWatch: subscriptionId => ipcRenderer.invoke('browser:stop-watch', subscriptionId),
-  openBrowserRealWindow: bindingId => ipcRenderer.invoke('browser:open-real-window', bindingId),
+  requestBrowserControl: (bindingId, sessionId) => ipcRenderer.invoke('browser:request-control', bindingId, sessionId),
+  sendBrowserInput: (leaseId, input) => ipcRenderer.invoke('browser:send-input', leaseId, input || {}),
+  releaseBrowserControl: leaseId => ipcRenderer.invoke('browser:release-control', leaseId),
+  openBrowserRealWindow: (bindingId, reason) => ipcRenderer.invoke('browser:open-real-window', bindingId, reason),
   onBrowserWatchPort: onBrowserWatchPort,
   agent: Object.freeze({
     createSession: payload => ipcRenderer.invoke('agent:create-session', payload || {}),

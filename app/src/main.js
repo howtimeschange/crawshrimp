@@ -38,6 +38,7 @@ const { createProtectAgentEventsForRenderer } = require('./agentEventsMain')
 const { buildPublicDesktopStatus, buildPublicLaunchChromeResult } = require('./desktopStatus')
 const { BrowserMediaManager, resolveTargetWebSocket } = require('./browserMediaManager')
 const { createCdpSession } = require('./screencastPump')
+const { BrowserInputRelay } = require('./browserInputRelay')
 const { createOpaqueTabRefStore } = require('./opaqueTabRefs')
 const {
   protectAgentAttachmentSelectionForRenderer,
@@ -1358,6 +1359,28 @@ const browserMediaManager = new BrowserMediaManager({
   isTrustedSender: senderFrame => isTrustedRendererUrl(senderFrame?.url || ''),
 })
 
+const browserInputRelay = new BrowserInputRelay({
+  mediaManager: browserMediaManager,
+  requestLease: payload => mainApiCall(
+    'POST',
+    `/browser/bindings/${encodeURIComponent(String(payload.binding_id || ''))}/control-lease`,
+    payload,
+    { ensureReady: false, timeoutMs: 5000 },
+  ),
+  authorizeInput: (leaseId, payload) => mainApiCall(
+    'POST',
+    `/browser/control-leases/${encodeURIComponent(String(leaseId || ''))}/authorize-input`,
+    payload,
+    { ensureReady: false, timeoutMs: 5000 },
+  ),
+  releaseLease: (leaseId, payload) => mainApiCall(
+    'POST',
+    `/browser/control-leases/${encodeURIComponent(String(leaseId || ''))}/release`,
+    payload,
+    { ensureReady: false, timeoutMs: 5000 },
+  ),
+})
+
 async function activateExactBrowserBindingTarget(bootstrap = {}) {
   const targetId = String(bootstrap?.target_id || '').trim()
   const browserWsUrl = String(bootstrap?.browser_ws_url || '').trim()
@@ -2126,6 +2149,7 @@ function attachBrowserWatchLifetimeCleanup(subscriptionId, webContents) {
     webContents.off?.('did-navigate', cleanup)
     webContents.off?.('did-frame-navigate', cleanup)
     void browserMediaManager.forceStopWatch(subscriptionId)
+    void browserInputRelay.releaseForSenderFrame({ id: webContents.id })
   }
   webContents.once?.('render-process-gone', cleanup)
   webContents.once?.('destroyed', cleanup)
@@ -2299,6 +2323,7 @@ configureSingleInstance({
 
     app.on('will-quit', () => {
       void browserMediaManager.stopAll()
+      void browserInputRelay.releaseAll()
       updateCheckScheduler.dispose()
       updateCoordinator.dispose()
       updateService.dispose()
@@ -2376,19 +2401,44 @@ secureHandle('browser:stop-watch', async (event, subscriptionId) => {
   return browserMediaManager.stopWatch(subscriptionId, event.senderFrame)
 })
 
-secureHandle('browser:open-real-window', async (event, bindingId) => {
+secureHandle('browser:request-control', async (event, bindingId, sessionId) => {
   const safeBindingId = assertShortText(bindingId, 'bindingId', 160)
+  const safeSessionId = assertShortText(sessionId, 'sessionId', 160)
+  return browserInputRelay.requestControl({
+    bindingId: safeBindingId,
+    sessionId: safeSessionId,
+    windowId: String(event.sender.id),
+  }, event.senderFrame)
+})
+
+secureHandle('browser:send-input', async (event, leaseId, input) => {
+  const safeLeaseId = assertShortText(leaseId, 'leaseId', 160)
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('browser input must be an object')
+  return browserInputRelay.sendInput(safeLeaseId, input, event.senderFrame)
+})
+
+secureHandle('browser:release-control', async (event, leaseId) => {
+  const safeLeaseId = assertShortText(leaseId, 'leaseId', 160)
+  return browserInputRelay.releaseControl(safeLeaseId, event.senderFrame)
+})
+
+secureHandle('browser:open-real-window', async (event, bindingId, reason) => {
+  const safeBindingId = assertShortText(bindingId, 'bindingId', 160)
+  const safeReason = assertShortText(reason, 'takeoverReason', 40)
+  if (!new Set(['file_chooser', 'os_permission', 'captcha', 'complex_ime', 'site_blocked']).has(safeReason)) {
+    throw new Error('browser takeover reason is not supported')
+  }
   browserMediaManager.assertTrusted(event.senderFrame)
-  const bootstrap = await mainApiCall('POST', `/browser/bindings/${encodeURIComponent(safeBindingId)}/real-window-handoff`, {}, {
+  const bootstrap = await mainApiCall('POST', `/browser/bindings/${encodeURIComponent(safeBindingId)}/real-window-handoff`, { reason: safeReason }, {
     ensureReady: false,
     timeoutMs: 5000,
   })
   await activateExactBrowserBindingTarget(bootstrap)
-  await browserMediaManager.stopMatchingActiveWatch(safeBindingId, event.senderFrame)
   return {
     ok: true,
     browser_binding_id: safeBindingId,
     pause_status: String(bootstrap?.pause_status || ''),
+    takeover_reason: safeReason,
   }
 })
 

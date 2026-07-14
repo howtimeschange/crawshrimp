@@ -2117,6 +2117,31 @@ class AgentStore:
             if owned:
                 conn.close()
 
+    def get_active_prepared_intent_for_binding_session(
+        self,
+        browser_binding_id: str,
+        session_id: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict | None:
+        """Return the nonterminal Agent intent that owns a public browser binding."""
+        owned = conn is None
+        conn = conn or self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT * FROM agent_prepared_intents
+                WHERE browser_binding_id=? AND session_id=?
+                  AND state IN ('awaiting_approval', 'dispatching', 'dispatched')
+                ORDER BY updated_at DESC, created_at DESC
+                LIMIT 1
+                """,
+                (str(browser_binding_id or ""), str(session_id or "")),
+            ).fetchone()
+            return self._prepared_intent_from_row(row) if row else None
+        finally:
+            if owned:
+                conn.close()
+
     def reject_pending_prepared_approval(self, approval_id: str, reason: str = "approval_rejected") -> dict:
         with self.transaction(immediate=True) as conn:
             approval = self.get_approval(approval_id, conn=conn)

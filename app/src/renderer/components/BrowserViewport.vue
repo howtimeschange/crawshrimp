@@ -10,15 +10,42 @@
       </div>
       <div class="browser-status-actions">
         <span v-if="latencyLabel" class="browser-latency">{{ latencyLabel }}</span>
-        <span class="readonly-badge">只读</span>
-        <button type="button" class="open-real" :disabled="!bindingId" @click="$emit('open-real-window', bindingId)">
-          在真实 Chrome 中打开
+        <span class="readonly-badge" :class="{ controlling: isControlling }">{{ controlLabel }}</span>
+        <button
+          v-if="canRequestControl"
+          type="button"
+          class="control-button"
+          :disabled="controlBusy"
+          @click="requestControl"
+        >{{ controlBusy ? '正在获取控制…' : '在抓虾内登录' }}</button>
+        <button
+          v-if="isControlling"
+          type="button"
+          class="control-button release"
+          :disabled="controlBusy"
+          @click="releaseControl"
+        >结束控制</button>
+        <button v-if="takeoverReason" type="button" class="open-real" :disabled="!bindingId" @click="$emit('open-real-window', bindingId, takeoverReason)">
+          在真实 Chrome 中继续
         </button>
       </div>
     </header>
 
     <div class="browser-canvas-shell">
-      <canvas ref="canvasRef" class="browser-canvas" aria-label="只读浏览器预览"></canvas>
+      <canvas
+        ref="canvasRef"
+        class="browser-canvas"
+        :class="{ controllable: isControlling }"
+        :tabindex="isControlling ? 0 : -1"
+        :aria-label="isControlling ? '你正在控制浏览器预览' : '只读浏览器预览'"
+        @pointerdown="sendPointer('down', $event)"
+        @pointermove="sendPointer('move', $event)"
+        @pointerup="sendPointer('up', $event)"
+        @wheel.prevent="sendWheel"
+        @keydown="sendKey('keyDown', $event)"
+        @keyup="sendKey('keyUp', $event)"
+        @compositionend="sendComposition"
+      ></canvas>
 
       <div v-if="devFixture" class="fixture-page" aria-hidden="true">
         <div class="fixture-top">
@@ -92,6 +119,10 @@ defineEmits(['start-watch', 'stop-watch', 'open-real-window', 'retry'])
 const canvasRef = ref(null)
 const frameRenderer = createBrowserFrameRenderer()
 let resizeObserver = null
+const controlLease = ref(null)
+const controlBusy = ref(false)
+const controlError = ref('')
+const TAKEOVER_REASONS = new Set(['file_chooser', 'os_permission', 'captcha', 'complex_ime', 'site_blocked'])
 
 const bindingId = computed(() => props.binding?.browser_binding_id || '')
 const devFixture = computed(() => props.binding?.devFixture === 'anchor')
@@ -99,6 +130,16 @@ const metadata = computed(() => props.lastFrame?.metadata || {})
 const displayTitle = computed(() => props.binding?.pageTitle || metadata.value.title || props.binding?.title || '浏览器预览')
 const displayUrl = computed(() => props.binding?.url || metadata.value.url || '等待浏览器页面')
 const isLive = computed(() => props.watchState?.status === 'live' || devFixture.value)
+const sessionId = computed(() => String(props.binding?.session_id || props.binding?.sessionId || '').trim())
+const isControlling = computed(() => Boolean(controlLease.value?.lease_id))
+const controlLabel = computed(() => isControlling.value ? '你正在控制' : '只读')
+const canRequestControl = computed(() => Boolean(
+  bindingId.value && sessionId.value && props.lastFrame?.viewportRevision && !devFixture.value && !isControlling.value
+))
+const takeoverReason = computed(() => {
+  const reason = String(props.binding?.takeover_reason || props.binding?.takeoverReason || '').trim()
+  return TAKEOVER_REASONS.has(reason) ? reason : ''
+})
 const mediaLabel = computed(() => browserMediaStatusLabel(isLive.value ? 'live' : props.watchState?.status))
 const taskLabel = computed(() => props.binding?.status === 'awaiting_approval' ? '已暂停 · 等待确认' : '')
 const latencyLabel = computed(() => {
@@ -131,6 +172,12 @@ watch(() => props.lastFrame, () => {
   void renderFrame()
 })
 
+watch(() => props.lastFrame?.viewportRevision, revision => {
+  if (isControlling.value && Number(revision || 0) !== Number(controlLease.value?.viewport_revision || 0)) {
+    void releaseControl()
+  }
+})
+
 onMounted(() => {
   frameRenderer.setMounted(true)
   resizeObserver = new ResizeObserver(() => {
@@ -143,6 +190,7 @@ onMounted(() => {
 onUnmounted(() => {
   frameRenderer.setMounted(false)
   resizeObserver?.disconnect()
+  void releaseControl()
 })
 
 async function renderFrame() {
@@ -152,6 +200,89 @@ async function renderFrame() {
     await frameRenderer.render(canvasRef.value, frame, bindingId.value)
   } catch (error) {
     console.warn('Failed to draw browser preview frame', error)
+  }
+}
+
+async function requestControl() {
+  if (!canRequestControl.value || typeof window.cs?.requestBrowserControl !== 'function') return
+  controlBusy.value = true
+  controlError.value = ''
+  try {
+    controlLease.value = await window.cs.requestBrowserControl(bindingId.value, sessionId.value)
+    canvasRef.value?.focus?.()
+  } catch (error) {
+    controlError.value = error?.message || '无法获取浏览器控制权'
+  } finally {
+    controlBusy.value = false
+  }
+}
+
+async function releaseControl() {
+  const leaseId = String(controlLease.value?.lease_id || '')
+  if (!leaseId) return
+  controlBusy.value = true
+  try {
+    await window.cs?.releaseBrowserControl?.(leaseId)
+  } catch (error) {
+    controlError.value = error?.message || '结束浏览器控制失败'
+  } finally {
+    controlLease.value = null
+    controlBusy.value = false
+  }
+}
+
+function canvasPayload(event) {
+  const rect = canvasRef.value?.getBoundingClientRect?.()
+  const revision = Number(props.lastFrame?.viewportRevision || 0)
+  if (!rect || !revision) return null
+  return {
+    x: Number(event.clientX) - rect.left,
+    y: Number(event.clientY) - rect.top,
+    canvas: { width: rect.width, height: rect.height },
+    viewportRevision: revision,
+  }
+}
+
+function sendPointer(phase, event) {
+  if (!isControlling.value) return
+  if (phase === 'down') event.currentTarget?.setPointerCapture?.(event.pointerId)
+  const payload = canvasPayload(event)
+  if (!payload) return
+  void sendBrowserInput({ type: 'mouse', phase, ...payload })
+}
+
+function sendWheel(event) {
+  if (!isControlling.value) return
+  const payload = canvasPayload(event)
+  if (!payload) return
+  void sendBrowserInput({ type: 'wheel', deltaX: event.deltaX, deltaY: event.deltaY, ...payload })
+}
+
+function sendKey(typeCode, event) {
+  if (!isControlling.value) return
+  if (event.isComposing) return
+  void sendBrowserInput({
+    type: 'key', typeCode, key: event.key, code: event.code,
+    text: typeCode === 'keyDown' && event.key.length === 1 ? event.key : '',
+    modifiers: (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0),
+    viewportRevision: Number(props.lastFrame?.viewportRevision || 0),
+  })
+}
+
+function sendComposition(event) {
+  if (!isControlling.value) return
+  const text = String(event.data || '')
+  if (text) void sendBrowserInput({ type: 'text', text, viewportRevision: Number(props.lastFrame?.viewportRevision || 0) })
+}
+
+async function sendBrowserInput(payload) {
+  const leaseId = String(controlLease.value?.lease_id || '')
+  if (!leaseId || typeof window.cs?.sendBrowserInput !== 'function') return
+  try {
+    await window.cs.sendBrowserInput(leaseId, payload)
+  } catch (error) {
+    controlError.value = error?.message || '浏览器输入未送达'
+    if (/lease|viewport|owner/i.test(controlError.value)) controlLease.value = null
   }
 }
 
@@ -238,6 +369,27 @@ async function renderFrame() {
   font-size: 12px;
 }
 
+.readonly-badge.controlling {
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.control-button {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--green);
+  border-radius: 8px;
+  background: rgba(74, 222, 128, 0.08);
+  color: var(--green);
+  font-size: 12px;
+}
+
+.control-button.release {
+  border-color: var(--border);
+  background: transparent;
+  color: var(--text2);
+}
+
 .readonly-badge {
   padding: 4px 8px;
   border: 1px solid var(--border);
@@ -275,6 +427,11 @@ async function renderFrame() {
   height: 100%;
   display: block;
   pointer-events: none;
+}
+
+.browser-canvas.controllable {
+  pointer-events: auto;
+  cursor: default;
 }
 
 .viewport-overlay {

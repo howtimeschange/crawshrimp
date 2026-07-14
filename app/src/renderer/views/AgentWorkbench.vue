@@ -394,6 +394,7 @@ function extractBrowserBindings(nextState) {
       if (!safeId || bindings.some(binding => binding.browser_binding_id === safeId)) continue
       bindings.push({
         browser_binding_id: safeId,
+        session_id: String(session.sessionId || ''),
         title: session.title || '智能体浏览器任务',
         status: session.runStatus || 'running',
         state: 'bound',

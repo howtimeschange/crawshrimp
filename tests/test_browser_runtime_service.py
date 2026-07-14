@@ -481,6 +481,7 @@ class BrowserRuntimeApiTests(unittest.TestCase):
             status, body = self._api_request(
                 "POST",
                 f"/browser/bindings/{allocated['browser_binding_id']}/real-window-handoff",
+                {"reason": "captcha"},
                 headers=self.headers(api=True, main=True),
             )
 
@@ -517,6 +518,7 @@ class BrowserRuntimeApiTests(unittest.TestCase):
             status, _body = self._api_request(
                 "POST",
                 f"/browser/bindings/{allocated['browser_binding_id']}/real-window-handoff",
+                {"reason": "captcha"},
                 headers=self.headers(api=True, main=True),
             )
 

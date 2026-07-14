@@ -1,7 +1,7 @@
 'use strict'
 
 const crypto = require('node:crypto')
-const { ScreencastPump } = require('./screencastPump')
+const { ScreencastPump, createCdpSession } = require('./screencastPump')
 
 function sameSender(left, right) {
   if (!left || !right) return false
@@ -48,6 +48,7 @@ class BrowserMediaManager {
     createPump,
     isTrustedSender = () => true,
     fetchImpl = fetch,
+    createInputSession = createCdpSession,
     now = () => Date.now(),
     handoffLeaseTtlMs = 3000,
   } = {}) {
@@ -56,6 +57,7 @@ class BrowserMediaManager {
     this.createPump = createPump || (options => new ScreencastPump(options))
     this.isTrustedSender = isTrustedSender
     this.fetchImpl = fetchImpl
+    this.createInputSession = createInputSession
     this.now = now
     this.handoffLeaseTtlMs = Math.max(1, Number(handoffLeaseTtlMs || 3000) || 3000)
     this.active = null
@@ -129,6 +131,24 @@ class BrowserMediaManager {
       throw new Error('binding owner mismatch')
     }
     return true
+  }
+
+  getFrameContext(bindingId, senderFrame) {
+    this.assertBindingOwner(bindingId, senderFrame)
+    const context = this.active?.frameContext
+    if (!context || !Number.isInteger(Number(context.viewportRevision)) || Number(context.viewportRevision) <= 0) return null
+    return {
+      viewportRevision: Number(context.viewportRevision),
+      metadata: clonePublicMetadata(context.metadata || {}),
+    }
+  }
+
+  async openInputSession(bindingId, senderFrame) {
+    const safeBindingId = normalizeBindingId(bindingId)
+    this.assertBindingOwner(safeBindingId, senderFrame)
+    const bootstrap = await this.fetchMediaBootstrap(safeBindingId)
+    const webSocketDebuggerUrl = await resolveTargetWebSocket(bootstrap, this.fetchImpl)
+    return this.createInputSession(webSocketDebuggerUrl)
   }
 
   beginHandoff(bindingId, senderFrame) {
@@ -299,6 +319,10 @@ class BrowserMediaManager {
       metadata: clonePublicMetadata(frame.metadata || {}),
       jpeg,
     }
+    subscription.frameContext = {
+      viewportRevision: payload.viewportRevision,
+      metadata: clonePublicMetadata(payload.metadata || {}),
+    }
     try {
       subscription.port.postMessage(payload)
     } catch (error) {
@@ -309,6 +333,7 @@ class BrowserMediaManager {
   async stopSubscription(subscription, { allowAnySender = false } = {}) {
     if (!subscription || !subscription.active) return
     subscription.active = false
+    subscription.frameContext = null
     if (this.active === subscription) this.active = null
     this.subscriptions.delete(subscription.subscriptionId)
     try {

@@ -222,6 +222,7 @@ class BrowserBindingStore:
     def release_binding(self, binding_id: str, owner: str) -> dict[str, Any] | None:
         now = utc_now()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM browser_bindings WHERE binding_id = ?", (binding_id,)).fetchone()
             if not row:
                 return None
@@ -237,11 +238,21 @@ class BrowserBindingStore:
                 """,
                 (now, binding_id, owner),
             )
+            conn.execute(
+                """
+                UPDATE browser_control_leases
+                SET state = 'revoked', released_at = COALESCE(released_at, ?)
+                WHERE binding_id = ? AND state = 'active'
+                """,
+                (now, binding_id),
+            )
             updated = conn.execute("SELECT * FROM browser_bindings WHERE binding_id = ?", (binding_id,)).fetchone()
             return dict(updated) if updated else None
 
     def invalidate_generation(self, runtime_id: str, old_generation: str) -> int:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = utc_now()
             cursor = conn.execute(
                 """
                 UPDATE browser_bindings
@@ -249,9 +260,123 @@ class BrowserBindingStore:
                 WHERE runtime_id = ? AND runtime_generation = ?
                   AND state IN ('allocating','bound','paused','human_controlled')
                 """,
-                (utc_now(), runtime_id, old_generation),
+                (now, runtime_id, old_generation),
+            )
+            conn.execute(
+                """
+                UPDATE browser_control_leases
+                SET state = 'revoked', released_at = COALESCE(released_at, ?)
+                WHERE state = 'active'
+                  AND binding_id IN (
+                      SELECT binding_id FROM browser_bindings
+                      WHERE runtime_id = ? AND runtime_generation = ?
+                  )
+                """,
+                (now, runtime_id, old_generation),
             )
             return int(cursor.rowcount or 0)
+
+    def issue_control_lease(
+        self,
+        *,
+        binding_id: str,
+        session_id: str,
+        window_id: str,
+        viewport_revision: int,
+        issued_at: str,
+        expires_at: str,
+    ) -> dict[str, Any] | None:
+        """Atomically create the sole live input lease for a bound target."""
+        lease_id = f"bcl_{uuid.uuid4().hex}"
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                UPDATE browser_control_leases
+                SET state = 'expired', released_at = COALESCE(released_at, ?)
+                WHERE binding_id = ? AND state = 'active' AND expires_at <= ?
+                """,
+                (issued_at, binding_id, issued_at),
+            )
+            existing = conn.execute(
+                "SELECT lease_id FROM browser_control_leases WHERE binding_id = ? AND state = 'active' LIMIT 1",
+                (binding_id,),
+            ).fetchone()
+            if existing:
+                return None
+            cursor = conn.execute(
+                """
+                UPDATE browser_bindings
+                SET state = 'human_controlled'
+                WHERE binding_id = ? AND state IN ('bound', 'paused')
+                """,
+                (binding_id,),
+            )
+            if cursor.rowcount != 1:
+                return None
+            conn.execute(
+                """
+                INSERT INTO browser_control_leases(
+                    lease_id, binding_id, session_id, window_id, viewport_revision,
+                    issued_at, expires_at, state, released_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', NULL)
+                """,
+                (lease_id, binding_id, session_id, window_id, int(viewport_revision), issued_at, expires_at),
+            )
+            row = conn.execute("SELECT * FROM browser_control_leases WHERE lease_id = ?", (lease_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_control_lease(self, lease_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM browser_control_leases WHERE lease_id = ?", (lease_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_current_control_lease(self, lease_id: str, now: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                UPDATE browser_control_leases
+                SET state = 'expired', released_at = COALESCE(released_at, ?)
+                WHERE lease_id = ? AND state = 'active' AND expires_at <= ?
+                """,
+                (now, lease_id, now),
+            )
+            row = conn.execute("SELECT * FROM browser_control_leases WHERE lease_id = ?", (lease_id,)).fetchone()
+            return dict(row) if row else None
+
+    def release_control_lease(
+        self,
+        lease_id: str,
+        *,
+        binding_id: str,
+        session_id: str,
+        window_id: str,
+        now: str,
+    ) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM browser_control_leases WHERE lease_id = ?", (lease_id,)).fetchone()
+            if not row:
+                return None
+            values = dict(row)
+            if (
+                values["binding_id"] != binding_id
+                or values["session_id"] != session_id
+                or values["window_id"] != window_id
+            ):
+                return {"owner_mismatch": True, **values}
+            if values["state"] == "active":
+                conn.execute(
+                    "UPDATE browser_control_leases SET state = 'released', released_at = ? WHERE lease_id = ?",
+                    (now, lease_id),
+                )
+                conn.execute(
+                    "UPDATE browser_bindings SET state = 'paused' WHERE binding_id = ? AND state = 'human_controlled'",
+                    (binding_id,),
+                )
+            updated = conn.execute("SELECT * FROM browser_control_leases WHERE lease_id = ?", (lease_id,)).fetchone()
+            return dict(updated) if updated else None
 
     def validate_binding_target(self, binding_id: str, target_id: str, target_generation: int) -> bool:
         with self._connect() as conn:
