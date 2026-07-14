@@ -124,6 +124,16 @@ test('agent task strip supports many sessions with create and close controls', (
   assert.match(strip, /slice\(0,\s*safeLimit\.value\)|slice\(0,\s*limit/)
 })
 
+test('agent task strip renders its overflow scrollbar in the dark workspace palette', () => {
+  const strip = read('app/src/renderer/components/AgentTaskStrip.vue')
+
+  assert.match(strip, /\.agent-task-strip-scroll[\s\S]*overflow-x:\s*auto/)
+  assert.match(strip, /scrollbar-color:\s*color-mix\(in srgb, var\(--text3\) 55%, var\(--bg\) 45%\) var\(--bg\)/)
+  assert.match(strip, /\.agent-task-strip-scroll::-webkit-scrollbar\s*\{[\s\S]*height:\s*8px/)
+  assert.match(strip, /\.agent-task-strip-scroll::-webkit-scrollbar-track\s*\{[\s\S]*background:\s*var\(--bg\)/)
+  assert.match(strip, /\.agent-task-strip-scroll::-webkit-scrollbar-thumb\s*\{[\s\S]*background:\s*color-mix\(in srgb, var\(--text3\) 55%, var\(--bg\) 45%\)/)
+})
+
 test('agent composer supports attachment tray states', () => {
   const composer = read('app/src/renderer/components/AgentComposer.vue')
   const tray = read('app/src/renderer/components/AgentAttachmentTray.vue')

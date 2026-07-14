@@ -91,8 +91,31 @@ function statusLabel(status) {
   min-width: 0;
   max-width: 100%;
   overflow-x: auto;
-  padding-bottom: 1px;
+  overflow-y: hidden;
+  padding-bottom: 4px;
   scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text3) 55%, var(--bg) 45%) var(--bg);
+}
+
+.agent-task-strip-scroll::-webkit-scrollbar {
+  height: 8px;
+}
+
+.agent-task-strip-scroll::-webkit-scrollbar-track {
+  background: var(--bg);
+  border-radius: 999px;
+}
+
+.agent-task-strip-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text3) 55%, var(--bg) 45%);
+  border: 2px solid var(--bg);
+  border-radius: 999px;
+  background-clip: padding-box;
+}
+
+.agent-task-strip-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--text2);
+  background-clip: padding-box;
 }
 
 .agent-session-chip {
