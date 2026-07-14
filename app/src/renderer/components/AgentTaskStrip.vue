@@ -46,7 +46,7 @@
 import { computed } from 'vue'
 
 /** Soft UI cap for the strip; sessions still exist beyond this in state. */
-export const AGENT_SESSION_STRIP_LIMIT = 24
+const AGENT_SESSION_STRIP_LIMIT = 24
 
 const props = defineProps({
   sessions: { type: Array, default: () => [] },

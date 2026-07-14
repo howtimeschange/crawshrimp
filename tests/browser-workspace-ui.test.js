@@ -111,7 +111,8 @@ test('agent narrow workspace keeps content and topbar compact without fixture-on
 
 test('agent task strip supports many sessions with create and close controls', () => {
   const strip = read('app/src/renderer/components/AgentTaskStrip.vue')
-  assert.match(strip, /AGENT_SESSION_STRIP_LIMIT\s*=\s*24/)
+  assert.match(strip, /const AGENT_SESSION_STRIP_LIMIT\s*=\s*24/)
+  assert.doesNotMatch(strip, /export const AGENT_SESSION_STRIP_LIMIT/)
   assert.match(strip, /\$emit\('create'\)/)
   assert.match(strip, /\$emit\('close'/)
   assert.doesNotMatch(strip, /最多显示 2 个任务/)
