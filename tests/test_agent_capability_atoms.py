@@ -48,6 +48,14 @@ class CapabilityAtomTests(unittest.TestCase):
         self.assertIn("export", atom["action_atoms"])
         self.assertIn("spreadsheet", [item["type"] for item in atom["output_atoms"]])
 
+    def test_mop_cloud_folder_does_not_claim_semir_cloud_drive_platform(self):
+        adapter, task = find_task("mop-ops-assistant", "cloud_folder_download")
+        atom = task_to_capability_atom(adapter, task)
+
+        self.assertIn("mop-ops-assistant", atom["platform_atoms"])
+        self.assertNotIn("semir-cloud-drive", atom["platform_atoms"])
+        self.assertNotIn("森马云盘", atom["platform_atoms"])
+
     def test_catalog_atoms_cover_every_installed_task(self):
         atoms = catalog_capability_atoms()
         self.assertGreaterEqual(len(atoms), 60)

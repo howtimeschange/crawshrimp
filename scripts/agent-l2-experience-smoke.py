@@ -176,7 +176,7 @@ def run_l2(
                     seen.add("browser_workspace")
                 missing = sorted(required - seen)
                 if missing:
-                    raise L2RunnerError(f"missing_required_l2_events:{','.join(missing)}")
+                    raise L2RunnerError("missing_required_l2_events")
     except Exception as error:  # noqa: BLE001 - classify without exposing private detail
         reason, outcome = _classify_runtime_error(error)
         return _blocked(reason, outcome)
@@ -197,12 +197,13 @@ def run_l2(
 class LocalGatewayClient:
     """Minimal local Gateway client; raw transport failures stay private."""
 
-    def __init__(self, *, base_url: str, session_id: str, provider_id: str, model_id: str):
+    def __init__(self, *, base_url: str, session_id: str, provider_id: str, model_id: str, events_turn_id: str = ""):
         parsed = urlparse(str(base_url or ""))
         if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("Gateway URL must point to local Crawshrimp")
         self.base_url = parsed.geturl().rstrip("/") + "/"
         self.session_id = _require_opaque_id(session_id, "lease_context_required")
+        self.events_turn_id = _require_opaque_id(events_turn_id, "lease_context_required") if str(events_turn_id or "").strip() else ""
         self.provider_id = str(provider_id or "").strip()
         self.model_id = str(model_id or "").strip()
         self.turn_id = ""
@@ -304,7 +305,7 @@ class LocalGatewayClient:
         )
 
     def events(self) -> dict:
-        return self._request("GET", f"/agent/turns/{self._ensure_turn()}/events")
+        return self._request("GET", f"/agent/turns/{self.events_turn_id or self._ensure_turn()}/events")
 
 
 def _write_report(path: Path, report: dict[str, Any]) -> None:
@@ -320,6 +321,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--require-events", default="", help="Comma-separated event types that must appear in the active turn.")
     parser.add_argument("--profile-ready", action="store_true", help="Confirm this target is already authenticated.")
     parser.add_argument("--session-id", required=True, help="Existing Agent session owning the active browser binding.")
+    parser.add_argument("--events-turn-id", default="", help="Existing UI turn whose planner/broker/browser events should be checked.")
     parser.add_argument("--binding-id", required=True, help="Existing active browser binding ID.")
     parser.add_argument("--window-id", required=True, help="Electron window identity that owns the lease.")
     parser.add_argument("--gateway-url", default=DEFAULT_GATEWAY_URL)
@@ -337,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
             session_id=args.session_id,
             provider_id=args.provider_id,
             model_id=args.model_id,
+            events_turn_id=args.events_turn_id,
         )
     except (ValueError, L2RunnerError):
         result = _blocked("invalid_local_configuration", "agent_failure")

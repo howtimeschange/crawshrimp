@@ -1,0 +1,16 @@
+{
+  "status": "passed",
+  "outcome": "passed",
+  "execution_kind": "local_chrome",
+  "checks": [
+    "preflight",
+    "search_inspect",
+    "browser_frame",
+    "control_lease",
+    "required_events"
+  ],
+  "checked_tasks": [
+    "semir-cloud-drive/batch_image_download"
+  ],
+  "resume_required": true
+}

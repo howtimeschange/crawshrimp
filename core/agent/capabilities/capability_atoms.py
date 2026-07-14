@@ -39,8 +39,10 @@ def _platform_atoms(adapter: object, task: object) -> list[str]:
     adapter_name = str(_get(adapter, "name") or "").strip().lower()
     text = _text(adapter_id, adapter_name, _get(adapter, "description"), _get(task, "entry_url"))
     atoms = [adapter_id]
-    if "semir" in text or "森马" in text or "云盘" in text or "fmp.semirapp" in text:
+    if adapter_id == "semir-cloud-drive":
         atoms.extend(["semir-cloud-drive", "semir", "森马云盘", "yunpan", "cloud-drive"])
+    elif "云盘" in text or "fmp.semirapp" in text or "cloud" in text:
+        atoms.extend(["yunpan", "cloud-drive"])
     if "temu" in text:
         atoms.extend(["temu", "temu-seller"])
     if "tmall" in text or "天猫" in text:

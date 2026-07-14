@@ -50,6 +50,7 @@ function createBackendController(options) {
   let lastError = ''
   let launchAttempt = 0
   let generation = 0
+  let activeOperations = 0
 
   function setState(nextState) {
     const normalized = String(nextState || '').trim() || 'failed'
@@ -193,7 +194,10 @@ function createBackendController(options) {
 
         if (hadReadyBackend) {
           consecutiveProbeFailures += 1
-          if (consecutiveProbeFailures < restartProbeFailures) {
+          if (consecutiveProbeFailures < restartProbeFailures || activeOperations > 0) {
+            if (consecutiveProbeFailures >= restartProbeFailures && activeOperations > 0) {
+              log(`[api] ready backend missed ${consecutiveProbeFailures} consecutive probes with ${activeOperations} active request(s); keeping backend process alive`)
+            }
             markNotReady('degraded')
             throw startupFailure
           }
@@ -249,6 +253,7 @@ function createBackendController(options) {
     let lastError = null
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       await ensureReady()
+      activeOperations += 1
       try {
         return await operation()
       } catch (error) {
@@ -264,6 +269,8 @@ function createBackendController(options) {
         if (retryDelayMs > 0) {
           await sleep(retryDelayMs)
         }
+      } finally {
+        activeOperations = Math.max(0, activeOperations - 1)
       }
     }
     throw lastError

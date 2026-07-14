@@ -35,7 +35,8 @@
         "gateway_invalid_response",
         "model_required",
         "turn_creation_failed",
-        "invalid_local_configuration"
+        "invalid_local_configuration",
+        "missing_required_l2_events"
       ]
     },
     "execution_kind": {
@@ -45,7 +46,7 @@
       "type": "array",
       "items": {
         "type": "string",
-        "enum": ["preflight", "search_inspect", "browser_frame", "control_lease"]
+          "enum": ["preflight", "search_inspect", "browser_frame", "control_lease", "required_events"]
       }
     },
     "checked_tasks": {

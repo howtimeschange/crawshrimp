@@ -461,6 +461,44 @@ test('ensureReady marks a previously ready backend degraded before restart thres
   assert.ok(statuses.some(([key, value]) => key === 'apiState' && value === 'degraded'))
 })
 
+test('ensureReady keeps a previously ready backend while a request is still active', async () => {
+  let startCount = 0
+  let probeOk = true
+  const stopped = []
+  let resolveOperation
+
+  const controller = createBackendController({
+    log: () => {},
+    sendStatus: () => {},
+    probeReady: async () => startCount > 0 && probeOk,
+    startProcess: () => {
+      startCount += 1
+      const proc = new EventEmitter()
+      proc.pid = 4000 + startCount
+      return proc
+    },
+    stopProcess: (proc) => stopped.push(proc.pid),
+    intervalMs: 1,
+    attempts: 1,
+    restartProbeFailures: 2,
+  })
+
+  await controller.ensureReady()
+  const pendingOperation = controller.runWhenReady(() => new Promise(resolve => {
+    resolveOperation = resolve
+  }))
+  await new Promise(resolve => setImmediate(resolve))
+
+  probeOk = false
+  await assert.rejects(controller.ensureReady(), /API server startup timeout/)
+  await assert.rejects(controller.ensureReady(), /API server startup timeout/)
+
+  assert.equal(startCount, 1)
+  assert.deepEqual(stopped, [])
+  resolveOperation('done')
+  assert.equal(await pendingOperation, 'done')
+})
+
 test('runWhenReady retries the operation after a retryable connection error', async () => {
   let probeCount = 0
   let operationCount = 0

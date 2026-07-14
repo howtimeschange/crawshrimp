@@ -17,6 +17,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from jsonschema import Draft202012Validator
+
 from core import adapter_loader
 from core.agent.capabilities.capability_atoms import task_to_capability_atom
 from core.agent.capabilities import scripts as scripts_module
@@ -36,6 +38,7 @@ from core.agent.tool_registry import build_tool_specs
 
 REPORT_PATH = Path("docs/superpowers/verification/2026-07-14-agent-full-catalog-matrix.json")
 L2_RUNNER_PATH = Path("scripts/agent-l2-experience-smoke.py")
+L2_REPORT_SCHEMA_PATH = Path("docs/superpowers/verification/agent-l2-experience-report.schema.json")
 
 
 def load_l2_runner():
@@ -683,6 +686,89 @@ class L2ExperienceSmokeTests(unittest.TestCase):
         self.assertEqual(blocked["status"], "blocked")
         self.assertIn("missing_required_l2_events", blocked["reason"])
         self.assertNotIn("private", json.dumps(blocked, ensure_ascii=False))
+
+    def test_l2_runner_semir_planner_broker_reports_match_schema(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner, "Task 8 requires scripts/agent-l2-experience-smoke.py")
+        schema = json.loads(L2_REPORT_SCHEMA_PATH.read_text(encoding="utf-8"))
+        validator = Draft202012Validator(schema)
+
+        class ScenarioClient:
+            def __init__(self, events):
+                self._events = events
+
+            def health(self):
+                return {"chrome": True}
+
+            def search(self, adapter_id, task_id):
+                return {"search_token": "search-token"}
+
+            def inspect(self, search_token, adapter_id, task_id):
+                return {"capability_ref": "capability-ref"}
+
+            def media_bootstrap(self, binding_id):
+                return {"target_generation": 7}
+
+            def request_control(self, binding_id, session_id, window_id, viewport_revision):
+                return {"lease_id": "lease-id"}
+
+            def release_control(self, lease_id, binding_id, session_id, window_id):
+                return {"state": "released"}
+
+            def events(self):
+                return {"events": [{"type": item} for item in self._events]}
+
+        required = "intent_plan,capability_match,approval_required,browser_workspace,result_files"
+        with patch.dict(os.environ, {"CRAWSHRIMP_AGENT_L2": "1"}, clear=False):
+            reports = [
+                runner.run_l2(
+                    profile_ready=True,
+                    allowlist=[],
+                    client=ScenarioClient(required.split(",")),
+                    session_id="session-l2",
+                    binding_id="bb_l2",
+                    window_id="window-l2",
+                    scenario="semir-planner-broker",
+                    item_code="208326102205",
+                    require_events=required,
+                ),
+                runner.run_l2(
+                    profile_ready=True,
+                    allowlist=[],
+                    client=ScenarioClient(["intent_plan", "capability_match"]),
+                    session_id="session-l2",
+                    binding_id="bb_l2",
+                    window_id="window-l2",
+                    scenario="semir-planner-broker",
+                    item_code="208326102205",
+                    require_events=required,
+                ),
+            ]
+
+        for report in reports:
+            validator.validate(report)
+
+    def test_l2_local_client_reads_required_events_from_existing_ui_turn(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner, "Task 8 requires scripts/agent-l2-experience-smoke.py")
+        client = runner.LocalGatewayClient(
+            base_url="http://127.0.0.1:18766",
+            session_id="session-l2",
+            provider_id="1xm",
+            model_id="gpt-5.6-terra",
+            events_turn_id="turn-ui-events",
+        )
+        calls = []
+
+        def fake_request(method, path, payload=None, *, main_token=False):
+            calls.append((method, path, payload, main_token))
+            return {"events": [{"type": "intent_plan"}]}
+
+        client._request = fake_request
+
+        self.assertEqual(client.events(), {"events": [{"type": "intent_plan"}]})
+        self.assertEqual(calls, [("GET", "/agent/turns/turn-ui-events/events", None, False)])
+        self.assertEqual(client.turn_id, "")
 
 
 if __name__ == "__main__":
