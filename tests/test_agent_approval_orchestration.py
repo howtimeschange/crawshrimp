@@ -1265,8 +1265,9 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             self.service.cancel_turn(self.turn["turn_id"]),
             self.service.cancel_turn(self.turn["turn_id"]),
         )
-        with self.assertRaisesRegex(RuntimeError, "script run failed: cancelled"):
+        with self.assertRaisesRegex(RuntimeError, "脚本未能完成，请检查页面状态后重试。") as failure:
             await asyncio.wait_for(pending, timeout=1)
+        self.assertNotRegex(str(failure.exception), r"cancelled|user_cancelled")
 
         self.assertEqual(len(self.bridge.stopped), 1)
         self.assertEqual(self.bridge.cancelled, [])
@@ -1293,8 +1294,9 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             self.service._terminalize_prepared_intent(stale_dispatched, "cancelled", "user_cancelled"),
             self.service._terminalize_prepared_intent(stale_dispatched, "cancelled", "user_cancelled"),
         )
-        with self.assertRaisesRegex(RuntimeError, "script run failed: cancelled|user_cancelled"):
+        with self.assertRaisesRegex(RuntimeError, "脚本未能完成，请检查页面状态后重试。") as failure:
             await asyncio.wait_for(pending, timeout=1)
+        self.assertNotRegex(str(failure.exception), r"cancelled|user_cancelled")
 
         self.assertEqual(len(self.bridge.stopped), 1)
         terminal_events = [
