@@ -23,10 +23,24 @@ EXPECTED_C3_IDS = (
     "author.install_adapter",
 )
 
+# Product modes: auto/ask/manual are *approval preferences* (same tool surface).
+# Legacy Spec labels 执行/编写 still accepted for tests and older sessions.
+APPROVAL_PREFERENCE_MODES = ("auto", "ask", "manual")
+LEGACY_EXECUTION_MODES = ("执行", "编写")
+
+# Default orchestration pack: scripts + observe (C1+C2). C3 author only when
+# development_zone and mode is 编写 (Phase P4).
+ORCHESTRATION_TOOL_IDS = EXPECTED_C1_IDS + EXPECTED_C2_IDS
+
 TOOL_MODES = {
-    "执行": EXPECTED_C1_IDS,
-    "auto": EXPECTED_C1_IDS + EXPECTED_C2_IDS,
-    "编写": EXPECTED_C1_IDS + EXPECTED_C2_IDS,
+    "auto": ORCHESTRATION_TOOL_IDS,
+    "ask": ORCHESTRATION_TOOL_IDS,
+    "manual": ORCHESTRATION_TOOL_IDS,
+    # Legacy: 执行 kept C1-only in old Spec; product now keeps C1+C2 so the
+    # model can still observe when scripts are insufficient. Side-effect
+    # author tools remain off without development_zone+编写.
+    "执行": ORCHESTRATION_TOOL_IDS,
+    "编写": ORCHESTRATION_TOOL_IDS,
 }
 
 
@@ -54,9 +68,23 @@ def canonical_id_for_wire(wire_name: str) -> str:
     return wire.replace("_", ".")
 
 
+def normalize_session_mode(mode: str) -> str:
+    """Normalize UI/session mode. Unknown values fall back to auto (full C1+C2)."""
+    value = str(mode or "").strip()
+    if value in TOOL_MODES:
+        return value
+    return "auto"
+
+
+def is_approval_preference_mode(mode: str) -> bool:
+    return normalize_session_mode(mode) in APPROVAL_PREFERENCE_MODES
+
+
 def build_tool_specs(mode: str, development_zone: bool = False) -> list[ToolSpec]:
-    ids = TOOL_MODES.get(str(mode or "").strip(), EXPECTED_C1_IDS)
-    if str(mode or "").strip() == "编写" and development_zone:
+    normalized = normalize_session_mode(mode)
+    ids = TOOL_MODES.get(normalized, ORCHESTRATION_TOOL_IDS)
+    # Author pack only in development zone under explicit 编写 (Phase P4).
+    if normalized == "编写" and development_zone:
         ids = ids + EXPECTED_C3_IDS
     if len(ids) > 15:
         raise ValueError("agent MVP tool registry cannot exceed 15 tools")

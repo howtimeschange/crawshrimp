@@ -61,33 +61,71 @@ class DataCapabilities:
         output_ref: str,
         provider_id: str,
         max_rows: int = 20,
+        approval_preference: str = "auto",
     ) -> dict:
         rows = self._read_rows_for_ref(session_id, output_ref, max_rows=max_rows)
         fields = sorted({str(key) for row in rows for key in row.keys()})
-        decision = self.policy.authorize_egress(
+        decision = self._authorize_egress(
             turn_id,
             provider_id,
             "business_detail",
             row_count=len(rows),
             fields=fields,
+            approval_preference=approval_preference,
         )
         if not decision.allowed:
             return {"requires_approval": decision.requires_approval, "reason": decision.reason}
         return {"fields": fields, "rows": rows, "row_count": len(rows)}
 
-    def summarize_output(self, session_id: str, turn_id: str, output_ref: str, provider_id: str) -> dict:
+    def summarize_output(
+        self,
+        session_id: str,
+        turn_id: str,
+        output_ref: str,
+        provider_id: str,
+        approval_preference: str = "auto",
+    ) -> dict:
         rows = self._read_rows_for_ref(session_id, output_ref, max_rows=100)
         fields = sorted({str(key) for row in rows for key in row.keys()})
-        decision = self.policy.authorize_egress(
+        decision = self._authorize_egress(
             turn_id,
             provider_id,
             "business_summary",
             row_count=len(rows),
             fields=fields,
+            approval_preference=approval_preference,
         )
         if not decision.allowed:
             return {"requires_approval": decision.requires_approval, "reason": decision.reason}
         return {"field_count": len(fields), "row_count": len(rows), "fields": fields}
+
+    def _authorize_egress(
+        self,
+        turn_id: str,
+        provider_id: str,
+        level: str,
+        row_count: int = 0,
+        fields: list[str] | None = None,
+        approval_preference: str = "auto",
+    ):
+        try:
+            return self.policy.authorize_egress(
+                turn_id,
+                provider_id,
+                level,
+                row_count=row_count,
+                fields=fields,
+                approval_preference=approval_preference,
+            )
+        except TypeError:
+            # Test doubles / older policy stubs without preference kwarg.
+            return self.policy.authorize_egress(
+                turn_id,
+                provider_id,
+                level,
+                row_count=row_count,
+                fields=fields,
+            )
 
     def _read_rows_for_ref(self, session_id: str, output_ref: str, max_rows: int) -> list[dict[str, Any]]:
         try:

@@ -22,12 +22,12 @@
         <button type="button" class="agent-compose-tool" aria-label="添加附件" :disabled="busy || picking" @click="pickAttachments">
           <IconPlus :size="18" :stroke="2" aria-hidden="true" />
         </button>
-        <label class="agent-pill-select">
+        <label class="agent-pill-select" title="只调整审批松紧，不限制脚本/探查能力；编排由模型脚本优先自主判断">
           <span class="agent-pill-select-label">审批</span>
           <select
             :value="mode"
             class="agent-select agent-mode"
-            aria-label="运行模式"
+            aria-label="审批偏好"
             :disabled="busy"
             @change="$emit('update:mode', $event.target.value)"
           >

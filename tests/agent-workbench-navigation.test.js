@@ -35,7 +35,7 @@ test('Agent workbench source declares auto mode and shared composer provider mod
   assert.doesNotMatch(header, /aria-label="运行模式"/)
   assert.doesNotMatch(header, /aria-label="模型供应商"/)
   assert.doesNotMatch(header, /aria-label="模型"/)
-  assert.match(composer, /aria-label="添加附件"[\s\S]*aria-label="运行模式"[\s\S]*aria-label="模型"[\s\S]*aria-label="发送"/)
+  assert.match(composer, /aria-label="添加附件"[\s\S]*aria-label="审批偏好"[\s\S]*aria-label="模型"[\s\S]*aria-label="发送"/)
   assert.match(composer, /providerLabel[\s\S]*·[\s\S]*modelId/)
   assert.match(composer, /onDraftKeydown/)
   assert.match(composer, /event\.key !== 'Enter'|key === 'Enter'/)

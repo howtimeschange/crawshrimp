@@ -409,6 +409,19 @@ models.setProvider(onexm);
 | **执行** | 禁用 author 写副作用 |
 | **编写** | observe/draft/validate/install（仍审批） |
 
+#### 5.2.1 产品勘误（2026-07-14，脚本优先路线图）
+
+用户产品口径将 **UI 三档** 定义为 **审批偏好**，与「执行/编写」能力包解耦。实现与验收以勘误为准；原 §5.2 表保留作能力包语义：
+
+| UI / session `mode` | 含义 | Tool 白名单（默认） | 编排策略 |
+|---|---|---|---|
+| **auto** | 审批自动（按 risk/egress） | **C1 + C2** | **模型自主**：优先现有脚本 → 不够再 observe/知识 → 编写（C3）仅开发区 |
+| **ask** | 审批更严（更多副作用/摘要需确认） | **同 C1+C2** | 同上（不裁剪工具） |
+| **manual** | 审批最严；禁用 allow_session | **同 C1+C2** | 同上（不裁剪工具） |
+| **编写** + `development_zone` | 能力包：开放 author.* | C1+C2+C3 | P4 阶段 |
+
+详见计划：[2026-07-14-agent-script-first-roadmap.md](../plans/2026-07-14-agent-script-first-roadmap.md)。
+
 ### 5.3 模型选择器
 
 - 两级：**供应商** → **模型**

@@ -377,10 +377,14 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         readAttachment,
         provider: safeBootstrap.provider,
       })
+      const systemPrompt = String(safeBootstrap.system_prompt || safeBootstrap.systemPrompt || '').trim()
+      const messagesForProvider = systemPrompt
+        ? [{ role: 'system', content: systemPrompt }, ...materializedMessages]
+        : materializedMessages
       while (!state.aborted) {
         const stream = provider.stream({
           model: safeBootstrap.provider,
-          messages: materializedMessages,
+          messages: messagesForProvider,
           tools: safeBootstrap.tools,
           toolResults: [...toolResults],
           attachments: safeBootstrap.attachments,

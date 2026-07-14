@@ -446,8 +446,12 @@ function normalizeModelRef(model = {}) {
 }
 
 function normalizeMode(mode) {
-  const safeMode = String(mode || 'auto')
-  return ['auto', 'ask', 'manual'].includes(safeMode) ? safeMode : 'auto'
+  // auto/ask/manual = approval preference only (not execution/authoring mode).
+  const safeMode = String(mode || 'auto').trim()
+  if (['auto', 'ask', 'manual'].includes(safeMode)) return safeMode
+  // Legacy Spec modes still accepted; treat as auto preference until author phase.
+  if (safeMode === '执行' || safeMode === '编写') return 'auto'
+  return 'auto'
 }
 
 function normalizeAttachmentIds(attachmentIds = []) {

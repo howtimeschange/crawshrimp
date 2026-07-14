@@ -3,8 +3,16 @@ import unittest
 from pathlib import Path
 
 from core.agent.models import Risk
-from core.agent.policy import AgentPolicy, canonical_args_hash, task_risk
+from core.agent.policy import (
+    AgentPolicy,
+    allows_session_grant,
+    canonical_args_hash,
+    effect_requires_approval,
+    normalize_approval_preference,
+    task_risk,
+)
 from core.agent.store import AgentStore
+from core.agent.tool_registry import build_tool_specs, normalize_session_mode
 from core.models import AdapterManifest, TaskDefinition
 
 
@@ -108,6 +116,53 @@ class AgentPolicyTests(unittest.TestCase):
         self.assertEqual(decision.provider_id, "1xm")
         record = self.store.get_egress_provider("turn-1")
         self.assertEqual(record["fields"], ["sales", "sku"])
+
+    def test_approval_preference_does_not_change_tool_surface(self):
+        auto_ids = {tool.canonical_id for tool in build_tool_specs("auto")}
+        ask_ids = {tool.canonical_id for tool in build_tool_specs("ask")}
+        manual_ids = {tool.canonical_id for tool in build_tool_specs("manual")}
+        legacy_ids = {tool.canonical_id for tool in build_tool_specs("执行")}
+        unknown_ids = {tool.canonical_id for tool in build_tool_specs("totally-unknown")}
+
+        self.assertEqual(auto_ids, ask_ids)
+        self.assertEqual(auto_ids, manual_ids)
+        self.assertEqual(auto_ids, legacy_ids)
+        self.assertEqual(auto_ids, unknown_ids)
+        self.assertIn("scripts.search", auto_ids)
+        self.assertIn("browser.observe", auto_ids)
+        self.assertNotIn("author.install_adapter", auto_ids)
+
+    def test_approval_preference_tightens_effect_and_egress_rules(self):
+        self.assertEqual(normalize_approval_preference("ask"), "ask")
+        self.assertEqual(normalize_approval_preference("执行"), "auto")
+        self.assertEqual(normalize_session_mode("garbage"), "auto")
+
+        self.assertFalse(effect_requires_approval("local_read", "manual"))
+        self.assertTrue(effect_requires_approval("local_write", "ask"))
+        self.assertFalse(effect_requires_approval("local_write", "auto"))
+        self.assertTrue(effect_requires_approval("remote_mutate", "auto"))
+        self.assertTrue(allows_session_grant("auto"))
+        self.assertFalse(allows_session_grant("manual"))
+
+        summary_ask = self.policy.authorize_egress(
+            "turn-ask",
+            "1xm",
+            "business_summary",
+            row_count=2,
+            approval_preference="ask",
+        )
+        self.assertFalse(summary_ask.allowed)
+        self.assertTrue(summary_ask.requires_approval)
+
+        metadata_manual = self.policy.authorize_egress(
+            "turn-manual",
+            "1xm",
+            "metadata",
+            row_count=1,
+            approval_preference="manual",
+        )
+        self.assertFalse(metadata_manual.allowed)
+        self.assertTrue(metadata_manual.requires_approval)
 
 
 if __name__ == "__main__":
