@@ -489,6 +489,24 @@ class AgentService:
             )
         if canonical == "chrome.health":
             return ChromeCapabilities().health(session_id)
+        if canonical == "chrome.ensure_open":
+            result = ChromeCapabilities().ensure_open(session_id, url=str(args.get("url") or ""))
+            try:
+                self.store.append_worker_event(
+                    turn_id=turn_id,
+                    event_id=f"browser-workspace-{tool_call_id}",
+                    event_type="browser_workspace_request",
+                    payload={
+                        "expand": True,
+                        "launch_required": bool((result.get("ui") or {}).get("launch_chrome_required")),
+                        "available": bool(result.get("available")),
+                        "message": str(result.get("message") or ""),
+                    },
+                    idempotency_key=f"browser-workspace:{tool_call_id}",
+                )
+            except Exception:
+                pass
+            return result
         if canonical == "chrome.list_tabs":
             return ChromeCapabilities().list_tabs(session_id)
         if canonical == "data.list_outputs":

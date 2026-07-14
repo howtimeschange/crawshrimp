@@ -55,9 +55,21 @@ export class GatewayClient {
   }
 
   async emit(event, { signal } = {}) {
-    return this.#request('/agent-worker/events', {
+    const turnId = String(event?.turnId || event?.turn_id || '').trim()
+    if (!turnId) throw new Error('Worker event turnId is required')
+    const payload = event?.payload && typeof event.payload === 'object'
+      ? event.payload
+      : Object.fromEntries(
+          Object.entries(event || {}).filter(([key]) => !['type', 'turnId', 'turn_id', 'event_id', 'eventId', 'idempotency_key', 'idempotencyKey'].includes(key)),
+        )
+    return this.#request(`/agent/worker/turns/${encodeURIComponent(turnId)}/events`, {
       method: 'POST',
-      body: JSON.stringify({ event }),
+      body: JSON.stringify({
+        event_id: String(event?.event_id || event?.eventId || ''),
+        type: String(event?.type || ''),
+        payload,
+        idempotency_key: String(event?.idempotency_key || event?.idempotencyKey || ''),
+      }),
       signal,
     })
   }

@@ -335,6 +335,7 @@ const browserWorkspaceBindings = computed(() => {
 })
 const agentWorkbenchListeners = computed(() => ({
   'browser-bindings-change': onAgentBrowserBindingsChange,
+  'browser-panel-request': onAgentBrowserPanelRequest,
 }))
 
 function selectNav(item) {
@@ -373,6 +374,23 @@ function onAgentBrowserBindingsChange(bindings = []) {
   agentBrowserBindings.value = Array.isArray(bindings) ? bindings : []
   if (!focusedBrowserBindingId.value && agentBrowserBindings.value[0]?.browser_binding_id) {
     focusedBrowserBindingId.value = agentBrowserBindings.value[0].browser_binding_id
+  }
+}
+
+async function onAgentBrowserPanelRequest(payload = {}) {
+  if (payload?.expand === false) return
+  browserPanelExpanded.value = true
+  browserWorkspaceRef.value?.setExpanded?.(true)
+  saveBrowserWorkspacePreferences(window.localStorage, {
+    browserPanelExpanded: true,
+    leftPanePercent: browserLeftPanePercent.value,
+  })
+  if (payload?.launchRequired && typeof window.cs?.launchChrome === 'function') {
+    try {
+      await window.cs.launchChrome()
+    } catch (error) {
+      console.warn('Agent requested Chrome launch but it failed', error)
+    }
   }
 }
 

@@ -29,6 +29,7 @@ EXPECTED_C1_IDS = [
     "scripts.get_run",
     "scripts.control",
     "chrome.health",
+    "chrome.ensure_open",
     "chrome.list_tabs",
     "data.list_outputs",
     "data.preview_table",
@@ -71,7 +72,7 @@ class AgentC1ToolTests(unittest.TestCase):
 
         self.assertEqual([tool.canonical_id for tool in tools], expected)
         self.assertEqual([tool.wire_name for tool in tools], [item.replace(".", "_") for item in expected])
-        self.assertEqual(len(tools), 12)
+        self.assertEqual(len(tools), 13)
         self.assertTrue(all("." not in tool.wire_name for tool in tools))
         self.assertTrue(all(tool.schema_version == 1 for tool in tools))
         self.assertNotIn("shell.run", [tool.canonical_id for tool in tools])
@@ -104,7 +105,8 @@ class AgentC1ToolTests(unittest.TestCase):
                     "title": "Seller Center",
                     "url": "https://seller.example.test/orders",
                 }
-            ]
+            ],
+            "count": 1,
         })
         serialized = json.dumps(result, ensure_ascii=False)
         self.assertNotIn("target-raw-secret", serialized)

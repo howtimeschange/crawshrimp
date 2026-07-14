@@ -78,7 +78,7 @@ import {
 } from '../utils/agentWorkbenchState.js'
 
 const state = reactive(loadWorkbenchSessions() || emptyAgentWorkbenchState())
-const emit = defineEmits(['browser-bindings-change'])
+const emit = defineEmits(['browser-bindings-change', 'browser-panel-request'])
 const workbenchDefaults = { mode: 'auto' }
 const draft = ref('')
 const composerRef = ref(null)
@@ -193,6 +193,21 @@ watch(
     if (!fixtureCleanMode.value) saveWorkbenchSessions(state)
   },
   { deep: true },
+)
+
+// When chrome.ensure_open (or similar) asks the UI to expand the browser pane.
+watch(
+  () => state.sessions?.[state.selectedSessionId]?.uiHints?.browserHintAt,
+  (hintAt, previous) => {
+    if (!hintAt || hintAt === previous) return
+    const hints = state.sessions?.[state.selectedSessionId]?.uiHints || {}
+    if (!hints.expandBrowserPanel) return
+    emit('browser-panel-request', {
+      expand: true,
+      launchRequired: Boolean(hints.launchChromeRequired),
+      message: hints.browserHint || '',
+    })
+  },
 )
 
 async function loadProviders() {

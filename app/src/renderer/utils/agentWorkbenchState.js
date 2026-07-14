@@ -370,8 +370,23 @@ function reduceAgentEvent(state, event) {
   const payload = event.payload && typeof event.payload === 'object' ? event.payload : {}
   if (type === 'message_delta' || type === 'message' || type === 'assistant_message') {
     appendMessage(current, event, payload)
-  } else if (type === 'step_started' || type === 'step_completed' || type === 'tool_call' || type === 'tool_result') {
+  } else if (
+    type === 'step_started'
+    || type === 'step_completed'
+    || type === 'tool_call'
+    || type === 'tool_result'
+    || type === 'tool_started'
+    || type === 'tool_finished'
+  ) {
     appendStep(current, event, payload, type)
+  } else if (type === 'browser_workspace_request') {
+    current.uiHints = {
+      ...(current.uiHints && typeof current.uiHints === 'object' ? current.uiHints : {}),
+      expandBrowserPanel: payload.expand !== false,
+      launchChromeRequired: Boolean(payload.launch_required || payload.launchChromeRequired),
+      browserHint: String(payload.message || ''),
+      browserHintAt: Date.now(),
+    }
   } else if (type === 'approval_required') {
     const evidence = normalizeApprovalEvidence(payload)
     const bindingId = normalizeBindingId(payload)
@@ -528,12 +543,28 @@ function readMessageText(payload = {}) {
 }
 
 function appendStep(session, event, payload, type) {
-  const id = String(payload.step_id || payload.tool_call_id || event.event_id || `step-${event.sequence || session.steps.length + 1}`)
-  const label = String(payload.label || payload.name || payload.tool || type)
+  const toolCall = payload.toolCall && typeof payload.toolCall === 'object'
+    ? payload.toolCall
+    : (payload.tool_call && typeof payload.tool_call === 'object' ? payload.tool_call : {})
+  const id = String(
+    payload.step_id
+    || payload.tool_call_id
+    || toolCall.id
+    || event.event_id
+    || `step-${event.sequence || session.steps.length + 1}`,
+  )
+  const label = String(
+    payload.label
+    || payload.name
+    || toolCall.name
+    || payload.tool
+    || type,
+  )
   const existing = session.steps.find(item => item.id === id)
   if (existing) {
     existing.status = payload.status || type
     existing.detail = payload.detail || payload.summary || existing.detail || ''
+    existing.label = label || existing.label
     return
   }
   session.steps.push({
@@ -541,7 +572,7 @@ function appendStep(session, event, payload, type) {
     label,
     status: payload.status || type,
     detail: payload.detail || payload.summary || '',
-    code: payload.code || payload.capability || '',
+    code: payload.code || payload.capability || toolCall.name || '',
   })
 }
 

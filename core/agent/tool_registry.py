@@ -11,6 +11,7 @@ EXPECTED_C1_IDS = (
     "scripts.get_run",
     "scripts.control",
     "chrome.health",
+    "chrome.ensure_open",
     "chrome.list_tabs",
     "data.list_outputs",
     "data.preview_table",

@@ -90,8 +90,25 @@ _TOOL_HARNESS: dict[str, dict] = {
         },
     },
     "chrome.health": {
-        "description": "Check whether managed Chrome / CDP debugging is available.",
+        "description": "Check whether the desktop managed Chrome (CDP) is connected.",
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    "chrome.ensure_open": {
+        "description": (
+            "Ensure the built-in managed Chrome workspace is ready and ask the UI to expand the "
+            "browser preview panel. Call this when the user says 打开浏览器 / 打开页面 / 看一下页面. "
+            "NEVER suggest shell commands like open, xdg-open, or start."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Optional target URL hint for the user/session (does not force navigation alone)",
+                }
+            },
+            "additionalProperties": False,
+        },
     },
     "chrome.list_tabs": {
         "description": "List open pages in the managed Chrome (no private CDP ids).",
@@ -276,9 +293,10 @@ def orchestration_system_prompt(mode: str, *, include_catalog: bool = True) -> s
         "1) 运营/导出/抓取类需求 → 立刻 scripts_search，再 inspect + run；",
         "2) 现有脚本不够 → browser_observe / knowledge_search；",
         "3) 只有开发区才考虑 author_* 写新 Adapter。",
-        "绝对不要：建议用户手写 shell、声称「我可以用脚本批量处理文件」而不调用 scripts_* tools。",
+        "绝对不要：建议用户手写 shell、输出 open/xdg-open/start 命令、或声称会用通用爬虫而不调用 tools。",
+        "打开浏览器 / 看页面 → 先 chrome_ensure_open，再 chrome_list_tabs / browser_observe。",
         "若用户问「你会不会用脚本」，回答你会通过 scripts_search 调用项目内 Adapter，然后立即 search。",
-        "成功标准：scripts_run 返回可核对的 run_ref/状态，而不是空口承诺。",
+        "成功标准：scripts_run 或 chrome/browser tools 返回可核对结果，而不是空口承诺。",
     ]
     if include_catalog:
         catalog = build_script_catalog_skill()

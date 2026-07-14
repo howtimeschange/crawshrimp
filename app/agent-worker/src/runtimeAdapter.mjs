@@ -431,7 +431,20 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           if (toolRounds >= TOOL_ROUND_LIMIT) {
             return { turnId, status: 'tool_round_limit', toolRounds }
           }
-          await gateway.emit?.({ type: 'tool_started', turnId, toolCall }, { signal: controller.signal })
+          const startEventId = `tool-start-${toolCall.id || toolRounds + 1}`
+          await gateway.emit?.({
+            type: 'tool_call',
+            turnId,
+            event_id: startEventId,
+            idempotency_key: startEventId,
+            payload: {
+              tool_call_id: toolCall.id,
+              name: toolCall.name,
+              label: toolCall.name,
+              status: 'tool_started',
+              arguments: toolCall.arguments || {},
+            },
+          }, { signal: controller.signal })
           let result
           try {
             result = await gateway.callTool(toolCall, { signal: controller.signal })
@@ -442,7 +455,20 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           if (state.aborted) return { turnId, status: 'aborted', toolRounds }
           toolRounds += 1
           toolResults.push({ toolCallId: toolCall.id, name: toolCall.name, result })
-          await gateway.emit?.({ type: 'tool_finished', turnId, toolCall, result }, { signal: controller.signal })
+          const finishEventId = `tool-finish-${toolCall.id || toolRounds}`
+          await gateway.emit?.({
+            type: 'tool_result',
+            turnId,
+            event_id: finishEventId,
+            idempotency_key: finishEventId,
+            payload: {
+              tool_call_id: toolCall.id,
+              name: toolCall.name,
+              label: toolCall.name,
+              status: 'tool_finished',
+              result,
+            },
+          }, { signal: controller.signal })
           if (toolRounds >= TOOL_ROUND_LIMIT) {
             return { turnId, status: 'tool_round_limit', toolRounds }
           }

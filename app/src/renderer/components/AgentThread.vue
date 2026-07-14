@@ -43,16 +43,17 @@
         @decide="$emit('decide', $event)"
       />
 
-      <div v-if="!pendingApproval && runStatus === 'completed'" class="agent-state ok">任务已完成</div>
+      <div v-if="showTaskCompleted" class="agent-state ok">任务已完成</div>
     </template>
   </section>
 </template>
 
 <script setup>
+import { computed } from 'vue'
 import AgentApprovalCard from './AgentApprovalCard.vue'
 import { renderAgentMessageMarkdown } from '../utils/agentMessageMarkdown.js'
 
-defineProps({
+const props = defineProps({
   connection: { type: Object, required: true },
   messages: { type: Array, default: () => [] },
   steps: { type: Array, default: () => [] },
@@ -62,15 +63,24 @@ defineProps({
 })
 defineEmits(['retry-connection', 'decide'])
 
+// Pure chat / greetings should not show a big "任务已完成" banner.
+const showTaskCompleted = computed(() => {
+  if (props.pendingApproval) return false
+  if (String(props.runStatus || '') !== 'completed') return false
+  if (Array.isArray(props.steps) && props.steps.length > 0) return true
+  // Tool-less turns that only exchanged short chat stay silent.
+  return false
+})
+
 function renderMarkdown(text) {
   return renderAgentMessageMarkdown(text)
 }
 
 function stepClass(step) {
   return {
-    done: ['completed', 'tool_result'].includes(step.status),
+    done: ['completed', 'tool_result', 'tool_finished'].includes(step.status),
     pending: ['pending', 'approval_required', 'idle'].includes(step.status),
-    running: ['running', 'step_started', 'tool_call'].includes(step.status),
+    running: ['running', 'step_started', 'tool_call', 'tool_started'].includes(step.status),
   }
 }
 </script>
