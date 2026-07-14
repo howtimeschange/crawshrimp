@@ -195,7 +195,12 @@ test('faux provider can run two consecutive tool rounds sequentially', async () 
 
   assert.equal(result.status, 'completed')
   assert.equal(result.toolRounds, 2)
-  assert.deepEqual(calls.filter((entry) => entry.event?.type === 'tool_started').map((entry) => entry.event.toolCall.name), ['scripts_search', 'scripts_search'])
+  assert.deepEqual(
+    calls
+      .filter((entry) => entry.event?.type === 'tool_call' && entry.event.payload?.status === 'tool_started')
+      .map((entry) => entry.event.payload.name),
+    ['scripts_search', 'scripts_search'],
+  )
   assert.deepEqual(calls.filter((entry) => entry.toolResults).map((entry) => entry.toolResults.length), [0, 1, 2])
 })
 
@@ -348,8 +353,10 @@ test('runtime emits normalized assistant text deltas through gateway with backpr
     { message_id: 'assistant-turn-text', role: 'assistant', delta: 'Hello ' },
     { message_id: 'assistant-turn-text', role: 'assistant', delta: 'world' },
   ])
-  assert.deepEqual(emitted.map(event => event.event_id), ['assistant-turn-text-delta-1', 'assistant-turn-text-delta-2'])
-  assert.deepEqual(emitted.map(event => event.idempotency_key), ['assistant-turn-text-delta-1', 'assistant-turn-text-delta-2'])
+  assert.equal(new Set(emitted.map(event => event.event_id)).size, 2)
+  assert.match(emitted[0].event_id, /^assistant-turn-text-delta-1-[a-z0-9]+$/)
+  assert.match(emitted[1].event_id, /^assistant-turn-text-delta-2-[a-z0-9]+$/)
+  assert.deepEqual(emitted.map(event => event.idempotency_key), emitted.map(event => event.event_id))
   assert.doesNotMatch(JSON.stringify(emitted), /short-lived|faux-model|apiKey|diagnostics|raw/i)
 })
 
@@ -405,7 +412,8 @@ test('spawned NDJSON worker accepts abort while a tool call is active', async ()
       }))
       return
     }
-    if (req.url === '/agent-worker/events') {
+    if (req.url?.startsWith('/agent/worker/turns/') && req.url.endsWith('/events')) {
+      assert.equal(req.headers.authorization, 'Bearer worker-token')
       res.statusCode = 204
       res.end()
       return
@@ -449,6 +457,7 @@ test('spawned NDJSON worker accepts abort while a tool call is active', async ()
     worker.stdin.end()
     const [code] = await once(worker, 'exit')
     assert.equal(code, 0)
+    assert.ok(requests.includes('/agent/worker/turns/turn-ndjson/events'))
     assert.ok(requests.includes('/agent-worker/tools/call'))
   } finally {
     worker.kill('SIGTERM')
