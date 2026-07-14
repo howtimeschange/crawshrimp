@@ -381,6 +381,8 @@ function reduceAgentEvent(state, event) {
     || type === 'tool_result'
     || type === 'tool_started'
     || type === 'tool_finished'
+    || type === 'intent_plan'
+    || type === 'capability_match'
   ) {
     appendStep(current, event, payload, type)
   } else if (type === 'browser_workspace_request') {
@@ -691,6 +693,10 @@ function readMessageText(payload = {}) {
 
 /** User-facing Chinese labels for agent tool steps (canonical + snake_case tool names). */
 const TOOL_STEP_LABELS = Object.freeze({
+  'intent.plan': '理解任务',
+  intent_plan: '理解任务',
+  'capability.match': '匹配可用能力',
+  capability_match: '匹配可用能力',
   'scripts.search': '查找可复用脚本',
   scripts_search: '查找可复用脚本',
   'scripts.inspect': '检查任务参数',

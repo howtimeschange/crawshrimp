@@ -609,6 +609,45 @@ test('tool_call steps surface Chinese labels while keeping English tool codes', 
   assert.equal(steps[2].code, 'scripts_run')
 })
 
+test('intent_plan and capability_match events appear as task progress steps', () => {
+  const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-plan'), [
+    {
+      sequence: 1,
+      session_id: 'session-plan',
+      turn_id: 'turn-plan',
+      type: 'intent_plan',
+      payload: {
+        step_id: 'intent-plan-turn-plan',
+        label: '理解任务',
+        code: 'intent.plan',
+        status: 'completed',
+        summary: '下载森马云盘中指定款号的图片文件夹',
+      },
+    },
+    {
+      sequence: 2,
+      session_id: 'session-plan',
+      turn_id: 'turn-plan',
+      type: 'capability_match',
+      payload: {
+        step_id: 'capability-match-call-search',
+        label: '匹配可用能力',
+        code: 'capability.match',
+        status: 'fully_satisfies',
+        summary: '已匹配 script:semir-cloud-drive/batch_image_download',
+      },
+    },
+  ])
+
+  const steps = state.sessions['session-plan'].steps
+  assert.equal(steps[0].label, '理解任务')
+  assert.equal(steps[0].code, 'intent.plan')
+  assert.equal(steps[0].detail, '下载森马云盘中指定款号的图片文件夹')
+  assert.equal(steps[1].label, '匹配可用能力')
+  assert.equal(steps[1].code, 'capability.match')
+  assert.equal(steps[1].status, 'fully_satisfies')
+})
+
 test('explore review events keep findings and the explicit user choice in session state', () => {
   let state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-explore'), [
     { sequence: 1, session_id: 'session-explore', turn_id: 'turn-explore', type: 'explore_started', payload: { review_id: 'review-1', state: 'exploring', target_summary: 'Temu 商品工作台' } },
