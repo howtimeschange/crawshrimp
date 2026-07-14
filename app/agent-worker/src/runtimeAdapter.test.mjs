@@ -118,7 +118,14 @@ test('runtime passes safe attachment metadata and inspect helper but no generic 
 
   assert.equal(result.status, 'completed')
   // Event types are tool_call/tool_result; after bare search we also inject a summary delta.
-  assert.deepEqual(toolEvents, ['tool_call', 'tool_result', 'message_delta'])
+  // Planner progress events may wrap that core sequence.
+  assert.deepEqual(toolEvents.filter(type => ['tool_call', 'tool_result', 'message_delta'].includes(type)), [
+    'tool_call',
+    'tool_result',
+    'message_delta',
+  ])
+  assert.equal(toolEvents.includes('intent_plan'), true)
+  assert.equal(toolEvents.includes('capability_match'), true)
 })
 
 test('runtime materializes supplied attachments once into provider user content blocks across tool rounds', async () => {
@@ -850,7 +857,7 @@ test('execute intent after search auto-chains inspect and run', async () => {
   assert.ok(names.includes('scripts_run'))
 })
 
-test('auto execute stops after inspect when a required user value is absent', async () => {
+test('auto execute delegates missing required params to Gateway input pause', async () => {
   const emits = []
   const callNames = []
   const provider = {
@@ -885,10 +892,24 @@ test('auto execute stops after inspect when a required user value is absent', as
         if (toolCall.name === 'scripts_inspect') {
           return {
             capability_ref: 'cap-required',
-            params: [{ id: 'cloud_path', type: 'text', required: true, label: '云盘路径' }],
+            params: [
+              { id: 'mode', type: 'radio', default: 'new' },
+              { id: 'cloud_path', type: 'text', required: true, label: '云盘路径' },
+            ],
           }
         }
-        throw new Error(`scripts.run must not receive auto-filled params: ${JSON.stringify(toolCall.arguments)}`)
+        if (toolCall.name === 'scripts_run') {
+          assert.equal(toolCall.arguments.capability_ref, 'cap-required')
+          assert.deepEqual(toolCall.arguments.params, { mode: 'new' })
+          assert.doesNotMatch(JSON.stringify(toolCall.arguments), /__agent_auto__/)
+          return {
+            status: 'awaiting_input',
+            input_state: 'awaiting_input',
+            missing_required: ['cloud_path'],
+            message: '需要补充云盘路径后再确认执行。',
+          }
+        }
+        throw new Error(`unexpected tool call: ${toolCall.name}`)
       },
     },
   })
@@ -899,10 +920,95 @@ test('auto execute stops after inspect when a required user value is absent', as
   })
 
   assert.equal(result.status, 'completed')
-  assert.deepEqual(callNames, ['scripts_search', 'scripts_inspect'])
+  assert.deepEqual(callNames, ['scripts_search', 'scripts_inspect', 'scripts_run'])
+  const runResult = emits.find(event => event.type === 'tool_result' && event.payload?.name === 'scripts_run')
+  assert.equal(runResult?.payload?.result?.status, 'awaiting_input')
   const text = emits.filter(event => event.type === 'message_delta').map(event => event.payload?.delta || '').join('')
   assert.match(text, /云盘路径/)
   assert.doesNotMatch(text, /__agent_auto__/)
+})
+
+test('semir style-code request carries extracted item code into the input-pause run call', async () => {
+  const callNames = []
+  const runCalls = []
+  const provider = {
+    async *stream({ toolResults }) {
+      if (!toolResults.length) {
+        yield { type: 'tool_call', id: 'call-semir-search', name: 'scripts_search', arguments: { query: '森马云盘图片下载' } }
+        return
+      }
+      yield { type: 'done' }
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-semir-style-code',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [
+        { name: 'scripts_search', description: 'Search', parameters: { type: 'object' } },
+        { name: 'scripts_inspect', description: 'Inspect', parameters: { type: 'object' } },
+        { name: 'scripts_run', description: 'Run', parameters: { type: 'object' } },
+      ],
+      attachments: [],
+    },
+    provider,
+    gateway: {
+      emit: async () => {},
+      callTool: async toolCall => {
+        callNames.push(toolCall.name)
+        if (toolCall.name === 'scripts_search') {
+          return {
+            search_token: 'tok-semir',
+            result_count: 1,
+            returned_count: 1,
+            top_hits: [{
+              adapter_id: 'semir-cloud-drive',
+              task_id: 'batch_image_download',
+              adapter_name: '森马云盘图片工具',
+              task_name: '批量下载图片并打包',
+            }],
+          }
+        }
+        if (toolCall.name === 'scripts_inspect') {
+          return {
+            capability_ref: 'cap-semir',
+            params: [
+              { id: 'mode', type: 'radio', default: 'current' },
+              { id: 'cloud_path', type: 'text', required: true, label: '云盘路径' },
+              { id: 'item_codes', type: 'textarea', required: true, label: '款号或款色编码' },
+              { id: 'duplicate_mode', type: 'select', default: 'first_per_stem' },
+            ],
+          }
+        }
+        if (toolCall.name === 'scripts_run') {
+          runCalls.push(toolCall)
+          return {
+            status: 'awaiting_input',
+            input_state: 'awaiting_input',
+            missing_required: ['cloud_path'],
+          }
+        }
+        throw new Error(`unexpected tool call: ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-semir-style-code',
+    messages: [{ role: 'user', content: '用森马云盘下载这个款号：208326102205 的图片' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(callNames, ['scripts_search', 'scripts_inspect', 'scripts_run'])
+  assert.equal(runCalls.length, 1)
+  assert.equal(runCalls[0].arguments.capability_ref, 'cap-semir')
+  assert.deepEqual(runCalls[0].arguments.params, {
+    mode: 'current',
+    item_codes: '208326102205',
+    duplicate_mode: 'first_per_stem',
+  })
+  assert.doesNotMatch(JSON.stringify(runCalls[0].arguments), /__agent_auto__|\/Users|C:\\/)
 })
 
 test('analysis intent reads the selected same-session output before asking the model to report', async () => {
@@ -996,4 +1102,106 @@ test('analysis intent rejects raw paths or absent previews before a model can in
   const text = emitted.filter(event => event.type === 'message_delta').map(event => event.payload?.delta || '').join('')
   assert.match(text, /无法读取/)
   assert.doesNotMatch(text, /Users|export\.xlsx|虚构/)
+})
+
+test('plan-first broker selects Semir download hit over higher keyword-score upload hit', async () => {
+  const emits = []
+  const callNames = []
+  const inspected = []
+  const provider = {
+    async *stream({ toolResults }) {
+      if (!toolResults.length) {
+        yield { type: 'tool_call', id: 'call-search', name: 'scripts_search', arguments: { query: '森马云盘 款号 下载 图片' } }
+        return
+      }
+      yield { type: 'done' }
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-plan-first-semir',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [
+        { name: 'scripts_search', description: 'Search', parameters: { type: 'object' } },
+        { name: 'scripts_inspect', description: 'Inspect', parameters: { type: 'object' } },
+        { name: 'scripts_run', description: 'Run', parameters: { type: 'object' } },
+      ],
+      attachments: [],
+    },
+    provider,
+    gateway: {
+      emit: async event => { emits.push(event) },
+      callTool: async toolCall => {
+        callNames.push(toolCall.name)
+        if (toolCall.name === 'scripts_search') {
+          return {
+            search_token: 'tok-plan',
+            result_count: 2,
+            returned_count: 2,
+            top_hits: [
+              {
+                adapter_id: 'tmall-ops-assistant',
+                task_id: 'tmall_packaging_upload',
+                score: 1000,
+                capability_atom: {
+                  capability_id: 'script:tmall-ops-assistant/tmall_packaging_upload',
+                  platform_atoms: ['tmall'],
+                  action_atoms: ['upload'],
+                  object_atoms: ['image_folder'],
+                  input_atoms: [],
+                  output_atoms: [{ type: 'task_result' }],
+                  risk: 'L3',
+                },
+              },
+              {
+                adapter_id: 'semir-cloud-drive',
+                task_id: 'batch_image_download',
+                score: 10,
+                capability_atom: {
+                  capability_id: 'script:semir-cloud-drive/batch_image_download',
+                  platform_atoms: ['semir-cloud-drive', '森马云盘'],
+                  action_atoms: ['search', 'download'],
+                  object_atoms: ['item_code', 'image_folder'],
+                  input_atoms: [{ id: 'cloud_path', required: true }, { id: 'item_codes', required: true }],
+                  output_atoms: [{ type: 'file_folder', delivery: ['chat_attachment'] }],
+                  risk: 'L2',
+                },
+              },
+            ],
+          }
+        }
+        if (toolCall.name === 'scripts_inspect') {
+          inspected.push(toolCall.arguments)
+          assert.equal(toolCall.arguments.adapter_id, 'semir-cloud-drive')
+          assert.equal(toolCall.arguments.task_id, 'batch_image_download')
+          return {
+            capability_ref: 'cap-plan-semir',
+            params: [
+              { id: 'mode', type: 'radio', default: 'current' },
+              { id: 'cloud_path', type: 'text', required: true, label: '云盘路径' },
+              { id: 'item_codes', type: 'textarea', required: true, label: '款号或款色编码' },
+            ],
+          }
+        }
+        if (toolCall.name === 'scripts_run') {
+          assert.equal(toolCall.arguments.capability_ref, 'cap-plan-semir')
+          assert.equal(toolCall.arguments.params.item_codes, '208326102205')
+          return { status: 'awaiting_input', input_state: 'awaiting_input', missing_required: ['cloud_path'] }
+        }
+        throw new Error(`unexpected tool call ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-plan-first-semir',
+    messages: [{ role: 'user', content: '帮我在森马云盘找款号 208326102205，下载模拍原图和平拍原图两个文件夹' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(callNames, ['scripts_search', 'scripts_inspect', 'scripts_run'])
+  assert.equal(inspected.length, 1)
+  assert.equal(emits.some(event => event.type === 'intent_plan'), true)
+  assert.equal(emits.some(event => event.type === 'capability_match'), true)
 })

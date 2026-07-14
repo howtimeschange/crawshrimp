@@ -1,3 +1,6 @@
+import { pickHitFromFit, resolveCapabilityFit } from './capabilityBroker.mjs'
+import { parseTaskIntent } from './intentPlanner.mjs'
+
 const FORBIDDEN_TOOL_NAMES = new Set([
   'shell',
   'sh',
@@ -140,6 +143,18 @@ function parseParamsFromUserText(text) {
   let match
   while ((match = re.exec(source))) {
     params[match[1]] = match[2]
+  }
+  if (params.item_codes === undefined) {
+    const codes = []
+    const codeRe = /(?:款号|款色(?:编码)?|货号|style\s*code|item\s*codes?)\s*[：:=是为]?\s*((?:[A-Za-z0-9][A-Za-z0-9-]{4,})(?:[\s,，、;；\n]+[A-Za-z0-9][A-Za-z0-9-]{4,}){0,20})/gi
+    let codeMatch
+    while ((codeMatch = codeRe.exec(source))) {
+      for (const token of String(codeMatch[1] || '').split(/[\s,，、;；\n]+/)) {
+        const code = token.trim()
+        if (/^[A-Za-z0-9][A-Za-z0-9-]{4,}$/.test(code) && !codes.includes(code)) codes.push(code)
+      }
+    }
+    if (codes.length) params.item_codes = codes.join('\n')
   }
   // Prefer explicit phrase matches over free-form capture when present.
   if (/近\s*7\s*日|近7天/.test(source)) params.time_range = '近7日'
@@ -544,6 +559,8 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     let didRun = false
     let executeNudgeCount = 0
     const executeIntent = isExecuteIntent(messages)
+    const taskIntent = parseTaskIntent(messages)
+    let lastCapabilityFit = null
     const analysisIntent = parseAnalysisIntent(messages)
     const messageId = `assistant-${turnId}`
     const readAttachment = async (attachmentId, options = {}) => {
@@ -594,6 +611,43 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         // best-effort for UI visibility
       }
     }
+    const emitIntentPlan = async () => {
+      if (!taskIntent.goal || state.aborted) return
+      await gateway.emit?.({
+        type: 'intent_plan',
+        turnId,
+        event_id: `intent-plan-${turnId}`,
+        idempotency_key: `intent-plan:${turnId}`,
+        payload: {
+          label: '理解任务',
+          code: 'intent.plan',
+          status: taskIntent.requires_clarification ? 'needs_input' : 'completed',
+          intent: taskIntent,
+          summary: taskIntent.goal,
+        },
+      }, { signal: controller.signal })
+    }
+    const recordSearchResult = async (result, toolCallId) => {
+      lastSearchResult = result
+      const nested = result && typeof result === 'object'
+        ? (result.output && typeof result.output === 'object' ? result.output : result)
+        : {}
+      lastSearchToken = String(nested.search_token || result?.search_token || '').trim()
+      lastCapabilityFit = resolveCapabilityFit(taskIntent, result)
+      await gateway.emit?.({
+        type: 'capability_match',
+        turnId,
+        event_id: `capability-match-${toolCallId}`,
+        idempotency_key: `capability-match:${toolCallId}`,
+        payload: {
+          label: '匹配可用能力',
+          code: 'capability.match',
+          status: lastCapabilityFit.fit,
+          fit: lastCapabilityFit,
+          summary: lastCapabilityFit.reason,
+        },
+      }, { signal: controller.signal })
+    }
     const runGatewayTool = async (name, args = {}) => {
       if (!suppliedToolNames.has(name)) {
         throw new Error(`Tool was not supplied by Gateway: ${name}`)
@@ -627,11 +681,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       toolRounds += 1
       toolResults.push({ toolCallId, name, result })
       if (isScriptsSearchToolName(name)) {
-        lastSearchResult = result
-        const nested = result && typeof result === 'object'
-          ? (result.output && typeof result.output === 'object' ? result.output : result)
-          : {}
-        lastSearchToken = String(nested.search_token || result?.search_token || '').trim()
+        await recordSearchResult(result, toolCallId)
       }
       if (isScriptsInspectToolName(name)) didInspect = true
       if (isScriptsRunToolName(name)) didRun = true
@@ -661,7 +711,10 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     const autoContinueExecuteChain = async () => {
       if (!executeIntent || !lastSearchResult || state.aborted) return { continued: false }
       if (didRun) return { continued: false }
-      const preferred = pickPreferredSearchHit(lastSearchResult, messages)
+      const brokerPreferred = lastCapabilityFit && ['fully_satisfies', 'partially_satisfies'].includes(lastCapabilityFit.fit)
+        ? pickHitFromFit(lastSearchResult, lastCapabilityFit)
+        : null
+      const preferred = brokerPreferred || pickPreferredSearchHit(lastSearchResult, messages)
       if (!preferred) return { continued: false }
       const adapterId = String(preferred.adapter_id || '').trim()
       const taskId = String(preferred.task_id || '').trim()
@@ -701,23 +754,26 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           return { continued: true }
         }
         const userParams = parseParamsFromUserText(collectUserText(messages))
-        // Prefer navigating via entry_url when mode is unspecified so agent runs
-        // are not stuck on an unrelated current tab.
-        if (userParams.mode === undefined) userParams.mode = 'new'
         const { params, missingRequired } = defaultParamsFromInspectSchema(paramsSchema, userParams)
+        // Prefer navigating via entry_url only when the script did not declare
+        // its own mode default; otherwise respect the adapter's UX contract.
+        if (params.mode === undefined && paramsSchema.some(item => String(item?.id || '') === 'mode')) {
+          params.mode = 'new'
+        }
         if (missingRequired.length) {
           const labels = missingRequired.map((id) => {
             const spec = paramsSchema.find(item => String(item?.id || '') === id)
             return String(spec?.label || id)
           })
           await emitAssistantText(
-            `执行前还需要你确认：${labels.join('、')}。我已完成脚本检查，补充后会在确认卡中展示并等待你批准执行。`,
+            `执行前还需要你确认：${labels.join('、')}。我会先打开参数确认卡，补充后再等待你批准执行。`,
           )
-          return { continued: true }
         }
-        await emitAssistantText(
-          `开始执行 \`${adapterId}/${taskId}\`，参数：\`${JSON.stringify(params)}\`。`,
-        )
+        if (!missingRequired.length) {
+          await emitAssistantText(
+            `开始执行 \`${adapterId}/${taskId}\`，参数：\`${JSON.stringify(params)}\`。`,
+          )
+        }
         const ran = await runGatewayTool('scripts_run', {
           capability_ref: capabilityRef,
           params,
@@ -726,6 +782,11 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         const body = ran?.result && typeof ran.result === 'object'
           ? (ran.result.output && typeof ran.result.output === 'object' ? ran.result.output : ran.result)
           : {}
+        if (body.status === 'awaiting_input' || body.input_state === 'awaiting_input' || Array.isArray(body.missing_required)) {
+          await emitAssistantText(
+            body.message || '已进入参数确认卡；请补充必填配置后确认，智能体会继续执行。',
+          )
+        }
         if (body.run_ref || body.success || body.terminal) {
           await emitAssistantText(
             body.message
@@ -791,6 +852,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       return { handled: true, ready: true, evidenceTool }
     }
     try {
+      await emitIntentPlan()
       const materializedMessages = await materializeAttachmentMessages({
         messages,
         attachments: safeBootstrap.attachments,
@@ -876,11 +938,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           toolRounds += 1
           toolResults.push({ toolCallId: toolCall.id, name: toolCall.name, result })
           if (isScriptsSearchToolName(toolCall.name)) {
-            lastSearchResult = result
-            const nested = result && typeof result === 'object'
-              ? (result.output && typeof result.output === 'object' ? result.output : result)
-              : {}
-            lastSearchToken = String(nested.search_token || result?.search_token || '').trim()
+            await recordSearchResult(result, toolCall.id || toolRounds)
           }
           if (isScriptsInspectToolName(toolCall.name)) didInspect = true
           if (isScriptsRunToolName(toolCall.name)) didRun = true
