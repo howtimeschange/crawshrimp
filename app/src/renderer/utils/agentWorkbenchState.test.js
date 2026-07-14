@@ -633,3 +633,15 @@ test('explore review events keep findings and the explicit user choice in sessio
   assert.equal(state.sessions['session-explore'].exploreReview.state, 'reviewing_adapter')
   assert.equal(state.sessions['session-explore'].exploreReview.next_tool, 'author.draft_adapter')
 })
+
+test('analysis source event attaches an opaque source file chip to the next assistant report', () => {
+  const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-analysis'), [
+    { sequence: 1, session_id: 'session-analysis', turn_id: 'turn-analysis', type: 'analysis_source', payload: { output_ref: 'outref-source-12345678', filename: 'goods.xlsx', kind: 'sheet' } },
+    { sequence: 2, session_id: 'session-analysis', turn_id: 'turn-analysis', type: 'message_delta', payload: { message_id: 'analysis-report', role: 'assistant', delta: '这是基于证据的分析。' } },
+  ])
+
+  const report = state.sessions['session-analysis'].messages.find(message => message.id === 'analysis-report')
+  assert.deepEqual(report.sourceFile, { output_ref: 'outref-source-12345678', filename: 'goods.xlsx', kind: 'sheet' })
+  assert.equal(state.sessions['session-analysis'].pendingAnalysisSource, null)
+  assert.doesNotMatch(JSON.stringify(serializeWorkbenchSessions(state)), /\/Users|C:\\Users|path/)
+})

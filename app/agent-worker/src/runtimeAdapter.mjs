@@ -112,6 +112,26 @@ function isExecuteIntent(messages) {
   return /(执行|导出|抓取|运行|跑|下载|同步|开始任务|scripts_run|goods_data)/i.test(text)
 }
 
+function unwrapToolOutput(result) {
+  return result && typeof result === 'object' && result.output && typeof result.output === 'object'
+    ? result.output
+    : (result && typeof result === 'object' ? result : {})
+}
+
+function parseAnalysisIntent(messages) {
+  const text = collectUserText(messages)
+  if (!/(分析此结果|分析(?:这个|该)?(?:结果|文件)|汇总(?:这个|该)?(?:结果|文件))/i.test(text)) {
+    return { requested: false, outputRef: '' }
+  }
+  const match = text.match(/\boutref-[A-Za-z0-9_-]{1,200}\b/)
+  return { requested: true, outputRef: String(match?.[0] || '') }
+}
+
+function findListedAnalysisOutput(result, outputRef) {
+  const outputs = Array.isArray(unwrapToolOutput(result).outputs) ? unwrapToolOutput(result).outputs : []
+  return outputs.find(item => String(item?.output_ref || item?.outputRef || '').trim() === outputRef) || null
+}
+
 function parseParamsFromUserText(text) {
   const params = {}
   const source = String(text || '')
@@ -524,6 +544,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     let didRun = false
     let executeNudgeCount = 0
     const executeIntent = isExecuteIntent(messages)
+    const analysisIntent = parseAnalysisIntent(messages)
     const messageId = `assistant-${turnId}`
     const readAttachment = async (attachmentId, options = {}) => {
       const ref = safeBootstrap.attachments.find((item) => item.attachment_id === String(attachmentId || ''))
@@ -714,6 +735,61 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       }
       return { continued: true }
     }
+
+    const prepareAnalysisEvidence = async () => {
+      if (!analysisIntent.requested) return { handled: false, ready: false }
+      if (!analysisIntent.outputRef) {
+        await emitAssistantText('无法读取所选结果：请从当前会话的“分析此结果”按钮发起。')
+        return { handled: true, ready: false }
+      }
+      if (!suppliedToolNames.has('data_list_outputs')) {
+        await emitAssistantText('当前智能体未提供结果分析能力，无法读取所选结果。')
+        return { handled: true, ready: false }
+      }
+      const listed = await runGatewayTool('data_list_outputs', { limit: 50 })
+      if (listed?.limited) return { handled: true, ready: false }
+      const selected = findListedAnalysisOutput(listed?.result, analysisIntent.outputRef)
+      if (!selected) {
+        await emitAssistantText('无法读取所选结果：它不属于当前会话，或已过期。')
+        return { handled: true, ready: false }
+      }
+      const kind = String(selected.kind || '').toLowerCase()
+      const evidenceTool = (kind === 'sheet' || kind === 'json' || !suppliedToolNames.has('data_summarize_output'))
+        ? 'data_preview_table'
+        : 'data_summarize_output'
+      if (!suppliedToolNames.has(evidenceTool)) {
+        await emitAssistantText('当前结果没有可用的读取工具，无法开始分析。')
+        return { handled: true, ready: false }
+      }
+      const args = evidenceTool === 'data_preview_table'
+        ? { output_ref: analysisIntent.outputRef, max_rows: 20 }
+        : { output_ref: analysisIntent.outputRef }
+      const evidence = await runGatewayTool(evidenceTool, args)
+      if (evidence?.limited) return { handled: true, ready: false }
+      const body = unwrapToolOutput(evidence?.result)
+      if (body.requires_approval) {
+        await emitAssistantText('读取结果需要审批后才能继续分析。')
+        return { handled: true, ready: false }
+      }
+      if (evidenceTool === 'data_preview_table' && (!Array.isArray(body.rows) || body.rows.length === 0)) {
+        await emitAssistantText('当前结果没有可用的表格预览；不会报告具体行内容。')
+        return { handled: true, ready: false }
+      }
+      const source = {
+        output_ref: analysisIntent.outputRef,
+        filename: String(selected.filename || selected.label || 'result').split(/[\\/]/).pop().slice(0, 240) || 'result',
+        kind: String(selected.kind || 'file').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40) || 'file',
+      }
+      const sourceEventId = `analysis-source-${String(turnId).slice(-12)}-${analysisIntent.outputRef.slice(-32)}`
+      await gateway.emit?.({
+        type: 'analysis_source',
+        turnId,
+        event_id: sourceEventId,
+        idempotency_key: sourceEventId,
+        payload: source,
+      }, { signal: controller.signal })
+      return { handled: true, ready: true, evidenceTool }
+    }
     try {
       const materializedMessages = await materializeAttachmentMessages({
         messages,
@@ -732,6 +808,10 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           ? tool.parameters
           : { type: 'object', properties: {} },
       }))
+      const analysis = await prepareAnalysisEvidence()
+      if (analysis.handled && !analysis.ready) {
+        return { turnId, status: 'completed', toolRounds }
+      }
       while (!state.aborted) {
         // After search (or a continue nudge), force tool calls until inspect+run when execute intent.
         const forceTools = Boolean(

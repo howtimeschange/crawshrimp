@@ -33,6 +33,7 @@
             @pick-attachment="pickApprovalAttachment"
             @choose-explore="chooseExploreReview"
             @open-result-file="openResultFile"
+            @analyze-result-file="analyzeResultFile"
           />
         </div>
       </div>
@@ -172,6 +173,18 @@ async function openResultFile(file = {}) {
   } finally {
     openingResultRef.value = ''
   }
+}
+
+async function analyzeResultFile(file = {}) {
+  const outputRef = String(file.output_ref || file.outputRef || '').trim()
+  if (!/^outref-[A-Za-z0-9_-]{8,200}$/.test(outputRef)) {
+    connection.error = '结果引用无效，无法开始分析'
+    return
+  }
+  await submitTurn({
+    content: `分析此结果（output_ref: ${outputRef}）。请先读取此文件的可用数据，再给出分析；没有表格预览时不要编造行级结论。`,
+    attachmentIds: [],
+  })
 }
 
 function ObjectAssign(target, source) {

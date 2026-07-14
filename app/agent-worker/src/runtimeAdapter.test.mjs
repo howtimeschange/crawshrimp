@@ -904,3 +904,96 @@ test('auto execute stops after inspect when a required user value is absent', as
   assert.match(text, /云盘路径/)
   assert.doesNotMatch(text, /__agent_auto__/)
 })
+
+test('analysis intent reads the selected same-session output before asking the model to report', async () => {
+  const sequence = []
+  const toolCalls = []
+  const emitted = []
+  const provider = {
+    async *stream({ toolResults }) {
+      sequence.push('provider')
+      assert.equal(toolResults.length, 2)
+      yield { type: 'message', content: '基于该结果的预览，SKU A 需要关注。' }
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-analysis-good',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [
+        { name: 'data_list_outputs', description: 'List', parameters: { type: 'object' } },
+        { name: 'data_preview_table', description: 'Preview', parameters: { type: 'object' } },
+        { name: 'data_summarize_output', description: 'Summarize', parameters: { type: 'object' } },
+      ],
+      attachments: [],
+    },
+    provider,
+    gateway: {
+      emit: async event => { emitted.push(event); sequence.push(`emit:${event.type}`) },
+      callTool: async toolCall => {
+        toolCalls.push(toolCall)
+        sequence.push(`tool:${toolCall.name}`)
+        if (toolCall.name === 'data_list_outputs') {
+          return { output: { outputs: [{ output_ref: 'outref-session-good', filename: 'goods.xlsx', kind: 'sheet' }] } }
+        }
+        if (toolCall.name === 'data_preview_table') {
+          assert.deepEqual(toolCall.arguments, { output_ref: 'outref-session-good', max_rows: 20 })
+          return { output: { fields: ['sku', 'sales'], rows: [{ sku: 'A', sales: 8 }], row_count: 1 } }
+        }
+        throw new Error(`unexpected analysis tool: ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-analysis-good',
+    messages: [{ role: 'user', content: '分析此结果（output_ref: outref-session-good）。' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(toolCalls.map(call => call.name), ['data_list_outputs', 'data_preview_table'])
+  assert.ok(sequence.indexOf('tool:data_preview_table') < sequence.indexOf('provider'))
+  assert.deepEqual(
+    emitted.find(event => event.type === 'analysis_source')?.payload,
+    { output_ref: 'outref-session-good', filename: 'goods.xlsx', kind: 'sheet' },
+  )
+})
+
+test('analysis intent rejects raw paths or absent previews before a model can invent row claims', async () => {
+  const emitted = []
+  let providerCalls = 0
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-analysis-blocked',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [
+        { name: 'data_list_outputs', description: 'List', parameters: { type: 'object' } },
+        { name: 'data_preview_table', description: 'Preview', parameters: { type: 'object' } },
+      ],
+      attachments: [],
+    },
+    provider: {
+      async *stream() {
+        providerCalls += 1
+        yield { type: 'message', content: '虚构的行级结论' }
+      },
+    },
+    gateway: {
+      emit: async event => { emitted.push(event) },
+      callTool: async () => { throw new Error('raw path must not reach data tools') },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-analysis-blocked',
+    messages: [{ role: 'user', content: '分析此结果：/Users/alice/export.xlsx' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(providerCalls, 0)
+  const text = emitted.filter(event => event.type === 'message_delta').map(event => event.payload?.delta || '').join('')
+  assert.match(text, /无法读取/)
+  assert.doesNotMatch(text, /Users|export\.xlsx|虚构/)
+})

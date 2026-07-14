@@ -28,25 +28,36 @@
         >
           <p class="agent-system-text">{{ message.text }}</p>
           <div v-if="message.resultFiles?.length" class="agent-result-files" aria-label="结果附件">
-            <button
-              v-for="file in message.resultFiles"
-              :key="file.id || file.output_ref"
-              type="button"
-              class="agent-result-file"
-              :disabled="openingRef === file.output_ref"
-              @click="$emit('open-result-file', file)"
-            >
-              <span class="agent-result-file-kind">{{ kindLabel(file.kind) }}</span>
-              <span class="agent-result-file-name">{{ file.filename || file.label }}</span>
-              <span v-if="file.size_bytes" class="agent-result-file-size">{{ formatBytes(file.size_bytes) }}</span>
-            </button>
+            <div v-for="file in message.resultFiles" :key="file.id || file.output_ref" class="agent-result-file-actions">
+              <button
+                type="button"
+                class="agent-result-file"
+                :disabled="openingRef === file.output_ref"
+                @click="$emit('open-result-file', file)"
+              >
+                <span class="agent-result-file-kind">{{ kindLabel(file.kind) }}</span>
+                <span class="agent-result-file-name">{{ file.filename || file.label }}</span>
+                <span v-if="file.size_bytes" class="agent-result-file-size">{{ formatBytes(file.size_bytes) }}</span>
+              </button>
+              <button type="button" class="agent-result-analyze" @click="$emit('analyze-result-file', file)">分析此结果</button>
+            </div>
           </div>
         </div>
         <div
           v-else
-          class="agent-message assistant agent-md-body"
-          v-html="renderMarkdown(message.text)"
-        ></div>
+          class="agent-message assistant"
+        >
+          <div class="agent-md-body" v-html="renderMarkdown(message.text)"></div>
+          <button
+            v-if="message.sourceFile"
+            type="button"
+            class="agent-report-source"
+            @click="$emit('open-result-file', message.sourceFile)"
+          >
+            <span>分析来源</span>
+            <span>{{ message.sourceFile.filename }}</span>
+          </button>
+        </div>
       </div>
 
       <ol v-if="steps.length" class="agent-steps" aria-label="执行步骤">
@@ -64,18 +75,19 @@
 
       <div v-if="orphanResultFiles.length" class="agent-result-files agent-result-files-block" aria-label="结果附件">
         <p class="agent-result-files-title">结果文件</p>
-        <button
-          v-for="file in orphanResultFiles"
-          :key="file.id || file.output_ref"
-          type="button"
-          class="agent-result-file"
-          :disabled="openingRef === file.output_ref"
-          @click="$emit('open-result-file', file)"
-        >
-          <span class="agent-result-file-kind">{{ kindLabel(file.kind) }}</span>
-          <span class="agent-result-file-name">{{ file.filename || file.label }}</span>
-          <span v-if="file.size_bytes" class="agent-result-file-size">{{ formatBytes(file.size_bytes) }}</span>
-        </button>
+        <div v-for="file in orphanResultFiles" :key="file.id || file.output_ref" class="agent-result-file-actions">
+          <button
+            type="button"
+            class="agent-result-file"
+            :disabled="openingRef === file.output_ref"
+            @click="$emit('open-result-file', file)"
+          >
+            <span class="agent-result-file-kind">{{ kindLabel(file.kind) }}</span>
+            <span class="agent-result-file-name">{{ file.filename || file.label }}</span>
+            <span v-if="file.size_bytes" class="agent-result-file-size">{{ formatBytes(file.size_bytes) }}</span>
+          </button>
+          <button type="button" class="agent-result-analyze" @click="$emit('analyze-result-file', file)">分析此结果</button>
+        </div>
       </div>
 
       <AgentApprovalCard
@@ -114,7 +126,7 @@ const props = defineProps({
   runStatus: { type: String, default: 'idle' },
   openingRef: { type: String, default: '' },
 })
-defineEmits(['retry-connection', 'decide', 'update-params', 'pick-attachment', 'choose-explore', 'open-result-file'])
+defineEmits(['retry-connection', 'decide', 'update-params', 'pick-attachment', 'choose-explore', 'open-result-file', 'analyze-result-file'])
 
 // Files already embedded in a system message should not double-render below.
 const orphanResultFiles = computed(() => {
@@ -278,6 +290,12 @@ function formatBytes(size) {
   gap: 8px;
 }
 
+.agent-result-file-actions {
+  display: inline-flex;
+  align-items: stretch;
+  max-width: 100%;
+}
+
 .agent-result-files-block {
   padding: 10px 4px;
 }
@@ -311,6 +329,21 @@ function formatBytes(size) {
   cursor: wait;
 }
 
+.agent-result-analyze {
+  border: 1px solid rgba(124, 92, 255, 0.38);
+  border-left: 0;
+  border-radius: 0 10px 10px 0;
+  padding: 0 10px;
+  background: rgba(124, 92, 255, 0.1);
+  color: #d6ccff;
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.agent-result-file-actions .agent-result-file { border-radius: 10px 0 0 10px; }
+.agent-result-analyze:hover { background: rgba(124, 92, 255, 0.2); }
+
 .agent-result-file-kind {
   flex: 0 0 auto;
   padding: 2px 6px;
@@ -331,6 +364,22 @@ function formatBytes(size) {
   color: var(--text3);
   font-size: 12px;
 }
+
+.agent-report-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  border: 1px solid rgba(124, 92, 255, 0.32);
+  border-radius: 999px;
+  padding: 4px 9px;
+  background: rgba(124, 92, 255, 0.08);
+  color: var(--text2);
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.agent-report-source span:first-child { color: #d6ccff; }
 
 .agent-md-body :deep(p) {
   margin: 0 0 0.7em;

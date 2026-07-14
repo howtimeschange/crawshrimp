@@ -187,6 +187,14 @@ class DataCapabilities:
             "task_id": str(item.get("task_id") or ""),
         }
 
+    def public_analysis_context(self, item: dict) -> dict:
+        """Minimal opaque result reference used to seed a follow-up analysis turn."""
+        return {
+            "output_ref": str(item.get("output_ref") or ""),
+            "filename": Path(str(item.get("filename") or item.get("label") or "result")).name or "result",
+            "kind": str(item.get("kind") or "file"),
+        }
+
     def resolve_openable_path(self, session_id: str, output_ref: str) -> Path:
         """Resolve an output_ref to a real file path for desktop open/reveal only."""
         try:

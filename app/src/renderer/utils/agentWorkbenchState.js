@@ -33,11 +33,12 @@ export function createSessionState(sessionId, patch = {}) {
     createdAt: Number(patch.createdAt || Date.now()) || Date.now(),
     runStatus: patch.runStatus || 'idle',
     approvalStatus: patch.approvalStatus || 'idle',
-    messages: Array.isArray(patch.messages) ? patch.messages : [],
+    messages: normalizeSessionMessages(patch.messages),
     steps: Array.isArray(patch.steps) ? patch.steps : [],
     resultFiles: Array.isArray(patch.resultFiles) ? patch.resultFiles : [],
     pendingApproval: patch.pendingApproval || null,
     exploreReview: normalizeExploreReview(patch.exploreReview),
+    pendingAnalysisSource: normalizeAnalysisSource(patch.pendingAnalysisSource),
     runFailure: normalizeRunFailure(patch.runFailure),
     turnCursors: patch.turnCursors && typeof patch.turnCursors === 'object' ? { ...patch.turnCursors } : {},
     seenSequences: new Set(Array.isArray(patch.seenSequences) ? patch.seenSequences.map(String) : []),
@@ -395,6 +396,8 @@ function reduceAgentEvent(state, event) {
     }
   } else if (type === 'result_files') {
     appendResultFiles(current, payload, event)
+  } else if (type === 'analysis_source') {
+    current.pendingAnalysisSource = normalizeAnalysisSource(payload)
   } else if (type.startsWith('explore_')) {
     current.exploreReview = mergeExploreReview(current.exploreReview, payload)
   } else if (type === 'approval_required') {
@@ -455,6 +458,7 @@ function cloneSession(session) {
     steps: [...(session.steps || [])],
     resultFiles: [...(session.resultFiles || [])],
     exploreReview: normalizeExploreReview(session.exploreReview),
+    pendingAnalysisSource: normalizeAnalysisSource(session.pendingAnalysisSource),
     turnCursors: { ...(session.turnCursors || {}) },
     seenSequences: new Set(session.seenSequences || []),
   }
@@ -567,6 +571,28 @@ function mergeExploreReview(current, payload) {
   return { ...existing, ...incoming }
 }
 
+function normalizeAnalysisSource(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const outputRef = String(value.output_ref || value.outputRef || '').trim()
+  const filename = String(value.filename || '').trim()
+  const kind = String(value.kind || 'file').trim()
+  if (!/^outref-[A-Za-z0-9_-]{8,200}$/.test(outputRef)) return null
+  if (!filename || /[\\/]/.test(filename) || filename.length > 240) return null
+  if (!/^[A-Za-z0-9_-]{1,40}$/.test(kind)) return null
+  return { output_ref: outputRef, filename, kind }
+}
+
+function normalizeSessionMessages(value) {
+  if (!Array.isArray(value)) return []
+  return value.filter(item => item && typeof item === 'object').map((item) => {
+    const message = { ...item }
+    const sourceFile = normalizeAnalysisSource(item.sourceFile)
+    if (sourceFile) message.sourceFile = sourceFile
+    else delete message.sourceFile
+    return message
+  })
+}
+
 function isTerminalRunStatus(status) {
   return [
     'completed',
@@ -608,7 +634,12 @@ function appendMessage(session, event, payload) {
     existing.text = `${existing.text || ''}${text}`
     return
   }
-  session.messages.push({ id, role, text, sequence: Number(event.sequence || 0) || 0 })
+  const message = { id, role, text, sequence: Number(event.sequence || 0) || 0 }
+  if (role === 'assistant' && session.pendingAnalysisSource) {
+    message.sourceFile = session.pendingAnalysisSource
+    session.pendingAnalysisSource = null
+  }
+  session.messages.push(message)
 }
 
 function appendResultFiles(session, payload, event) {
@@ -817,6 +848,7 @@ export function serializeWorkbenchSessions(state) {
           role: String(message.role || 'assistant'),
           text: String(message.text || '').slice(0, 20000),
           sequence: Number(message.sequence || 0) || 0,
+          ...(normalizeAnalysisSource(message.sourceFile) ? { sourceFile: normalizeAnalysisSource(message.sourceFile) } : {}),
         }))
       : []
     sessions[sessionId] = {
@@ -845,6 +877,7 @@ export function serializeWorkbenchSessions(state) {
           }))
         : [],
       exploreReview: normalizeExploreReview(session.exploreReview),
+      pendingAnalysisSource: normalizeAnalysisSource(session.pendingAnalysisSource),
       pendingApproval: null,
       turnCursors: session.turnCursors && typeof session.turnCursors === 'object' ? { ...session.turnCursors } : {},
       seenSequences: Array.from(session.seenSequences || []).slice(-500),
@@ -878,6 +911,7 @@ export function hydrateWorkbenchSessions(raw, base = emptyAgentWorkbenchState())
       steps: value.steps,
       resultFiles: value.resultFiles,
       exploreReview: value.exploreReview,
+      pendingAnalysisSource: value.pendingAnalysisSource,
       pendingApproval: null,
       turnCursors: value.turnCursors,
       seenSequences: value.seenSequences,

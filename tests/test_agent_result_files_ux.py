@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core.agent.capabilities.data import DataCapabilities
+from core.agent.event_dto import public_agent_event
 from core.agent.models import ModelRef
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
@@ -190,6 +191,17 @@ class ScriptsRunResultFilesTests(unittest.TestCase):
         self.assertEqual(payload.get("count"), 1)
         self.assertEqual(payload["files"][0]["filename"], "export.xlsx")
         self.assertTrue(payload["files"][0]["output_ref"].startswith("outref-"))
+        self.assertEqual(
+            payload["analysis_context"],
+            [{
+                "output_ref": payload["files"][0]["output_ref"],
+                "filename": "export.xlsx",
+                "kind": "sheet",
+            }],
+        )
+        public_payload = public_agent_event(result_event)["payload"]
+        self.assertEqual(public_payload["analysis_context"], payload["analysis_context"])
+        self.assertNotIn("path", json.dumps(public_payload, ensure_ascii=False))
 
 
 if __name__ == "__main__":

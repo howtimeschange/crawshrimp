@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 from math import isfinite
 from typing import Any
@@ -24,6 +25,7 @@ KNOWN_EVENT_TYPES = {
     "binding_status",
     "browser_workspace_request",
     "result_files",
+    "analysis_source",
     "explore_started",
     "explore_findings",
     "explore_choice_required",
@@ -115,6 +117,7 @@ PUBLIC_PAYLOAD_KEYS = {
     "next_tool",
     "artifact_ref",
     "valid",
+    "analysis_context",
 }
 PUBLIC_APPROVAL_PAYLOAD_KEYS = {
     "approval_id",
@@ -246,6 +249,26 @@ def _sanitize_result_files(value: Any) -> list[dict] | None:
         if len(files) >= 50:
             break
     return files or None
+
+
+def _sanitize_analysis_context(value: Any) -> list[dict] | None:
+    if not isinstance(value, list):
+        return None
+    context: list[dict] = []
+    for item in value[:50]:
+        if not isinstance(item, dict):
+            continue
+        output_ref = str(item.get("output_ref") or "").strip()
+        filename = str(item.get("filename") or "").strip()
+        kind = str(item.get("kind") or "file").strip()
+        if not re.fullmatch(r"outref-[A-Za-z0-9_-]{8,200}", output_ref):
+            continue
+        if not filename or "/" in filename or "\\" in filename or len(filename) > 240:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", kind):
+            continue
+        context.append({"output_ref": output_ref, "filename": filename, "kind": kind})
+    return context or None
 
 
 def _sanitize_params_summary(value: Any) -> dict | None:
@@ -418,7 +441,15 @@ def public_agent_event(event: dict) -> dict:
         files = _sanitize_result_files(payload.get("files"))
         if files:
             picked["files"] = files
+        analysis_context = _sanitize_analysis_context(payload.get("analysis_context"))
+        if analysis_context:
+            picked["analysis_context"] = analysis_context
+        else:
+            picked.pop("analysis_context", None)
         result["payload"] = picked
+    elif event_type == "analysis_source":
+        source_file = _sanitize_analysis_context([payload])
+        result["payload"] = source_file[0] if source_file else {}
     elif event_type in {"tool_result", "tool_finished"}:
         picked = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)
         # Never pass raw result (may contain paths); only allowlisted summaries.

@@ -1899,6 +1899,7 @@ class AgentService:
         outputs = list(collected.get("outputs") or [])
         cards = [data.public_result_file_card(item) for item in outputs if item]
         cards = [item for item in cards if item.get("output_ref")]
+        analysis_context = [data.public_analysis_context(item) for item in cards]
         if cards:
             try:
                 self.store.append_worker_event(
@@ -1911,8 +1912,9 @@ class AgentService:
                         "adapter_id": claimed.get("adapter_id"),
                         "task_id": claimed.get("task_id"),
                         "files": cards,
+                        "analysis_context": analysis_context,
                         "count": len(cards),
-                        "message": f"已生成 {len(cards)} 个结果文件，可在聊天中打开或下载。",
+                        "message": f"已生成 {len(cards)} 个结果文件，可在聊天中打开或继续分析。",
                     },
                     idempotency_key=f"result-files:{tool_call_id}",
                 )
