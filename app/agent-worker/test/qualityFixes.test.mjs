@@ -106,7 +106,12 @@ test('each NDJSON start_turn gets a fresh bootstrap and tool set', async () => {
       }))
       return
     }
-    if (req.url === '/agent-worker/events' || req.url === '/agent-worker/tools/call') {
+    if (req.url?.startsWith('/agent/worker/turns/') && req.url.endsWith('/events')) {
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    if (req.url === '/agent-worker/tools/call') {
       res.setHeader('content-type', 'application/json')
       res.end(JSON.stringify({ ok: true }))
       return
@@ -159,7 +164,14 @@ test('start_turn private gateway token is used per turn without env bearer token
       }))
       return
     }
-    if (req.url === '/agent-worker/events' || req.url === '/agent-worker/tools/call') {
+    if (req.url?.startsWith('/agent/worker/turns/') && req.url.endsWith('/events')) {
+      const turnId = decodeURIComponent(req.url.split('/')[4])
+      authorizations.push([`event:${turnId}`, req.headers.authorization])
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    if (req.url === '/agent-worker/tools/call') {
       authorizations.push([req.url, req.headers.authorization])
       res.setHeader('content-type', 'application/json')
       res.end(JSON.stringify({ ok: true }))
@@ -197,6 +209,17 @@ test('start_turn private gateway token is used per turn without env bearer token
       ['turn-private-a', 'Bearer token-a'],
       ['turn-private-b', 'Bearer token-b'],
     ])
+    const eventAuthorizations = authorizations.filter(([path]) => path.startsWith('event:turn-private'))
+    assert.deepEqual([...new Set(eventAuthorizations.map(([path]) => path))], [
+      'event:turn-private-a',
+      'event:turn-private-b',
+    ])
+    assert(eventAuthorizations.some(([path, authorization]) => path === 'event:turn-private-a' && authorization === 'Bearer token-a'))
+    assert(eventAuthorizations.some(([path, authorization]) => path === 'event:turn-private-b' && authorization === 'Bearer token-b'))
+    assert(eventAuthorizations.every(([path, authorization]) => (
+      (path === 'event:turn-private-a' && authorization === 'Bearer token-a') ||
+      (path === 'event:turn-private-b' && authorization === 'Bearer token-b')
+    )))
   } finally {
     worker.kill('SIGTERM')
     server.close()
