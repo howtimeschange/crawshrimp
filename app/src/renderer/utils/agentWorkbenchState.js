@@ -1,4 +1,7 @@
 export const DEFAULT_AGENT_MODEL = Object.freeze({ provider_id: '1xm', model_id: 'gpt-5.6-terra' })
+export const AGENT_WORKBENCH_STORAGE_KEY = 'crawshrimp.agent.workbench.v1'
+const MAX_PERSISTED_SESSIONS = 40
+const MAX_PERSISTED_MESSAGES_PER_SESSION = 200
 
 export function emptyAgentWorkbenchState() {
   const session = createSessionState('local-agent-session')
@@ -561,5 +564,102 @@ function projectSelectedState(state) {
     steps: session.steps || [],
     pendingApproval: session.pendingApproval || null,
     runStatus: session.runStatus || 'idle',
+  }
+}
+
+export function serializeWorkbenchSessions(state) {
+  const order = normalizeSessionOrder(state?.sessionOrder, state?.sessions || {})
+    .slice(-MAX_PERSISTED_SESSIONS)
+  const sessions = {}
+  for (const sessionId of order) {
+    const session = state?.sessions?.[sessionId]
+    if (!session) continue
+    const messages = Array.isArray(session.messages)
+      ? session.messages.slice(-MAX_PERSISTED_MESSAGES_PER_SESSION).map(message => ({
+          id: String(message.id || ''),
+          role: String(message.role || 'assistant'),
+          text: String(message.text || '').slice(0, 20000),
+          sequence: Number(message.sequence || 0) || 0,
+        }))
+      : []
+    sessions[sessionId] = {
+      sessionId: String(session.sessionId || sessionId),
+      title: String(session.title || '新会话').slice(0, 80),
+      turnId: String(session.turnId || ''),
+      browser_binding_id: String(session.browser_binding_id || ''),
+      lastSequence: Number(session.lastSequence || 0) || 0,
+      createdAt: Number(session.createdAt || Date.now()) || Date.now(),
+      runStatus: String(session.runStatus || 'idle'),
+      approvalStatus: String(session.approvalStatus || 'idle'),
+      messages,
+      steps: Array.isArray(session.steps) ? session.steps.slice(-50) : [],
+      pendingApproval: null,
+      turnCursors: session.turnCursors && typeof session.turnCursors === 'object' ? { ...session.turnCursors } : {},
+      seenSequences: Array.from(session.seenSequences || []).slice(-500),
+    }
+  }
+  return {
+    version: 1,
+    selectedSessionId: sessions[state?.selectedSessionId] ? state.selectedSessionId : order[order.length - 1] || '',
+    sessionOrder: order,
+    sessions,
+    mode: normalizeMode(state?.mode),
+    model: normalizeModelRef(state?.model),
+  }
+}
+
+export function hydrateWorkbenchSessions(raw, base = emptyAgentWorkbenchState()) {
+  const payload = raw && typeof raw === 'object' ? raw : {}
+  const sessions = {}
+  const sourceSessions = payload.sessions && typeof payload.sessions === 'object' ? payload.sessions : {}
+  for (const [sessionId, value] of Object.entries(sourceSessions)) {
+    if (!value || typeof value !== 'object') continue
+    sessions[sessionId] = createSessionState(sessionId, {
+      title: value.title,
+      turnId: value.turnId,
+      browser_binding_id: value.browser_binding_id || value.browserBindingId,
+      lastSequence: value.lastSequence,
+      createdAt: value.createdAt,
+      runStatus: value.runStatus,
+      approvalStatus: value.approvalStatus,
+      messages: value.messages,
+      steps: value.steps,
+      pendingApproval: null,
+      turnCursors: value.turnCursors,
+      seenSequences: value.seenSequences,
+    })
+  }
+  if (Object.keys(sessions).length === 0) return projectSelectedState(base)
+  const sessionOrder = normalizeSessionOrder(payload.sessionOrder, sessions)
+  const selectedSessionId = sessions[payload.selectedSessionId]
+    ? payload.selectedSessionId
+    : sessionOrder[sessionOrder.length - 1]
+  return projectSelectedState({
+    ...base,
+    mode: normalizeMode(payload.mode || base.mode),
+    model: normalizeModelRef(payload.model || base.model),
+    selectedSessionId,
+    sessions,
+    sessionOrder,
+  })
+}
+
+export function loadWorkbenchSessions(storage = globalThis.localStorage) {
+  try {
+    const raw = storage?.getItem?.(AGENT_WORKBENCH_STORAGE_KEY)
+    if (!raw) return null
+    return hydrateWorkbenchSessions(JSON.parse(raw))
+  } catch {
+    return null
+  }
+}
+
+export function saveWorkbenchSessions(state, storage = globalThis.localStorage) {
+  try {
+    if (!storage?.setItem) return false
+    storage.setItem(AGENT_WORKBENCH_STORAGE_KEY, JSON.stringify(serializeWorkbenchSessions(state)))
+    return true
+  } catch {
+    return false
   }
 }

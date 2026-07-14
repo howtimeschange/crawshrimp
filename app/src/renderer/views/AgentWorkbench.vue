@@ -67,15 +67,17 @@ import {
   isLocalAgentSessionId,
   listAgentSessions,
   openNewAgentSession,
+  loadWorkbenchSessions,
   promoteLocalSession,
   reduceAgentEvents,
   routeAgentEventsForTurn,
+  saveWorkbenchSessions,
   selectAgentSession,
   updateAgentModel,
   currentTurnCursor,
 } from '../utils/agentWorkbenchState.js'
 
-const state = reactive(emptyAgentWorkbenchState())
+const state = reactive(loadWorkbenchSessions() || emptyAgentWorkbenchState())
 const emit = defineEmits(['browser-bindings-change'])
 const workbenchDefaults = { mode: 'auto' }
 const draft = ref('')
@@ -182,7 +184,16 @@ function closeSession(sessionId) {
 
 watch(() => state.sessions, () => {
   emit('browser-bindings-change', extractBrowserBindings(state))
+  if (!fixtureCleanMode.value) saveWorkbenchSessions(state)
 }, { deep: true, immediate: true })
+
+watch(
+  () => [state.selectedSessionId, state.sessionOrder, state.mode, state.model],
+  () => {
+    if (!fixtureCleanMode.value) saveWorkbenchSessions(state)
+  },
+  { deep: true },
+)
 
 async function loadProviders() {
   if (fixtureCleanMode.value) {

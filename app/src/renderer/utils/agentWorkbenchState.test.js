@@ -9,12 +9,16 @@ import {
   currentTurnCursor,
   emptyAgentWorkbenchState,
   isLocalAgentSessionId,
+  hydrateWorkbenchSessions,
   listAgentSessions,
+  loadWorkbenchSessions,
   openNewAgentSession,
   promoteLocalSession,
   reduceAgentEvents,
   routeAgentEventsForTurn,
+  saveWorkbenchSessions,
   selectAgentSession,
+  serializeWorkbenchSessions,
 } from './agentWorkbenchState.js'
 
 test('event reducer de-duplicates sequence and keeps approval pending', () => {
@@ -462,4 +466,26 @@ test('promoteLocalSession keeps the original strip position', () => {
     listAgentSessions(state).map(session => session.sessionId),
     [first, 'session-server-middle', 'local-tail'],
   )
+})
+
+test('workbench sessions survive serialize/hydrate and localStorage round-trip', () => {
+  let state = emptyAgentWorkbenchState()
+  state = openNewAgentSession(state, 'local-keep')
+  state = applyTurnQueued(state, 'local-keep', { turn_id: 'turn-1', status: 'completed' }, '导出 Temu 近7天商品数据')
+  const snapshot = serializeWorkbenchSessions(state)
+  assert.equal(snapshot.sessions['local-keep'].messages[0].text, '导出 Temu 近7天商品数据')
+
+  const restored = hydrateWorkbenchSessions(snapshot)
+  assert.equal(restored.selectedSessionId, 'local-keep')
+  assert.equal(restored.sessions['local-keep'].messages[0].text, '导出 Temu 近7天商品数据')
+  assert.deepEqual(restored.sessionOrder.slice(-1), ['local-keep'])
+
+  const memory = {
+    data: new Map(),
+    getItem(key) { return this.data.get(key) || null },
+    setItem(key, value) { this.data.set(key, String(value)) },
+  }
+  assert.equal(saveWorkbenchSessions(state, memory), true)
+  const loaded = loadWorkbenchSessions(memory)
+  assert.equal(loaded.sessions['local-keep'].title.includes('导出') || loaded.sessions['local-keep'].messages.length > 0, true)
 })

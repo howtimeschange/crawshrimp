@@ -377,15 +377,23 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         readAttachment,
         provider: safeBootstrap.provider,
       })
+      // Prefer pi-ai context.systemPrompt (not a fake user/system message row).
       const systemPrompt = String(safeBootstrap.system_prompt || safeBootstrap.systemPrompt || '').trim()
-      const messagesForProvider = systemPrompt
-        ? [{ role: 'system', content: systemPrompt }, ...materializedMessages]
-        : materializedMessages
+      const messagesForProvider = (Array.isArray(materializedMessages) ? materializedMessages : [])
+        .filter((message) => String(message?.role || '').toLowerCase() !== 'system')
+      const piTools = (Array.isArray(safeBootstrap.tools) ? safeBootstrap.tools : []).map((tool) => ({
+        name: tool.name,
+        description: String(tool.description || tool.canonical_id || tool.name || ''),
+        parameters: tool.parameters && typeof tool.parameters === 'object'
+          ? tool.parameters
+          : { type: 'object', properties: {} },
+      }))
       while (!state.aborted) {
         const stream = provider.stream({
           model: safeBootstrap.provider,
           messages: messagesForProvider,
-          tools: safeBootstrap.tools,
+          tools: piTools,
+          systemPrompt,
           toolResults: [...toolResults],
           attachments: safeBootstrap.attachments,
           readAttachment,

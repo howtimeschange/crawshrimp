@@ -21,6 +21,7 @@ from core.agent.models import AgentStateConflict, ApprovalStateConflict, ModelRe
 from core.agent.policy import allows_session_grant, canonical_args_hash, task_risk
 from core.agent.providers import ProviderService
 from core.agent.store import AgentStore
+from core.agent.tool_harness import orchestration_system_prompt, public_tool_definitions
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire, normalize_session_mode
 from core import runtime_paths
 
@@ -202,7 +203,7 @@ class AgentService:
                 "worker_process_id": binding["process_id"],
             })
         mode = normalize_session_mode(turn["mode"])
-        tools = build_tool_specs(mode, development_zone=self.development_zone)
+        tools = public_tool_definitions(mode, development_zone=self.development_zone)
         return {
             "turnId": turn["turn_id"],
             "turn": {
@@ -215,17 +216,8 @@ class AgentService:
             "model": turn["model_ref"],
             "provider": provider,
             "credentials": [selected_credential],
-            "tools": [
-                {
-                    "name": tool.wire_name,
-                    "description": tool.canonical_id,
-                    "parameters": {"type": "object"},
-                    "canonical_id": tool.canonical_id,
-                    "schema_version": tool.schema_version,
-                }
-                for tool in tools[:15]
-            ],
-            "system_prompt": self._orchestration_system_prompt(mode),
+            "tools": tools[:15],
+            "system_prompt": orchestration_system_prompt(mode, include_catalog=True),
             "selected_credential": selected_credential,
             "attachments": self.attachments.list_turn_refs(turn_id, worker_token_ref="turn_worker_token"),
             "expires_at": binding["expires_at"],
@@ -1385,26 +1377,6 @@ class AgentService:
             )
             recovered.append(self.store.get_prepared_intent(finalized["intent_id"]))
         return recovered
-
-    def _orchestration_system_prompt(self, mode: str) -> str:
-        preference = normalize_session_mode(mode)
-        preference_hint = {
-            "auto": "审批偏好：自动（按任务 risk/egress 既有规则）。",
-            "ask": "审批偏好：需确认（更严；更多副作用与业务摘要需人类确认）。",
-            "manual": "审批偏好：手动（几乎所有非只读副作用与外发需人类确认；本会话不允许 allow_session）。",
-            "执行": "审批偏好：自动（兼容旧 mode=执行）。",
-            "编写": "审批偏好：自动（兼容旧 mode=编写；Adapter 编写工具仅开发区开启）。",
-        }.get(preference, "审批偏好：自动。")
-        return (
-            "你是抓虾桌面「智能体」编排助手。用户模式字段只表示审批松紧，不是执行/编写开关。\n"
-            f"{preference_hint}\n"
-            "编排策略（由你判断，按序尝试）：\n"
-            "1) 优先 scripts.search / scripts.inspect / scripts.run 调用现有 Adapter 脚本；\n"
-            "2) 现有脚本不够时，再用 browser.observe / knowledge.search 探查；\n"
-            "3) 不要声称已经执行成功，除非 scripts.run 返回了可核对的 run 结果；\n"
-            "4) 禁止 shell/文件通用读写；只能使用 Gateway 提供的 tools。\n"
-            "写 Adapter（author.*）仅在开发区和对应工具出现在列表时使用。"
-        )
 
     def _data_capabilities(self) -> DataCapabilities:
         return DataCapabilities(
