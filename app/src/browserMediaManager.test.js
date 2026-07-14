@@ -155,7 +155,7 @@ test('stale bootstrap completion after focus switch does not start an orphan pum
   assert.equal(manager.subscriptions.has(subB.subscriptionId), true)
 })
 
-test('frame payloads expose only public metadata and transferable JPEG bytes', async () => {
+test('frame payloads expose only public metadata and clone JPEG bytes without transfer', async () => {
   const manager = makeManager()
   const port = new FakePort('a')
   const sub = await manager.startWatch('bb-a', port, sender('renderer-a'))
@@ -175,7 +175,8 @@ test('frame payloads expose only public metadata and transferable JPEG bytes', a
   assert.equal(payload.viewportRevision, 4)
   assert.deepEqual(payload.metadata, { deviceWidth: 1440, scrollOffsetX: 12 })
   assert.ok(payload.jpeg instanceof ArrayBuffer)
-  assert.deepEqual(transferList, [payload.jpeg])
+  // Structured clone (no transfer list) keeps first frames reliable on Electron MessagePort.
+  assert.deepEqual(transferList, [])
   const serialized = JSON.stringify(payload)
   assert.doesNotMatch(serialized, /target-a|private\.test|9222|private-profile|pid|token|webSocketDebuggerUrl|browser_ws_url|cdp_base_url/)
 })

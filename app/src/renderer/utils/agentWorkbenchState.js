@@ -35,6 +35,7 @@ export function createSessionState(sessionId, patch = {}) {
     approvalStatus: patch.approvalStatus || 'idle',
     messages: Array.isArray(patch.messages) ? patch.messages : [],
     steps: Array.isArray(patch.steps) ? patch.steps : [],
+    resultFiles: Array.isArray(patch.resultFiles) ? patch.resultFiles : [],
     pendingApproval: patch.pendingApproval || null,
     turnCursors: patch.turnCursors && typeof patch.turnCursors === 'object' ? { ...patch.turnCursors } : {},
     seenSequences: new Set(Array.isArray(patch.seenSequences) ? patch.seenSequences.map(String) : []),
@@ -380,13 +381,18 @@ function reduceAgentEvent(state, event) {
   ) {
     appendStep(current, event, payload, type)
   } else if (type === 'browser_workspace_request') {
+    const bindingId = normalizeBindingId(payload)
+    if (bindingId) current.browser_binding_id = bindingId
     current.uiHints = {
       ...(current.uiHints && typeof current.uiHints === 'object' ? current.uiHints : {}),
       expandBrowserPanel: payload.expand !== false,
       launchChromeRequired: Boolean(payload.launch_required || payload.launchChromeRequired),
       browserHint: String(payload.message || ''),
       browserHintAt: Date.now(),
+      ...(bindingId ? { browserBindingId: bindingId } : {}),
     }
+  } else if (type === 'result_files') {
+    appendResultFiles(current, payload, event)
   } else if (type === 'approval_required') {
     const evidence = normalizeApprovalEvidence(payload)
     const bindingId = normalizeBindingId(payload)
@@ -408,12 +414,13 @@ function reduceAgentEvent(state, event) {
     const bindingId = normalizeBindingId(payload)
     if (bindingId) current.browser_binding_id = bindingId
     current.runStatus = String(payload.status || payload.state || current.runStatus || 'idle')
-    if (isTerminalRunStatus(current.runStatus)) current.browser_binding_id = ''
+    // Keep binding after terminal so the in-app preview can still show the last page
+    // (e.g. login required). Explicit binding lifecycle events clear it.
   } else if (isBindingLifecycleClearEvent(type, payload)) {
     current.browser_binding_id = ''
   } else if (type === 'error') {
     current.runStatus = 'failed'
-    current.browser_binding_id = ''
+    // Do not drop browser_binding_id here — login failures still need the preview pane.
     appendMessage(current, event, { text: payload.message || payload.error || '智能体运行失败', role: 'system' })
   }
 
@@ -430,6 +437,7 @@ function cloneSession(session) {
     ...session,
     messages: [...(session.messages || [])],
     steps: [...(session.steps || [])],
+    resultFiles: [...(session.resultFiles || [])],
     turnCursors: { ...(session.turnCursors || {}) },
     seenSequences: new Set(session.seenSequences || []),
   }
@@ -533,6 +541,44 @@ function appendMessage(session, event, payload) {
   session.messages.push({ id, role, text, sequence: Number(event.sequence || 0) || 0 })
 }
 
+function appendResultFiles(session, payload, event) {
+  if (!Array.isArray(session.resultFiles)) session.resultFiles = []
+  const files = Array.isArray(payload.files) ? payload.files : []
+  const batchId = String(payload.tool_call_id || event.event_id || `results-${event.sequence || session.resultFiles.length + 1}`)
+  const cards = []
+  for (const item of files) {
+    if (!item || typeof item !== 'object') continue
+    const outputRef = String(item.output_ref || item.outputRef || '').trim()
+    if (!outputRef) continue
+    // Dedup by output_ref across the session.
+    if (session.resultFiles.some(existing => existing.output_ref === outputRef)) continue
+    cards.push({
+      id: `${batchId}:${outputRef}`,
+      output_ref: outputRef,
+      filename: String(item.filename || item.label || 'result'),
+      label: String(item.label || item.filename || '结果文件'),
+      kind: String(item.kind || 'file'),
+      size_bytes: Math.max(0, Number(item.size_bytes || 0) || 0),
+      adapter_id: String(item.adapter_id || payload.adapter_id || ''),
+      task_id: String(item.task_id || payload.task_id || ''),
+      run_ref: String(payload.run_ref || ''),
+      sequence: Number(event.sequence || 0) || 0,
+    })
+  }
+  if (!cards.length) return
+  session.resultFiles = [...session.resultFiles, ...cards].slice(-100)
+  // Also surface a system line so the transcript mentions attachments.
+  const names = cards.map(item => item.filename || item.label).filter(Boolean).slice(0, 5)
+  const more = cards.length > names.length ? ` 等 ${cards.length} 个` : ''
+  session.messages.push({
+    id: `result-files-${batchId}`,
+    role: 'system',
+    text: `附件：${names.join('、')}${more}`,
+    sequence: Number(event.sequence || 0) || 0,
+    resultFiles: cards,
+  })
+}
+
 function readMessageText(payload = {}) {
   for (const field of ['delta', 'text', 'content']) {
     if (Object.prototype.hasOwnProperty.call(payload, field) && payload[field] !== undefined && payload[field] !== null) {
@@ -540,6 +586,55 @@ function readMessageText(payload = {}) {
     }
   }
   return ''
+}
+
+/** User-facing Chinese labels for agent tool steps (canonical + snake_case tool names). */
+const TOOL_STEP_LABELS = Object.freeze({
+  'scripts.search': '查找可复用脚本',
+  scripts_search: '查找可复用脚本',
+  'scripts.inspect': '检查任务参数',
+  scripts_inspect: '检查任务参数',
+  'scripts.run': '执行脚本',
+  scripts_run: '执行脚本',
+  'scripts.get_run': '查询运行状态',
+  scripts_get_run: '查询运行状态',
+  'scripts.control': '控制运行',
+  scripts_control: '控制运行',
+  'chrome.ensure_open': '打开浏览器',
+  chrome_ensure_open: '打开浏览器',
+  'chrome.health': '检查浏览器状态',
+  chrome_health: '检查浏览器状态',
+  'chrome.list_tabs': '列出浏览器标签',
+  chrome_list_tabs: '列出浏览器标签',
+  'browser.observe': '观察页面',
+  browser_observe: '观察页面',
+  'data.list_outputs': '列出结果文件',
+  data_list_outputs: '列出结果文件',
+  'data.preview_table': '预览表格',
+  data_preview_table: '预览表格',
+  'data.summarize_output': '总结结果',
+  data_summarize_output: '总结结果',
+  'knowledge.search': '检索知识',
+  knowledge_search: '检索知识',
+  'author.draft_adapter': '编写适配器草稿',
+  author_draft_adapter: '编写适配器草稿',
+  'author.install_adapter': '安装适配器',
+  author_install_adapter: '安装适配器',
+  'author.validate_adapter': '校验适配器',
+  author_validate_adapter: '校验适配器',
+  approval: '等待执行确认',
+})
+
+export function humanizeToolStepLabel(raw) {
+  const key = String(raw || '').trim()
+  if (!key) return ''
+  if (TOOL_STEP_LABELS[key]) return TOOL_STEP_LABELS[key]
+  const dotted = key.replace(/_/g, '.')
+  if (TOOL_STEP_LABELS[dotted]) return TOOL_STEP_LABELS[dotted]
+  const underscored = key.replace(/\./g, '_')
+  if (TOOL_STEP_LABELS[underscored]) return TOOL_STEP_LABELS[underscored]
+  // Already human Chinese (e.g. fixture labels) or unknown tool — pass through.
+  return key
 }
 
 function appendStep(session, event, payload, type) {
@@ -553,27 +648,65 @@ function appendStep(session, event, payload, type) {
     || event.event_id
     || `step-${event.sequence || session.steps.length + 1}`,
   )
-  const label = String(
+  const rawLabel = String(
     payload.label
     || payload.name
     || toolCall.name
     || payload.tool
+    || payload.canonical_tool
     || type,
+  )
+  const label = humanizeToolStepLabel(rawLabel)
+  const detail = formatToolStepDetail(payload, type)
+  const code = String(
+    payload.code
+    || payload.capability
+    || payload.canonical_tool
+    || toolCall.name
+    || payload.name
+    || '',
   )
   const existing = session.steps.find(item => item.id === id)
   if (existing) {
     existing.status = payload.status || type
-    existing.detail = payload.detail || payload.summary || existing.detail || ''
+    existing.detail = detail || existing.detail || ''
     existing.label = label || existing.label
+    if (code) existing.code = code
+    if (payload.top_hits) existing.top_hits = payload.top_hits
+    if (payload.result_count !== undefined) existing.result_count = payload.result_count
     return
   }
   session.steps.push({
     id,
     label,
     status: payload.status || type,
-    detail: payload.detail || payload.summary || '',
-    code: payload.code || payload.capability || toolCall.name || '',
+    detail,
+    code,
+    ...(payload.top_hits ? { top_hits: payload.top_hits } : {}),
+    ...(payload.result_count !== undefined ? { result_count: payload.result_count } : {}),
   })
+}
+
+function formatToolStepDetail(payload = {}, type = '') {
+  if (payload.detail) return String(payload.detail)
+  if (typeof payload.summary === 'string') return payload.summary
+  const hits = Array.isArray(payload.top_hits)
+    ? payload.top_hits
+    : (payload.summary && Array.isArray(payload.summary.top_hits) ? payload.summary.top_hits : [])
+  const count = payload.result_count ?? payload.summary?.result_count
+  if (hits.length || count !== undefined) {
+    const names = hits.slice(0, 5).map((item) => {
+      const adapter = item.adapter_id || item.adapterId || ''
+      const task = item.task_id || item.taskId || ''
+      return `${adapter}/${task}`
+    }).filter(Boolean)
+    const head = count !== undefined ? `命中 ${count}` : '命中'
+    return names.length ? `${head}：${names.join('、')}` : head
+  }
+  if (type === 'tool_result' || type === 'tool_finished') return '完成'
+  return payload.summary && typeof payload.summary === 'object'
+    ? String(payload.summary.message || '')
+    : ''
 }
 
 function projectSelectedState(state) {
@@ -593,6 +726,7 @@ function projectSelectedState(state) {
     lastSequence: session.lastSequence || state.lastSequence || 0,
     messages: session.messages || [],
     steps: session.steps || [],
+    resultFiles: session.resultFiles || [],
     pendingApproval: session.pendingApproval || null,
     runStatus: session.runStatus || 'idle',
   }
@@ -624,6 +758,20 @@ export function serializeWorkbenchSessions(state) {
       approvalStatus: String(session.approvalStatus || 'idle'),
       messages,
       steps: Array.isArray(session.steps) ? session.steps.slice(-50) : [],
+      resultFiles: Array.isArray(session.resultFiles)
+        ? session.resultFiles.slice(-50).map(file => ({
+            id: String(file.id || file.output_ref || ''),
+            output_ref: String(file.output_ref || ''),
+            filename: String(file.filename || file.label || 'result').slice(0, 240),
+            label: String(file.label || file.filename || '结果文件').slice(0, 240),
+            kind: String(file.kind || 'file').slice(0, 40),
+            size_bytes: Math.max(0, Number(file.size_bytes || 0) || 0),
+            adapter_id: String(file.adapter_id || '').slice(0, 120),
+            task_id: String(file.task_id || '').slice(0, 120),
+            run_ref: String(file.run_ref || '').slice(0, 200),
+            sequence: Number(file.sequence || 0) || 0,
+          }))
+        : [],
       pendingApproval: null,
       turnCursors: session.turnCursors && typeof session.turnCursors === 'object' ? { ...session.turnCursors } : {},
       seenSequences: Array.from(session.seenSequences || []).slice(-500),
@@ -655,6 +803,7 @@ export function hydrateWorkbenchSessions(raw, base = emptyAgentWorkbenchState())
       approvalStatus: value.approvalStatus,
       messages: value.messages,
       steps: value.steps,
+      resultFiles: value.resultFiles,
       pendingApproval: null,
       turnCursors: value.turnCursors,
       seenSequences: value.seenSequences,

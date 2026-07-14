@@ -23,6 +23,26 @@
           class="agent-message user"
         >{{ message.text }}</div>
         <div
+          v-else-if="message.role === 'system'"
+          class="agent-message system"
+        >
+          <p class="agent-system-text">{{ message.text }}</p>
+          <div v-if="message.resultFiles?.length" class="agent-result-files" aria-label="结果附件">
+            <button
+              v-for="file in message.resultFiles"
+              :key="file.id || file.output_ref"
+              type="button"
+              class="agent-result-file"
+              :disabled="openingRef === file.output_ref"
+              @click="$emit('open-result-file', file)"
+            >
+              <span class="agent-result-file-kind">{{ kindLabel(file.kind) }}</span>
+              <span class="agent-result-file-name">{{ file.filename || file.label }}</span>
+              <span v-if="file.size_bytes" class="agent-result-file-size">{{ formatBytes(file.size_bytes) }}</span>
+            </button>
+          </div>
+        </div>
+        <div
           v-else
           class="agent-message assistant agent-md-body"
           v-html="renderMarkdown(message.text)"
@@ -32,10 +52,31 @@
       <ol v-if="steps.length" class="agent-steps" aria-label="执行步骤">
         <li v-for="step in steps" :key="step.id" :class="stepClass(step)">
           <span class="agent-step-status"></span>
-          <span>{{ step.label }}</span>
-          <code>{{ step.code }}</code>
+          <div class="agent-step-body">
+            <div class="agent-step-line">
+              <span>{{ step.label }}</span>
+              <code v-if="step.code">{{ step.code }}</code>
+            </div>
+            <p v-if="step.detail" class="agent-step-detail">{{ step.detail }}</p>
+          </div>
         </li>
       </ol>
+
+      <div v-if="orphanResultFiles.length" class="agent-result-files agent-result-files-block" aria-label="结果附件">
+        <p class="agent-result-files-title">结果文件</p>
+        <button
+          v-for="file in orphanResultFiles"
+          :key="file.id || file.output_ref"
+          type="button"
+          class="agent-result-file"
+          :disabled="openingRef === file.output_ref"
+          @click="$emit('open-result-file', file)"
+        >
+          <span class="agent-result-file-kind">{{ kindLabel(file.kind) }}</span>
+          <span class="agent-result-file-name">{{ file.filename || file.label }}</span>
+          <span v-if="file.size_bytes" class="agent-result-file-size">{{ formatBytes(file.size_bytes) }}</span>
+        </button>
+      </div>
 
       <AgentApprovalCard
         v-if="approval"
@@ -57,19 +98,38 @@ const props = defineProps({
   connection: { type: Object, required: true },
   messages: { type: Array, default: () => [] },
   steps: { type: Array, default: () => [] },
+  resultFiles: { type: Array, default: () => [] },
   approval: { type: Object, default: null },
   pendingApproval: { type: Object, default: null },
   runStatus: { type: String, default: 'idle' },
+  openingRef: { type: String, default: '' },
 })
-defineEmits(['retry-connection', 'decide'])
+defineEmits(['retry-connection', 'decide', 'open-result-file'])
 
-// Pure chat / greetings should not show a big "任务已完成" banner.
+// Files already embedded in a system message should not double-render below.
+const orphanResultFiles = computed(() => {
+  const embedded = new Set()
+  for (const message of props.messages || []) {
+    for (const file of message.resultFiles || []) {
+      if (file?.output_ref) embedded.add(file.output_ref)
+    }
+  }
+  return (props.resultFiles || []).filter(file => file?.output_ref && !embedded.has(file.output_ref))
+})
+
+// Green banner only when the turn actually produced a user-visible outcome.
+// Empty completion / search-only-with-no-text should not look like success.
 const showTaskCompleted = computed(() => {
   if (props.pendingApproval) return false
-  if (String(props.runStatus || '') !== 'completed') return false
-  if (Array.isArray(props.steps) && props.steps.length > 0) return true
-  // Tool-less turns that only exchanged short chat stay silent.
-  return false
+  const status = String(props.runStatus || '')
+  if (status === 'failed' || status === 'cancelled' || status === 'interrupted') return false
+  if (status !== 'completed') return false
+  const hasAssistantText = (props.messages || []).some(
+    (message) => message?.role === 'assistant' && String(message.text || '').trim(),
+  )
+  const hasResultFiles = Array.isArray(props.resultFiles) && props.resultFiles.length > 0
+  // Require a written report or result attachments — steps alone are not enough.
+  return hasAssistantText || hasResultFiles
 })
 
 function renderMarkdown(text) {
@@ -83,22 +143,45 @@ function stepClass(step) {
     running: ['running', 'step_started', 'tool_call', 'tool_started'].includes(step.status),
   }
 }
+
+function kindLabel(kind) {
+  const value = String(kind || 'file').toLowerCase()
+  if (value === 'sheet' || value === 'xlsx' || value === 'csv') return '表格'
+  if (value === 'image') return '图片'
+  if (value === 'pdf') return 'PDF'
+  if (value === 'json') return 'JSON'
+  if (value === 'document') return '文档'
+  return '文件'
+}
+
+function formatBytes(size) {
+  const n = Math.max(0, Number(size || 0) || 0)
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
 </script>
 
 <style scoped>
 .agent-thread {
   height: 100%;
   min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow-x: hidden;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 16px;
   padding: 4px 2px 28px;
   scroll-behavior: smooth;
+  box-sizing: border-box;
 }
 
 .agent-thread > * {
   flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .agent-empty {
@@ -124,6 +207,8 @@ function stepClass(step) {
 .agent-message-row {
   display: flex;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .agent-message-row.user {
@@ -140,6 +225,10 @@ function stepClass(step) {
   line-height: 1.65;
   font-size: 14px;
   overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .agent-message.user {
@@ -156,6 +245,81 @@ function stepClass(step) {
   width: 100%;
   max-width: 100%;
   padding: 2px 4px;
+}
+
+.agent-message.system {
+  width: 100%;
+  max-width: min(640px, 100%);
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(124, 92, 255, 0.08);
+  border: 1px solid rgba(124, 92, 255, 0.18);
+}
+
+.agent-system-text {
+  margin: 0 0 8px;
+  color: var(--text2);
+  font-size: 13px;
+}
+
+.agent-result-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.agent-result-files-block {
+  padding: 10px 4px;
+}
+
+.agent-result-files-title {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--text3);
+}
+
+.agent-result-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--bg3);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.agent-result-file:hover:not(:disabled) {
+  border-color: rgba(124, 92, 255, 0.45);
+}
+
+.agent-result-file:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.agent-result-file-kind {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(124, 92, 255, 0.18);
+  color: #d6ccff;
+  font-size: 11px;
+}
+
+.agent-result-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 280px;
+}
+
+.agent-result-file-size {
+  color: var(--text3);
+  font-size: 12px;
 }
 
 .agent-md-body :deep(p) {
@@ -239,14 +403,44 @@ function stepClass(step) {
 
 .agent-steps li {
   display: grid;
-  grid-template-columns: 14px minmax(0, 1fr) auto;
-  align-items: center;
+  grid-template-columns: 14px minmax(0, 1fr);
+  align-items: start;
   gap: 12px;
   min-height: 40px;
-  padding: 0 14px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--border);
   color: var(--text2);
   font-size: 13px;
+}
+
+.agent-step-body {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.agent-step-line {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.agent-step-line > span {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.agent-step-detail {
+  margin: 0;
+  color: var(--text3);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .agent-steps li:last-child {
@@ -283,6 +477,12 @@ function stepClass(step) {
 .agent-steps code {
   color: var(--text3);
   font-size: 11px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 46%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .agent-state {

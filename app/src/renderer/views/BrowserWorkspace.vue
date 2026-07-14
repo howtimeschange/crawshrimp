@@ -87,6 +87,8 @@ let unlistenWatchPort = null
 let activePort = null
 let resizeStart = null
 let activeWatchRequest = null
+let firstFrameTimer = null
+const FIRST_FRAME_TIMEOUT_MS = 8000
 const frameGuard = createBrowserWatchFrameGuard()
 const portBuffer = createBrowserWatchPortBuffer()
 
@@ -209,15 +211,34 @@ async function syncWatch() {
     activeSubscriptionId = String(result?.subscriptionId || '')
     watchState.subscriptionId = activeSubscriptionId
     watchState.bindingId = bindingId
+    armFirstFrameTimer(activeSubscriptionId)
     const bufferedPort = portBuffer.claim(activeSubscriptionId)
     if (bufferedPort) attachPort(bufferedPort, activeSubscriptionId)
   } catch (error) {
     if (!isCurrentWatchRequest(request, activeWatchRequest, bindingId)) return
     activeSubscriptionId = ''
     watchState.subscriptionId = ''
+    clearFirstFrameTimer()
     watchState.status = 'error'
     watchState.error = error?.message || '启动浏览器预览失败'
   }
+}
+
+function clearFirstFrameTimer() {
+  if (firstFrameTimer) {
+    clearTimeout(firstFrameTimer)
+    firstFrameTimer = null
+  }
+}
+
+function armFirstFrameTimer(subscriptionId) {
+  clearFirstFrameTimer()
+  firstFrameTimer = setTimeout(() => {
+    if (subscriptionId !== activeSubscriptionId) return
+    if (watchState.status !== 'starting') return
+    watchState.status = 'error'
+    watchState.error = '浏览器预览长时间未收到画面，请重试或点击「在真实 Chrome 中打开」确认页面。'
+  }, FIRST_FRAME_TIMEOUT_MS)
 }
 
 async function stopActiveWatch() {
@@ -225,6 +246,7 @@ async function stopActiveWatch() {
   activeSubscriptionId = ''
   watchState.subscriptionId = ''
   watchState.bindingId = ''
+  clearFirstFrameTimer()
   frameGuard.clearSubscription(subscriptionId)
   if (activePort) {
     try { activePort.close?.() } catch {}
@@ -247,7 +269,15 @@ function attachPort(port, subscriptionId) {
   activePort = port
   postPort({ type: 'consumer-ready', subscriptionId }, port)
   port.onmessage = event => {
-    const frame = normalizeBrowserWatchFrame(event.data || {})
+    const data = event.data || {}
+    if (data.type === 'error') {
+      if (subscriptionId !== activeSubscriptionId) return
+      clearFirstFrameTimer()
+      watchState.status = 'error'
+      watchState.error = String(data.message || '浏览器预览连接失败')
+      return
+    }
+    const frame = normalizeBrowserWatchFrame(data)
     if (frame.type !== 'frame' || !frame.bindingId || !frame.jpeg) return
     const decision = frameGuard.accept(frame, {
       subscriptionId,
@@ -263,12 +293,26 @@ function attachPort(port, subscriptionId) {
       return
     }
     framesByBinding[frame.bindingId] = frame
+    clearFirstFrameTimer()
     watchState.status = 'live'
     postPort({ type: 'ack', subscriptionId, frameSeq: frame.frameSeq, viewportRevision: frame.viewportRevision }, port)
   }
   port.onmessageerror = () => {
     if (subscriptionId !== activeSubscriptionId) return
+    clearFirstFrameTimer()
     watchState.status = 'reconnecting'
+  }
+  if (typeof port.addEventListener === 'function') {
+    port.addEventListener('close', () => {
+      if (subscriptionId !== activeSubscriptionId) return
+      if (watchState.status === 'live' || watchState.status === 'starting' || watchState.status === 'reconnecting') {
+        clearFirstFrameTimer()
+        if (watchState.status !== 'error') {
+          watchState.status = 'error'
+          watchState.error = '浏览器预览连接已断开'
+        }
+      }
+    })
   }
   port.start?.()
 }
@@ -325,7 +369,9 @@ function endResize() {
   height: 100%;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(420px, var(--browser-left-pane)) 7px minmax(560px, 1fr);
+  /* Use flexible tracks so expanding the browser shrinks chat responsively
+     instead of clipping against hard 420/560px floors. */
+  grid-template-columns: minmax(0, var(--browser-left-pane)) 7px minmax(0, 1fr);
   grid-template-rows: 1fr;
   overflow: hidden;
   background: var(--bg);
@@ -340,6 +386,17 @@ function endResize() {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+}
+
+.workspace-control {
+  display: flex;
+  flex-direction: column;
+}
+
+.workspace-control > :deep(*) {
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 auto;
 }
 
 .workspace-browser {

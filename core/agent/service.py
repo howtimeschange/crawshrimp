@@ -71,6 +71,31 @@ def _parse_dt(value: str) -> datetime:
     return datetime.fromisoformat(text)
 
 
+def _public_params_summary(params) -> dict:
+    """Shallow, path-free params view for approval cards / user confirmation."""
+    if not isinstance(params, dict):
+        return {}
+    safe: dict = {}
+    for key, value in list(params.items())[:40]:
+        name = str(key or "").strip()
+        if not name or name.startswith("__"):
+            continue
+        if re.search(r"path|token|secret|password|credential|api[_-]?key", name, flags=re.IGNORECASE):
+            safe[name] = "[redacted]"
+            continue
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            text = "" if value is None else str(value)
+            safe[name] = text if len(text) <= 240 else f"{text[:237]}..."
+        elif isinstance(value, list):
+            safe[name] = f"[列表 {len(value)} 项]"
+        elif isinstance(value, dict):
+            # Nested tables/config: show key count, not deep structure.
+            safe[name] = f"[对象 {len(value)} 键]"
+        else:
+            safe[name] = str(type(value).__name__)
+    return safe
+
+
 class AgentService:
     def __init__(
         self,
@@ -225,6 +250,16 @@ class AgentService:
 
     def stage_attachments(self, session_id: str, paths: list[str | Path]) -> list[dict]:
         return self.attachments.stage_paths(session_id, paths)
+
+    def open_result_file(self, session_id: str, output_ref: str) -> dict:
+        """Resolve a chat result-file output_ref for desktop open/reveal (no path in public DTO)."""
+        path = self._data_capabilities().resolve_openable_path(session_id, output_ref)
+        return {
+            "ok": True,
+            "output_ref": str(output_ref or ""),
+            "filename": path.name,
+            "path": str(path),
+        }
 
     def stage_attachments_structured(self, session_id: str, paths: list[str | Path]) -> dict:
         payload = self.attachments.stage_paths_structured(session_id, paths)
@@ -460,7 +495,11 @@ class AgentService:
             execution_snapshot_provider=self.script_execution_snapshot_provider,
         )
         if canonical == "scripts.search":
-            return scripts.search(session_id, args.get("query", ""))
+            return scripts.search(
+                session_id,
+                args.get("query", ""),
+                limit=args.get("limit", 10),
+            )
         if canonical == "scripts.inspect":
             return scripts.inspect(
                 session_id,
@@ -491,21 +530,13 @@ class AgentService:
             return ChromeCapabilities().health(session_id)
         if canonical == "chrome.ensure_open":
             result = ChromeCapabilities().ensure_open(session_id, url=str(args.get("url") or ""))
-            try:
-                self.store.append_worker_event(
-                    turn_id=turn_id,
-                    event_id=f"browser-workspace-{tool_call_id}",
-                    event_type="browser_workspace_request",
-                    payload={
-                        "expand": True,
-                        "launch_required": bool((result.get("ui") or {}).get("launch_chrome_required")),
-                        "available": bool(result.get("available")),
-                        "message": str(result.get("message") or ""),
-                    },
-                    idempotency_key=f"browser-workspace:{tool_call_id}",
-                )
-            except Exception:
-                pass
+            self._emit_browser_workspace_request(
+                turn_id,
+                tool_call_id,
+                expand=True,
+                launch_required=bool((result.get("ui") or {}).get("launch_chrome_required")),
+                message=str(result.get("message") or ""),
+            )
             return result
         if canonical == "chrome.list_tabs":
             return ChromeCapabilities().list_tabs(session_id)
@@ -703,6 +734,17 @@ class AgentService:
         approval_id = ""
         try:
             claimed_risk = task_risk({"risk": claimed["risk"]})
+            # Expand the in-app browser preview so the user watches injection live
+            # (managed Chrome + screencast), not an independent "open Chrome yourself" path.
+            self._emit_browser_workspace_request(
+                turn_id,
+                tool_call_id,
+                expand=True,
+                message=(
+                    f"正在准备执行 {claimed.get('adapter_id')}/{claimed.get('task_id')}，"
+                    "右侧内置浏览器预览将展示实时页面。"
+                ),
+            )
             reserved = self.store.reserve_run_ref(
                 session_id=session_id,
                 turn_id=turn_id,
@@ -724,6 +766,20 @@ class AgentService:
             prepared_fingerprint = str(prepared.get("task_execution_fingerprint") or "")
             if prepared_fingerprint != str(claimed["task_execution_fingerprint"] or ""):
                 raise CapabilityBindingError("prepared runtime execution snapshot mismatch")
+            # Re-emit after prepare so the renderer can start screencast with a real binding id
+            # before the user approves (approval card alone was too late / easily cleared).
+            prepared_binding_id = str(prepared.get("browser_binding_id") or "").strip()
+            if prepared_binding_id:
+                self._emit_browser_workspace_request(
+                    turn_id,
+                    tool_call_id,
+                    expand=True,
+                    browser_binding_id=prepared_binding_id,
+                    message=(
+                        f"已绑定内置浏览器预览（{claimed.get('adapter_id')}/{claimed.get('task_id')}）。"
+                        "右侧只读画面会同步 managed Chrome 页面；需要登录时点「在真实 Chrome 中打开」。"
+                    ),
+                )
             evidence = dict(await self._maybe_await(self.runtime_bridge.capture_approval_evidence(prepared_id)) or {})
             evidence_hash = str(evidence.get("evidence_hash") or evidence.get("artifact_hash") or "")
             if not evidence_hash:
@@ -764,7 +820,14 @@ class AgentService:
                     turn_id=turn_id,
                     event_id=f"approval-required-{approval_id}",
                     event_type="approval_required",
-                    payload=self._public_approval_payload(approval_id, session_id, prepared, evidence, claimed_risk),
+                    payload=self._public_approval_payload(
+                        approval_id,
+                        session_id,
+                        prepared,
+                        evidence,
+                        claimed_risk,
+                        params=claimed.get("params") if isinstance(claimed.get("params"), dict) else {},
+                    ),
                     idempotency_key=f"approval-required:{approval_id}",
                 )
                 try:
@@ -779,7 +842,13 @@ class AgentService:
                 if not terminal["terminal"]:
                     raise RuntimeError("prepared run ended without terminal status")
                 if not terminal["success"]:
-                    raise RuntimeError(f"script run failed: {terminal['status']}")
+                    detail = str(
+                        terminal.get("error")
+                        or terminal.get("message")
+                        or terminal.get("status")
+                        or "unknown"
+                    ).strip()
+                    raise RuntimeError(f"script run failed: {detail}")
                 saved = self.store.attach_reserved_run_ref(reserved_run_ref, runtime_handle)
                 self.store.update_prepared_intent_state(
                     self.store.get_prepared_intent_by_approval(approval_id)["intent_id"],
@@ -788,11 +857,28 @@ class AgentService:
                     terminal["status"],
                 )
                 self.store.consume_claimed_capability_ref(capability_ref, claimed["claim_owner"])
+                result_files = self._collect_and_publish_result_files(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    tool_call_id=tool_call_id,
+                    runtime_handle=runtime_handle if isinstance(runtime_handle, dict) else {},
+                    terminal=terminal,
+                    claimed=claimed,
+                    run_ref=saved["run_ref"],
+                )
                 return {
                     "status": terminal["status"],
                     "terminal": True,
                     "success": True,
                     "run_ref": saved["run_ref"],
+                    "result_files": result_files,
+                    "outputs": result_files,
+                    "message": (
+                        "脚本执行完成。结果文件已作为聊天附件发出；"
+                        "可用 data_list_outputs / data_preview_table / data_summarize_output 继续分析。"
+                        if result_files
+                        else "脚本执行完成。未发现可下载结果文件；可用 scripts_get_run 查看状态。"
+                    ),
                 }
             except Exception as exc:
                 latest_intent = self.store.get_prepared_intent_by_approval(approval_id)
@@ -936,16 +1022,28 @@ class AgentService:
         prepared: dict,
         evidence: dict,
         risk=None,
+        params: dict | None = None,
     ) -> dict:
         normalized_risk = task_risk({"risk": risk}) if risk else task_risk({})
+        safe_params = _public_params_summary(params if isinstance(params, dict) else prepared.get("params"))
+        adapter_id = prepared.get("adapter_id")
+        task_id = prepared.get("task_id")
+        adapter_label = prepared.get("adapter_label") or adapter_id
+        task_label = prepared.get("task_label") or task_id
         return {
             "approval_id": approval_id,
             "session_id": session_id,
             "canonical_tool": "scripts.run",
-            "adapter_id": prepared.get("adapter_id"),
-            "task_id": prepared.get("task_id"),
-            "adapter_label": prepared.get("adapter_label"),
-            "task_label": prepared.get("task_label"),
+            "adapter_id": adapter_id,
+            "task_id": task_id,
+            "adapter_label": adapter_label,
+            "task_label": task_label,
+            "title": f"确认执行：{adapter_label} / {task_label}",
+            "summary": f"将在内置浏览器中注入并执行脚本 {adapter_id}/{task_id}",
+            "description": (
+                "请确认下方参数与配置（数据表/时间范围等）。确认后将展开右侧内置浏览器预览并实时执行。"
+            ),
+            "params": safe_params,
             "browser_binding_id": prepared.get("browser_binding_id"),
             "evidence_hash": evidence.get("evidence_hash"),
             "evidence_url": evidence.get("evidence_url") or evidence.get("safe_evidence_url"),
@@ -957,6 +1055,89 @@ class AgentService:
             },
             "scope": "tool_call",
         }
+
+    def _emit_browser_workspace_request(
+        self,
+        turn_id: str,
+        tool_call_id: str,
+        *,
+        expand: bool = True,
+        launch_required: bool = False,
+        message: str = "",
+        browser_binding_id: str = "",
+    ) -> None:
+        try:
+            payload = {
+                "expand": bool(expand),
+                "launch_required": bool(launch_required),
+                "message": str(message or ""),
+            }
+            safe_binding = str(browser_binding_id or "").strip()
+            if safe_binding:
+                payload["browser_binding_id"] = safe_binding
+            self.store.append_worker_event(
+                turn_id=turn_id,
+                event_id=f"browser-workspace-{tool_call_id}-{secrets.token_hex(4)}",
+                event_type="browser_workspace_request",
+                payload=payload,
+                idempotency_key=f"browser-workspace:{tool_call_id}:{secrets.token_hex(4)}",
+            )
+        except Exception:
+            pass
+
+    def _collect_and_publish_result_files(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        tool_call_id: str,
+        runtime_handle: dict,
+        terminal: dict,
+        claimed: dict,
+        run_ref: str,
+    ) -> list[dict]:
+        data = self._data_capabilities()
+        handle = runtime_handle if isinstance(runtime_handle, dict) else {}
+        task_run_id = handle.get("task_run_id") or terminal.get("task_run_id")
+        instance_uid = str(
+            handle.get("run_uid")
+            or terminal.get("run_uid")
+            or handle.get("instance_uid")
+            or ""
+        ).strip()
+        try:
+            collected = data.collect_run_outputs(
+                session_id,
+                task_run_id=task_run_id,
+                instance_uid=instance_uid,
+                adapter_id=str(claimed.get("adapter_id") or ""),
+                task_id=str(claimed.get("task_id") or ""),
+            )
+        except Exception:
+            collected = {"outputs": []}
+        outputs = list(collected.get("outputs") or [])
+        cards = [data.public_result_file_card(item) for item in outputs if item]
+        cards = [item for item in cards if item.get("output_ref")]
+        if cards:
+            try:
+                self.store.append_worker_event(
+                    turn_id=turn_id,
+                    event_id=f"result-files-{tool_call_id}",
+                    event_type="result_files",
+                    payload={
+                        "run_ref": run_ref,
+                        "tool_call_id": tool_call_id,
+                        "adapter_id": claimed.get("adapter_id"),
+                        "task_id": claimed.get("task_id"),
+                        "files": cards,
+                        "count": len(cards),
+                        "message": f"已生成 {len(cards)} 个结果文件，可在聊天中打开或下载。",
+                    },
+                    idempotency_key=f"result-files:{tool_call_id}",
+                )
+            except Exception:
+                pass
+        return cards
 
     def _public_adapter_install_approval_payload(self, approval: dict, descriptor: dict) -> dict:
         return {

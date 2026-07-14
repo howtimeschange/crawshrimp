@@ -11,7 +11,20 @@
         <dt>影响</dt>
         <dd>{{ approval.description || approval.summary || '影响未提供' }}</dd>
       </div>
+      <div v-if="approval.adapter_label || approval.adapter_id">
+        <dt>脚本</dt>
+        <dd>{{ approval.adapter_label || approval.adapter_id }} / {{ approval.task_label || approval.task_id || '—' }}</dd>
+      </div>
     </dl>
+    <div v-if="paramEntries.length" class="agent-approval-params" aria-label="待确认参数">
+      <p class="agent-approval-params-title">参数与配置（请确认）</p>
+      <dl>
+        <div v-for="item in paramEntries" :key="item.key">
+          <dt>{{ item.key }}</dt>
+          <dd>{{ item.value }}</dd>
+        </div>
+      </dl>
+    </div>
     <div v-if="showsAdapterReview" class="agent-approval-adapter-review">
       <dl>
         <div v-if="approval.adapter_id">
@@ -101,6 +114,16 @@ const safeAdapterFiles = computed(() => (
 ))
 const adapterFiles = computed(() => safeAdapterFiles.value.slice(0, 20))
 const adapterFileOverflowCount = computed(() => Math.max(0, safeAdapterFiles.value.length - 20))
+const paramEntries = computed(() => {
+  const params = props.approval?.params
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return []
+  return Object.entries(params)
+    .slice(0, 30)
+    .map(([key, value]) => ({
+      key: String(key),
+      value: value === null || value === undefined ? '—' : String(value),
+    }))
+})
 
 function isSafeRelativeAdapterFile(value) {
   if (typeof value !== 'string') return false
@@ -171,6 +194,9 @@ onBeforeUnmount(() => {
 <style scoped>
 .agent-approval-card {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   border: 1px solid var(--border);
   border-left: 3px solid var(--orange);
   border-radius: 14px;
@@ -191,18 +217,22 @@ onBeforeUnmount(() => {
   margin: 0 0 12px;
   font-size: 15px;
   line-height: 1.4;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .agent-approval-card dl {
   display: grid;
   gap: 8px;
   margin: 0 0 14px;
+  min-width: 0;
 }
 
 .agent-approval-card dl > div {
   display: grid;
   grid-template-columns: 56px minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
 }
 
 .agent-approval-card dt {
@@ -215,25 +245,46 @@ onBeforeUnmount(() => {
   color: var(--text2);
   font-size: 12px;
   line-height: 1.5;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .agent-approval-evidence {
   display: grid;
-  grid-template-columns: minmax(120px, 180px) minmax(0, 1fr);
+  grid-template-columns: minmax(96px, 180px) minmax(0, 1fr);
   gap: 12px;
   align-items: start;
   margin: 0 0 14px;
   padding: 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
+  min-width: 0;
 }
 
-.agent-approval-adapter-review {
+@media (max-width: 520px) {
+  .agent-approval-evidence {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.agent-approval-adapter-review,
+.agent-approval-params {
   margin: 0 0 14px;
   padding: 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.03);
+}
+
+.agent-approval-params-title {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--text3);
+}
+
+.agent-approval-params dl {
+  margin: 0;
 }
 
 .agent-approval-adapter-review dl {

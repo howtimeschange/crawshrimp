@@ -258,10 +258,24 @@ class BrowserMediaManager {
     if (typeof subscription.port.start === 'function') subscription.port.start()
   }
 
-  handlePumpError(subscriptionId, _error) {
+  handlePumpError(subscriptionId, error) {
     const subscription = this.subscriptions.get(subscriptionId)
     if (!subscription || this.active !== subscription) return
+    this.postPortError(subscription, error?.message || 'screencast failed')
     this.stopSubscription(subscription, { allowAnySender: true }).catch(() => {})
+  }
+
+  postPortError(subscription, message) {
+    if (!subscription?.port || typeof subscription.port.postMessage !== 'function') return
+    try {
+      subscription.port.postMessage({
+        type: 'error',
+        bindingId: subscription.bindingId,
+        message: String(message || '浏览器预览连接失败'),
+      })
+    } catch {
+      // Port may already be closed; renderer will also observe close.
+    }
   }
 
   deliverFrame(subscriptionId, frame) {
@@ -274,6 +288,9 @@ class BrowserMediaManager {
     const jpeg = frame.jpeg instanceof ArrayBuffer
       ? frame.jpeg
       : frame.jpeg.buffer.slice(frame.jpeg.byteOffset, frame.jpeg.byteOffset + frame.jpeg.byteLength)
+    // Prefer structured clone without transfer: Electron MessagePort transfer of
+    // detached ArrayBuffers has dropped first frames in production, leaving the UI
+    // stuck on "正在连接浏览器预览" when Chrome only paints infrequently.
     const payload = {
       type: 'frame',
       bindingId: subscription.bindingId,
@@ -282,7 +299,11 @@ class BrowserMediaManager {
       metadata: clonePublicMetadata(frame.metadata || {}),
       jpeg,
     }
-    subscription.port.postMessage(payload, [jpeg])
+    try {
+      subscription.port.postMessage(payload)
+    } catch (error) {
+      this.handlePumpError(subscriptionId, error)
+    }
   }
 
   async stopSubscription(subscription, { allowAnySender = false } = {}) {

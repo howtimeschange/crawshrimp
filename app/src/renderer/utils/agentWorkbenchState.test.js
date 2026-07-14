@@ -8,6 +8,7 @@ import {
   closeAgentSession,
   currentTurnCursor,
   emptyAgentWorkbenchState,
+  humanizeToolStepLabel,
   isLocalAgentSessionId,
   hydrateWorkbenchSessions,
   listAgentSessions,
@@ -285,11 +286,15 @@ test('browser binding survives approval clearing until authoritative terminal ev
     { sequence: 2, session_id: 'session-a', turn_id: 'turn-a', type: 'turn_status', payload: { status: 'completed' } },
   ])
 
-  assert.equal(state.sessions['session-a'].browser_binding_id, '')
+  // Keep binding after terminal so the in-app preview can still show login/error pages.
+  assert.equal(state.sessions['session-a'].browser_binding_id, 'bb-session-a')
 })
 
-test('authoritative terminal run statuses clear binding while nonterminal statuses keep it', () => {
-  const terminalStatuses = [
+test('run statuses keep browser binding; only binding lifecycle events clear it', () => {
+  const keepStatuses = [
+    'queued',
+    'running',
+    'awaiting_approval',
     'completed',
     'complete',
     'succeeded',
@@ -304,29 +309,8 @@ test('authoritative terminal run statuses clear binding while nonterminal status
     'rejected',
     'expired',
   ]
-  const nonterminalStatuses = ['queued', 'running', 'awaiting_approval']
 
-  for (const status of terminalStatuses) {
-    const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), `session-${status}`), [
-      {
-        sequence: 1,
-        session_id: `session-${status}`,
-        turn_id: `turn-${status}`,
-        type: 'approval_required',
-        payload: { approval_id: `ap-${status}`, browser_binding_id: `bb-${status}` },
-      },
-      {
-        sequence: 2,
-        session_id: `session-${status}`,
-        turn_id: `turn-${status}`,
-        type: 'turn_status',
-        payload: { status },
-      },
-    ])
-    assert.equal(state.sessions[`session-${status}`].browser_binding_id, '', `${status} should clear binding`)
-  }
-
-  for (const status of nonterminalStatuses) {
+  for (const status of keepStatuses) {
     const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), `session-${status}`), [
       {
         sequence: 1,
@@ -345,6 +329,43 @@ test('authoritative terminal run statuses clear binding while nonterminal status
     ])
     assert.equal(state.sessions[`session-${status}`].browser_binding_id, `bb-${status}`, `${status} should keep binding`)
   }
+
+  const cleared = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-released'), [
+    {
+      sequence: 1,
+      session_id: 'session-released',
+      turn_id: 'turn-released',
+      type: 'approval_required',
+      payload: { approval_id: 'ap-released', browser_binding_id: 'bb-released' },
+    },
+    {
+      sequence: 2,
+      session_id: 'session-released',
+      turn_id: 'turn-released',
+      type: 'browser_binding_status',
+      payload: { status: 'released' },
+    },
+  ])
+  assert.equal(cleared.sessions['session-released'].browser_binding_id, '')
+})
+
+test('browser_workspace_request with binding id opens preview before approval', () => {
+  const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-ws'), [
+    {
+      sequence: 1,
+      session_id: 'session-ws',
+      turn_id: 'turn-ws',
+      type: 'browser_workspace_request',
+      payload: {
+        expand: true,
+        browser_binding_id: 'bb-early',
+        message: '已绑定内置浏览器预览',
+      },
+    },
+  ])
+  assert.equal(state.sessions['session-ws'].browser_binding_id, 'bb-early')
+  assert.equal(state.sessions['session-ws'].uiHints.expandBrowserPanel, true)
+  assert.equal(state.sessions['session-ws'].uiHints.browserBindingId, 'bb-early')
 })
 
 test('targeted backend events without session id are routed to the requested session', () => {
@@ -488,4 +509,74 @@ test('workbench sessions survive serialize/hydrate and localStorage round-trip',
   assert.equal(saveWorkbenchSessions(state, memory), true)
   const loaded = loadWorkbenchSessions(memory)
   assert.equal(loaded.sessions['local-keep'].title.includes('导出') || loaded.sessions['local-keep'].messages.length > 0, true)
+})
+
+test('humanizeToolStepLabel maps script tools to Chinese labels', () => {
+  assert.equal(humanizeToolStepLabel('scripts_search'), '查找可复用脚本')
+  assert.equal(humanizeToolStepLabel('scripts.search'), '查找可复用脚本')
+  assert.equal(humanizeToolStepLabel('scripts_inspect'), '检查任务参数')
+  assert.equal(humanizeToolStepLabel('scripts.inspect'), '检查任务参数')
+  assert.equal(humanizeToolStepLabel('scripts_run'), '执行脚本')
+  assert.equal(humanizeToolStepLabel('scripts.run'), '执行脚本')
+  assert.equal(humanizeToolStepLabel('查找可复用脚本'), '查找可复用脚本')
+  assert.equal(humanizeToolStepLabel('unknown_tool_xyz'), 'unknown_tool_xyz')
+})
+
+test('tool_call steps surface Chinese labels while keeping English tool codes', () => {
+  const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-steps'), [
+    {
+      sequence: 1,
+      session_id: 'session-steps',
+      turn_id: 'turn-steps',
+      type: 'tool_call',
+      payload: {
+        tool_call_id: 'tc-search',
+        name: 'scripts_search',
+        status: 'running',
+      },
+    },
+    {
+      sequence: 2,
+      session_id: 'session-steps',
+      turn_id: 'turn-steps',
+      type: 'tool_result',
+      payload: {
+        tool_call_id: 'tc-search',
+        name: 'scripts_search',
+        status: 'completed',
+        result_count: 3,
+        top_hits: [{ adapter_id: 'temu', task_id: 'goods_data' }],
+      },
+    },
+    {
+      sequence: 3,
+      session_id: 'session-steps',
+      turn_id: 'turn-steps',
+      type: 'tool_call',
+      payload: {
+        tool_call_id: 'tc-inspect',
+        name: 'scripts_inspect',
+      },
+    },
+    {
+      sequence: 4,
+      session_id: 'session-steps',
+      turn_id: 'turn-steps',
+      type: 'tool_call',
+      payload: {
+        tool_call_id: 'tc-run',
+        name: 'scripts_run',
+      },
+    },
+  ])
+
+  const steps = state.sessions['session-steps'].steps
+  assert.equal(steps.length, 3)
+  assert.equal(steps[0].label, '查找可复用脚本')
+  assert.equal(steps[0].code, 'scripts_search')
+  assert.match(steps[0].detail, /命中 3/)
+  assert.equal(steps[1].label, '检查任务参数')
+  assert.equal(steps[1].code, 'scripts_inspect')
+  assert.equal(steps[2].label, '执行脚本')
+  assert.equal(steps[2].code, 'scripts_run')
 })

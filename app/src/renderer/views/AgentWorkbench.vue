@@ -21,11 +21,14 @@
             :connection="connection"
             :messages="displayMessages"
             :steps="displaySteps"
+            :result-files="displayResultFiles"
             :approval="displayApproval"
             :pending-approval="state.pendingApproval"
             :run-status="state.runStatus"
+            :opening-ref="openingResultRef"
             @retry-connection="loadProviders"
             @decide="decideApproval"
+            @open-result-file="openResultFile"
           />
         </div>
       </div>
@@ -83,6 +86,7 @@ const workbenchDefaults = { mode: 'auto' }
 const draft = ref('')
 const composerRef = ref(null)
 const stagedAttachmentIds = ref([])
+const openingResultRef = ref('')
 const providersPayload = ref({ providers: [], default_model: state.model })
 const connection = reactive({ loading: true, empty: false, error: '', reconnecting: false })
 let pollTimer = null
@@ -130,8 +134,41 @@ const displayApproval = computed(() => {
     scope: '近 7 天 · 当前登录账号 · 预计生成 1 个 Excel 文件',
     description: '读取业务数据，并写入本地数据目录',
     risk: 'L2',
+    params: { time_range: '近7日', mode: 'new' },
   }
 })
+const displayResultFiles = computed(() => {
+  const fromState = Array.isArray(state.resultFiles) ? state.resultFiles : []
+  if (fromState.length || !anchorFixture.value) return fromState
+  return [
+    {
+      id: 'fixture-result-1',
+      output_ref: 'outref-fixture',
+      filename: 'temu-goods-data-7d.xlsx',
+      label: 'Temu 近7日商品数据',
+      kind: 'sheet',
+      size_bytes: 128000,
+    },
+  ]
+})
+
+async function openResultFile(file = {}) {
+  const outputRef = String(file.output_ref || file.outputRef || '').trim()
+  const sessionId = String(state.selectedSessionId || '').trim()
+  if (!outputRef || !sessionId || isLocalAgentSessionId(sessionId)) return
+  if (typeof window.cs?.agent?.openResultFile !== 'function') {
+    connection.error = '当前环境无法打开结果文件'
+    return
+  }
+  openingResultRef.value = outputRef
+  try {
+    await window.cs.agent.openResultFile(sessionId, outputRef)
+  } catch (error) {
+    connection.error = String(error?.message || error || '打开结果文件失败')
+  } finally {
+    openingResultRef.value = ''
+  }
+}
 
 function ObjectAssign(target, source) {
   for (const key of Object.keys(target)) delete target[key]
@@ -386,6 +423,7 @@ onUnmounted(() => {
   overflow: hidden;
   display: flex;
   justify-content: center;
+  min-width: 0;
 }
 
 .agent-thread-column {
@@ -395,11 +433,12 @@ onUnmounted(() => {
   justify-content: center;
   padding: 20px 28px 8px;
   min-width: 0;
+  box-sizing: border-box;
 }
 
 .agent-conversation-rail {
   width: 100%;
-  max-width: 760px;
+  max-width: min(760px, 100%);
   margin: 0 auto;
   min-width: 0;
 }
@@ -408,13 +447,15 @@ onUnmounted(() => {
   display: flex;
   justify-content: center;
   padding: 8px 28px 22px;
+  min-width: 0;
+  box-sizing: border-box;
   background:
     linear-gradient(to top, var(--bg) 62%, rgba(20, 20, 24, 0.92) 82%, rgba(20, 20, 24, 0));
   z-index: 2;
 }
 
 .agent-composer-dock .agent-conversation-rail {
-  max-width: 760px;
+  max-width: min(760px, 100%);
 }
 
 @media (max-width: 900px) {
@@ -425,9 +466,29 @@ onUnmounted(() => {
   }
 }
 
-@container agent-workspace (max-width: 620px) {
+/* When the browser panel expands, the agent column becomes narrow — reflow early. */
+@container agent-workspace (max-width: 720px) {
   .agent-topbar {
     padding: 0 16px;
+  }
+
+  .agent-thread-column {
+    padding: 14px 16px 6px;
+  }
+
+  .agent-composer-dock {
+    padding: 6px 16px 16px;
+  }
+
+  .agent-conversation-rail,
+  .agent-composer-dock .agent-conversation-rail {
+    max-width: 100%;
+  }
+}
+
+@container agent-workspace (max-width: 620px) {
+  .agent-topbar {
+    padding: 0 12px;
   }
 
   .agent-title-row {
@@ -467,16 +528,30 @@ onUnmounted(() => {
   }
 
   .agent-thread-column {
-    padding: 14px 16px 6px;
+    padding: 12px 12px 6px;
   }
 
   .agent-composer-dock {
-    padding: 6px 16px 16px;
+    padding: 6px 12px 14px;
   }
 
   .agent-conversation-rail,
   .agent-composer-dock .agent-conversation-rail {
     max-width: 100%;
+  }
+}
+
+@container agent-workspace (max-width: 420px) {
+  .agent-thread-column {
+    padding: 10px 8px 4px;
+  }
+
+  .agent-composer-dock {
+    padding: 4px 8px 12px;
+  }
+
+  .agent-title-row h2 {
+    font-size: 15px;
   }
 }
 </style>
