@@ -15,6 +15,11 @@ tasks:
     description: 按款号或款色编码检索森马云盘图片，下载后整理并打包导出
     script: batch-image-download.js
     skip_auth: false
+    browser_workspace: true
+    browser_concurrency:
+      mode: read_safe
+      site_scope: semir-cloud-drive
+      requires_foreground: false
     params:
       - id: mode
         type: radio

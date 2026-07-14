@@ -57,6 +57,14 @@ def _safe_allowlist(items: list[str]) -> list[str]:
     return safe
 
 
+def _required_event_types(value: str | list[str] | None) -> set[str]:
+    if isinstance(value, str):
+        items = value.split(",")
+    else:
+        items = value or []
+    return {str(item).strip() for item in items if str(item).strip()}
+
+
 def _require_opaque_id(value: str, reason: str) -> str:
     safe = str(value or "").strip()
     if not OPAQUE_ID_PATTERN.fullmatch(safe):
@@ -91,6 +99,9 @@ def run_l2(
     session_id: str = "",
     binding_id: str = "",
     window_id: str = "",
+    scenario: str = "",
+    item_code: str = "",
+    require_events: str | list[str] | None = None,
 ) -> dict[str, Any]:
     """Run the L2 checks with an injected client or the CLI's local client.
 
@@ -98,6 +109,11 @@ def run_l2(
     command; no profile or cookie data is ever inspected or emitted here.
     """
     try:
+        scenario = str(scenario or "").strip()
+        if scenario == "semir-planner-broker" and not allowlist:
+            allowlist = ["semir-cloud-drive/batch_image_download"]
+        if scenario == "semir-planner-broker" and not str(item_code or "").strip():
+            raise L2RunnerError("item_code_required")
         allowed = _safe_allowlist(allowlist)
     except L2RunnerError as error:
         return _blocked(error.reason, error.outcome)
@@ -145,15 +161,34 @@ def run_l2(
         released = client.release_control(lease_id, safe_binding_id, safe_session_id, safe_window_id)
         if not isinstance(released, dict) or str(released.get("state") or "") != "released":
             raise L2RunnerError("control_release_failed")
+
+        if scenario == "semir-planner-broker":
+            required = _required_event_types(require_events)
+            if required:
+                events_payload = client.events() if hasattr(client, "events") else {}
+                events = events_payload.get("events") if isinstance(events_payload, dict) else []
+                seen = {
+                    str(event.get("type") or event.get("event_type") or "").strip()
+                    for event in (events if isinstance(events, list) else [])
+                    if isinstance(event, dict)
+                }
+                if "browser_workspace_request" in seen:
+                    seen.add("browser_workspace")
+                missing = sorted(required - seen)
+                if missing:
+                    raise L2RunnerError(f"missing_required_l2_events:{','.join(missing)}")
     except Exception as error:  # noqa: BLE001 - classify without exposing private detail
         reason, outcome = _classify_runtime_error(error)
         return _blocked(reason, outcome)
 
+    checks = ["preflight", "search_inspect", "browser_frame", "control_lease"]
+    if scenario == "semir-planner-broker":
+        checks.append("required_events")
     return {
         "status": "passed",
         "outcome": "passed",
         "execution_kind": "local_chrome",
-        "checks": ["preflight", "search_inspect", "browser_frame", "control_lease"],
+        "checks": checks,
         "checked_tasks": allowed,
         "resume_required": True,
     }
@@ -174,6 +209,9 @@ class LocalGatewayClient:
 
     def _request(self, method: str, path: str, payload: dict | None = None, *, main_token: bool = False) -> dict:
         headers = {"accept": "application/json"}
+        api_token = str(os.environ.get("CRAWSHRIMP_API_TOKEN") or "").strip()
+        if api_token:
+            headers["x-crawshrimp-token"] = api_token
         data = None
         if payload is not None:
             headers["content-type"] = "application/json"
@@ -265,6 +303,9 @@ class LocalGatewayClient:
             main_token=True,
         )
 
+    def events(self) -> dict:
+        return self._request("GET", f"/agent/turns/{self._ensure_turn()}/events")
+
 
 def _write_report(path: Path, report: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -274,6 +315,9 @@ def _write_report(path: Path, report: dict[str, Any]) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the explicit, non-destructive Agent L2 smoke check.")
     parser.add_argument("--allow", dest="allowlist", action="append", default=[], metavar="ADAPTER/TASK", help="Allowed task (repeatable).")
+    parser.add_argument("--scenario", default="", choices=["", "semir-planner-broker"], help="Optional named L2 scenario.")
+    parser.add_argument("--item-code", default="", help="Scenario item/style code, e.g. 208326102205.")
+    parser.add_argument("--require-events", default="", help="Comma-separated event types that must appear in the active turn.")
     parser.add_argument("--profile-ready", action="store_true", help="Confirm this target is already authenticated.")
     parser.add_argument("--session-id", required=True, help="Existing Agent session owning the active browser binding.")
     parser.add_argument("--binding-id", required=True, help="Existing active browser binding ID.")
@@ -297,13 +341,19 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, L2RunnerError):
         result = _blocked("invalid_local_configuration", "agent_failure")
     else:
+        allowlist = list(args.allowlist)
+        if args.scenario == "semir-planner-broker" and not allowlist:
+            allowlist = ["semir-cloud-drive/batch_image_download"]
         result = run_l2(
             profile_ready=bool(args.profile_ready),
-            allowlist=list(args.allowlist),
+            allowlist=allowlist,
             client=client,
             session_id=args.session_id,
             binding_id=args.binding_id,
             window_id=args.window_id,
+            scenario=args.scenario,
+            item_code=args.item_code,
+            require_events=args.require_events,
         )
     _write_report(Path(args.report), result)
     print(json.dumps(result, ensure_ascii=False))

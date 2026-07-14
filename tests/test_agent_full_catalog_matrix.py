@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core import adapter_loader
+from core.agent.capabilities.capability_atoms import task_to_capability_atom
 from core.agent.capabilities import scripts as scripts_module
 from core.agent.capabilities.scripts import ScriptCapabilities, list_catalog_task_keys
 from core.agent.catalog_matrix import default_params_from_schema, format_matrix_row, required_param_ids
@@ -47,6 +48,12 @@ def load_l2_runner():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _manifest_get(obj: object, key: str, default=None):
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
 
 
 class FakeRuntimeBridge:
@@ -189,6 +196,10 @@ class FullCatalogMatrixTests(unittest.IsolatedAsyncioTestCase):
             self.session["model_ref"],
         )
         self.adapters = list(adapter_loader.scan_all() or [])
+        self.adapters_by_id = {
+            str(_manifest_get(adapter, "id") or ""): adapter
+            for adapter in self.adapters
+        }
         self.catalog = list_catalog_task_keys()
 
     async def asyncTearDown(self):
@@ -223,6 +234,24 @@ class FullCatalogMatrixTests(unittest.IsolatedAsyncioTestCase):
                     task_name=row.get("task_name") or task_id,
                     phase="search",
                 )
+                adapter = self.adapters_by_id.get(adapter_id)
+                task = next(
+                    (
+                        item
+                        for item in (_manifest_get(adapter, "tasks", []) or [])
+                        if str(_manifest_get(item, "id") or "") == task_id
+                    ),
+                    None,
+                )
+                if adapter is not None and task is not None:
+                    atom = task_to_capability_atom(adapter, task)
+                    record["capability_atom_ok"] = bool(
+                        atom["platform_atoms"] and atom["action_atoms"] and atom["object_atoms"]
+                    )
+                    record["capability_id"] = atom["capability_id"]
+                else:
+                    record["capability_atom_ok"] = False
+                    record["capability_id"] = ""
                 try:
                     search = await self.service.execute_tool(
                         self.turn["turn_id"],
@@ -350,6 +379,7 @@ class FullCatalogMatrixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["l0_search_ok"], len(self.catalog), "L0 search incomplete:\n" + "\n".join(failures[:15]))
         self.assertEqual(report["l0_inspect_ok"], len(self.catalog), "L0 inspect incomplete:\n" + "\n".join(failures[:15]))
         self.assertEqual(report["l1_run_ok"], len(self.catalog), "L1 run incomplete:\n" + "\n".join(failures[:15]))
+        self.assertFalse([row for row in rows if not row.get("capability_atom_ok")])
         self.assertEqual(failures, [], "matrix failures:\n" + "\n".join(failures[:25]))
 
     async def test_semir_cloud_drive_gold_path_with_required_params(self):
@@ -495,6 +525,38 @@ class L2ExperienceSmokeTests(unittest.TestCase):
         self.assertEqual(result["reason"], "login_required")
         self.assertNotIn("chrome-profile", json.dumps(result, ensure_ascii=False))
 
+    def test_local_gateway_client_sends_public_api_token_when_configured(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner, "Task 8 requires scripts/agent-l2-experience-smoke.py")
+        seen_headers = {}
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _limit):
+                return b'{"status":"ok","chrome":true}'
+
+        def fake_urlopen(request, timeout=0):
+            nonlocal seen_headers
+            seen_headers = {key.lower(): value for key, value in request.header_items()}
+            return FakeResponse()
+
+        with patch.dict(os.environ, {"CRAWSHRIMP_API_TOKEN": "public-token"}, clear=False), \
+                patch.object(runner, "urlopen", side_effect=fake_urlopen):
+            client = runner.LocalGatewayClient(
+                base_url="http://127.0.0.1:18766",
+                session_id="session-l2",
+                provider_id="1xm",
+                model_id="gpt-5.6-terra",
+            )
+            self.assertEqual(client.health()["chrome"], True)
+
+        self.assertEqual(seen_headers.get("X-crawshrimp-token".lower()), "public-token")
+
     def test_l2_runner_uses_only_non_destructive_search_inspect_and_lease_checks(self):
         runner = load_l2_runner()
         self.assertIsNotNone(runner, "Task 8 requires scripts/agent-l2-experience-smoke.py")
@@ -560,6 +622,67 @@ class L2ExperienceSmokeTests(unittest.TestCase):
         )
         self.assertNotIn("private", json.dumps(result, ensure_ascii=False))
         self.assertNotIn("ws://", json.dumps(result, ensure_ascii=False))
+
+    def test_l2_runner_semir_planner_broker_requires_named_events(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner, "Task 8 requires scripts/agent-l2-experience-smoke.py")
+
+        class ScenarioClient:
+            def __init__(self, events):
+                self._events = events
+
+            def health(self):
+                return {"chrome": True}
+
+            def search(self, adapter_id, task_id):
+                return {"search_token": "search-token"}
+
+            def inspect(self, search_token, adapter_id, task_id):
+                return {"capability_ref": "capability-ref"}
+
+            def media_bootstrap(self, binding_id):
+                return {"target_generation": 7}
+
+            def request_control(self, binding_id, session_id, window_id, viewport_revision):
+                return {"lease_id": "lease-id"}
+
+            def release_control(self, lease_id, binding_id, session_id, window_id):
+                return {"state": "released"}
+
+            def events(self):
+                return {"events": [{"type": item} for item in self._events]}
+
+        required = "intent_plan,capability_match,approval_required,browser_workspace,result_files"
+        with patch.dict(os.environ, {"CRAWSHRIMP_AGENT_L2": "1"}, clear=False):
+            passed = runner.run_l2(
+                profile_ready=True,
+                allowlist=[],
+                client=ScenarioClient(required.split(",")),
+                session_id="session-l2",
+                binding_id="bb_l2",
+                window_id="window-l2",
+                scenario="semir-planner-broker",
+                item_code="208326102205",
+                require_events=required,
+            )
+            blocked = runner.run_l2(
+                profile_ready=True,
+                allowlist=[],
+                client=ScenarioClient(["intent_plan", "capability_match"]),
+                session_id="session-l2",
+                binding_id="bb_l2",
+                window_id="window-l2",
+                scenario="semir-planner-broker",
+                item_code="208326102205",
+                require_events=required,
+            )
+
+        self.assertEqual(passed["status"], "passed")
+        self.assertIn("semir-cloud-drive/batch_image_download", passed["checked_tasks"])
+        self.assertIn("required_events", passed["checks"])
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertIn("missing_required_l2_events", blocked["reason"])
+        self.assertNotIn("private", json.dumps(blocked, ensure_ascii=False))
 
 
 if __name__ == "__main__":
