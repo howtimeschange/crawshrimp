@@ -8,36 +8,65 @@
     />
     <div class="agent-composer-input-row">
       <textarea
+        ref="textareaRef"
         :value="draft"
         rows="1"
         placeholder="继续描述任务，或补充限制条件..."
         :disabled="busy"
-        @input="$emit('update:draft', $event.target.value)"
+        @input="onDraftInput"
+        @keydown="onDraftKeydown"
       ></textarea>
     </div>
     <footer class="agent-composer-footer">
-      <button type="button" class="agent-compose-tool" aria-label="添加附件" :disabled="busy || picking" @click="pickAttachments">
-        <IconPlus :size="18" :stroke="2" aria-hidden="true" />
-      </button>
-      <select :value="mode" class="agent-select agent-mode" aria-label="运行模式" :disabled="busy" @change="$emit('update:mode', $event.target.value)">
-        <option value="auto">auto</option>
-        <option value="ask">ask</option>
-        <option value="manual">manual</option>
-      </select>
-      <select :value="modelValue" class="agent-select agent-model-combined" aria-label="模型" :disabled="busy" @change="selectCombinedModel">
-        <option v-for="option in modelOptions" :key="option.value" :value="option.value">
-          {{ option.label }}
-        </option>
-      </select>
-      <button type="submit" class="agent-send" :disabled="busy || (!draft.trim() && !attachments.length)" aria-label="发送">
-        <IconArrowUp :size="18" :stroke="2.2" aria-hidden="true" />
-      </button>
+      <div class="agent-composer-footer-left">
+        <button type="button" class="agent-compose-tool" aria-label="添加附件" :disabled="busy || picking" @click="pickAttachments">
+          <IconPlus :size="18" :stroke="2" aria-hidden="true" />
+        </button>
+        <label class="agent-pill-select">
+          <span class="agent-pill-select-label">审批</span>
+          <select
+            :value="mode"
+            class="agent-select agent-mode"
+            aria-label="运行模式"
+            :disabled="busy"
+            @change="$emit('update:mode', $event.target.value)"
+          >
+            <option value="auto">自动</option>
+            <option value="ask">需确认</option>
+            <option value="manual">手动</option>
+          </select>
+        </label>
+      </div>
+      <div class="agent-composer-footer-right">
+        <label class="agent-pill-select agent-model-pill">
+          <select
+            :value="modelValue"
+            class="agent-select agent-model-combined"
+            aria-label="模型"
+            :disabled="busy"
+            @change="selectCombinedModel"
+          >
+            <option v-for="option in modelOptions" :key="option.value" :value="option.value">
+              {{ option.label }}
+            </option>
+          </select>
+        </label>
+        <button
+          type="submit"
+          class="agent-send"
+          :disabled="busy || (!draft.trim() && !attachments.length)"
+          aria-label="发送"
+          title="回车发送 · Shift+回车换行"
+        >
+          <IconArrowUp :size="18" :stroke="2.2" aria-hidden="true" />
+        </button>
+      </div>
     </footer>
   </form>
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { IconArrowUp, IconPlus } from '@tabler/icons-vue'
 import AgentAttachmentTray from './AgentAttachmentTray.vue'
 import {
@@ -71,6 +100,7 @@ const attachments = ref([])
 const attachmentErrors = ref([])
 const picking = ref(false)
 const submittedAttachmentIds = ref(new Set())
+const textareaRef = ref(null)
 
 const modelValue = computed(() => selectedCombinedModelValue(props.providerId, props.modelId))
 const fallbackProviderModelLabel = computed(() => `${props.providerLabel} · ${props.modelId}`)
@@ -81,10 +111,38 @@ const modelOptions = computed(() => buildCombinedModelOptions(
   props.providerLabel,
   fallbackProviderModelLabel.value,
 ))
+const canSubmit = computed(() => !props.busy && Boolean(props.draft.trim() || attachments.value.length))
 
 watch(attachments, () => {
   emit('attachments-change', attachmentIdsFromSelection(attachments.value))
 }, { deep: true, immediate: true })
+
+watch(() => props.draft, async () => {
+  await nextTick()
+  autoResizeTextarea()
+})
+
+function autoResizeTextarea() {
+  const el = textareaRef.value
+  if (!el) return
+  el.style.height = 'auto'
+  const next = Math.min(Math.max(el.scrollHeight, 40), 200)
+  el.style.height = `${next}px`
+}
+
+function onDraftInput(event) {
+  emit('update:draft', event.target.value)
+  autoResizeTextarea()
+}
+
+function onDraftKeydown(event) {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) {
+    return
+  }
+  event.preventDefault()
+  if (!canSubmit.value) return
+  submitComposer()
+}
 
 async function pickAttachments() {
   if (props.busy || picking.value) return
@@ -133,6 +191,7 @@ async function clearAttachments() {
 }
 
 function submitComposer() {
+  if (!canSubmit.value) return
   const attachmentIds = attachmentIdsFromSelection(attachments.value)
   submittedAttachmentIds.value = new Set(attachmentIds)
   emit('submit', {
@@ -166,26 +225,30 @@ defineExpose({ clearAttachments, pickAttachments, markSubmitFailed })
   width: 100%;
   display: grid;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 16px;
   background: var(--bg2);
-  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
 }
 
 .agent-composer-input-row {
   min-height: 52px;
-  padding: 10px 12px 0;
+  padding: 14px 16px 4px;
 }
 
 .agent-composer textarea {
   width: 100%;
-  min-height: 38px;
-  max-height: 112px;
-  resize: vertical;
+  min-height: 40px;
+  max-height: 200px;
+  resize: none;
   border: 0;
   outline: 0;
   background: transparent;
   color: var(--text);
-  line-height: 1.45;
+  line-height: 1.55;
+  font: inherit;
+  font-size: 14px;
+  overflow-y: auto;
 }
 
 .agent-composer textarea::placeholder {
@@ -193,44 +256,107 @@ defineExpose({ clearAttachments, pickAttachments, markSubmitFailed })
 }
 
 .agent-composer-footer {
-  display: grid;
-  grid-template-columns: 32px auto minmax(160px, auto) 32px;
+  display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 10px 10px;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px 12px;
 }
 
-.agent-select {
-  height: 30px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg);
-  color: var(--text2);
-  padding: 0 9px;
-  font-size: 12px;
+.agent-composer-footer-left,
+.agent-composer-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
 }
 
+.agent-composer-footer-right {
+  justify-content: flex-end;
+  flex: 1 1 auto;
+}
+
+.agent-pill-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg);
+}
+
+.agent-pill-select-label {
+  color: var(--text3);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.agent-model-pill {
+  max-width: min(280px, 46vw);
+  padding-left: 12px;
+}
+
+.agent-select {
+  height: 28px;
+  border: 0;
+  outline: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text2);
+  padding: 0 22px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  min-width: 0;
+  max-width: 100%;
+  appearance: none;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--text3) 50%),
+    linear-gradient(135deg, var(--text3) 50%, transparent 50%);
+  background-position:
+    calc(100% - 10px) 12px,
+    calc(100% - 5px) 12px;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  cursor: pointer;
+}
+
+.agent-mode {
+  width: 72px;
+}
+
 .agent-model-combined {
-  justify-self: start;
-  max-width: 250px;
+  width: 100%;
+  min-width: 120px;
+  color: var(--text);
 }
 
 .agent-compose-tool,
 .agent-send {
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
   display: grid;
   place-items: center;
   border: 0;
-  border-radius: 8px;
+  border-radius: 999px;
   background: var(--bg3);
   color: var(--text2);
+  cursor: pointer;
+}
+
+.agent-compose-tool:hover:not(:disabled),
+.agent-send:hover:not(:disabled) {
+  filter: brightness(1.08);
 }
 
 .agent-compose-tool:disabled,
 .agent-send:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
@@ -241,11 +367,20 @@ defineExpose({ clearAttachments, pickAttachments, markSubmitFailed })
 
 @container agent-workspace (max-width: 620px) {
   .agent-composer-footer {
-    grid-template-columns: 32px 72px minmax(0, 1fr) 32px;
+    flex-wrap: wrap;
   }
 
-  .agent-model-combined {
+  .agent-composer-footer-left,
+  .agent-composer-footer-right {
     width: 100%;
+  }
+
+  .agent-composer-footer-right {
+    justify-content: space-between;
+  }
+
+  .agent-model-pill {
+    flex: 1 1 auto;
     max-width: none;
   }
 }

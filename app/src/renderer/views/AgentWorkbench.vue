@@ -287,7 +287,7 @@ onUnmounted(() => {
   height: 100%;
   min-height: 0;
   display: grid;
-  grid-template-rows: 52px 1fr auto;
+  grid-template-rows: 52px minmax(0, 1fr) auto;
   background: var(--bg);
   overflow: hidden;
   container-name: agent-workspace;
@@ -301,6 +301,8 @@ onUnmounted(() => {
   gap: 16px;
   padding: 0 22px 0 28px;
   border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  z-index: 2;
 }
 
 .agent-title-row {
@@ -324,19 +326,22 @@ onUnmounted(() => {
 .agent-body {
   min-height: 0;
   overflow: hidden;
+  display: flex;
+  justify-content: center;
 }
 
 .agent-thread-column {
   height: 100%;
+  width: 100%;
   display: flex;
   justify-content: center;
-  padding: 24px 28px;
+  padding: 20px 28px 8px;
   min-width: 0;
 }
 
 .agent-conversation-rail {
   width: 100%;
-  max-width: 860px;
+  max-width: 760px;
   margin: 0 auto;
   min-width: 0;
 }
@@ -344,8 +349,14 @@ onUnmounted(() => {
 .agent-composer-dock {
   display: flex;
   justify-content: center;
-  padding: 0 28px 18px;
-  background: linear-gradient(to top, var(--bg) 78%, rgba(18, 18, 22, 0));
+  padding: 8px 28px 22px;
+  background:
+    linear-gradient(to top, var(--bg) 62%, rgba(20, 20, 24, 0.92) 82%, rgba(20, 20, 24, 0));
+  z-index: 2;
+}
+
+.agent-composer-dock .agent-conversation-rail {
+  max-width: 760px;
 }
 
 @media (max-width: 900px) {
@@ -394,11 +405,16 @@ onUnmounted(() => {
   }
 
   .agent-thread-column {
-    padding: 18px 18px;
+    padding: 14px 16px 6px;
   }
 
   .agent-composer-dock {
-    padding: 0 18px 14px;
+    padding: 6px 16px 16px;
+  }
+
+  .agent-conversation-rail,
+  .agent-composer-dock .agent-conversation-rail {
+    max-width: 100%;
   }
 }
 </style>

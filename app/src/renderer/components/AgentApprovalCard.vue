@@ -173,9 +173,9 @@ onBeforeUnmount(() => {
   width: 100%;
   border: 1px solid var(--border);
   border-left: 3px solid var(--orange);
-  border-radius: 8px;
-  background: var(--bg2);
-  padding: 14px 16px 16px;
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(255, 107, 43, 0.06), transparent 48%), var(--bg2);
+  padding: 16px 16px 14px;
   box-shadow: 0 18px 38px rgba(0, 0, 0, 0.22);
 }
 
@@ -184,11 +184,13 @@ onBeforeUnmount(() => {
   color: var(--orange);
   font-size: 12px;
   font-weight: 800;
+  letter-spacing: 0.02em;
 }
 
 .agent-approval-card h3 {
   margin: 0 0 12px;
   font-size: 15px;
+  line-height: 1.4;
 }
 
 .agent-approval-card dl {
@@ -286,20 +288,22 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  padding-top: 2px;
 }
 
 .agent-primary,
 .agent-secondary,
 .agent-danger {
-  min-height: 32px;
-  border-radius: 8px;
+  min-height: 34px;
+  border-radius: 999px;
   font-size: 12px;
   font-weight: 800;
+  cursor: pointer;
 }
 
 .agent-primary {
   border: 0;
-  padding: 0 15px;
+  padding: 0 16px;
   background: var(--orange);
   color: white;
 }
@@ -307,8 +311,8 @@ onBeforeUnmount(() => {
 .agent-secondary,
 .agent-danger {
   border: 1px solid var(--border);
-  padding: 0 12px;
-  background: transparent;
+  padding: 0 14px;
+  background: var(--bg);
 }
 
 .agent-secondary {
@@ -324,5 +328,6 @@ onBeforeUnmount(() => {
 
 .agent-danger {
   color: #f87171;
+  margin-left: auto;
 }
 </style>

@@ -89,18 +89,21 @@ test('agent narrow workspace keeps content and topbar compact without fixture-on
   const approval = read('app/src/renderer/components/AgentApprovalCard.vue')
 
   assert.match(agent, /container-type:\s*inline-size/)
-  assert.match(agent, /\.agent-conversation-rail[\s\S]*max-width:\s*860px/)
+  assert.match(agent, /\.agent-conversation-rail[\s\S]*max-width:\s*760px/)
   assert.match(agent, /\.agent-conversation-rail[\s\S]*margin:\s*0\s+auto/)
   assert.match(agent, /\.agent-composer-dock[\s\S]*justify-content:\s*center/)
   assert.match(agent, /@container\s+agent-workspace\s+\(max-width:\s*620px\)/)
-  assert.match(thread, /agent-message\.user[\s\S]*max-width:\s*520px/)
+  assert.match(thread, /agent-message\.user[\s\S]*max-width:\s*min\(640px,\s*88%\)/)
   assert.match(thread, /agent-steps[\s\S]*width:\s*100%/)
   assert.match(thread, /agent-thread\s*>\s*\*[\s\S]*flex:\s*0\s+0\s+auto/)
+  assert.match(thread, /renderAgentMessageMarkdown|agent-md-body/)
   assert.match(approval, /agent-approval-card[\s\S]*width:\s*100%/)
   assert.match(agent, /agent-title-row[\s\S]*flex-wrap:\s*nowrap/)
   assert.match(agent, /agent-task-strip-compact/)
   assert.match(composer, /AgentAttachmentTray/)
   assert.match(composer, /agent-composer-footer/)
+  assert.match(composer, /onDraftKeydown|keydown/)
+  assert.match(composer, /Shift|shiftKey/)
 })
 
 test('agent composer supports attachment tray states', () => {

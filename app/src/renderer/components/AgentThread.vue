@@ -8,16 +8,28 @@
       <button type="button" @click="$emit('retry-connection')">重试</button>
     </div>
     <template v-else>
-      <p v-if="!messages.length" class="agent-assistant-copy">等待智能体运行事件...</p>
-      <p
+      <div v-if="!messages.length" class="agent-empty">
+        <p class="agent-assistant-copy">描述任务后发送，智能体会在受控能力边界内规划并执行。</p>
+        <p class="agent-empty-hint">回车发送 · Shift+回车换行 · 底部可切换审批模式与模型</p>
+      </div>
+
+      <div
         v-for="message in messages"
         :key="message.id"
-        :class="['agent-message', message.role === 'user' ? 'user' : 'assistant']"
+        :class="['agent-message-row', message.role === 'user' ? 'user' : 'assistant']"
       >
-        {{ message.text }}
-      </p>
+        <div
+          v-if="message.role === 'user'"
+          class="agent-message user"
+        >{{ message.text }}</div>
+        <div
+          v-else
+          class="agent-message assistant agent-md-body"
+          v-html="renderMarkdown(message.text)"
+        ></div>
+      </div>
 
-      <ol class="agent-steps" aria-label="执行步骤">
+      <ol v-if="steps.length" class="agent-steps" aria-label="执行步骤">
         <li v-for="step in steps" :key="step.id" :class="stepClass(step)">
           <span class="agent-step-status"></span>
           <span>{{ step.label }}</span>
@@ -38,6 +50,7 @@
 
 <script setup>
 import AgentApprovalCard from './AgentApprovalCard.vue'
+import { renderAgentMessageMarkdown } from '../utils/agentMessageMarkdown.js'
 
 defineProps({
   connection: { type: Object, required: true },
@@ -48,6 +61,10 @@ defineProps({
   runStatus: { type: String, default: 'idle' },
 })
 defineEmits(['retry-connection', 'decide'])
+
+function renderMarkdown(text) {
+  return renderAgentMessageMarkdown(text)
+}
 
 function stepClass(step) {
   return {
@@ -65,39 +82,149 @@ function stepClass(step) {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding-bottom: 18px;
+  gap: 16px;
+  padding: 4px 2px 28px;
+  scroll-behavior: smooth;
 }
 
 .agent-thread > * {
   flex: 0 0 auto;
 }
 
+.agent-empty {
+  display: grid;
+  gap: 8px;
+  padding: 28px 8px 12px;
+  text-align: center;
+}
+
 .agent-assistant-copy,
-.agent-message {
-  width: 100%;
+.agent-empty-hint {
   margin: 0;
-  color: var(--text);
+  color: var(--text2);
   line-height: 1.6;
   font-size: 13px;
 }
 
+.agent-empty-hint {
+  color: var(--text3);
+  font-size: 12px;
+}
+
+.agent-message-row {
+  display: flex;
+  width: 100%;
+}
+
+.agent-message-row.user {
+  justify-content: flex-end;
+}
+
+.agent-message-row.assistant {
+  justify-content: flex-start;
+}
+
+.agent-message {
+  margin: 0;
+  color: var(--text);
+  line-height: 1.65;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
 .agent-message.user {
-  align-self: flex-end;
-  width: min(520px, 96%);
-  max-width: 520px;
-  padding: 12px 14px;
-  border-radius: 10px;
+  width: fit-content;
+  max-width: min(640px, 88%);
+  padding: 12px 16px;
+  border-radius: 18px 18px 6px 18px;
   background: var(--bg3);
+  border: 1px solid rgba(255, 255, 255, 0.04);
+  white-space: pre-wrap;
+}
+
+.agent-message.assistant {
+  width: 100%;
+  max-width: 100%;
+  padding: 2px 4px;
+}
+
+.agent-md-body :deep(p) {
+  margin: 0 0 0.7em;
+}
+
+.agent-md-body :deep(p:last-child) {
+  margin-bottom: 0;
+}
+
+.agent-md-body :deep(ul),
+.agent-md-body :deep(ol) {
+  margin: 0.35em 0 0.85em;
+  padding-left: 1.35em;
+}
+
+.agent-md-body :deep(li) {
+  margin: 0.2em 0;
+}
+
+.agent-md-body :deep(h3),
+.agent-md-body :deep(h4),
+.agent-md-body :deep(h5) {
+  margin: 0.85em 0 0.4em;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.agent-md-body :deep(code) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+  padding: 0.1em 0.35em;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #f0e9ff;
+}
+
+.agent-md-body :deep(pre.agent-md-code) {
+  margin: 0.55em 0 0.9em;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: #101014;
+  overflow-x: auto;
+}
+
+.agent-md-body :deep(pre.agent-md-code code) {
+  padding: 0;
+  background: transparent;
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre;
+}
+
+.agent-md-body :deep(a) {
+  color: #8ab4ff;
+  text-decoration: none;
+}
+
+.agent-md-body :deep(a:hover) {
+  text-decoration: underline;
+}
+
+.agent-md-body :deep(strong) {
+  font-weight: 700;
+  color: var(--text);
 }
 
 .agent-steps {
   width: 100%;
   list-style: none;
   display: grid;
+  margin: 0;
+  padding: 0;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 12px;
   overflow: hidden;
+  background: rgba(255, 255, 255, 0.015);
 }
 
 .agent-steps li {
@@ -105,10 +232,11 @@ function stepClass(step) {
   grid-template-columns: 14px minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
-  min-height: 38px;
-  padding: 0 12px;
+  min-height: 40px;
+  padding: 0 14px;
   border-bottom: 1px solid var(--border);
   color: var(--text2);
+  font-size: 13px;
 }
 
 .agent-steps li:last-child {
@@ -120,15 +248,26 @@ function stepClass(step) {
   color: var(--text);
 }
 
+.agent-steps li.running {
+  color: var(--text);
+}
+
 .agent-step-status {
-  width: 12px;
-  height: 12px;
-  border: 1px solid currentColor;
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid currentColor;
   border-radius: 50%;
 }
 
 .agent-steps li.done .agent-step-status {
   background: var(--text2);
+  border-color: var(--text2);
+}
+
+.agent-steps li.running .agent-step-status {
+  border-color: var(--orange);
+  background: var(--orange);
+  box-shadow: 0 0 0 3px rgba(255, 107, 43, 0.18);
 }
 
 .agent-steps code {
@@ -139,17 +278,30 @@ function stepClass(step) {
 .agent-state {
   width: 100%;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 14px;
+  border-radius: 12px;
+  padding: 14px 16px;
   background: var(--bg2);
   color: var(--text2);
+  font-size: 13px;
 }
 
 .agent-state.error {
   display: flex;
   align-items: center;
   gap: 12px;
+  flex-wrap: wrap;
   color: #f87171;
+}
+
+.agent-state.error button {
+  margin-left: auto;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
 }
 
 .agent-state.warning {
@@ -158,5 +310,8 @@ function stepClass(step) {
 
 .agent-state.ok {
   color: #4ade80;
+  text-align: center;
+  background: rgba(74, 222, 128, 0.06);
+  border-color: rgba(74, 222, 128, 0.22);
 }
 </style>
