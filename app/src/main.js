@@ -2420,6 +2420,46 @@ function assertShortText(value, label, max = 4096) {
   return text
 }
 
+function normalizeApprovalParamsForGateway(value) {
+  const source = assertPlainObject(value, 'params')
+  const normalized = {}
+  const keys = Object.keys(source)
+  if (keys.length > 80) throw new Error('too many approval params')
+  for (const key of keys) {
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,127}$/.test(key)) {
+      throw new Error('approval param name is invalid')
+    }
+    const item = source[key]
+    if (typeof item === 'string') {
+      if (item.length > 10000) throw new Error(`approval param ${key} is too long`)
+      normalized[key] = item
+      continue
+    }
+    if (typeof item === 'number') {
+      if (!Number.isFinite(item)) throw new Error(`approval param ${key} must be finite`)
+      normalized[key] = item
+      continue
+    }
+    if (typeof item === 'boolean') {
+      normalized[key] = item
+      continue
+    }
+    if (Array.isArray(item) && item.length <= 100 && item.every(entry => typeof entry === 'string' || typeof entry === 'number' || typeof entry === 'boolean')) {
+      normalized[key] = item.slice()
+      continue
+    }
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const fields = Object.keys(item)
+      if (fields.every(field => field === 'start' || field === 'end') && fields.every(field => typeof item[field] === 'string')) {
+        normalized[key] = { ...(Object.hasOwn(item, 'start') ? { start: item.start } : {}), ...(Object.hasOwn(item, 'end') ? { end: item.end } : {}) }
+        continue
+      }
+    }
+    throw new Error(`approval param ${key} has an unsupported value`)
+  }
+  return normalized
+}
+
 secureHandle('agent:create-session', async (_, payload = {}) => {
   const body = assertPlainObject(payload, 'payload')
   return apiCall('POST', '/agent/sessions', {
@@ -2516,6 +2556,13 @@ secureHandle('agent:decide-approval', async (_, approvalId, decision) => {
     throw new Error('decision must be allow_once, allow_session, or reject')
   }
   return apiCall('POST', `/agent/approvals/${encodeURIComponent(safeApprovalId)}/decision`, { decision: safeDecision })
+})
+
+secureHandle('agent:update-approval-params', async (_, approvalId, params = {}) => {
+  const safeApprovalId = assertShortText(approvalId, 'approvalId', 200)
+  return apiCall('POST', `/agent/approvals/${encodeURIComponent(safeApprovalId)}/params`, {
+    params: normalizeApprovalParamsForGateway(params),
+  })
 })
 
 secureHandle('agent:list-providers', async () => {

@@ -82,6 +82,8 @@
         v-if="approval"
         :approval="approval"
         @decide="$emit('decide', $event)"
+        @update-params="$emit('update-params', $event)"
+        @pick-attachment="$emit('pick-attachment')"
       />
 
       <div v-if="showTaskCompleted" class="agent-state ok">任务已完成</div>
@@ -104,7 +106,7 @@ const props = defineProps({
   runStatus: { type: String, default: 'idle' },
   openingRef: { type: String, default: '' },
 })
-defineEmits(['retry-connection', 'decide', 'open-result-file'])
+defineEmits(['retry-connection', 'decide', 'update-params', 'pick-attachment', 'open-result-file'])
 
 // Files already embedded in a system message should not double-render below.
 const orphanResultFiles = computed(() => {

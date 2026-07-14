@@ -28,6 +28,8 @@
             :opening-ref="openingResultRef"
             @retry-connection="loadProviders"
             @decide="decideApproval"
+            @update-params="updateApprovalParams"
+            @pick-attachment="pickApprovalAttachment"
             @open-result-file="openResultFile"
           />
         </div>
@@ -102,7 +104,7 @@ const selectedProviderModels = computed(() => {
 })
 const providerLabel = computed(() => selectedProvider.value?.display_name || selectedProvider.value?.id || '1XM')
 const sessionList = computed(() => listAgentSessions(state))
-const turnBusy = computed(() => Boolean(state.composer?.submitting) || ['queued', 'running', 'awaiting_approval'].includes(state.runStatus))
+const turnBusy = computed(() => Boolean(state.composer?.submitting) || ['queued', 'running', 'awaiting_input', 'awaiting_approval'].includes(state.runStatus))
 const anchorFixture = computed(() => {
   try {
     return new URLSearchParams(window.location.search).get('browserWorkspaceFixture') === 'anchor'
@@ -335,6 +337,46 @@ async function decideApproval(decision) {
     await pollEvents({ sessionId: approvalSessionId, turnId: approvalTurnId })
   } catch (error) {
     connection.error = error?.message || '提交确认失败'
+  }
+}
+
+async function updateApprovalParams(params) {
+  const approval = state.pendingApproval
+  if (!approval?.approval_id || typeof window.cs?.agent?.updateApprovalParams !== 'function') return
+  const approvalSessionId = state.selectedSessionId
+  const approvalTurnId = state.sessions?.[approvalSessionId]?.turnId
+  try {
+    connection.error = ''
+    await window.cs.agent.updateApprovalParams(approval.approval_id, params || {})
+    await pollEvents({ sessionId: approvalSessionId, turnId: approvalTurnId })
+  } catch (error) {
+    connection.error = error?.message || '更新参数失败'
+  }
+}
+
+async function pickApprovalAttachment() {
+  const approval = state.pendingApproval
+  const approvalSessionId = state.selectedSessionId
+  if (!approval || !approvalSessionId || typeof window.cs?.agent?.selectAttachments !== 'function') return
+  try {
+    const payload = await window.cs.agent.selectAttachments(approvalSessionId)
+    const selected = Array.isArray(payload?.attachments) ? payload.attachments : []
+    if (!selected.length) return
+    const existing = Array.isArray(approval.attachments) ? approval.attachments : []
+    const byId = new Map(existing.map(item => [String(item?.attachment_id || ''), item]))
+    for (const item of selected) {
+      const id = String(item?.attachment_id || '')
+      if (!id) continue
+      byId.set(id, {
+        attachment_id: id,
+        sanitized_name: String(item?.sanitized_name || item?.name || '附件'),
+        media_type: String(item?.media_type || item?.mediaType || ''),
+        size: Math.max(0, Number(item?.size || 0) || 0),
+      })
+    }
+    approval.attachments = [...byId.values()]
+  } catch (error) {
+    connection.error = error?.message || '添加数据表失败'
   }
 }
 

@@ -345,6 +345,9 @@ class AgentStore:
                     task_id TEXT NOT NULL,
                     task_execution_fingerprint TEXT NOT NULL DEFAULT '',
                     canonical_args_json TEXT NOT NULL DEFAULT '{}',
+                    input_schema_json TEXT NOT NULL DEFAULT '[]',
+                    input_schema_hash TEXT NOT NULL DEFAULT '',
+                    permitted_attachment_ids_json TEXT NOT NULL DEFAULT '[]',
                     args_hash TEXT NOT NULL,
                     prepared_id TEXT NOT NULL,
                     run_uid TEXT NOT NULL DEFAULT '',
@@ -412,6 +415,9 @@ class AgentStore:
             self._ensure_column(conn, "agent_prepared_intents", "cleanup_target", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_prepared_intents", "cleanup_reason", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_prepared_intents", "cleanup_previous_state", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_prepared_intents", "input_schema_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "agent_prepared_intents", "input_schema_hash", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_prepared_intents", "permitted_attachment_ids_json", "TEXT NOT NULL DEFAULT '[]'")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tool_calls_idempotency
@@ -1090,7 +1096,7 @@ class AgentStore:
                 """
                 SELECT *
                 FROM agent_turns
-                WHERE status IN ('queued', 'running', 'awaiting_approval')
+                WHERE status IN ('queued', 'running', 'awaiting_input', 'awaiting_approval')
                 ORDER BY created_at ASC
                 """
             ).fetchall()
@@ -1123,7 +1129,7 @@ class AgentStore:
                 """
                 SELECT *
                 FROM agent_turns
-                WHERE status IN ('queued', 'running', 'awaiting_approval')
+                WHERE status IN ('queued', 'running', 'awaiting_input', 'awaiting_approval')
                 ORDER BY created_at ASC
                 """
             ).fetchall()
@@ -1924,10 +1930,11 @@ class AgentStore:
                 INSERT INTO agent_prepared_intents(
                     intent_id, process_generation, session_id, turn_id, tool_call_id,
                     run_ref, capability_ref, adapter_id, task_id, task_execution_fingerprint, canonical_args_json,
+                    input_schema_json, input_schema_hash, permitted_attachment_ids_json,
                     args_hash, prepared_id, run_uid, task_run_id, browser_binding_id,
                     runtime_generation, target_generation, approval_id, evidence_hash,
                     evidence_url, runtime_handle_json, state, terminal_reason, expires_at, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     intent_id,
@@ -1941,6 +1948,9 @@ class AgentStore:
                     intent["task_id"],
                     str(intent.get("task_execution_fingerprint") or ""),
                     json.dumps(intent.get("canonical_args") or {}, ensure_ascii=False, sort_keys=True),
+                    json.dumps(intent.get("input_schema") or [], ensure_ascii=False, sort_keys=True),
+                    str(intent.get("input_schema_hash") or ""),
+                    json.dumps(intent.get("permitted_attachment_ids") or [], ensure_ascii=False, sort_keys=True),
                     intent["args_hash"],
                     intent["prepared_id"],
                     str(intent.get("run_uid") or ""),
@@ -1962,6 +1972,119 @@ class AgentStore:
             if owned:
                 conn.commit()
             return self.get_prepared_intent(intent_id, conn=conn)
+        finally:
+            if owned:
+                conn.close()
+
+    def rebind_pending_input_intent(
+        self,
+        intent_id: str,
+        *,
+        canonical_args: dict,
+        args_hash: str,
+        prepared: dict,
+        evidence_hash: str,
+        evidence_url: str,
+        input_schema: list[dict],
+        input_schema_hash: str,
+        permitted_attachment_ids: list[str],
+        conn: sqlite3.Connection | None = None,
+    ) -> dict:
+        """Atomically replace an unconsumed input pause with its re-approved run binding."""
+        owned = conn is None
+        conn = conn or self._connect()
+        now = _now_iso()
+        try:
+            cursor = conn.execute(
+                """
+                UPDATE agent_prepared_intents
+                SET canonical_args_json=?, args_hash=?, prepared_id=?, run_uid=?, task_run_id=?,
+                    browser_binding_id=?, runtime_generation=?, target_generation=?, evidence_hash=?, evidence_url=?,
+                    input_schema_json=?, input_schema_hash=?, permitted_attachment_ids_json=?,
+                    state='awaiting_approval', terminal_reason='', updated_at=?
+                WHERE intent_id=? AND state IN ('awaiting_input', 'reconfiguring')
+                """,
+                (
+                    json.dumps(canonical_args or {}, ensure_ascii=False, sort_keys=True),
+                    str(args_hash or ""),
+                    str(prepared.get("prepared_id") or ""),
+                    str(prepared.get("run_uid") or ""),
+                    str(prepared.get("task_run_id") or ""),
+                    str(prepared.get("browser_binding_id") or ""),
+                    str(prepared.get("runtime_generation") or ""),
+                    prepared.get("target_generation"),
+                    str(evidence_hash or ""),
+                    str(evidence_url or ""),
+                    json.dumps(input_schema or [], ensure_ascii=False, sort_keys=True),
+                    str(input_schema_hash or ""),
+                    json.dumps(permitted_attachment_ids or [], ensure_ascii=False, sort_keys=True),
+                    now,
+                    intent_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                row = conn.execute("SELECT state FROM agent_prepared_intents WHERE intent_id=?", (intent_id,)).fetchone()
+                if row is None:
+                    raise KeyError(intent_id)
+                raise ApprovalStateConflict(intent_id, row["state"], {"awaiting_input", "reconfiguring"})
+            result = self.get_prepared_intent(intent_id, conn=conn)
+            if owned:
+                conn.commit()
+            return result
+        finally:
+            if owned:
+                conn.close()
+
+    def rebind_pending_approval(
+        self,
+        approval_id: str,
+        *,
+        args_hash: str,
+        artifact_hash: str,
+        evidence_hash: str,
+        nonce: str,
+        browser_generation: str | None,
+        browser_binding_id: str,
+        runtime_generation: str,
+        target_generation: int | None,
+        task_execution_fingerprint: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict:
+        owned = conn is None
+        conn = conn or self._connect()
+        now = _now_iso()
+        try:
+            cursor = conn.execute(
+                """
+                UPDATE agent_approvals
+                SET args_hash=?, artifact_hash=?, evidence_hash=?, nonce=?, browser_generation=?,
+                    browser_binding_id=?, runtime_generation=?, target_generation=?,
+                    task_execution_fingerprint=?, updated_at=?
+                WHERE approval_id=? AND state='pending'
+                """,
+                (
+                    str(args_hash or ""),
+                    str(artifact_hash or ""),
+                    str(evidence_hash or ""),
+                    str(nonce or ""),
+                    browser_generation,
+                    str(browser_binding_id or ""),
+                    str(runtime_generation or ""),
+                    target_generation,
+                    str(task_execution_fingerprint or ""),
+                    now,
+                    approval_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                row = conn.execute("SELECT state FROM agent_approvals WHERE approval_id=?", (approval_id,)).fetchone()
+                if row is None:
+                    raise KeyError(approval_id)
+                raise ApprovalStateConflict(approval_id, row["state"], {"pending"})
+            result = self.get_approval(approval_id, conn=conn)
+            if owned:
+                conn.commit()
+            return result
         finally:
             if owned:
                 conn.close()
@@ -2002,16 +2125,17 @@ class AgentStore:
             intent = self.get_prepared_intent_by_approval(approval_id, conn=conn)
             if intent is None:
                 raise KeyError(approval_id)
-            if intent["state"] != "awaiting_approval":
-                raise ApprovalStateConflict(approval_id, intent["state"], {"awaiting_approval"})
+            if intent["state"] not in {"awaiting_input", "awaiting_approval"}:
+                raise ApprovalStateConflict(approval_id, intent["state"], {"awaiting_input", "awaiting_approval"})
+            previous_state = intent["state"]
             claimed = self.update_prepared_intent_state(
                 intent["intent_id"],
-                {"awaiting_approval"},
+                {previous_state},
                 "terminal_cleanup",
                 reason,
                 cleanup_target="rejected",
                 cleanup_reason=reason,
-                cleanup_previous_state="awaiting_approval",
+                cleanup_previous_state=previous_state,
                 conn=conn,
             )
             rejected = self.update_approval_state(approval_id, "rejected", conn=conn)
@@ -2480,6 +2604,9 @@ class AgentStore:
             "task_id": row["task_id"],
             "task_execution_fingerprint": row["task_execution_fingerprint"] if "task_execution_fingerprint" in row.keys() else "",
             "canonical_args": _json_loads(row["canonical_args_json"]),
+            "input_schema": _json_loads(row["input_schema_json"] if "input_schema_json" in row.keys() else "[]"),
+            "input_schema_hash": row["input_schema_hash"] if "input_schema_hash" in row.keys() else "",
+            "permitted_attachment_ids": _json_loads(row["permitted_attachment_ids_json"] if "permitted_attachment_ids_json" in row.keys() else "[]"),
             "args_hash": row["args_hash"],
             "prepared_id": row["prepared_id"],
             "run_uid": row["run_uid"],

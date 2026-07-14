@@ -131,6 +131,7 @@ function parseParamsFromUserText(text) {
 
 function defaultParamsFromInspectSchema(paramsSchema, userParams = {}) {
   const result = { ...userParams }
+  const missingRequired = []
   for (const item of Array.isArray(paramsSchema) ? paramsSchema : []) {
     if (!item || typeof item !== 'object') continue
     const id = String(item.id || '').trim()
@@ -139,26 +140,9 @@ function defaultParamsFromInspectSchema(paramsSchema, userParams = {}) {
       result[id] = item.default
       continue
     }
-    if (!item.required) continue
-    const type = String(item.type || '')
-    const options = Array.isArray(item.options) ? item.options : []
-    if ((type === 'select' || type === 'radio') && options.length) {
-      for (const opt of options) {
-        const value = opt && typeof opt === 'object' ? opt.value : opt
-        if (value !== undefined && value !== null && value !== '') {
-          result[id] = value
-          break
-        }
-      }
-    } else if (type === 'number') {
-      result[id] = item.min != null ? item.min : 1
-    } else if (type === 'checkbox') {
-      result[id] = []
-    } else {
-      result[id] = `__agent_auto__${id}`
-    }
+    if (item.required) missingRequired.push(id)
   }
-  return result
+  return { params: result, missingRequired }
 }
 
 function pickPreferredSearchHit(result, messages) {
@@ -699,7 +683,17 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         // Prefer navigating via entry_url when mode is unspecified so agent runs
         // are not stuck on an unrelated current tab.
         if (userParams.mode === undefined) userParams.mode = 'new'
-        const params = defaultParamsFromInspectSchema(paramsSchema, userParams)
+        const { params, missingRequired } = defaultParamsFromInspectSchema(paramsSchema, userParams)
+        if (missingRequired.length) {
+          const labels = missingRequired.map((id) => {
+            const spec = paramsSchema.find(item => String(item?.id || '') === id)
+            return String(spec?.label || id)
+          })
+          await emitAssistantText(
+            `执行前还需要你确认：${labels.join('、')}。我已完成脚本检查，补充后会在确认卡中展示并等待你批准执行。`,
+          )
+          return { continued: true }
+        }
         await emitAssistantText(
           `开始执行 \`${adapterId}/${taskId}\`，参数：\`${JSON.stringify(params)}\`。`,
         )

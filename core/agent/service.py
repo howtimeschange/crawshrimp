@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import os
 import re
 import secrets
@@ -25,11 +27,12 @@ from core.agent.tool_harness import orchestration_system_prompt, public_tool_def
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire, normalize_session_mode
 from core import runtime_paths
 
-ACTIVE_WORKER_TURN_STATUSES = {"queued", "running", "awaiting_approval"}
+ACTIVE_WORKER_TURN_STATUSES = {"queued", "running", "awaiting_input", "awaiting_approval"}
 TERMINAL_TURN_STATUSES = {"completed", "failed", "cancelled", "interrupted", "expired"}
 PREPARED_CLEANUP_STATE = "terminal_cleanup"
-CLAIMABLE_PREPARED_STATES = {"awaiting_approval", "dispatching", "dispatched"}
+CLAIMABLE_PREPARED_STATES = {"awaiting_input", "awaiting_approval", "dispatching", "dispatched"}
 NONTERMINAL_PREPARED_STATES = CLAIMABLE_PREPARED_STATES | {PREPARED_CLEANUP_STATE}
+FILE_INPUT_TYPES = {"file", "file_excel", "file_csv"}
 
 
 def _redact_text(value: str, known_secrets: list[str] | None = None) -> str:
@@ -71,29 +74,79 @@ def _parse_dt(value: str) -> datetime:
     return datetime.fromisoformat(text)
 
 
-def _public_params_summary(params) -> dict:
-    """Shallow, path-free params view for approval cards / user confirmation."""
+def _public_params_summary(params, params_schema: list[dict] | None = None, attachments: list[dict] | None = None) -> dict:
+    """Safe, shallow params view for approval cards / user confirmation."""
     if not isinstance(params, dict):
         return {}
+    schema_by_id = {
+        str(item.get("id") or "").strip(): item
+        for item in (params_schema or [])
+        if isinstance(item, dict) and str(item.get("id") or "").strip()
+    }
+    attachment_names = {
+        str(item.get("attachment_id") or ""): str(item.get("sanitized_name") or "数据表")
+        for item in (attachments or [])
+        if isinstance(item, dict)
+    }
     safe: dict = {}
     for key, value in list(params.items())[:40]:
         name = str(key or "").strip()
         if not name or name.startswith("__"):
             continue
-        if re.search(r"path|token|secret|password|credential|api[_-]?key", name, flags=re.IGNORECASE):
+        spec = schema_by_id.get(name) or {}
+        if _is_file_input(spec):
+            safe[name] = attachment_names.get(str(value or ""), "[已选择数据表]")
+            continue
+        if re.search(r"token|secret|password|credential|api[_-]?key", name, flags=re.IGNORECASE):
             safe[name] = "[redacted]"
             continue
-        if isinstance(value, (str, int, float, bool)) or value is None:
-            text = "" if value is None else str(value)
-            safe[name] = text if len(text) <= 240 else f"{text[:237]}..."
+        if isinstance(value, str):
+            safe[name] = value if len(value) <= 240 else f"{value[:237]}..."
+        elif isinstance(value, (int, float, bool)) or value is None:
+            safe[name] = value
         elif isinstance(value, list):
-            safe[name] = f"[列表 {len(value)} 项]"
+            safe[name] = value[:100] if all(isinstance(item, (str, int, float, bool)) for item in value) else f"[列表 {len(value)} 项]"
         elif isinstance(value, dict):
-            # Nested tables/config: show key count, not deep structure.
-            safe[name] = f"[对象 {len(value)} 键]"
+            if str(spec.get("type") or "") == "date_range":
+                safe[name] = {
+                    **({"start": str(value["start"])} if value.get("start") else {}),
+                    **({"end": str(value["end"])} if value.get("end") else {}),
+                }
+            else:
+                safe[name] = f"[对象 {len(value)} 键]"
         else:
             safe[name] = str(type(value).__name__)
     return safe
+
+
+def _schema_fingerprint(schema: list[dict]) -> str:
+    body = json.dumps(schema or [], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(body).hexdigest()
+
+
+def _is_file_input(spec: dict) -> bool:
+    return str(spec.get("type") or "").strip().lower() in FILE_INPUT_TYPES
+
+
+def _public_params_schema(schema: list[dict] | None) -> list[dict]:
+    """Remove renderer-irrelevant filesystem/template fields from a manifest schema."""
+    safe_schema: list[dict] = []
+    for item in schema or []:
+        if not isinstance(item, dict):
+            continue
+        safe = {}
+        for key, value in item.items():
+            name = str(key or "")
+            if name in {"template_path", "path", "local_path", "output_ref", "capability_ref", "task_id"}:
+                continue
+            if name == "default" and isinstance(value, str) and (
+                value.startswith(("/", "~", "\\")) or re.match(r"^[A-Za-z]:[\\/]", value)
+            ):
+                continue
+            safe[name] = value
+        if str(safe.get("id") or "").strip():
+            safe_schema.append(safe)
+    return safe_schema
 
 
 class AgentService:
@@ -304,7 +357,7 @@ class AgentService:
         try:
             result = self.store.transition_turn(
                 turn_id,
-                {"queued", "running", "awaiting_approval"},
+                {"queued", "running", "awaiting_input", "awaiting_approval"},
                 target,
                 {
                     **turn.get("checkpoint", {}),
@@ -354,7 +407,7 @@ class AgentService:
         known_secrets = self._known_provider_secrets(turn)
         result = self.store.transition_turn(
             turn_id,
-            {"queued", "running", "awaiting_approval"},
+            {"queued", "running", "awaiting_input", "awaiting_approval"},
             target,
             _redact_secret({**turn.get("checkpoint", {}), **(checkpoint or {})}, known_secrets),
             revoke_worker_tokens=True,
@@ -656,7 +709,7 @@ class AgentService:
         self._approval_waiters[approval["approval_id"]] = waiter
         self.store.transition_turn(
             turn_id,
-            {"queued", "running", "awaiting_approval"},
+            {"queued", "running", "awaiting_input", "awaiting_approval"},
             "awaiting_approval",
             {"awaiting_approval_id": approval["approval_id"], "tool_call_id": tool_call_id},
         )
@@ -701,7 +754,7 @@ class AgentService:
         try:
             self.store.transition_turn(
                 turn_id,
-                {"awaiting_approval", "running", "queued"},
+            {"awaiting_input", "awaiting_approval", "running", "queued"},
                 "running",
                 {"approved_tool_call_id": tool_call_id, "approval_id": approval["approval_id"]},
             )
@@ -728,7 +781,21 @@ class AgentService:
         capability_ref: str,
         params: dict,
     ) -> dict:
-        claimed = scripts.validate_and_claim_run(session_id, tool_call_id, capability_ref, params)
+        claimed = scripts.validate_and_claim_run(
+            session_id,
+            tool_call_id,
+            capability_ref,
+            params,
+            allow_missing_required=True,
+        )
+        if claimed.get("missing_required"):
+            return await self._pause_script_for_required_input(
+                session_id=session_id,
+                turn_id=turn_id,
+                tool_call_id=tool_call_id,
+                capability_ref=capability_ref,
+                claimed=claimed,
+            )
         reserved_run_ref = ""
         prepared_id = ""
         approval_id = ""
@@ -812,7 +879,7 @@ class AgentService:
             else:
                 self.store.transition_turn(
                     turn_id,
-                    {"queued", "running", "awaiting_approval"},
+                    {"queued", "running", "awaiting_input", "awaiting_approval"},
                     "awaiting_approval",
                     {"awaiting_approval_id": approval_id, "tool_call_id": tool_call_id},
                 )
@@ -827,6 +894,9 @@ class AgentService:
                         evidence,
                         claimed_risk,
                         params=claimed.get("params") if isinstance(claimed.get("params"), dict) else {},
+                        params_schema=claimed.get("params_schema") if isinstance(claimed.get("params_schema"), list) else [],
+                        attachments=self._public_input_attachments(session_id, turn_id),
+                        input_state="awaiting_approval",
                     ),
                     idempotency_key=f"approval-required:{approval_id}",
                 )
@@ -932,6 +1002,405 @@ class AgentService:
             self.store.release_capability_ref_claim(capability_ref, claimed["claim_owner"])
             raise
 
+    async def _pause_script_for_required_input(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        tool_call_id: str,
+        capability_ref: str,
+        claimed: dict,
+    ) -> dict:
+        """Persist the pre-execution input pause without opening a browser run."""
+        now = datetime.now(timezone.utc)
+        ttl_seconds = float(getattr(self, "prepared_approval_ttl_seconds", 30 * 60))
+        expires_at = (now + timedelta(seconds=ttl_seconds)).isoformat()
+        params_schema = list(claimed.get("params_schema") or [])
+        schema_hash = _schema_fingerprint(params_schema)
+        canonical_args = {
+            "capability_ref": capability_ref,
+            "params": dict(claimed.get("params") or {}),
+        }
+        risk = task_risk({"risk": claimed.get("risk")})
+        invocation = ToolInvocation(
+            session_id=session_id,
+            turn_id=turn_id,
+            tool_call_id=tool_call_id,
+            tool_name="scripts.run",
+            canonical_tool="scripts.run",
+            schema_version=1,
+            args=canonical_args,
+            # This marker makes an input ticket unusable as an execution ticket.
+            artifact_hash=f"sha256:input:{schema_hash}",
+            evidence_hash=f"sha256:input:{schema_hash}",
+            risk=risk,
+            task_execution_fingerprint=claimed["task_execution_fingerprint"],
+            approval_scope="tool_call",
+            approval_nonce=secrets.token_urlsafe(32),
+        )
+        normalized = ApprovalService(self.store)._normalized_invocation(invocation)
+        ticket = {
+            **normalized,
+            "state": "pending",
+            "expires_at": expires_at,
+            "created_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+            "consumed_at": None,
+        }
+        reserved = self.store.reserve_run_ref(
+            session_id=session_id,
+            turn_id=turn_id,
+            tool_call_id=tool_call_id,
+            capability_ref=capability_ref,
+        )
+        attachments = self._public_input_attachments(session_id, turn_id)
+        permitted_attachment_ids = [item["attachment_id"] for item in attachments]
+        with self.store.transaction(immediate=True) as conn:
+            approval = self.store.create_approval(ticket, conn=conn)
+            self.store.create_prepared_intent(
+                {
+                    "process_generation": self.process_generation,
+                    "session_id": session_id,
+                    "turn_id": turn_id,
+                    "tool_call_id": tool_call_id,
+                    "run_ref": reserved["run_ref"],
+                    "capability_ref": capability_ref,
+                    "adapter_id": claimed["adapter_id"],
+                    "task_id": claimed["task_id"],
+                    "task_execution_fingerprint": claimed["task_execution_fingerprint"],
+                    "canonical_args": canonical_args,
+                    "input_schema": params_schema,
+                    "input_schema_hash": schema_hash,
+                    "permitted_attachment_ids": permitted_attachment_ids,
+                    "args_hash": canonical_args_hash("scripts.run", 1, canonical_args),
+                    "prepared_id": "",
+                    "approval_id": approval["approval_id"],
+                    "state": "awaiting_input",
+                    "expires_at": expires_at,
+                    "created_at": now.isoformat(),
+                    "updated_at": now.isoformat(),
+                },
+                conn=conn,
+            )
+        approval_id = approval["approval_id"]
+        waiter = asyncio.get_running_loop().create_future()
+        self._approval_waiters[approval_id] = waiter
+        self.store.transition_turn(
+            turn_id,
+            {"queued", "running", "awaiting_input", "awaiting_approval"},
+            "awaiting_input",
+            {"awaiting_approval_id": approval_id, "tool_call_id": tool_call_id, "input_state": "awaiting_input"},
+        )
+        self.store.append_worker_event(
+            turn_id=turn_id,
+            event_id=f"approval-required-{approval_id}",
+            event_type="approval_required",
+            payload=self._public_approval_payload(
+                approval_id,
+                session_id,
+                {
+                    "adapter_id": claimed["adapter_id"],
+                    "task_id": claimed["task_id"],
+                    "adapter_label": claimed["adapter_id"],
+                    "task_label": claimed["task_id"],
+                },
+                {},
+                risk,
+                params=canonical_args["params"],
+                params_schema=params_schema,
+                attachments=attachments,
+                input_state="awaiting_input",
+                missing_required=claimed.get("missing_required") or [],
+            ),
+            idempotency_key=f"approval-required:{approval_id}",
+        )
+        intent = self.store.get_prepared_intent_by_approval(approval_id)
+        timeout = max(0.0, (_parse_dt(intent["expires_at"]) - datetime.now(timezone.utc)).total_seconds())
+        try:
+            runtime_handle = await asyncio.wait_for(asyncio.shield(waiter), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            await self._terminalize_prepared_intent(intent, "expired", "approval_expired")
+            raise RuntimeError("approval_expired") from exc
+        # The existing scripts.run path owns terminal waiting and result attachment.
+        # The input pause returns only after update_pending_approval_params has rebound
+        # this same intent and the user has subsequently allowed it.
+        terminal = normalize_run_status(dict(await self._maybe_await(
+            self.runtime_bridge.wait_run_terminal(runtime_handle)
+        ) or {}))
+        if not terminal["terminal"] or not terminal["success"]:
+            detail = str(terminal.get("error") or terminal.get("message") or terminal.get("status") or "unknown")
+            raise RuntimeError(f"script run failed: {detail}")
+        saved = self.store.attach_reserved_run_ref(reserved["run_ref"], runtime_handle)
+        self.store.update_prepared_intent_state(
+            self.store.get_prepared_intent_by_approval(approval_id)["intent_id"],
+            {"dispatching", "dispatched"},
+            "completed",
+            terminal["status"],
+        )
+        self.store.consume_claimed_capability_ref(capability_ref, claimed["claim_owner"])
+        result_files = self._collect_and_publish_result_files(
+            session_id=session_id,
+            turn_id=turn_id,
+            tool_call_id=tool_call_id,
+            runtime_handle=runtime_handle if isinstance(runtime_handle, dict) else {},
+            terminal=terminal,
+            claimed={**claimed, "params": self.store.get_prepared_intent_by_approval(approval_id)["canonical_args"].get("params") or {}},
+            run_ref=saved["run_ref"],
+        )
+        return {
+            "status": terminal["status"],
+            "terminal": True,
+            "success": True,
+            "run_ref": saved["run_ref"],
+            "result_files": result_files,
+            "outputs": result_files,
+            "message": "脚本执行完成。结果文件已作为聊天附件发出；可继续分析结果文件。",
+        }
+
+    def _public_input_attachments(self, session_id: str, turn_id: str) -> list[dict]:
+        safe = []
+        for item in self.store.list_session_attachments(session_id):
+            if item.get("state") not in {"staged", "bound"}:
+                continue
+            bound_turn = str(item.get("turn_id") or "")
+            if bound_turn and bound_turn != turn_id:
+                continue
+            safe.append({
+                "attachment_id": str(item["attachment_id"]),
+                "sanitized_name": str(item["sanitized_name"]),
+                "media_type": str(item["media_type"]),
+                "size": int(item.get("size") or 0),
+            })
+        return safe
+
+    def _runtime_params_from_attachment_ids(self, intent: dict, params_schema: list[dict], public_params: dict) -> dict:
+        runtime_params = dict(public_params or {})
+        schema_by_id = {
+            str(spec.get("id") or "").strip(): spec
+            for spec in params_schema or []
+            if isinstance(spec, dict) and str(spec.get("id") or "").strip()
+        }
+        for param_id, spec in schema_by_id.items():
+            if not _is_file_input(spec) or param_id not in runtime_params:
+                continue
+            attachment_id = runtime_params[param_id]
+            if not isinstance(attachment_id, str) or not re.fullmatch(r"att_[A-Za-z0-9_-]{20,}", attachment_id):
+                raise ValueError(f"file parameter must be a staged attachment id: {param_id}")
+            record = self.store.get_attachment(attachment_id)
+            if record.get("session_id") != intent["session_id"]:
+                raise PermissionError("attachment session mismatch")
+            if record.get("state") not in {"staged", "bound"}:
+                raise ValueError("attachment is not available")
+            if record.get("turn_id") and record.get("turn_id") != intent["turn_id"]:
+                raise PermissionError("attachment turn binding mismatch")
+            runtime_params[param_id] = {
+                "path": str(self.attachments._resolve_relative(record["relative_path"])),
+                "filename": record["sanitized_name"],
+            }
+        return runtime_params
+
+    def _return_pending_approval_to_input(
+        self,
+        intent: dict,
+        approval_id: str,
+        claimed: dict,
+        params_schema: list[dict],
+    ) -> None:
+        """Make a failed re-prepare retryable without leaving a dispatchable stale run."""
+        current = self.store.get_prepared_intent(intent["intent_id"])
+        if current["state"] == "reconfiguring":
+            current = self.store.update_prepared_intent_state(
+                intent["intent_id"],
+                {"reconfiguring"},
+                "awaiting_input",
+                "",
+            )
+        if current["state"] != "awaiting_input":
+            return
+        self.store.transition_turn(
+            intent["turn_id"],
+            {"awaiting_input", "awaiting_approval"},
+            "awaiting_input",
+            {
+                "awaiting_approval_id": approval_id,
+                "tool_call_id": intent["tool_call_id"],
+                "input_state": "awaiting_input",
+            },
+        )
+        attachments = self._public_input_attachments(intent["session_id"], intent["turn_id"])
+        retry_key = secrets.token_hex(6)
+        self.store.append_worker_event(
+            turn_id=intent["turn_id"],
+            event_id=f"approval-required-{approval_id}-retry-{retry_key}",
+            event_type="approval_required",
+            payload=self._public_approval_payload(
+                approval_id,
+                intent["session_id"],
+                {
+                    "adapter_id": claimed["adapter_id"],
+                    "task_id": claimed["task_id"],
+                    "adapter_label": claimed["adapter_id"],
+                    "task_label": claimed["task_id"],
+                },
+                {},
+                task_risk({"risk": claimed["risk"]}),
+                params=claimed["params"],
+                params_schema=params_schema,
+                attachments=attachments,
+                input_state="awaiting_input",
+            ),
+            idempotency_key=f"approval-required-retry:{approval_id}:{retry_key}",
+        )
+
+    async def update_pending_approval_params(self, approval_id: str, params: dict) -> dict:
+        """Validate public values, rebuild a pending script approval, and keep its waiter alive."""
+        if not isinstance(params, dict):
+            raise ValueError("approval params must be an object")
+        intent = self.store.get_prepared_intent_by_approval(approval_id)
+        if intent is None:
+            raise KeyError(approval_id)
+        if intent["state"] not in {"awaiting_input", "awaiting_approval"}:
+            raise ApprovalStateConflict(approval_id, intent["state"], {"awaiting_input", "awaiting_approval"})
+        ticket = self.store.get_approval(approval_id)
+        if ticket["state"] != "pending":
+            raise ApprovalStateConflict(approval_id, ticket["state"], {"pending"})
+        scripts = ScriptCapabilities(
+            self.store,
+            runtime_bridge=self.runtime_bridge,
+            execution_snapshot_provider=self.script_execution_snapshot_provider,
+        )
+        claimed = scripts.validate_and_claim_run(
+            intent["session_id"],
+            intent["tool_call_id"],
+            intent["capability_ref"],
+            params,
+        )
+        params_schema = list(claimed.get("params_schema") or [])
+        runtime_params = self._runtime_params_from_attachment_ids(intent, params_schema, claimed["params"])
+        previous_prepared_id = ""
+        if intent["state"] == "awaiting_approval":
+            reconfiguring = self.store.update_prepared_intent_state(
+                intent["intent_id"], {"awaiting_approval"}, "reconfiguring", "approval_params_changed"
+            )
+            previous_prepared_id = str(reconfiguring.get("prepared_id") or "")
+            try:
+                if previous_prepared_id:
+                    await self._maybe_await(self.runtime_bridge.cancel_prepared_run(
+                        previous_prepared_id,
+                        status="cancelled",
+                        error="approval_params_changed",
+                    ))
+            except Exception:
+                self.store.update_prepared_intent_state(intent["intent_id"], {"reconfiguring"}, "awaiting_approval", "")
+                raise
+        prepared = {}
+        prepared_id = ""
+        try:
+            self._emit_browser_workspace_request(
+                intent["turn_id"],
+                intent["tool_call_id"],
+                expand=True,
+                message="参数已确认，正在准备内置浏览器执行预览。",
+            )
+            prepared = dict(await self._maybe_await(
+                self.runtime_bridge.prepare_run(
+                    claimed["adapter_id"],
+                    claimed["task_id"],
+                    runtime_params,
+                    claimed["task_execution_fingerprint"],
+                )
+            ) or {})
+            prepared_id = str(prepared.get("prepared_id") or "")
+            if not prepared_id:
+                raise RuntimeError("prepared runtime descriptor missing prepared_id")
+            if str(prepared.get("task_execution_fingerprint") or "") != str(claimed["task_execution_fingerprint"] or ""):
+                raise CapabilityBindingError("prepared runtime execution snapshot mismatch")
+            evidence = dict(await self._maybe_await(self.runtime_bridge.capture_approval_evidence(prepared_id)) or {})
+            evidence_hash = str(evidence.get("evidence_hash") or evidence.get("artifact_hash") or "")
+            if not evidence_hash:
+                raise RuntimeError("approval evidence hash is required")
+            canonical_args = {"capability_ref": intent["capability_ref"], "params": claimed["params"]}
+            args_hash = canonical_args_hash("scripts.run", 1, canonical_args)
+            attachments = self._public_input_attachments(intent["session_id"], intent["turn_id"])
+            schema_hash = _schema_fingerprint(params_schema)
+            nonce = secrets.token_urlsafe(32)
+            with self.store.transaction(immediate=True) as conn:
+                self.store.rebind_pending_approval(
+                    approval_id,
+                    args_hash=args_hash,
+                    artifact_hash=evidence_hash,
+                    evidence_hash=evidence_hash,
+                    nonce=nonce,
+                    browser_generation=prepared.get("browser_generation"),
+                    browser_binding_id=str(prepared.get("browser_binding_id") or ""),
+                    runtime_generation=str(prepared.get("runtime_generation") or ""),
+                    target_generation=prepared.get("target_generation"),
+                    task_execution_fingerprint=claimed["task_execution_fingerprint"],
+                    conn=conn,
+                )
+                rebound = self.store.rebind_pending_input_intent(
+                    intent["intent_id"],
+                    canonical_args=canonical_args,
+                    args_hash=args_hash,
+                    prepared=prepared,
+                    evidence_hash=evidence_hash,
+                    evidence_url=evidence.get("evidence_url") or evidence.get("safe_evidence_url") or "",
+                    input_schema=params_schema,
+                    input_schema_hash=schema_hash,
+                    permitted_attachment_ids=[item["attachment_id"] for item in attachments],
+                    conn=conn,
+                )
+        except Exception:
+            if prepared_id:
+                try:
+                    await self._maybe_await(self.runtime_bridge.cancel_prepared_run(
+                        prepared_id,
+                        status="cancelled",
+                        error="approval_params_reprepare_failed",
+                    ))
+                except Exception:
+                    pass
+            self._return_pending_approval_to_input(intent, approval_id, claimed, params_schema)
+            raise
+        self.store.transition_turn(
+            intent["turn_id"],
+            {"awaiting_input", "awaiting_approval"},
+            "awaiting_approval",
+            {"awaiting_approval_id": approval_id, "tool_call_id": intent["tool_call_id"], "input_state": "awaiting_approval"},
+        )
+        binding_id = str(prepared.get("browser_binding_id") or "")
+        if binding_id:
+            self._emit_browser_workspace_request(
+                intent["turn_id"], intent["tool_call_id"], expand=True, browser_binding_id=binding_id,
+                message="参数已更新，等待你确认执行。",
+            )
+        payload = self._public_approval_payload(
+            approval_id,
+            intent["session_id"],
+            prepared,
+            evidence,
+            task_risk({"risk": claimed["risk"]}),
+            params=claimed["params"],
+            params_schema=params_schema,
+            attachments=attachments,
+            input_state="awaiting_approval",
+        )
+        self.store.append_worker_event(
+            turn_id=intent["turn_id"],
+            event_id=f"approval-required-{approval_id}-rebound-{args_hash[:12]}",
+            event_type="approval_required",
+            payload=payload,
+            idempotency_key=f"approval-required-rebound:{approval_id}:{args_hash}",
+        )
+        self.store.append_worker_event(
+            turn_id=intent["turn_id"],
+            event_id=f"approval-params-changed-{approval_id}-{args_hash[:12]}",
+            event_type="approval_params_changed",
+            payload={"approval_id": approval_id, "input_state": "awaiting_approval"},
+            idempotency_key=f"approval-params-changed:{approval_id}:{args_hash}",
+        )
+        return {**payload, "input_state": "awaiting_approval", "intent_id": rebound["intent_id"]}
+
     def _persist_prepared_approval(
         self,
         *,
@@ -1023,9 +1492,17 @@ class AgentService:
         evidence: dict,
         risk=None,
         params: dict | None = None,
+        params_schema: list[dict] | None = None,
+        attachments: list[dict] | None = None,
+        input_state: str = "awaiting_approval",
+        missing_required: list[str] | None = None,
     ) -> dict:
         normalized_risk = task_risk({"risk": risk}) if risk else task_risk({})
-        safe_params = _public_params_summary(params if isinstance(params, dict) else prepared.get("params"))
+        safe_params = _public_params_summary(
+            params if isinstance(params, dict) else prepared.get("params"),
+            params_schema=params_schema,
+            attachments=attachments,
+        )
         adapter_id = prepared.get("adapter_id")
         task_id = prepared.get("task_id")
         adapter_label = prepared.get("adapter_label") or adapter_id
@@ -1044,6 +1521,19 @@ class AgentService:
                 "请确认下方参数与配置（数据表/时间范围等）。确认后将展开右侧内置浏览器预览并实时执行。"
             ),
             "params": safe_params,
+            "params_schema": _public_params_schema(params_schema),
+            "attachments": [
+                {
+                    "attachment_id": str(item.get("attachment_id") or ""),
+                    "sanitized_name": str(item.get("sanitized_name") or "附件"),
+                    "media_type": str(item.get("media_type") or ""),
+                    "size": int(item.get("size") or 0),
+                }
+                for item in (attachments or [])
+                if isinstance(item, dict) and str(item.get("attachment_id") or "")
+            ],
+            "input_state": str(input_state or "awaiting_approval"),
+            "missing_required": [str(item) for item in (missing_required or []) if str(item)],
             "browser_binding_id": prepared.get("browser_binding_id"),
             "evidence_hash": evidence.get("evidence_hash"),
             "evidence_url": evidence.get("evidence_url") or evidence.get("safe_evidence_url"),
@@ -1226,7 +1716,7 @@ class AgentService:
     async def _dispatch_claimed_prepared_intent(self, claimed_intent: dict, approval_id: str) -> dict:
         self.store.transition_turn(
             claimed_intent["turn_id"],
-            {"awaiting_approval", "running"},
+            {"awaiting_input", "awaiting_approval", "running"},
             "running",
             {"approval_id": approval_id, "tool_call_id": claimed_intent["tool_call_id"]},
         )
@@ -1302,10 +1792,12 @@ class AgentService:
             if waiter is not None and not waiter.done():
                 waiter.set_result(decided)
             return self._public_approval_decision_payload(decided, normalized)
+        if intent["state"] == "awaiting_input" and normalized in {"allow_once", "allow_session"}:
+            raise ValueError("required script parameters must be submitted before approval")
         if normalized == "reject":
             rejected = self.store.reject_pending_prepared_approval(approval_id, "approval_rejected")
             claimed_intent = rejected["intent"]
-            claimed_intent["_previous_state"] = "awaiting_approval"
+            claimed_intent["_previous_state"] = intent["state"]
             await self._finish_claimed_terminal_cleanup(claimed_intent, "rejected", "approval_rejected")
             finalized = self.store.update_prepared_intent_state(
                 claimed_intent["intent_id"],
@@ -1368,7 +1860,7 @@ class AgentService:
             try:
                 self.store.transition_turn(
                     claimed_intent["turn_id"],
-                    {"running", "awaiting_approval"},
+                    {"running", "awaiting_input", "awaiting_approval"},
                     "failed",
                     {"approval_id": approval_id, "tool_call_id": claimed_intent["tool_call_id"], "error": "prepared approval waiter disappeared"},
                 )
@@ -1388,7 +1880,7 @@ class AgentService:
                     await self._maybe_await(self.runtime_bridge.stop_dispatched_run(intent.get("runtime_handle") or {}, reason=target))
                 except Exception as exc:
                     errors.append(exc)
-        elif cleanup_state in {"awaiting_approval", "dispatching", "expired", "cancelled", "interrupted", "rejected"}:
+        elif cleanup_state in {"awaiting_input", "awaiting_approval", "dispatching", "expired", "cancelled", "interrupted", "rejected"}:
             if intent.get("prepared_id") and hasattr(self.runtime_bridge, "cancel_prepared_run"):
                 try:
                     await self._maybe_await(self.runtime_bridge.cancel_prepared_run(
@@ -1479,7 +1971,7 @@ class AgentService:
             try:
                 self.store.transition_turn(
                     finalized["turn_id"],
-                    {"queued", "running", "awaiting_approval"},
+                    {"queued", "running", "awaiting_input", "awaiting_approval"},
                     target,
                     {
                         ("cancel_reason" if target == "cancelled" else "interrupt_reason" if target == "interrupted" else "expire_reason" if target == "expired" else "error"): reason,
@@ -1551,7 +2043,7 @@ class AgentService:
             try:
                 self.store.transition_turn(
                     finalized["turn_id"],
-                    {"queued", "running", "awaiting_approval"},
+                    {"queued", "running", "awaiting_input", "awaiting_approval"},
                     turn_target,
                     {
                         turn_reason_key: reason,

@@ -559,7 +559,15 @@ class ScriptCapabilities:
             self.store.release_capability_ref_claim(capability_ref, claim_owner)
         raise CapabilityBindingError("direct script start is disabled; use prepared approval")
 
-    def validate_and_claim_run(self, session_id: str, tool_call_id: str, capability_ref: str, params: dict) -> dict:
+    def validate_and_claim_run(
+        self,
+        session_id: str,
+        tool_call_id: str,
+        capability_ref: str,
+        params: dict,
+        *,
+        allow_missing_required: bool = False,
+    ) -> dict:
         claim_owner = str(tool_call_id or "")
         try:
             ref = self.store.claim_capability_ref(
@@ -578,7 +586,12 @@ class ScriptCapabilities:
             payload = ref["payload"]
             self._validate_params_schema_hash(payload)
             snapshot = self._validate_task_execution_snapshot(adapters, payload, snapshots)
-            validated = self._validate_params(payload.get("params_schema") or [], params or {})
+            params_schema = payload.get("params_schema") or []
+            validated, missing_required = self._validate_params(
+                params_schema,
+                params or {},
+                allow_missing_required=allow_missing_required,
+            )
             return {
                 "capability_ref": capability_ref,
                 "claim_owner": claim_owner,
@@ -588,6 +601,10 @@ class ScriptCapabilities:
                 "risk": snapshot["risk"],
                 "task_execution_fingerprint": snapshot["task_execution_fingerprint"],
                 "catalog_revision": ref["catalog_revision"],
+                # This is intentionally returned only to the Gateway service.
+                # It is never sent to the Renderer with the capability ref.
+                "params_schema": params_schema,
+                "missing_required": missing_required,
             }
         except Exception:
             self.store.release_capability_ref_claim(capability_ref, claim_owner)
@@ -674,7 +691,13 @@ class ScriptCapabilities:
             "task_execution_fingerprint": actual_fingerprint,
         }
 
-    def _validate_params(self, params_schema: list[dict], params: dict) -> dict:
+    def _validate_params(
+        self,
+        params_schema: list[dict],
+        params: dict,
+        *,
+        allow_missing_required: bool = False,
+    ) -> tuple[dict, list[str]]:
         supplied = dict(params or {})
         schema_by_id = {}
         for item in params_schema or []:
@@ -687,6 +710,7 @@ class ScriptCapabilities:
         if unknown:
             raise ValueError(f"undeclared script params: {', '.join(unknown)}")
         result = {}
+        missing_required: list[str] = []
         for param_id, spec in schema_by_id.items():
             has_value = param_id in supplied
             value = supplied.get(param_id)
@@ -695,11 +719,14 @@ class ScriptCapabilities:
                     value = spec.get("default")
                     has_value = True
                 elif spec.get("required"):
+                    if allow_missing_required:
+                        missing_required.append(param_id)
+                        continue
                     raise ValueError(f"required script param missing: {param_id}")
             if not has_value:
                 continue
             result[param_id] = self._coerce_param(param_id, spec, value)
-        return result
+        return result, missing_required
 
     def _coerce_param(self, param_id: str, spec: dict, value):
         param_type = str(spec.get("type") or "")

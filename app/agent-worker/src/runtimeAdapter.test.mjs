@@ -849,3 +849,58 @@ test('execute intent after search auto-chains inspect and run', async () => {
   assert.ok(names.includes('scripts_inspect'))
   assert.ok(names.includes('scripts_run'))
 })
+
+test('auto execute stops after inspect when a required user value is absent', async () => {
+  const emits = []
+  const callNames = []
+  const provider = {
+    async *stream({ toolResults }) {
+      if (!toolResults.length) {
+        yield { type: 'tool_call', id: 'call-search-required', name: 'scripts_search', arguments: { query: 'temu goods_data' } }
+        return
+      }
+      yield { type: 'done' }
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-exec-needs-input',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [
+        { name: 'scripts_search', description: 'Search', parameters: { type: 'object' } },
+        { name: 'scripts_inspect', description: 'Inspect', parameters: { type: 'object' } },
+        { name: 'scripts_run', description: 'Run', parameters: { type: 'object' } },
+      ],
+      attachments: [],
+    },
+    provider,
+    gateway: {
+      emit: async event => { emits.push(event) },
+      callTool: async toolCall => {
+        callNames.push(toolCall.name)
+        if (toolCall.name === 'scripts_search') {
+          return { search_token: 'tok-required', result_count: 1, returned_count: 1, top_hits: [{ adapter_id: 'temu', task_id: 'goods_data' }] }
+        }
+        if (toolCall.name === 'scripts_inspect') {
+          return {
+            capability_ref: 'cap-required',
+            params: [{ id: 'cloud_path', type: 'text', required: true, label: '云盘路径' }],
+          }
+        }
+        throw new Error(`scripts.run must not receive auto-filled params: ${JSON.stringify(toolCall.arguments)}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-exec-needs-input',
+    messages: [{ role: 'user', content: '执行 Temu 商品数据' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(callNames, ['scripts_search', 'scripts_inspect'])
+  const text = emits.filter(event => event.type === 'message_delta').map(event => event.payload?.delta || '').join('')
+  assert.match(text, /云盘路径/)
+  assert.doesNotMatch(text, /__agent_auto__/)
+})

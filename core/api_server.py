@@ -5735,6 +5735,10 @@ class AgentApprovalDecisionRequest(BaseModel):
     decision: str
 
 
+class AgentApprovalParamsRequest(BaseModel):
+    params: dict = Field(default_factory=dict)
+
+
 def _public_agent_approval_decision_payload(approval: dict, decision: str = "") -> dict:
     return {
         "approval_id": approval["approval_id"],
@@ -7124,6 +7128,18 @@ async def decide_agent_approval(approval_id: str, req: AgentApprovalDecisionRequ
     except RuntimeError as exc:
         if "approval_expired" in str(exc):
             raise HTTPException(status_code=410, detail="agent approval expired") from exc
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/agent/approvals/{approval_id}/params")
+async def update_agent_approval_params(approval_id: str, req: AgentApprovalParamsRequest):
+    try:
+        return await _get_agent_service().update_pending_approval_params(approval_id, req.params)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent approval not found") from exc
+    except (ApprovalStateConflict, CapabilityBindingError, PermissionError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

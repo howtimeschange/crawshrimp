@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ from unittest.mock import patch
 
 from core.agent.models import ApprovalStateConflict, ModelRef
 from core.agent.capabilities.scripts import task_execution_fingerprint
-from core.agent.service import AgentService
+from core.agent.service import AgentService, _public_params_summary
 from core.agent.store import AgentStore
 from core.models import AdapterManifest, TaskDefinition
 
@@ -35,8 +36,11 @@ class PreparedRuntimeBridge:
         self.cancel_error = None
         self.actual_task_fingerprint = ""
         self.expected_task_fingerprints = []
+        self.prepare_error = None
 
     async def prepare_run(self, adapter_id, task_id, params, expected_task_execution_fingerprint=""):
+        if self.prepare_error is not None:
+            raise self.prepare_error
         self.expected_task_fingerprints.append(str(expected_task_execution_fingerprint or ""))
         if (
             self.actual_task_fingerprint
@@ -123,6 +127,15 @@ class LegacyRuntimeBridge:
 
 
 class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
+    def test_declared_text_param_stays_editable_in_public_approval_payload(self):
+        self.assertEqual(
+            _public_params_summary(
+                {"cloud_path": "/safe-logical-value"},
+                [{"id": "cloud_path", "type": "text"}],
+            ),
+            {"cloud_path": "/safe-logical-value"},
+        )
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
@@ -310,6 +323,205 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["output"]["success"])
         self.assertEqual(result["output"]["run_ref"], self.store.get_run_ref_by_tool_call("call-run")["run_ref"])
         self.assertEqual(self.store.get_tool_call("call-run")["status"], "completed")
+
+    async def test_missing_required_params_pause_for_input_without_preparing_or_autofilling(self):
+        ref = await self._capability_ref(suffix="required-input-pause")
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-required-input-pause",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {}},
+                    "idem-run-required-input-pause",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        self.assertEqual(intent["state"], "awaiting_input")
+        self.assertEqual(self.bridge.prepared, [])
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "awaiting_input")
+        events = [
+            event for event in self.store.list_events(self.turn["turn_id"], 0)
+            if event["type"] == "approval_required"
+        ]
+        self.assertEqual(events[-1]["payload"]["input_state"], "awaiting_input")
+        self.assertEqual(events[-1]["payload"]["params_schema"][0]["id"], "time_range")
+        self.assertNotIn("__agent_auto__time_range", json.dumps(events[-1], ensure_ascii=False))
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            submitted = await self.service.update_pending_approval_params(
+                approval["approval_id"],
+                {"time_range": "近7日"},
+            )
+        self.assertEqual(submitted["input_state"], "awaiting_approval")
+        self.assertEqual(self.bridge.prepared[0][2], {"time_range": "近7日", "limit": 20})
+
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        self.bridge.terminal.set()
+        result = await asyncio.wait_for(pending, timeout=1)
+        self.assertTrue(result["output"]["success"])
+
+    async def test_parameter_submission_rejects_raw_or_cross_session_files_and_rebinds_args(self):
+        self.adapter = AdapterManifest(
+            id="temu",
+            name="Temu",
+            entry_url="https://agentseller.temu.com",
+            tasks=[
+                TaskDefinition(
+                    id="goods_data",
+                    name="商品数据",
+                    script="goods.js",
+                    params=[
+                        {"id": "time_range", "label": "时间范围", "type": "text", "required": True},
+                        {"id": "item_codes_attachment_id", "label": "商品数据表", "type": "file_excel", "required": True},
+                    ],
+                )
+            ],
+        )
+        ref = await self._capability_ref(suffix="file-input-pause", adapters=[self.adapter])
+        source = self.root / "items.csv"
+        source.write_text("sku\nA1\n", encoding="utf-8")
+        staged = self.service.stage_attachments(self.session["session_id"], [source])[0]
+        other_session = self.service.create_session("auto", self.session["model_ref"])
+        other_source = self.root / "other.csv"
+        other_source.write_text("sku\nB2\n", encoding="utf-8")
+        cross_session = self.service.stage_attachments(other_session["session_id"], [other_source])[0]
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-file-input-pause",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-file-input-pause",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        original_hash = approval["args_hash"]
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            with self.assertRaisesRegex(ValueError, "attachment id"):
+                await self.service.update_pending_approval_params(
+                    approval["approval_id"],
+                    {"time_range": "近7日", "item_codes_attachment_id": "/tmp/not-allowed.xlsx"},
+                )
+            with self.assertRaisesRegex(PermissionError, "attachment session mismatch"):
+                await self.service.update_pending_approval_params(
+                    approval["approval_id"],
+                    {"time_range": "近7日", "item_codes_attachment_id": cross_session["attachment_id"]},
+                )
+
+            updated = await self.service.update_pending_approval_params(
+                approval["approval_id"],
+                {"time_range": "近30日", "item_codes_attachment_id": staged["attachment_id"]},
+            )
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        rebound = self.store.get_approval(approval["approval_id"])
+        self.assertEqual(updated["input_state"], "awaiting_approval")
+        self.assertNotEqual(rebound["args_hash"], original_hash)
+        self.assertEqual(intent["state"], "awaiting_approval")
+        self.assertEqual(self.bridge.prepared[-1][2]["time_range"], "近30日")
+        runtime_file = self.bridge.prepared[-1][2]["item_codes_attachment_id"]
+        self.assertIsInstance(runtime_file, dict)
+        self.assertTrue(Path(runtime_file["path"]).is_file())
+        payloads = [
+            event["payload"] for event in self.store.list_events(self.turn["turn_id"], 0)
+            if event["type"] == "approval_required"
+        ]
+        self.assertNotIn(str(source), json.dumps(payloads, ensure_ascii=False))
+        self.assertIn(staged["sanitized_name"], json.dumps(payloads, ensure_ascii=False))
+
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        self.bridge.terminal.set()
+        result = await asyncio.wait_for(pending, timeout=1)
+        self.assertTrue(result["output"]["success"])
+
+    async def test_editing_an_existing_approval_cancels_old_prepared_run_and_dispatches_replacement(self):
+        ref = await self._capability_ref(suffix="edit-before-confirm")
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-edit-before-confirm",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-edit-before-confirm",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        original_hash = approval["args_hash"]
+        original_evidence = approval["evidence_hash"]
+        self.bridge.next_evidence_overrides = {
+            "evidence_hash": "sha256:evidence-rebound",
+            "evidence_url": "/agent/evidence/evidence-rebound.png",
+        }
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            updated = await self.service.update_pending_approval_params(
+                approval["approval_id"],
+                {"time_range": "近30日"},
+            )
+
+        rebound = self.store.get_approval(approval["approval_id"])
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        self.assertEqual(updated["input_state"], "awaiting_approval")
+        self.assertNotEqual(rebound["args_hash"], original_hash)
+        self.assertNotEqual(rebound["evidence_hash"], original_evidence)
+        self.assertEqual(intent["prepared_id"], "prepared-2")
+        self.assertEqual(intent["state"], "awaiting_approval")
+        self.assertEqual(self.bridge.cancelled, [("prepared-1", "cancelled", "approval_params_changed")])
+        self.assertEqual(self.bridge.dispatched, [])
+
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        self.assertEqual(self.bridge.dispatched, ["prepared-2"])
+        self.bridge.terminal.set()
+        result = await asyncio.wait_for(pending, timeout=1)
+        self.assertTrue(result["output"]["success"])
+
+    async def test_failed_parameter_reprepare_returns_safely_to_editable_input(self):
+        ref = await self._capability_ref(suffix="edit-prepare-failure")
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-edit-prepare-failure",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-edit-prepare-failure",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        self.bridge.prepare_error = RuntimeError("browser prepare failed")
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            with self.assertRaisesRegex(RuntimeError, "browser prepare failed"):
+                await self.service.update_pending_approval_params(
+                    approval["approval_id"],
+                    {"time_range": "近30日"},
+                )
+
+        intent = self.store.get_prepared_intent_by_approval(approval["approval_id"])
+        self.assertEqual(intent["state"], "awaiting_input")
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "awaiting_input")
+        self.assertEqual(self.bridge.cancelled, [("prepared-1", "cancelled", "approval_params_changed")])
+        with self.assertRaisesRegex(ValueError, "parameters must be submitted"):
+            await self.service.decide_approval(approval["approval_id"], "allow_once")
+
+        self.bridge.prepare_error = None
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            updated = await self.service.update_pending_approval_params(
+                approval["approval_id"],
+                {"time_range": "近30日"},
+            )
+        self.assertEqual(updated["input_state"], "awaiting_approval")
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        self.bridge.terminal.set()
+        result = await asyncio.wait_for(pending, timeout=1)
+        self.assertTrue(result["output"]["success"])
 
     async def test_reject_cancels_prepared_run_without_dispatch(self):
         ref = await self._capability_ref()
