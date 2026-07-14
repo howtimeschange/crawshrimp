@@ -90,6 +90,14 @@ export function parseTaskIntent(messages, options = {}) {
   const inputs = extractParams(text)
   if (itemCodes.length) inputs.item_codes = itemCodes
   if (folderTargets.length) inputs.folder_targets = folderTargets
+  const hasTaskSignal = Boolean(
+    String(text || '').trim()
+    || platforms.length
+    || actions.length
+    || itemCodes.length
+    || folderTargets.length
+    || Object.keys(inputs).length,
+  )
 
   const missing = []
   if (itemCodes.length && !actions.length) missing.push('action')
@@ -109,7 +117,7 @@ export function parseTaskIntent(messages, options = {}) {
   if (folderTargets.length) entities.push({ type: 'folder_name', values: folderTargets, confidence: 0.8 })
 
   return {
-    goal: buildGoal(platforms, actions),
+    goal: hasTaskSignal ? buildGoal(platforms, actions) : '',
     continuation: Boolean(options.pendingIntent && itemCodes.length),
     platforms,
     actions,
@@ -122,7 +130,7 @@ export function parseTaskIntent(messages, options = {}) {
       side_effect: actions.includes('download') ? 'read_download' : actions.includes('export') ? 'read_download' : 'read_only',
       egress: actions.some(action => ['download', 'export'].includes(action)) ? 'local_file' : 'none',
     },
-    requires_clarification: missing.includes('action') || (!platforms.length && !actions.length),
+    requires_clarification: hasTaskSignal && (missing.includes('action') || (!platforms.length && !actions.length)),
     source_text: text,
   }
 }

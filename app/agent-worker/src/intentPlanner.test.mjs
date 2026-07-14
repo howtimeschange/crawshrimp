@@ -32,6 +32,16 @@ test('parseTaskIntent asks for action when user only sends an item code', () => 
   assert.deepEqual(intent.missing_inputs, ['action'])
 })
 
+test('parseTaskIntent leaves empty turns without task intent', () => {
+  const intent = parseTaskIntent([])
+
+  assert.equal(intent.goal, '')
+  assert.equal(intent.requires_clarification, false)
+  assert.deepEqual(intent.platforms, [])
+  assert.deepEqual(intent.actions, [])
+  assert.deepEqual(intent.missing_inputs, [])
+})
+
 test('parseTaskIntent extracts Temu goods export intent', () => {
   const intent = parseTaskIntent('导出 Temu 近7天商品数据，mode=current')
 
