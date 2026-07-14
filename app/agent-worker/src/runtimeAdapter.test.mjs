@@ -124,7 +124,7 @@ test('runtime materializes supplied attachments once into provider user content 
       if (attachmentId === 'att_text12345678901234567890') {
         return { content: { kind: 'text', text: 'extracted text body', truncated: false } }
       }
-      return { content: { kind: 'image', data: 'base64-image-body', mime: 'image/png', truncated: false } }
+      return { content: { kind: 'binary', encoding: 'base64', data: 'base64-image-body', truncated: false } }
     },
     emit: async () => {},
     callTool: async () => ({ ok: true }),
@@ -180,4 +180,185 @@ test('runtime materializes supplied attachments once into provider user content 
     ],
   })
   assert.doesNotMatch(JSON.stringify(providerMessages), /\/Users|inspect|token/)
+})
+
+test('runtime maps real Gateway binary image schema only when provider explicitly allows images', async () => {
+  const providerMessages = []
+  const provider = {
+    async *stream({ messages }) {
+      providerMessages.push(messages)
+      yield { type: 'done' }
+    },
+  }
+  const gateway = {
+    inspectAttachment: async () => ({
+      content: { kind: 'binary', encoding: 'base64', data: 'real-gateway-image-bytes', truncated: false },
+    }),
+  }
+
+  const visionRuntime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-vision',
+      provider: { id: '1xm', model: 'gpt-5.6-terra', input_capabilities: { images: true } },
+      credentials: [],
+      tools: [],
+      attachments: [{
+        attachment_id: 'att_realimage123456789012345',
+        turn_id: 'turn-vision',
+        sanitized_name: 'photo.png',
+        media_type: 'image/png',
+        size: 16,
+        sha256: 'f'.repeat(64),
+        read: { endpoint: '/agent/worker/turns/turn-vision/attachments/att_realimage123456789012345/inspect', max_bytes: 1048576 },
+      }],
+    },
+    provider,
+    gateway,
+  })
+  await visionRuntime.startTurn({ turnId: 'turn-vision', messages: [{ role: 'user', content: '' }] })
+  assert.deepEqual(providerMessages.at(-1)[0].content, [
+    { type: 'image', data: 'real-gateway-image-bytes', mimeType: 'image/png' },
+  ])
+
+  const textOnlyRuntime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-text-only',
+      provider: { id: 'custom', model: 'vision-custom-image-name', input_capabilities: { images: false } },
+      credentials: [],
+      tools: [],
+      attachments: [{
+        attachment_id: 'att_textonlyimg1234567890123',
+        turn_id: 'turn-text-only',
+        sanitized_name: 'photo.png',
+        media_type: 'image/png',
+        size: 16,
+        sha256: '0'.repeat(64),
+        read: { endpoint: '/agent/worker/turns/turn-text-only/attachments/att_textonlyimg1234567890123/inspect', max_bytes: 1048576 },
+      }],
+    },
+    provider,
+    gateway,
+  })
+  await textOnlyRuntime.startTurn({ turnId: 'turn-text-only', messages: [{ role: 'user', content: '' }] })
+  assert.equal(providerMessages.at(-1)[0].content.some(block => block.type === 'image'), false)
+  assert.match(providerMessages.at(-1)[0].content[0].text, /当前模型不支持图片输入/)
+})
+
+test('runtime renders real Gateway pdf xlsx metadata and safe extraction failure schemas', async () => {
+  const providerMessages = []
+  const provider = {
+    async *stream({ messages }) {
+      providerMessages.push(messages)
+      yield { type: 'done' }
+    },
+  }
+  const payloads = new Map([
+    ['att_pdfreal12345678901234567', { kind: 'pdf_text', text: 'PDF page text', page_count: 2, truncated: true }],
+    ['att_xlsxreal1234567890123456', {
+      kind: 'spreadsheet_preview',
+      sheets: [{ name: 'Data', rows: [['sku', 'qty'], ['A100', 3]] }],
+      truncated: true,
+    }],
+    ['att_metareal1234567890123456', { kind: 'metadata_only', reason: 'unsupported_extraction' }],
+    ['att_zipreal12345678901234567', { kind: 'spreadsheet_preview', sheets: [], truncated: true, reason: 'xlsx zip limits exceeded' }],
+    ['att_errorreal123456789012345', {
+      kind: 'spreadsheet_preview',
+      sheets: [],
+      truncated: true,
+      error: 'boom /Users/private/source.xlsx token=secret-token credential=abc',
+    }],
+  ])
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-docs',
+      provider: { id: 'custom', model: 'text-only', input_capabilities: { images: false } },
+      credentials: [],
+      tools: [],
+      attachments: [...payloads.keys()].map((attachmentId, index) => ({
+        attachment_id: attachmentId,
+        turn_id: 'turn-docs',
+        sanitized_name: ['report.pdf', 'book.xlsx', 'archive.bin', 'bomb.xlsx', 'broken.xlsx'][index],
+        media_type: index === 0 ? 'application/pdf' : index === 2 ? 'application/octet-stream' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        size: 128,
+        sha256: String(index).repeat(64),
+        read: { endpoint: `/agent/worker/turns/turn-docs/attachments/${attachmentId}/inspect`, max_bytes: 1048576 },
+      })),
+    },
+    provider,
+    gateway: { inspectAttachment: async (attachmentId) => ({ content: payloads.get(attachmentId) }) },
+  })
+
+  await runtime.startTurn({ turnId: 'turn-docs', messages: [{ role: 'user', content: '' }] })
+
+  const text = providerMessages[0][0].content.map(block => block.text).join('\n---\n')
+  assert.match(text, /附件 report\.pdf/)
+  assert.match(text, /PDF page text/)
+  assert.match(text, /2 页/)
+  assert.match(text, /附件 book\.xlsx/)
+  assert.match(text, /Sheet: Data/)
+  assert.match(text, /sku\tqty/)
+  assert.match(text, /A100\t3/)
+  assert.match(text, /附件 archive\.bin/)
+  assert.match(text, /仅提供元数据/)
+  assert.match(text, /附件 bomb\.xlsx/)
+  assert.match(text, /表格预览已省略/)
+  assert.match(text, /附件 broken\.xlsx/)
+  assert.match(text, /表格预览失败/)
+  assert.doesNotMatch(text, /\/Users|source\.xlsx|secret-token|credential=abc|boom|inspect|token_ref/)
+})
+
+test('runtime enforces UTF-8 byte budgets without half-character clipping or extra reads after exhausted budget', async () => {
+  const providerMessages = []
+  const inspectCalls = []
+  const provider = {
+    async *stream({ messages }) {
+      providerMessages.push(messages)
+      yield { type: 'done' }
+    },
+  }
+  const huge = '汉🙂'.repeat(90000)
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-budget',
+      provider: { id: 'custom', model: 'text-only', input_capabilities: { images: false } },
+      credentials: [],
+      tools: [],
+      attachments: [
+        {
+          attachment_id: 'att_budgetone1234567890123',
+          turn_id: 'turn-budget',
+          sanitized_name: 'big-one.txt',
+          media_type: 'text/plain',
+          size: 999999,
+          sha256: '1'.repeat(64),
+          read: { endpoint: '/agent/worker/turns/turn-budget/attachments/att_budgetone1234567890123/inspect', max_bytes: 1048576 },
+        },
+        {
+          attachment_id: 'att_budgettwo1234567890123',
+          turn_id: 'turn-budget',
+          sanitized_name: 'big-two.txt',
+          media_type: 'text/plain',
+          size: 999999,
+          sha256: '2'.repeat(64),
+          read: { endpoint: '/agent/worker/turns/turn-budget/attachments/att_budgettwo1234567890123/inspect', max_bytes: 1048576 },
+        },
+      ],
+    },
+    provider,
+    gateway: {
+      inspectAttachment: async (attachmentId, options) => {
+        inspectCalls.push({ attachmentId, maxBytes: options.maxBytes })
+        return { content: { kind: 'text', text: huge, truncated: true } }
+      },
+    },
+  })
+
+  await runtime.startTurn({ turnId: 'turn-budget', messages: [{ role: 'user', content: '' }] })
+
+  const textBlocks = providerMessages[0][0].content.filter(block => block.type === 'text').map(block => block.text)
+  const totalBytes = Buffer.byteLength(textBlocks.join(''), 'utf8')
+  assert.ok(totalBytes <= 256 * 1024, `text blocks used ${totalBytes} bytes`)
+  assert.equal(textBlocks.join('').includes('\uFFFD'), false)
+  assert.equal(inspectCalls[1].maxBytes, 0)
+  assert.match(textBlocks.join('\n'), /内容已截断|内容已省略/)
 })

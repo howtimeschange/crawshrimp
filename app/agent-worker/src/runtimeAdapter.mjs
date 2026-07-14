@@ -126,12 +126,68 @@ function validateAttachmentRef(ref = {}, turnId = '') {
 
 function providerAcceptsImages(provider = {}) {
   const caps = provider.input_capabilities || provider.inputCapabilities || provider.capabilities || {}
-  return caps.images === true || caps.image === true || caps.vision === true || /vision|image/i.test(String(provider.model || provider.model_id || ''))
+  if (Object.prototype.hasOwnProperty.call(caps, 'images')) return caps.images === true
+  if (Object.prototype.hasOwnProperty.call(caps, 'image')) return caps.image === true
+  if (Object.prototype.hasOwnProperty.call(caps, 'vision')) return caps.vision === true
+  return /vision|image/i.test(String(provider.model || provider.model_id || ''))
 }
 
-function boundedTextBlock(name, text, { truncated = false } = {}) {
-  const prefix = name ? `附件 ${name}:\n` : '附件:\n'
-  return { type: 'text', text: `${prefix}${text || '(无可用文本内容)'}${truncated ? '\n[内容已截断]' : ''}` }
+function utf8Clip(text, maxBytes) {
+  const limit = Math.max(0, Number(maxBytes || 0) || 0)
+  let used = 0
+  let out = ''
+  const input = String(text || '')
+  for (const char of input) {
+    const bytes = Buffer.byteLength(char, 'utf8')
+    if (used + bytes > limit) return { text: out, truncated: true }
+    out += char
+    used += bytes
+  }
+  return { text: out, truncated: false }
+}
+
+function safeSheetValue(value) {
+  if (value === undefined || value === null) return ''
+  return String(value).replace(/\s+/g, ' ').slice(0, 120)
+}
+
+function spreadsheetText(content) {
+  if (content.error) {
+    return { text: '表格预览失败：已省略不安全错误详情。', truncated: true }
+  }
+  const reason = String(content.reason || '')
+  if (reason) {
+    return {
+      text: /zip|invalid/i.test(reason) ? '表格预览已省略：文件结构超出安全限制。' : '表格预览已省略：无法安全提取表格内容。',
+      truncated: true,
+    }
+  }
+  const sheets = Array.isArray(content.sheets) ? content.sheets.slice(0, 3) : []
+  const lines = []
+  for (const sheet of sheets) {
+    lines.push(`Sheet: ${String(sheet?.name || 'Sheet').slice(0, 80)}`)
+    const rows = Array.isArray(sheet?.rows) ? sheet.rows.slice(0, 20) : []
+    for (const row of rows) {
+      const cells = Array.isArray(row) ? row.slice(0, 10).map(safeSheetValue) : []
+      lines.push(cells.join('\t'))
+    }
+  }
+  return {
+    text: lines.join('\n') || '表格预览为空。',
+    truncated: Boolean(content.truncated) || (Array.isArray(content.sheets) && content.sheets.length > sheets.length),
+  }
+}
+
+function attachmentContentText(attachment, content) {
+  const kind = String(content.kind || '')
+  if (kind === 'pdf_text') {
+    const pages = Math.max(0, Number(content.page_count || 0) || 0)
+    return { text: `PDF 文本预览（${pages} 页）\n${String(content.text || '')}`, truncated: Boolean(content.truncated || content.error) }
+  }
+  if (kind === 'spreadsheet_preview') return spreadsheetText(content)
+  if (kind === 'metadata_only') return { text: '仅提供元数据：不支持内容提取。', truncated: false }
+  if (kind === 'binary') return { text: `二进制附件 ${attachment.sanitized_name || attachment.attachment_id} 已省略。`, truncated: Boolean(content.truncated) }
+  return { text: String(content.text || content.preview || ''), truncated: Boolean(content.truncated) }
 }
 
 async function materializeAttachmentMessages({ messages, attachments, readAttachment, provider }) {
@@ -139,30 +195,55 @@ async function materializeAttachmentMessages({ messages, attachments, readAttach
   const blocks = []
   let totalTextBytes = 0
   const allowImages = providerAcceptsImages(provider)
+  const appendTextBlock = (name, body, truncated) => {
+    const suffix = truncated ? '\n[内容已截断]' : ''
+    const prefix = name ? `附件 ${name}:\n` : '附件:\n'
+    const remaining = ATTACHMENT_TOTAL_TEXT_LIMIT - totalTextBytes
+    if (remaining <= 0) return false
+    const fixedBytes = Buffer.byteLength(prefix + suffix, 'utf8')
+    const clipped = utf8Clip(body || '(无可用文本内容)', Math.max(0, remaining - fixedBytes))
+    const block = { type: 'text', text: `${prefix}${clipped.text || '(无可用文本内容)'}${suffix || (clipped.truncated ? '\n[内容已截断]' : '')}` }
+    const blockBytes = Buffer.byteLength(block.text, 'utf8')
+    if (blockBytes > remaining) {
+      const fallback = { type: 'text', text: utf8Clip('[内容已省略]', remaining).text }
+      if (fallback.text) {
+        blocks.push(fallback)
+        totalTextBytes += Buffer.byteLength(fallback.text, 'utf8')
+      }
+      return false
+    }
+    blocks.push(block)
+    totalTextBytes += blockBytes
+    return true
+  }
   for (const attachment of attachments) {
     const name = attachment.sanitized_name || attachment.attachment_id
     try {
       const remaining = Math.max(0, ATTACHMENT_TOTAL_TEXT_LIMIT - totalTextBytes)
+      const fixedTextOverhead = Buffer.byteLength(`附件 ${name}:\n\n[内容已截断]`, 'utf8')
+      const readableBudget = remaining > fixedTextOverhead ? remaining - fixedTextOverhead : 0
       const inspected = await readAttachment(attachment.attachment_id, {
-        maxBytes: Math.min(attachment.read.max_bytes || ATTACHMENT_TEXT_LIMIT, ATTACHMENT_TEXT_LIMIT, remaining || ATTACHMENT_TEXT_LIMIT),
+        maxBytes: Math.min(attachment.read.max_bytes || ATTACHMENT_TEXT_LIMIT, ATTACHMENT_TEXT_LIMIT, readableBudget),
       })
       const content = inspected?.content && typeof inspected.content === 'object' ? inspected.content : {}
       const kind = String(content.kind || '')
-      if (kind === 'image' && allowImages && content.data) {
+      const isGatewayImage = kind === 'binary' &&
+        String(content.encoding || '').toLowerCase() === 'base64' &&
+        String(attachment.media_type || '').startsWith('image/') &&
+        content.data
+      const isLegacyImage = kind === 'image' && content.data
+      if ((isGatewayImage || isLegacyImage) && allowImages) {
         blocks.push({ type: 'image', data: String(content.data), mimeType: String(content.mimeType || content.mime || attachment.media_type || 'image/png') })
         continue
       }
-      if (kind === 'image' && content.data) {
-        blocks.push(boundedTextBlock(name, `图片附件 ${name} 已省略；当前模型不声明图片输入能力。`))
+      if ((isGatewayImage || isLegacyImage) && content.data) {
+        appendTextBlock(name, `图片附件 ${name} 已省略；当前模型不支持图片输入。`, Boolean(content.truncated))
         continue
       }
-      const text = String(content.text || content.preview || content.error || '')
-      const allowed = Math.max(0, ATTACHMENT_TOTAL_TEXT_LIMIT - totalTextBytes)
-      const clipped = text.slice(0, allowed)
-      totalTextBytes += Buffer.byteLength(clipped, 'utf8')
-      blocks.push(boundedTextBlock(name, clipped, { truncated: Boolean(content.truncated) || clipped.length < text.length }))
+      const materialized = attachmentContentText(attachment, content)
+      appendTextBlock(name, materialized.text, materialized.truncated)
     } catch (error) {
-      blocks.push(boundedTextBlock(name, `附件读取失败：${String(error?.message || error || 'unknown error').slice(0, 160)}`))
+      appendTextBlock(name, '附件读取失败：无法安全提取内容。', true)
     }
   }
   const base = (Array.isArray(messages) ? messages : []).filter(message => message?.role !== 'user' || String(message.content || '').trim())
