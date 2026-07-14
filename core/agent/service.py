@@ -61,6 +61,55 @@ _TERMINAL_PHASE_CODES = {
     "captcha": "user_verification_required",
 }
 
+_EXPLORE_CHOICES = ("one_off", "solidify")
+_EXPLORE_TEXT_FIELDS = ("target_summary", "site_summary")
+_EXPLORE_LIST_FIELDS = ("observed_constraints", "risks", "test_evidence")
+
+
+def _public_explore_text(value: object, limit: int = 360) -> str:
+    text = _redact_text(str(value or "")).replace("\x00", " ").strip()
+    text = re.sub(r"(?:wss?|file)://\S+", "[redacted]", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"(?<![\w/])/(?:Users|home|private|var|tmp|Volumes|opt|etc|Library)(?:/[^\s,;]+)?",
+        "[redacted]",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"(?<!\w)[A-Za-z]:\\[^\s,;]+", "[redacted]", text)
+    text = re.sub(r"(?<!\S)~/[^\s,;]+", "[redacted]", text)
+    text = " ".join(text.split())
+    return text[:limit]
+
+
+def _public_explore_findings(value: dict | None) -> dict:
+    source = value if isinstance(value, dict) else {}
+    result: dict = {}
+    for key in _EXPLORE_TEXT_FIELDS:
+        text = _public_explore_text(source.get(key, ""))
+        if text:
+            result[key] = text
+    for key in _EXPLORE_LIST_FIELDS:
+        rows = []
+        for item in source.get(key, []) if isinstance(source.get(key), list) else []:
+            text = _public_explore_text(item)
+            if text:
+                rows.append(text)
+            if len(rows) >= 12:
+                break
+        if rows:
+            result[key] = rows
+    params = source.get("proposed_params") if isinstance(source.get("proposed_params"), dict) else {}
+    safe_params: dict[str, str] = {}
+    for raw_key, raw_value in list(params.items())[:20]:
+        key = str(raw_key or "").strip()
+        if not key or re.search(r"(?:path|token|secret|credential|api[_-]?key)", key, flags=re.IGNORECASE):
+            continue
+        if raw_value is None or isinstance(raw_value, (str, int, float, bool)):
+            safe_params[key[:80]] = _public_explore_text(raw_value, limit=240)
+    if safe_params:
+        result["proposed_params"] = safe_params
+    return result
+
 
 def public_terminal_failure(*, phase: str = "", failure_code: str = "", error: str = "") -> dict:
     """Return the fixed, Renderer-safe shape for a terminal task failure."""
@@ -562,6 +611,7 @@ class AgentService:
         try:
             session_id = turn["session_id"]
             output = await self._dispatch_c1_tool(canonical, session_id, turn_id, tool_call_id, args or {})
+            self._record_explore_author_progress(canonical, session_id, turn_id, tool_call_id, output)
             stored = self.store.complete_tool_call(tool_call_id, output)
         except asyncio.CancelledError:
             raise
@@ -585,11 +635,22 @@ class AgentService:
             execution_snapshot_provider=self.script_execution_snapshot_provider,
         )
         if canonical == "scripts.search":
-            return scripts.search(
+            result = scripts.search(
                 session_id,
                 args.get("query", ""),
                 limit=args.get("limit", 10),
             )
+            if int(result.get("result_count") or 0) == 0:
+                self.start_explore_review(
+                    turn_id,
+                    tool_call_id,
+                    {
+                        "target_summary": f"未找到可复用脚本：{args.get('query', '')}",
+                        "observed_constraints": ["当前脚本目录没有匹配项，需要先观察目标页面。"],
+                        "test_evidence": ["scripts.search: 0 matches"],
+                    },
+                )
+            return result
         if canonical == "scripts.inspect":
             return scripts.inspect(
                 session_id,
@@ -652,12 +713,14 @@ class AgentService:
                 approval_preference=turn.get("mode") or "auto",
             )
         if canonical == "browser.observe":
-            return await BrowserCapabilities().observe_async(
+            result = await BrowserCapabilities().observe_async(
                 session_id,
                 current_tab_id=args.get("current_tab_id", ""),
                 run_uid=args.get("run_uid", ""),
                 browser_binding_id=args.get("browser_binding_id", ""),
             )
+            self._record_explore_observation(turn_id, tool_call_id, result)
+            return result
         if canonical == "knowledge.search":
             return KnowledgeCapabilities().search(
                 args.get("query", ""),
@@ -679,6 +742,152 @@ class AgentService:
                 install_mode=args.get("install_mode", "copy"),
             )
         raise CapabilityBindingError(f"unimplemented C1 tool: {canonical}")
+
+    def start_explore_review(self, turn_id: str, tool_call_id: str, findings: dict | None) -> dict:
+        """Persist a no-match exploration review before a user chooses its outcome."""
+        turn = self.store.get_turn(turn_id)
+        if turn["status"] in TERMINAL_TURN_STATUSES:
+            raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
+        existing = self.store.get_explore_review_for_turn(turn_id)
+        if existing is not None:
+            return self._public_explore_review(existing)
+        now = datetime.now(timezone.utc).isoformat()
+        review = self.store.create_explore_review(
+            {
+                "review_id": f"explore-{uuid4().hex}",
+                "session_id": turn["session_id"],
+                "turn_id": turn_id,
+                "tool_call_id": str(tool_call_id or ""),
+                "state": "exploring",
+                "findings": _public_explore_findings(findings),
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+        payload = self._public_explore_review(review)
+        self._append_explore_event(turn_id, review["review_id"], "explore_started", {
+            "review_id": review["review_id"],
+            "state": review["state"],
+            **{key: payload[key] for key in ("target_summary", "site_summary") if key in payload},
+        })
+        self._append_explore_event(turn_id, review["review_id"], "explore_findings", payload)
+        self._append_explore_event(turn_id, review["review_id"], "explore_choice_required", {
+            "review_id": review["review_id"],
+            "state": review["state"],
+            "choices": list(_EXPLORE_CHOICES),
+            "solidify_available": bool(self.development_zone),
+        })
+        return payload
+
+    def choose_explore_review(self, turn_id: str, session_id: str, review_id: str, choice: str) -> dict:
+        safe_choice = str(choice or "").strip()
+        if safe_choice not in _EXPLORE_CHOICES:
+            raise ValueError("explore choice must be one_off or solidify")
+        if safe_choice == "solidify" and not self.development_zone:
+            raise PermissionError("adapter solidification is available only in the development zone")
+        if safe_choice == "one_off":
+            reviewing = self.store.transition_explore_review(
+                review_id,
+                session_id=session_id,
+                turn_id=turn_id,
+                expected_states={"exploring"},
+                state="reviewing_one_off",
+                choice=safe_choice,
+            )
+            self._append_explore_event(turn_id, review_id, "explore_choice_resolved", {
+                **self._public_explore_review(reviewing),
+                "choice": safe_choice,
+            })
+            completed = self.store.transition_explore_review(
+                review_id,
+                session_id=session_id,
+                turn_id=turn_id,
+                expected_states={"reviewing_one_off"},
+                state="one_off_completed",
+                choice=safe_choice,
+            )
+            payload = self._public_explore_review(completed)
+            self._append_explore_event(turn_id, review_id, "explore_one_off_completed", payload)
+            return payload
+        reviewed = self.store.transition_explore_review(
+            review_id,
+            session_id=session_id,
+            turn_id=turn_id,
+            expected_states={"exploring"},
+            state="reviewing_adapter",
+            choice=safe_choice,
+        )
+        payload = {**self._public_explore_review(reviewed), "next_tool": "author.draft_adapter"}
+        self._append_explore_event(turn_id, review_id, "explore_choice_resolved", payload)
+        return payload
+
+    def _record_explore_observation(self, turn_id: str, tool_call_id: str, observed: dict) -> None:
+        page = observed.get("page") if isinstance(observed.get("page"), dict) else {}
+        finding_patch = {
+            "site_summary": page.get("title") or "已观察目标页面",
+            "test_evidence": ["browser.observe: 页面快照已读取"],
+        }
+        review = self.store.get_explore_review_for_turn(turn_id)
+        if review is None:
+            self.start_explore_review(turn_id, tool_call_id, finding_patch)
+            return
+        if review["state"] != "exploring":
+            return
+        existing_evidence = review.get("findings", {}).get("test_evidence", [])
+        if isinstance(existing_evidence, list):
+            finding_patch["test_evidence"] = [*existing_evidence, *finding_patch["test_evidence"]]
+        updated = self.store.update_explore_review_findings(review["review_id"], _public_explore_findings(finding_patch))
+        self._append_explore_event(turn_id, review["review_id"], "explore_findings", self._public_explore_review(updated), suffix="observation")
+
+    def _record_explore_author_progress(self, canonical: str, session_id: str, turn_id: str, tool_call_id: str, output: dict) -> None:
+        if canonical not in {"author.draft_adapter", "author.validate_adapter", "author.install_adapter"}:
+            return
+        review = self.store.get_explore_review_for_turn(turn_id)
+        if review is None or review["session_id"] != session_id or review["state"] != "reviewing_adapter":
+            return
+        if canonical == "author.install_adapter":
+            review = self.store.transition_explore_review(
+                review["review_id"],
+                session_id=session_id,
+                turn_id=turn_id,
+                expected_states={"reviewing_adapter"},
+                state="installed",
+                choice="solidify",
+            )
+            event_type = "explore_installed"
+        elif canonical == "author.validate_adapter":
+            event_type = "explore_adapter_validated"
+        else:
+            event_type = "explore_adapter_drafted"
+        payload = self._public_explore_review(review)
+        if isinstance(output, dict):
+            for key in ("adapter_id", "version", "artifact_ref", "valid"):
+                if key in output:
+                    payload[key] = output[key]
+        payload["tool_call_id"] = str(tool_call_id or "")
+        self._append_explore_event(turn_id, review["review_id"], event_type, payload, suffix=tool_call_id)
+
+    def _public_explore_review(self, review: dict) -> dict:
+        findings = _public_explore_findings(review.get("findings") if isinstance(review, dict) else {})
+        payload = {
+            "review_id": str(review.get("review_id") or ""),
+            "state": str(review.get("state") or "exploring"),
+            **findings,
+        }
+        choice = str(review.get("choice") or "")
+        if choice:
+            payload["choice"] = choice
+        return payload
+
+    def _append_explore_event(self, turn_id: str, review_id: str, event_type: str, payload: dict, suffix: str = "") -> None:
+        marker = re.sub(r"[^A-Za-z0-9_-]", "", str(suffix or ""))[:48]
+        self.store.append_worker_event(
+            turn_id=turn_id,
+            event_id=f"{event_type}-{review_id}{('-' + marker) if marker else ''}",
+            event_type=event_type,
+            payload=payload,
+            idempotency_key=f"{event_type}:{review_id}:{marker}",
+        )
 
     def _supports_prepared_runtime_bridge(self) -> bool:
         required = [

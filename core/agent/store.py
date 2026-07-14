@@ -372,6 +372,19 @@ class AgentStore:
                     ON agent_prepared_intents(approval_id);
                 CREATE INDEX IF NOT EXISTS idx_agent_prepared_intents_turn
                     ON agent_prepared_intents(turn_id, state, created_at);
+                CREATE TABLE IF NOT EXISTS agent_explore_reviews (
+                    review_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    turn_id TEXT NOT NULL UNIQUE REFERENCES agent_turns(turn_id) ON DELETE CASCADE,
+                    tool_call_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    choice TEXT NOT NULL DEFAULT '',
+                    findings_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_explore_reviews_session
+                    ON agent_explore_reviews(session_id, updated_at);
                 """
             )
             self._ensure_column(conn, "agent_tool_calls", "error", "TEXT NOT NULL DEFAULT ''")
@@ -2142,6 +2155,104 @@ class AgentStore:
             if owned:
                 conn.close()
 
+    def create_explore_review(self, review: dict) -> dict:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM agent_explore_reviews WHERE turn_id=?",
+                (str(review.get("turn_id") or ""),),
+            ).fetchone()
+            if existing is not None:
+                return self._explore_review_from_row(existing)
+            conn.execute(
+                """
+                INSERT INTO agent_explore_reviews(
+                    review_id, session_id, turn_id, tool_call_id, state, choice,
+                    findings_json, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    str(review.get("review_id") or ""),
+                    str(review.get("session_id") or ""),
+                    str(review.get("turn_id") or ""),
+                    str(review.get("tool_call_id") or ""),
+                    str(review.get("state") or "exploring"),
+                    str(review.get("choice") or ""),
+                    json.dumps(review.get("findings") or {}, ensure_ascii=False),
+                    str(review.get("created_at") or _now_iso()),
+                    str(review.get("updated_at") or review.get("created_at") or _now_iso()),
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM agent_explore_reviews WHERE review_id=?",
+                (str(review.get("review_id") or ""),),
+            ).fetchone()
+            return self._explore_review_from_row(row)
+
+    def get_explore_review_for_turn(self, turn_id: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_explore_reviews WHERE turn_id=?",
+                (str(turn_id or ""),),
+            ).fetchone()
+            return self._explore_review_from_row(row) if row else None
+
+    def update_explore_review_findings(self, review_id: str, findings: dict) -> dict:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM agent_explore_reviews WHERE review_id=?",
+                (str(review_id or ""),),
+            ).fetchone()
+            if row is None:
+                raise KeyError(review_id)
+            current = self._explore_review_from_row(row)
+            merged = {**current["findings"], **(findings or {})}
+            now = _now_iso()
+            conn.execute(
+                "UPDATE agent_explore_reviews SET findings_json=?, updated_at=? WHERE review_id=?",
+                (json.dumps(merged, ensure_ascii=False), now, str(review_id or "")),
+            )
+            updated = conn.execute(
+                "SELECT * FROM agent_explore_reviews WHERE review_id=?",
+                (str(review_id or ""),),
+            ).fetchone()
+            return self._explore_review_from_row(updated)
+
+    def transition_explore_review(
+        self,
+        review_id: str,
+        *,
+        session_id: str,
+        turn_id: str,
+        expected_states: set[str],
+        state: str,
+        choice: str = "",
+    ) -> dict:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM agent_explore_reviews WHERE review_id=?",
+                (str(review_id or ""),),
+            ).fetchone()
+            if row is None:
+                raise KeyError(review_id)
+            current = self._explore_review_from_row(row)
+            if current["session_id"] != str(session_id or "") or current["turn_id"] != str(turn_id or ""):
+                raise PermissionError("explore review does not belong to this session and turn")
+            if current["state"] not in expected_states:
+                raise ValueError("explore review is not awaiting this choice")
+            now = _now_iso()
+            conn.execute(
+                "UPDATE agent_explore_reviews SET state=?, choice=?, updated_at=? WHERE review_id=?",
+                (str(state or ""), str(choice or ""), now, str(review_id or "")),
+            )
+            updated = conn.execute(
+                "SELECT * FROM agent_explore_reviews WHERE review_id=?",
+                (str(review_id or ""),),
+            ).fetchone()
+            return self._explore_review_from_row(updated)
+
     def reject_pending_prepared_approval(self, approval_id: str, reason: str = "approval_rejected") -> dict:
         with self.transaction(immediate=True) as conn:
             approval = self.get_approval(approval_id, conn=conn)
@@ -2649,6 +2760,19 @@ class AgentStore:
             "cleanup_reason": row["cleanup_reason"] if "cleanup_reason" in row.keys() else "",
             "cleanup_previous_state": row["cleanup_previous_state"] if "cleanup_previous_state" in row.keys() else "",
             "expires_at": row["expires_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _explore_review_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "review_id": row["review_id"],
+            "session_id": row["session_id"],
+            "turn_id": row["turn_id"],
+            "tool_call_id": row["tool_call_id"],
+            "state": row["state"],
+            "choice": row["choice"],
+            "findings": _json_loads(row["findings_json"]),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }

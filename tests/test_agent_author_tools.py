@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import subprocess
 import tempfile
@@ -717,6 +718,93 @@ class AgentAuthorToolServiceTests(unittest.TestCase):
                     "idem-locked-draft",
                 )
             )
+
+
+class AgentExploreChoiceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.env = patch.dict(os.environ, {"CRAWSHRIMP_DATA": str(self.root)}, clear=False)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.store = AgentStore(self.root / "agent-runtime.db")
+        self.addCleanup(self.store.close)
+        self.service = AgentService(self.store, data_root=self.root, development_zone=True)
+        self.addCleanup(self.service.close)
+        self.session = self.service.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        self.turn = self.service.create_turn(self.session["session_id"], "找不到现有脚本，探查页面", "编写", self.session["model_ref"])
+
+    def _start_review(self):
+        return self.service.start_explore_review(
+            self.turn["turn_id"],
+            "call-explore",
+            {
+                "target_summary": "Temu 商品工作台",
+                "site_summary": "商品数据页面",
+                "observed_constraints": ["需要登录", "导出前需要选择时间范围"],
+                "proposed_params": {"time_range": "近7日"},
+                "risks": ["页面结构可能变化"],
+                "test_evidence": ["scripts.search: 0 matches", "browser.observe: 页面标题已读取"],
+            },
+        )
+
+    def test_no_match_emits_durable_review_then_one_off_completion_without_writing_files(self):
+        review = self._start_review()
+        event_types = [
+            event["type"]
+            for event in self.store.list_events(self.turn["turn_id"])
+            if event["type"].startswith("explore_")
+        ]
+        self.assertEqual(event_types, ["explore_started", "explore_findings", "explore_choice_required"])
+        self.assertEqual(review["state"], "exploring")
+
+        choice = self.service.choose_explore_review(
+            self.turn["turn_id"], self.session["session_id"], review["review_id"], "one_off"
+        )
+
+        self.assertEqual(choice["state"], "one_off_completed")
+        self.assertFalse((self.root / "agent-artifacts").exists())
+        self.assertFalse((self.root / "adapters").exists())
+
+    def test_solidify_choice_only_enters_draft_trajectory_inside_development_zone(self):
+        review = self._start_review()
+        choice = self.service.choose_explore_review(
+            self.turn["turn_id"], self.session["session_id"], review["review_id"], "solidify"
+        )
+
+        self.assertEqual(choice["state"], "reviewing_adapter")
+        self.assertEqual(choice["next_tool"], "author.draft_adapter")
+        self.assertFalse((self.root / "agent-artifacts").exists())
+        self.assertFalse((self.root / "adapters").exists())
+
+        locked = AgentService(self.store, data_root=self.root, development_zone=False)
+        self.addCleanup(locked.close)
+        locked_session = locked.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        locked_turn = locked.create_turn(locked_session["session_id"], "探查", "编写", locked_session["model_ref"])
+        locked_review = locked.start_explore_review(locked_turn["turn_id"], "call-locked-explore", {})
+        with self.assertRaises(PermissionError):
+            locked.choose_explore_review(locked_turn["turn_id"], locked_session["session_id"], locked_review["review_id"], "solidify")
+
+    def test_explore_findings_redact_websocket_and_local_file_locations(self):
+        review = self.service.start_explore_review(
+            self.turn["turn_id"],
+            "call-redaction",
+            {
+                "target_summary": "调试 ws://127.0.0.1:9222/devtools/page/a",
+                "observed_constraints": [
+                    "macOS 缓存位于 /tmp/crawshrimp-export.csv",
+                    r"Windows 缓存位于 C:\Users\alice\export.csv",
+                    "配置位于 /Users/alice/.crawshrimp-dev/chrome-profile",
+                ],
+            },
+        )
+
+        rendered = json.dumps(review, ensure_ascii=False)
+        self.assertNotIn("ws://", rendered)
+        self.assertNotIn("/tmp/crawshrimp-export.csv", rendered)
+        self.assertNotIn(r"C:\Users\alice\export.csv", rendered)
+        self.assertNotIn("/Users/alice/.crawshrimp-dev/chrome-profile", rendered)
 
 
 if __name__ == "__main__":

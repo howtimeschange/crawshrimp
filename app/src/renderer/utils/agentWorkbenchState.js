@@ -37,6 +37,7 @@ export function createSessionState(sessionId, patch = {}) {
     steps: Array.isArray(patch.steps) ? patch.steps : [],
     resultFiles: Array.isArray(patch.resultFiles) ? patch.resultFiles : [],
     pendingApproval: patch.pendingApproval || null,
+    exploreReview: normalizeExploreReview(patch.exploreReview),
     runFailure: normalizeRunFailure(patch.runFailure),
     turnCursors: patch.turnCursors && typeof patch.turnCursors === 'object' ? { ...patch.turnCursors } : {},
     seenSequences: new Set(Array.isArray(patch.seenSequences) ? patch.seenSequences.map(String) : []),
@@ -394,6 +395,8 @@ function reduceAgentEvent(state, event) {
     }
   } else if (type === 'result_files') {
     appendResultFiles(current, payload, event)
+  } else if (type.startsWith('explore_')) {
+    current.exploreReview = mergeExploreReview(current.exploreReview, payload)
   } else if (type === 'approval_required') {
     const evidence = normalizeApprovalEvidence(payload)
     const bindingId = normalizeBindingId(payload)
@@ -451,6 +454,7 @@ function cloneSession(session) {
     messages: [...(session.messages || [])],
     steps: [...(session.steps || [])],
     resultFiles: [...(session.resultFiles || [])],
+    exploreReview: normalizeExploreReview(session.exploreReview),
     turnCursors: { ...(session.turnCursors || {}) },
     seenSequences: new Set(session.seenSequences || []),
   }
@@ -520,6 +524,47 @@ function normalizeRunFailure(value) {
     can_request_control: Boolean(value.can_request_control),
     browser_binding_id: String(value.browser_binding_id || value.browserBindingId || '').trim(),
   }
+}
+
+function normalizeExploreReview(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const reviewId = String(value.review_id || value.reviewId || '').trim()
+  if (!reviewId) return null
+  const result = { review_id: reviewId }
+  for (const key of ['state', 'choice', 'target_summary', 'site_summary', 'next_tool']) {
+    const text = String(value[key] || '').trim()
+    if (text) result[key] = text.slice(0, 600)
+  }
+  for (const key of ['observed_constraints', 'risks', 'test_evidence', 'choices']) {
+    if (!Array.isArray(value[key])) continue
+    const rows = value[key]
+      .map(item => String(item || '').trim())
+      .filter(Boolean)
+      .slice(0, 20)
+      .map(item => item.slice(0, 600))
+    if (rows.length) result[key] = rows
+  }
+  if (value.proposed_params && typeof value.proposed_params === 'object' && !Array.isArray(value.proposed_params)) {
+    const params = {}
+    for (const [rawKey, rawValue] of Object.entries(value.proposed_params).slice(0, 20)) {
+      const key = String(rawKey || '').trim().slice(0, 80)
+      if (!key || /(?:path|token|secret|credential|api[_-]?key)/i.test(key)) continue
+      if (rawValue === null || ['string', 'number', 'boolean'].includes(typeof rawValue)) {
+        params[key] = String(rawValue ?? '').slice(0, 240)
+      }
+    }
+    if (Object.keys(params).length) result.proposed_params = params
+  }
+  if (typeof value.solidify_available === 'boolean') result.solidify_available = value.solidify_available
+  return result
+}
+
+function mergeExploreReview(current, payload) {
+  const incoming = normalizeExploreReview(payload)
+  if (!incoming) return normalizeExploreReview(current)
+  const existing = normalizeExploreReview(current)
+  if (!existing || existing.review_id !== incoming.review_id) return incoming
+  return { ...existing, ...incoming }
 }
 
 function isTerminalRunStatus(status) {
@@ -755,6 +800,7 @@ function projectSelectedState(state) {
     pendingApproval: session.pendingApproval || null,
     runFailure: session.runFailure || null,
     runStatus: session.runStatus || 'idle',
+    exploreReview: session.exploreReview || null,
   }
 }
 
@@ -798,6 +844,7 @@ export function serializeWorkbenchSessions(state) {
             sequence: Number(file.sequence || 0) || 0,
           }))
         : [],
+      exploreReview: normalizeExploreReview(session.exploreReview),
       pendingApproval: null,
       turnCursors: session.turnCursors && typeof session.turnCursors === 'object' ? { ...session.turnCursors } : {},
       seenSequences: Array.from(session.seenSequences || []).slice(-500),
@@ -830,6 +877,7 @@ export function hydrateWorkbenchSessions(raw, base = emptyAgentWorkbenchState())
       messages: value.messages,
       steps: value.steps,
       resultFiles: value.resultFiles,
+      exploreReview: value.exploreReview,
       pendingApproval: null,
       turnCursors: value.turnCursors,
       seenSequences: value.seenSequences,

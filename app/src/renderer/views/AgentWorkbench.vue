@@ -24,12 +24,14 @@
             :result-files="displayResultFiles"
             :approval="displayApproval"
             :pending-approval="state.pendingApproval"
+            :explore-review="state.exploreReview"
             :run-status="state.runStatus"
             :opening-ref="openingResultRef"
             @retry-connection="loadProviders"
             @decide="decideApproval"
             @update-params="updateApprovalParams"
             @pick-attachment="pickApprovalAttachment"
+            @choose-explore="chooseExploreReview"
             @open-result-file="openResultFile"
           />
         </div>
@@ -377,6 +379,21 @@ async function pickApprovalAttachment() {
     approval.attachments = [...byId.values()]
   } catch (error) {
     connection.error = error?.message || '添加数据表失败'
+  }
+}
+
+async function chooseExploreReview(choice) {
+  const review = state.exploreReview
+  const sessionId = String(state.selectedSessionId || '').trim()
+  const turnId = String(state.sessions?.[sessionId]?.turnId || '').trim()
+  const reviewId = String(review?.review_id || '').trim()
+  if (!sessionId || !turnId || !reviewId || typeof window.cs?.agent?.chooseExploreReview !== 'function') return
+  try {
+    connection.error = ''
+    await window.cs.agent.chooseExploreReview(turnId, sessionId, reviewId, choice)
+    await pollEvents({ sessionId, turnId })
+  } catch (error) {
+    connection.error = error?.message || '提交探索决策失败'
   }
 }
 

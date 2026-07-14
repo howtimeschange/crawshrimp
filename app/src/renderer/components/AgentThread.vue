@@ -86,6 +86,12 @@
         @pick-attachment="$emit('pick-attachment')"
       />
 
+      <AgentExploreReviewCard
+        v-if="exploreReview"
+        :review="exploreReview"
+        @choose="$emit('choose-explore', $event)"
+      />
+
       <div v-if="showTaskCompleted" class="agent-state ok">任务已完成</div>
     </template>
   </section>
@@ -94,6 +100,7 @@
 <script setup>
 import { computed } from 'vue'
 import AgentApprovalCard from './AgentApprovalCard.vue'
+import AgentExploreReviewCard from './AgentExploreReviewCard.vue'
 import { renderAgentMessageMarkdown } from '../utils/agentMessageMarkdown.js'
 
 const props = defineProps({
@@ -102,11 +109,12 @@ const props = defineProps({
   steps: { type: Array, default: () => [] },
   resultFiles: { type: Array, default: () => [] },
   approval: { type: Object, default: null },
+  exploreReview: { type: Object, default: null },
   pendingApproval: { type: Object, default: null },
   runStatus: { type: String, default: 'idle' },
   openingRef: { type: String, default: '' },
 })
-defineEmits(['retry-connection', 'decide', 'update-params', 'pick-attachment', 'open-result-file'])
+defineEmits(['retry-connection', 'decide', 'update-params', 'pick-attachment', 'choose-explore', 'open-result-file'])
 
 // Files already embedded in a system message should not double-render below.
 const orphanResultFiles = computed(() => {

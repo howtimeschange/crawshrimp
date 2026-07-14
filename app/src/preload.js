@@ -340,6 +340,7 @@ contextBridge.exposeInMainWorld('cs', {
     listEvents: (turnId, after = 0) => ipcRenderer.invoke('agent:list-events', turnId, after),
     decideApproval: (approvalId, decision) => ipcRenderer.invoke('agent:decide-approval', approvalId, decision),
     updateApprovalParams: (approvalId, params) => ipcRenderer.invoke('agent:update-approval-params', approvalId, params || {}),
+    chooseExploreReview: (turnId, sessionId, reviewId, choice) => ipcRenderer.invoke('agent:choose-explore-review', turnId, sessionId, reviewId, choice),
     listProviders: () => invokeWithApiFallback('agent:list-providers', [],
       () => apiCall('GET', '/agent/providers')),
     saveProviderConfig: payload => invokeWithApiFallback('agent:save-provider-config', [payload || {}],

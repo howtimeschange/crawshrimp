@@ -5745,6 +5745,12 @@ class AgentApprovalParamsRequest(BaseModel):
     params: dict = Field(default_factory=dict)
 
 
+class AgentExploreChoiceRequest(BaseModel):
+    session_id: str
+    review_id: str
+    choice: str
+
+
 def _public_agent_approval_decision_payload(approval: dict, decision: str = "") -> dict:
     return {
         "approval_id": approval["approval_id"],
@@ -7054,6 +7060,23 @@ async def cancel_agent_turn(turn_id: str):
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
     except AgentStateConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/agent/turns/{turn_id}/explore-choice")
+def choose_agent_explore_review(turn_id: str, req: AgentExploreChoiceRequest):
+    try:
+        return _get_agent_service().choose_explore_review(
+            turn_id,
+            req.session_id,
+            req.review_id,
+            req.choice,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent exploration review not found") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 

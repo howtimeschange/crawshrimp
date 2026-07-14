@@ -2616,6 +2616,19 @@ secureHandle('agent:update-approval-params', async (_, approvalId, params = {}) 
   })
 })
 
+secureHandle('agent:choose-explore-review', async (_, turnId, sessionId, reviewId, choice) => {
+  const safeTurnId = assertShortText(turnId, 'turnId', 160)
+  const safeSessionId = assertShortText(sessionId, 'sessionId', 160)
+  const safeReviewId = assertShortText(reviewId, 'reviewId', 160)
+  const safeChoice = String(choice || '').trim()
+  if (!['one_off', 'solidify'].includes(safeChoice)) throw new Error('explore choice must be one_off or solidify')
+  return apiCall('POST', `/agent/turns/${encodeURIComponent(safeTurnId)}/explore-choice`, {
+    session_id: safeSessionId,
+    review_id: safeReviewId,
+    choice: safeChoice,
+  })
+})
+
 secureHandle('agent:list-providers', async () => {
   return apiCall('GET', '/agent/providers')
 })

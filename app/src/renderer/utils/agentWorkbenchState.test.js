@@ -608,3 +608,28 @@ test('tool_call steps surface Chinese labels while keeping English tool codes', 
   assert.equal(steps[2].label, '执行脚本')
   assert.equal(steps[2].code, 'scripts_run')
 })
+
+test('explore review events keep findings and the explicit user choice in session state', () => {
+  let state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-explore'), [
+    { sequence: 1, session_id: 'session-explore', turn_id: 'turn-explore', type: 'explore_started', payload: { review_id: 'review-1', state: 'exploring', target_summary: 'Temu 商品工作台' } },
+    { sequence: 2, session_id: 'session-explore', turn_id: 'turn-explore', type: 'explore_findings', payload: { review_id: 'review-1', observed_constraints: ['需要登录'], test_evidence: ['search: 0'] } },
+    { sequence: 3, session_id: 'session-explore', turn_id: 'turn-explore', type: 'explore_choice_required', payload: { review_id: 'review-1', choices: ['one_off', 'solidify'] } },
+  ])
+
+  assert.deepEqual(state.sessions['session-explore'].exploreReview, {
+    review_id: 'review-1',
+    state: 'exploring',
+    target_summary: 'Temu 商品工作台',
+    observed_constraints: ['需要登录'],
+    test_evidence: ['search: 0'],
+    choices: ['one_off', 'solidify'],
+  })
+
+  state = reduceAgentEvents(state, [
+    { sequence: 4, session_id: 'session-explore', turn_id: 'turn-explore', type: 'explore_choice_resolved', payload: { review_id: 'review-1', choice: 'solidify', state: 'reviewing_adapter', next_tool: 'author.draft_adapter' } },
+  ])
+
+  assert.equal(state.sessions['session-explore'].exploreReview.choice, 'solidify')
+  assert.equal(state.sessions['session-explore'].exploreReview.state, 'reviewing_adapter')
+  assert.equal(state.sessions['session-explore'].exploreReview.next_tool, 'author.draft_adapter')
+})
