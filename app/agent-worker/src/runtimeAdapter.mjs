@@ -1,5 +1,5 @@
 import { pickHitFromFit, resolveCapabilityFit } from './capabilityBroker.mjs'
-import { parseTaskIntent } from './intentPlanner.mjs'
+import { parseContinuationDecision, parseTaskIntent } from './intentPlanner.mjs'
 
 const FORBIDDEN_TOOL_NAMES = new Set([
   'shell',
@@ -851,7 +851,43 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       }, { signal: controller.signal })
       return { handled: true, ready: true, evidenceTool }
     }
+    const handlePendingContinuation = async () => {
+      const pendingIntent = safeBootstrap.pending_intent || safeBootstrap.pendingIntent || null
+      if (!pendingIntent || !pendingIntent.approval_id) return { handled: false }
+      const decision = parseContinuationDecision(collectUserText(messages), pendingIntent)
+      if (decision.action === 'update_params') {
+        if (typeof gateway.updateApprovalParamsForTurn !== 'function') {
+          throw new Error('Gateway pending approval params API is unavailable')
+        }
+        const updated = await gateway.updateApprovalParamsForTurn(
+          turnId,
+          pendingIntent.approval_id,
+          decision.params || {},
+          { signal: controller.signal },
+        )
+        await emitAssistantText(updated?.message || '参数已更新，正在准备执行确认。')
+        return { handled: true }
+      }
+      if (decision.action === 'decide_approval') {
+        if (typeof gateway.decideApprovalForTurn !== 'function') {
+          throw new Error('Gateway approval decision API is unavailable')
+        }
+        const decided = await gateway.decideApprovalForTurn(
+          turnId,
+          pendingIntent.approval_id,
+          decision.decision,
+          { signal: controller.signal },
+        )
+        await emitAssistantText(decided?.message || '已提交确认，任务将继续执行。')
+        return { handled: true }
+      }
+      return { handled: false }
+    }
     try {
+      const pending = await handlePendingContinuation()
+      if (pending.handled) {
+        return { turnId, status: 'completed', toolRounds }
+      }
       await emitIntentPlan()
       const materializedMessages = await materializeAttachmentMessages({
         messages,

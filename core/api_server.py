@@ -7160,6 +7160,48 @@ def inspect_agent_worker_attachment(turn_id: str, attachment_id: str, req: Agent
         raise HTTPException(status_code=410, detail="agent attachment file is no longer available") from exc
 
 
+@app.post("/agent/worker/turns/{turn_id}/approvals/{approval_id}/params")
+async def update_worker_agent_approval_params(turn_id: str, approval_id: str, req: AgentApprovalParamsRequest, request: Request):
+    try:
+        return await _get_agent_service().update_pending_approval_params_for_worker(
+            turn_id,
+            _worker_token_from_request(request),
+            approval_id,
+            req.params,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent approval not found") from exc
+    except (PermissionError, TimeoutError) as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except (ApprovalStateConflict, AgentStateConflict, CapabilityBindingError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/agent/worker/turns/{turn_id}/approvals/{approval_id}/decision")
+async def decide_worker_agent_approval(turn_id: str, approval_id: str, req: AgentApprovalDecisionRequest, request: Request):
+    try:
+        return await _get_agent_service().decide_approval_for_worker(
+            turn_id,
+            _worker_token_from_request(request),
+            approval_id,
+            req.decision,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent approval not found") from exc
+    except (PermissionError, TimeoutError) as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except (ApprovalStateConflict, AgentStateConflict) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        if "approval_expired" in str(exc):
+            raise HTTPException(status_code=410, detail="agent approval expired") from exc
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/agent-worker/events")
 async def append_agent_worker_event_legacy(request: Request):
     try:

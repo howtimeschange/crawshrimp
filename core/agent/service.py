@@ -384,7 +384,37 @@ class AgentService:
             "system_prompt": orchestration_system_prompt(mode, include_catalog=True),
             "selected_credential": selected_credential,
             "attachments": self.attachments.list_turn_refs(turn_id, worker_token_ref="turn_worker_token"),
+            "pending_intent": self._worker_pending_intent_summary(turn_id),
             "expires_at": binding["expires_at"],
+        }
+
+    def _worker_pending_intent_summary(self, turn_id: str) -> dict | None:
+        intents = self.store.list_prepared_intents_for_turn(turn_id, {"awaiting_input", "awaiting_approval"})
+        if not intents:
+            return None
+        intent = intents[-1]
+        args = intent.get("canonical_args") if isinstance(intent.get("canonical_args"), dict) else {}
+        params = dict(args.get("params") or {}) if isinstance(args.get("params"), dict) else {}
+        schema = list(intent.get("input_schema") or [])
+        missing_inputs = [
+            str(item.get("id") or "")
+            for item in schema
+            if isinstance(item, dict)
+            and item.get("required")
+            and not params.get(str(item.get("id") or ""))
+        ]
+        return {
+            "pending_intent_id": intent["intent_id"],
+            "session_id": intent["session_id"],
+            "turn_id": intent["turn_id"],
+            "approval_id": intent["approval_id"],
+            "state": intent["state"],
+            "adapter_id": intent["adapter_id"],
+            "task_id": intent["task_id"],
+            "params": params,
+            "missing_inputs": missing_inputs,
+            "browser_binding_id": intent.get("browser_binding_id") or "",
+            "expires_at": intent["expires_at"],
         }
 
     def stage_attachments(self, session_id: str, paths: list[str | Path]) -> list[dict]:
@@ -425,6 +455,26 @@ class AgentService:
             payload=event.get("payload") if isinstance(event.get("payload"), dict) else {},
             idempotency_key=str(event.get("idempotency_key") or ""),
         )
+
+    def _validate_worker_approval_binding(self, turn_id: str, token: str, approval_id: str) -> dict:
+        binding = self.store.validate_worker_token(token, turn_id)
+        turn = self.store.get_turn(turn_id)
+        if turn["status"] not in ACTIVE_WORKER_TURN_STATUSES:
+            raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
+        intent = self.store.get_prepared_intent_by_approval(approval_id)
+        if intent is None:
+            raise KeyError(approval_id)
+        if intent["turn_id"] != turn_id or intent["session_id"] != binding["session_id"]:
+            raise PermissionError("approval is not bound to this worker turn")
+        return intent
+
+    async def update_pending_approval_params_for_worker(self, turn_id: str, token: str, approval_id: str, params: dict) -> dict:
+        self._validate_worker_approval_binding(turn_id, token, approval_id)
+        return await self.update_pending_approval_params(approval_id, params)
+
+    async def decide_approval_for_worker(self, turn_id: str, token: str, approval_id: str, decision: str) -> dict:
+        self._validate_worker_approval_binding(turn_id, token, approval_id)
+        return await self.decide_approval(approval_id, decision)
 
     async def cancel_turn(self, turn_id: str) -> dict:
         return await self._finish_turn_with_prepared_cleanup(turn_id, "cancelled", "user_cancelled")

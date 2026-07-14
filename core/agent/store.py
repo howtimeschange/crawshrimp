@@ -60,6 +60,13 @@ def _json_loads_any(raw: str | None):
     return json.loads(raw)
 
 
+def _json_list(raw: str | None) -> list:
+    if not raw:
+        return []
+    data = json.loads(raw)
+    return data if isinstance(data, list) else []
+
+
 def _parse_iso(value: str) -> datetime:
     text = str(value or "")
     if text.endswith("Z"):
@@ -2740,9 +2747,9 @@ class AgentStore:
             "task_id": row["task_id"],
             "task_execution_fingerprint": row["task_execution_fingerprint"] if "task_execution_fingerprint" in row.keys() else "",
             "canonical_args": _json_loads(row["canonical_args_json"]),
-            "input_schema": _json_loads(row["input_schema_json"] if "input_schema_json" in row.keys() else "[]"),
+            "input_schema": _json_list(row["input_schema_json"] if "input_schema_json" in row.keys() else "[]"),
             "input_schema_hash": row["input_schema_hash"] if "input_schema_hash" in row.keys() else "",
-            "permitted_attachment_ids": _json_loads(row["permitted_attachment_ids_json"] if "permitted_attachment_ids_json" in row.keys() else "[]"),
+            "permitted_attachment_ids": _json_list(row["permitted_attachment_ids_json"] if "permitted_attachment_ids_json" in row.keys() else "[]"),
             "args_hash": row["args_hash"],
             "prepared_id": row["prepared_id"],
             "run_uid": row["run_uid"],

@@ -75,6 +75,30 @@ export class GatewayClient {
     }, { timeoutMs: this.toolTimeoutMs })
   }
 
+  async updateApprovalParamsForTurn(turnId, approvalId, params = {}, { signal } = {}) {
+    return this.#request(
+      `/agent/worker/turns/${encodeURIComponent(turnId)}/approvals/${encodeURIComponent(approvalId)}/params`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ params }),
+        signal,
+      },
+      { timeoutMs: this.toolTimeoutMs },
+    )
+  }
+
+  async decideApprovalForTurn(turnId, approvalId, decision, { signal } = {}) {
+    return this.#request(
+      `/agent/worker/turns/${encodeURIComponent(turnId)}/approvals/${encodeURIComponent(approvalId)}/decision`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+        signal,
+      },
+      { timeoutMs: this.toolTimeoutMs },
+    )
+  }
+
   async emit(event, { signal } = {}) {
     const turnId = String(event?.turnId || event?.turn_id || '').trim()
     if (!turnId) throw new Error('Worker event turnId is required')

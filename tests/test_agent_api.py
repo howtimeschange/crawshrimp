@@ -101,6 +101,79 @@ class AgentWorkerApiTests(unittest.TestCase):
         with patch.dict(os.environ, {"CRAWSHRIMP_API_TOKEN": "public-token", "CRAWSHRIMP_MAIN_TOKEN": "main-token"}, clear=False):
             return asyncio.run(run_request())
 
+    def _create_pending_prepared_intent(self, *, turn: dict | None = None, state: str = "awaiting_input") -> dict:
+        turn = turn or self.turn
+        now = "2026-07-14T00:00:00+00:00"
+        capability_ref = "cap-pending"
+        self.store.save_capability_ref(
+            capability_ref,
+            session_id=turn["session_id"],
+            kind="script_run",
+            catalog_revision="test",
+            payload={"adapter_id": "semir-cloud-drive", "task_id": "batch_image_download"},
+        )
+        run_ref = self.store.reserve_run_ref(
+            session_id=turn["session_id"],
+            turn_id=turn["turn_id"],
+            tool_call_id="tc-pending",
+            capability_ref=capability_ref,
+        )["run_ref"]
+        approval = self.store.create_approval({
+            "session_id": turn["session_id"],
+            "turn_id": turn["turn_id"],
+            "tool_call_id": "tc-pending",
+            "tool_name": "scripts.run",
+            "canonical_tool": "scripts.run",
+            "schema_version": 1,
+            "args_hash": "args-hash",
+            "artifact_hash": "sha256:input",
+            "evidence_hash": "sha256:input",
+            "risk_effect_level": "local_write",
+            "risk_egress_level": "local_only",
+            "scope": "tool_call",
+            "nonce": "nonce",
+            "browser_generation": 0,
+            "browser_binding_id": "bb-pending",
+            "runtime_generation": "runtime-pending",
+            "target_generation": 0,
+            "task_execution_fingerprint": "fingerprint",
+            "state": "pending",
+            "expires_at": "2099-01-01T00:00:00+00:00",
+            "created_at": now,
+            "updated_at": now,
+            "consumed_at": None,
+        })
+        intent = self.store.create_prepared_intent({
+            "process_generation": self.service.process_generation,
+            "session_id": turn["session_id"],
+            "turn_id": turn["turn_id"],
+            "tool_call_id": "tc-pending",
+            "run_ref": run_ref,
+            "capability_ref": capability_ref,
+            "adapter_id": "semir-cloud-drive",
+            "task_id": "batch_image_download",
+            "task_execution_fingerprint": "fingerprint",
+            "canonical_args": {"params": {"mode": "current"}},
+            "input_schema": [{"id": "item_codes", "required": True}, {"id": "cloud_path", "required": True}],
+            "input_schema_hash": "schema-hash",
+            "permitted_attachment_ids": [],
+            "args_hash": "args-hash",
+            "prepared_id": "",
+            "run_uid": "",
+            "task_run_id": "",
+            "browser_binding_id": "bb-pending",
+            "runtime_generation": "runtime-pending",
+            "target_generation": 0,
+            "approval_id": approval["approval_id"],
+            "evidence_hash": "sha256:input",
+            "evidence_url": "",
+            "state": state,
+            "expires_at": "2099-01-01T00:00:00+00:00",
+            "created_at": now,
+            "updated_at": now,
+        })
+        return {"approval": approval, "intent": intent}
+
     def test_duplicate_worker_event_is_idempotent(self):
         token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]
         event = {
@@ -118,6 +191,46 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.assertEqual(second[0], 200)
         self.assertEqual(first[1]["sequence"], second[1]["sequence"])
         self.assertEqual(len([e for e in self.store.list_events(self.turn["turn_id"], 0) if e["event_id"] == "evt-1"]), 1)
+
+    def test_worker_bootstrap_includes_pending_intent_summary(self):
+        pending = self._create_pending_prepared_intent(state="awaiting_input")
+        self.store.transition_turn(
+            self.turn["turn_id"],
+            {"queued"},
+            "awaiting_input",
+            {"awaiting_approval_id": pending["approval"]["approval_id"], "input_state": "awaiting_input"},
+        )
+
+        token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-pending")["token"]
+        bootstrap = self.service.worker_bootstrap(self.turn["turn_id"], token)
+
+        self.assertEqual(bootstrap["pending_intent"]["approval_id"], pending["approval"]["approval_id"])
+        self.assertEqual(bootstrap["pending_intent"]["state"], "awaiting_input")
+        self.assertEqual(bootstrap["pending_intent"]["adapter_id"], "semir-cloud-drive")
+        self.assertEqual(bootstrap["pending_intent"]["missing_inputs"], ["item_codes", "cloud_path"])
+        self.assertEqual(bootstrap["pending_intent"]["params"], {"mode": "current"})
+        self.assertNotIn("cap-pending", json.dumps(bootstrap["pending_intent"], ensure_ascii=False))
+
+    def test_worker_scoped_approval_route_rejects_cross_turn_token(self):
+        pending = self._create_pending_prepared_intent(state="awaiting_approval")
+        other_turn = self.service.create_turn(
+            self.session["session_id"],
+            "other",
+            "auto",
+            self.session["model_ref"],
+        )
+        token = self.service.issue_worker_token(other_turn["turn_id"], process_id="worker-other")["token"]
+        headers = [(b"x-crawshrimp-worker-token", token.encode("utf-8")), (b"content-type", b"application/json")]
+
+        response = self._api_request(
+            "POST",
+            f"/agent/worker/turns/{other_turn['turn_id']}/approvals/{pending['approval']['approval_id']}/decision",
+            {"decision": "reject"},
+            headers=headers,
+        )
+
+        self.assertEqual(response[0], 401)
+        self.assertIn("not bound", json.dumps(response[1], ensure_ascii=False))
 
     def test_public_event_api_normalizes_worker_payload_without_mutating_audit_event(self):
         token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-poison")["token"]

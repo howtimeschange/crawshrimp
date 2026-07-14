@@ -1205,3 +1205,96 @@ test('plan-first broker selects Semir download hit over higher keyword-score upl
   assert.equal(emits.some(event => event.type === 'intent_plan'), true)
   assert.equal(emits.some(event => event.type === 'capability_match'), true)
 })
+
+test('pending awaiting_input routes item code to approval params without scripts_search', async () => {
+  const calls = []
+  const emits = []
+  const provider = {
+    async *stream() {
+      throw new Error('provider must not be called for pending input continuation')
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-pending-input',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [{ name: 'scripts_search', description: 'Search', parameters: { type: 'object' } }],
+      attachments: [],
+      pending_intent: {
+        state: 'awaiting_input',
+        approval_id: 'ap-pending-input',
+        missing_inputs: ['item_codes'],
+      },
+    },
+    provider,
+    gateway: {
+      emit: async event => { emits.push(event) },
+      updateApprovalParamsForTurn: async (turnId, approvalId, params) => {
+        calls.push({ turnId, approvalId, params })
+        return { message: '参数已更新' }
+      },
+      callTool: async toolCall => {
+        throw new Error(`scripts_search must not run for pending continuation: ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-pending-input',
+    messages: [{ role: 'user', content: '208326102205' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(calls, [{
+    turnId: 'turn-pending-input',
+    approvalId: 'ap-pending-input',
+    params: { item_codes: '208326102205' },
+  }])
+  assert.equal(emits.some(event => event.type === 'message_delta'), true)
+})
+
+test('pending awaiting_approval routes continue to approval decision without scripts_search', async () => {
+  const decisions = []
+  const provider = {
+    async *stream() {
+      throw new Error('provider must not be called for pending approval continuation')
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-pending-approval',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [{ name: 'scripts_search', description: 'Search', parameters: { type: 'object' } }],
+      attachments: [],
+      pending_intent: {
+        state: 'awaiting_approval',
+        approval_id: 'ap-pending-approval',
+      },
+    },
+    provider,
+    gateway: {
+      emit: async () => {},
+      decideApprovalForTurn: async (turnId, approvalId, decision) => {
+        decisions.push({ turnId, approvalId, decision })
+        return { message: '已提交确认' }
+      },
+      callTool: async toolCall => {
+        throw new Error(`scripts_search must not run for pending continuation: ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-pending-approval',
+    messages: [{ role: 'user', content: '继续执行' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(decisions, [{
+    turnId: 'turn-pending-approval',
+    approvalId: 'ap-pending-approval',
+    decision: 'allow_once',
+  }])
+})
