@@ -11,6 +11,7 @@ from typing import Callable, Iterable
 import yaml
 
 from core import adapter_loader
+from core.agent.capabilities.capability_atoms import task_to_capability_atom
 from core.agent.policy import task_risk
 from core.agent.store import AgentStore, CapabilityRefInProgress
 from core.models import AdapterManifest
@@ -439,6 +440,7 @@ class ScriptCapabilities:
                 score = score_script_search_match(haystack, term)
                 if score <= 0:
                     continue
+                atom = task_to_capability_atom(adapter, task)
                 scored.append(
                     (
                         score,
@@ -448,6 +450,7 @@ class ScriptCapabilities:
                             "task_id": task_id,
                             "task_name": _task_name(task),
                             "score": score,
+                            "capability_atom": atom,
                         },
                     )
                 )
@@ -473,6 +476,7 @@ class ScriptCapabilities:
                 "task_id": item["task_id"],
                 "task_name": item.get("task_name") or item["task_id"],
                 "score": item.get("score"),
+                "capability_atom": item.get("capability_atom") or {},
             }
             for item in visible
         ]

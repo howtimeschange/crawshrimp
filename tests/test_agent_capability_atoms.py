@@ -1,0 +1,59 @@
+import unittest
+
+from core import adapter_loader
+from core.agent.capabilities.capability_atoms import catalog_capability_atoms, task_to_capability_atom
+
+
+def get_value(obj, key, default=None):
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def find_task(adapter_id: str, task_id: str):
+    for adapter in adapter_loader.scan_all() or []:
+        if str(get_value(adapter, "id") or "") != adapter_id:
+            continue
+        for task in get_value(adapter, "tasks", []) or []:
+            if str(get_value(task, "id") or "") == task_id:
+                return adapter, task
+    raise AssertionError(f"missing task {adapter_id}/{task_id}")
+
+
+class CapabilityAtomTests(unittest.TestCase):
+    def test_semir_download_atom_has_platform_actions_objects_and_inputs(self):
+        adapter, task = find_task("semir-cloud-drive", "batch_image_download")
+        atom = task_to_capability_atom(adapter, task)
+
+        self.assertEqual(atom["capability_id"], "script:semir-cloud-drive/batch_image_download")
+        self.assertIn("semir-cloud-drive", atom["platform_atoms"])
+        self.assertIn("search", atom["action_atoms"])
+        self.assertIn("download", atom["action_atoms"])
+        self.assertIn("item_code", atom["object_atoms"])
+        self.assertIn("image_folder", atom["object_atoms"])
+        required = {item["id"] for item in atom["input_atoms"] if item["required"]}
+        self.assertIn("cloud_path", required)
+        self.assertIn("item_codes", required)
+        self.assertIn("file_folder", [item["type"] for item in atom["output_atoms"]])
+
+    def test_temu_goods_atom_has_export_spreadsheet_shape(self):
+        atoms = catalog_capability_atoms()
+        temu_atoms = [item for item in atoms if item["adapter_id"] == "temu" and item["task_id"] == "goods_data"]
+        self.assertEqual(len(temu_atoms), 1)
+        atom = temu_atoms[0]
+        self.assertIn("temu", atom["platform_atoms"])
+        self.assertIn("export", atom["action_atoms"])
+        self.assertIn("spreadsheet", [item["type"] for item in atom["output_atoms"]])
+
+    def test_catalog_atoms_cover_every_installed_task(self):
+        atoms = catalog_capability_atoms()
+        self.assertGreaterEqual(len(atoms), 60)
+        for atom in atoms:
+            self.assertTrue(atom["capability_id"].startswith("script:"))
+            self.assertTrue(atom["platform_atoms"], atom["capability_id"])
+            self.assertTrue(atom["action_atoms"], atom["capability_id"])
+            self.assertIn(atom["risk"], {"L0", "L1", "L2", "L3"})
+
+
+if __name__ == "__main__":
+    unittest.main()
