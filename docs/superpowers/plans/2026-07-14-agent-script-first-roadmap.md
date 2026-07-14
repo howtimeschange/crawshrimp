@@ -7,7 +7,7 @@
 | 分支 | `codex/agent-browser-workspace` |
 | 主 Spec | [crawshrimp-agent-runtime-design.md](../specs/2026-07-12-crawshrimp-agent-runtime-design.md) |
 | Browser Spec | [crawshrimp-browser-workspace-design.md](../specs/2026-07-12-crawshrimp-browser-workspace-design.md) |
-| 状态 | **产品优先级已由用户锁定；本计划用于分阶段实施与验收** |
+| 状态 | **产品优先级已由用户锁定；P0 完成；P1a（Temu goods_data）+ L0 矩阵自动化完成** |
 
 ---
 
@@ -64,12 +64,12 @@
 ## 2. 分阶段路线图（严格顺序）
 
 ```text
-P0  审批轴纠偏 + 默认 tool 全集（C1+C2）+ 系统提示「脚本优先」
+P0  审批轴纠偏 + 默认 tool 全集（C1+C2）+ 系统提示「脚本优先」   ✅
  ↓
 P1  全量脚本可路由：search → inspect → run → 回传
-     P1a Temu 金路径
-     P1b 森马云盘（semir-cloud-drive）
-     P1c 其余 adapter 矩阵（路由/启动/终态，可抽样深测）
+     P1a Temu 金路径（goods_data）                              ✅ 自动化
+     P1b 森马云盘（semir-cloud-drive）                           下一步
+     P1c 其余 adapter 矩阵（路由/启动/终态，可抽样深测）          L0 ✅；L1 待真机
  ↓
 P2  分析：基于脚本产出 data.* + egress
  ↓

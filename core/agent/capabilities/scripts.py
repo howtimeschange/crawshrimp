@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import re
 import secrets
 from dataclasses import dataclass
 from typing import Callable, Iterable
@@ -262,6 +263,125 @@ def _task_params_schema(task: object) -> list[dict]:
     return result
 
 
+def _task_description(task: object) -> str:
+    if isinstance(task, dict):
+        return str(task.get("description") or "")
+    return str(getattr(task, "description", "") or "")
+
+
+def _task_entry_url(task: object) -> str:
+    if isinstance(task, dict):
+        return str(task.get("entry_url") or "")
+    return str(getattr(task, "entry_url", "") or "")
+
+
+_SEARCH_NOISE_TOKENS = {
+    "的",
+    "了",
+    "在",
+    "和",
+    "与",
+    "把",
+    "将",
+    "请",
+    "帮我",
+    "帮忙",
+    "一下",
+    "导出",
+    "抓取",
+    "运行",
+    "启动",
+    "执行",
+    "脚本",
+    "任务",
+    "数据抓取",
+}
+
+
+def _script_search_haystack(adapter: object, task: object) -> str:
+    task_id = _task_id(task)
+    parts = [
+        _adapter_id(adapter),
+        _adapter_name(adapter),
+        task_id,
+        task_id.replace("_", " "),
+        task_id.replace("_", ""),
+        _task_name(task),
+        _task_description(task),
+        _task_entry_url(task),
+    ]
+    return " ".join(str(part or "") for part in parts).lower()
+
+
+def _tokenize_script_query(query: str) -> list[str]:
+    term = str(query or "").strip().lower()
+    if not term:
+        return []
+    tokens = re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]+", term)
+    cleaned = []
+    for token in tokens:
+        if not token or token in _SEARCH_NOISE_TOKENS:
+            continue
+        if token.isdigit() and len(token) <= 2:
+            continue
+        cleaned.append(token)
+    return cleaned
+
+
+def _token_matches_haystack(haystack: str, token: str) -> bool:
+    needle = str(token or "").strip().lower()
+    if not needle:
+        return False
+    if needle in haystack:
+        return True
+    if len(needle) < 2:
+        return False
+    for word in re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]+", haystack):
+        if len(word) < 2:
+            continue
+        if needle in word or word in needle:
+            return True
+    return False
+
+
+def score_script_search_match(haystack: str, query: str) -> int:
+    """Rank script search hits. Empty query matches everything with score 1."""
+    term = str(query or "").strip().lower()
+    text = str(haystack or "").lower()
+    if not term:
+        return 1
+    if term in text:
+        return 1000 + min(len(term), 100)
+    tokens = _tokenize_script_query(term)
+    if not tokens:
+        return 0
+    hits = [token for token in tokens if _token_matches_haystack(text, token)]
+    if not hits:
+        return 0
+    # Natural-language recall: one solid token is enough; rank by breadth.
+    return len(hits) * 20 + sum(len(token) for token in hits)
+
+
+def list_catalog_task_keys(adapters: list | None = None) -> list[dict]:
+    """Stable full-catalog listing for matrix / canary tests."""
+    source = list(adapters if adapters is not None else (adapter_loader.scan_all() or []))
+    rows = []
+    for adapter in source:
+        adapter_id = _adapter_id(adapter)
+        adapter_name = _adapter_name(adapter)
+        for task in _adapter_tasks(adapter):
+            rows.append(
+                {
+                    "adapter_id": adapter_id,
+                    "adapter_name": adapter_name,
+                    "task_id": _task_id(task),
+                    "task_name": _task_name(task),
+                }
+            )
+    rows.sort(key=lambda item: (item["adapter_id"], item["task_id"]))
+    return rows
+
+
 class ScriptCapabilities:
     def __init__(
         self,
@@ -302,24 +422,31 @@ class ScriptCapabilities:
     def search(self, session_id: str, query: str = "") -> dict:
         adapters = list(self.catalog_provider() or [])
         revision, _snapshots = self._capture_catalog(adapters)
-        term = str(query or "").strip().lower()
-        results = []
+        term = str(query or "").strip()
+        scored: list[tuple[int, dict]] = []
         for adapter in adapters:
             adapter_id = _adapter_id(adapter)
             adapter_name = _adapter_name(adapter)
             for task in _adapter_tasks(adapter):
                 task_id = _task_id(task)
-                haystack = f"{adapter_id} {adapter_name} {task_id} {_task_name(task)}".lower()
-                if term and term not in haystack:
+                haystack = _script_search_haystack(adapter, task)
+                score = score_script_search_match(haystack, term)
+                if score <= 0:
                     continue
-                results.append(
-                    {
-                        "adapter_id": adapter_id,
-                        "adapter_name": adapter_name,
-                        "task_id": task_id,
-                        "task_name": _task_name(task),
-                    }
+                scored.append(
+                    (
+                        score,
+                        {
+                            "adapter_id": adapter_id,
+                            "adapter_name": adapter_name,
+                            "task_id": task_id,
+                            "task_name": _task_name(task),
+                            "score": score,
+                        },
+                    )
                 )
+        scored.sort(key=lambda item: (-item[0], item[1]["adapter_id"], item[1]["task_id"]))
+        results = [item for _score, item in scored]
         token = secrets.token_urlsafe(32)
         result_ids = [f"{item['adapter_id']}:{item['task_id']}" for item in results]
         self.store.save_capability_token(
@@ -330,7 +457,12 @@ class ScriptCapabilities:
             payload={"result_ids": result_ids, "query": query},
             expires_in=600,
         )
-        return {"search_token": token, "catalog_revision": revision, "results": results}
+        return {
+            "search_token": token,
+            "catalog_revision": revision,
+            "results": results,
+            "result_count": len(results),
+        }
 
     def inspect(self, session_id: str, search_token: str, adapter_id: str, task_id: str) -> dict:
         try:
