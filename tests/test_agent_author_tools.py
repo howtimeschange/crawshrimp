@@ -613,6 +613,34 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(task, timeout=1)
         self.assertFalse(self._runtime_adapter_dir("product-recovered-agent").exists())
 
+    async def test_startup_recovery_retries_install_approval_cleanup_before_terminalizing_turn(self):
+        draft = await self._draft_valid_adapter("product-recovery-retry-agent")
+        task, approval = await self._start_install(
+            draft,
+            call_id="call-install-product-recovery-retry",
+            idem="idem-install-product-recovery-retry",
+        )
+
+        with patch.object(
+            self.service,
+            "_terminalize_pending_adapter_install_approvals_for_turn",
+            side_effect=RuntimeError("approval recovery persistence failed"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "approval recovery persistence failed"):
+                await self.service.recover_interrupted_turns()
+
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "awaiting_approval")
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "pending")
+
+        recovered = await self.service.recover_interrupted_turns()
+
+        self.assertEqual([item["turn_id"] for item in recovered], [self.turn["turn_id"]])
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "interrupted")
+        self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "interrupted")
+        with self.assertRaisesRegex(RuntimeError, "backend_restarted"):
+            await asyncio.wait_for(task, timeout=1)
+        self.assertFalse(self._runtime_adapter_dir("product-recovery-retry-agent").exists())
+
 
 class AgentAuthorToolServiceTests(unittest.TestCase):
     def setUp(self):

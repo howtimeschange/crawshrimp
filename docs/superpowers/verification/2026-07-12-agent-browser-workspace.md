@@ -3,13 +3,13 @@
 Worktree: `/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 Branch: `codex/agent-browser-workspace`
 Base observed before work: `7ded89760af6d46c51c229065b2409011b4a8d63`
-Latest product-code HEAD covered by this documentation update: `0fed215b2d9912d883c510c542c85da530b81b8f`
+Inline closure pre-commit HEAD: `474310680254fab1829f3fc380090d781cde11d5`; this documentation update and the recovery fix will advance HEAD, so consumers must read the live final commit.
 Latest incorporated `main`: `95d549527891c377f1d82444c1f22d8736021baa` via merge commit `4bb4d507da0347af893ff9a6c09eae0424b0bba7`.
 Machine: macOS local runner, Asia/Shanghai.
 
 ## G1 Integration Gates
 
-Status: the historical `1dd2ba89` whole-branch G1 gate passed with `0` Critical and `0` Important. The newer `0fed215b` remediation task independently passed Spec and Quality with `0/0/0`; a fresh Codex + Grok whole-branch review and final current-HEAD full verification are still required before renewing the final G1 claim. G2 remains separately blocked as recorded below.
+Status: historical review evidence is retained below. The latest authoritative result is the final “2026-07-13 Inline Closure” section at the end of this file. The user paused subagent/Grok execution, so the final commit did not receive a new dual review; it did receive fresh inline full verification and live Electron acceptance. G2 remains separately blocked.
 
 - PASS: `cd app && npm audit --omit=dev`
   - Output: `found 0 vulnerabilities`
@@ -182,3 +182,43 @@ External G2 blockers remain: real Windows x64 startup/browser/performance/instal
   - `cd app && npm test`: PASS, `432/432`.
   - `git diff --check 65e2c90c..0fed215b`: PASS.
 - Still pending at this checkpoint: fresh dual whole-branch reviews; current final-HEAD full Python and Root Node suites; audit/Vite/Worker/build gates; fresh arm64 directory package, packaged Worker self-test and strict codesign; feasible post-remediation Electron chat/attachment delivery check.
+
+## 2026-07-13 Inline Closure — Authoritative Latest Result
+
+Execution mode: the user explicitly paused subagent and Grok execution. This closure was performed inline by the primary Codex agent. No final dual whole-branch review was run against the final commit; the next-agent prompt in `docs/superpowers/reviews/2026-07-13-agent-browser-workspace-review-prompt.md` is the handoff for that independent review.
+
+### Recovery crash-consistency fix
+
+- RED: a new regression simulated `_terminalize_pending_adapter_install_approvals_for_turn()` persistence failure. The previous order committed the turn as `interrupted` while leaving the Adapter install approval `pending`, so a later startup could no longer enumerate the turn for retry.
+- GREEN: `AgentService.recover_interrupted_turns()` now enumerates active turns and terminalizes pending install approvals before asking the store to atomically recover turn/token state. On approval persistence failure, the turn stays active and the next startup can retry the whole cleanup.
+- Regression: `tests/test_agent_author_tools.py::test_startup_recovery_retries_install_approval_cleanup_before_terminalizing_turn`.
+- Exact expectation maintenance: `tests/test_agent_api.py` includes the existing private bootstrap `input_capabilities={text:true, images:true}` field required by attachment materialization; the field is not a public Renderer DTO.
+
+### Fresh automated verification
+
+- Python full: `873` tests in `45.497s`, `OK (skipped=1)`.
+- Root Node full: `870/870`, fail/cancel/skip `0`.
+- App full: `432/432`, fail/cancel/skip `0`.
+- `npm audit --omit=dev`: `0 vulnerabilities`.
+- Vite: PASS; one existing large-chunk warning remains.
+- Worker: `684621 bytes`; self-test protocol `agent-worker.v1`.
+- Agent build gates: all 8 PASS (`pi-dependencies`, `license-notices`, `secret-scan`, `forbidden-tool-scan`, `asar-config`, `packaged-asar-artifacts`, `size-budgets`, `cjs-self-test`).
+- Fresh arm64 directory package: PASS.
+- Packaged Worker self-test: PASS, protocol `agent-worker.v1`.
+- Strict deep codesign: PASS for `app/dist/mac-arm64/抓虾.app`; identifier `com.crawshrimp.app`, Developer ID/Team ID `yicheng xing (62AR7GLNK3)` / `62AR7GLNK3`.
+- Notarization: NOT RUN; electron-builder explicitly reported that notarization options could not be generated.
+
+### Fresh source Electron acceptance
+
+- The stale Electron/backend processes were stopped; the final source Main was restarted with the isolated worktree runtime. Backend `18765`, managed Chrome `9222`, and Electron debug `9223` were all owned by the current worktree.
+- Native attachment picker: PASS with a safe 22-byte TXT fixture.
+- Preview: `inline-e2e-attachment.txt 文档 · 22 B`.
+- Attachment-only send: PASS. The UI rendered `已发送 1 个附件`; the assistant read `INLINE ATTACHMENT E2E`; the turn reached `任务已完成`; the staged tray cleared.
+- The full post-turn UI tree contained no structured-clone, Fake-IP/forbidden-address, connection, or preload error.
+- Collapsed Browser Workspace: PASS. The conversation rail and composer were bottom-centered; provider/model remained in the footer below the textarea; the attachment action remained available.
+- The safe TXT fixture was deleted after acceptance.
+
+### Final gate split
+
+- G1 source/local merge gate: PASS. No open Critical/Important was found by inline inspection; full tests, builds, local package, signing, and final-source Electron acceptance passed. The final commit is ready to hand to an independent clean-room reviewer and is not pushed or merged.
+- G2 desktop release gate: NOT READY/BLOCKED. Real Windows x64 startup/browser/performance/installer/update/SQLite migration acceptance, macOS notarization, and formal release-asset readback remain outside this machine-local closure.

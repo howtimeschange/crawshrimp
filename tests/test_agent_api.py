@@ -969,6 +969,7 @@ class AgentWorkerApiTests(unittest.TestCase):
                 "networkProfile": "internet",
                 "compat": {"tool_choice_style": "flat_name"},
                 "models": bootstrap["provider"]["models"],
+                "input_capabilities": {"text": True, "images": True},
                 "credentialRef": "credential-1xm",
                 "networkRoute": {
                     "mode": "direct",

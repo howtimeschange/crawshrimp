@@ -6,10 +6,11 @@
 
 - Worktree：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 - Branch：`codex/agent-browser-workspace`
-- 最新产品代码 HEAD：`0fed215b2d9912d883c510c542c85da530b81b8f`（交接文档提交后 HEAD 会前移，必须现场重取）
+- Inline closure 修改前 HEAD：`474310680254fab1829f3fc380090d781cde11d5`；启动恢复修复与交接文档会形成新的提交，因此必须现场重取最终 `HEAD`，不得只审 `47431068` 或更早的 `0fed215b`。
 - 当前记录 `origin/main`：`95d549527891c377f1d82444c1f22d8736021baa`
 - 完整审查包：使用 controller 在 dispatch 时提供的最新绝对路径；如果路径或 HEAD 不一致，运行 Superpowers `review-package "$BASE" HEAD` 重新生成，不得使用旧的 `b6f1b8ab` 包。
 - 改动总结：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace/docs/superpowers/reviews/2026-07-13-agent-browser-workspace-change-summary.md`
+- Closure 方式：用户已暂停 subagent/Grok，上一轮只做了主代理 Inline 自查与验证，没有对最终提交运行 Codex/Grok 双审。你就是最终提交的下一位独立 clean-room reviewer；更早的 PASS/`0/0/0` 只能作为历史线索，不能继承。
 
 先重新执行并记录：
 
@@ -101,6 +102,7 @@ git diff --check "$BASE"..HEAD
 - symlink、TOCTOU、文件类型伪装、20MiB、10 文件、跨 session/turn、terminal cleanup 是否安全。
 - Worker 是否只有 opaque attachment id + bounded inspect，没有 path 或通用 reader。
 - Gateway startup 是否先恢复 prepared intent，再终结残余 `queued/running/awaiting_approval` turn，并在同一恢复语义里撤销 worker token、终结安装审批/waiter、清理终态附件；重复启动必须幂等，持久化异常必须 fail-closed。
+- 特别核验本轮 crash-consistency 修复：pending Adapter 安装审批必须在 turn 被 store 提交为 `interrupted` 之前终结；模拟审批持久化失败后 turn 必须保持 active，使下一次启动还能枚举并完整重试。检查 `core/agent/service.py::recover_interrupted_turns()` 与 `test_startup_recovery_retries_install_approval_cleanup_before_terminalizing_turn`，并判断其他审批/附件清理失败是否还有同类“先消费重试入口”的跨事务缺口。
 - Worker 是否真实识别 Gateway 的 `binary/base64`、`pdf_text`、`spreadsheet_preview`、`metadata_only` 与错误结构，并在首个 provider request 前每个 ref 最多 inspect 一次、后续 tool round 复用同一 materialized messages。
 - 完整大于 64 KiB 的图片是否使用独立 image budget；truncated、非法/noncanonical base64、超单图/超总量图片是否永不进入 image block且有安全省略说明。文本总量必须按 UTF-8 byte ≤256 KiB，图片原始字节总量必须有界，显式 `images:false` 必须优先且不得读取图片内容。
 - XLSX sheet/row/cell/value/name 的本地省略是否统一标记截断；backend raw error、绝对路径、inspect endpoint、token、credential、attachment raw body 不得进入 provider/public output。
@@ -143,9 +145,9 @@ node dist/agent-worker/index.cjs --self-test
 node scripts/agent-build-gates.js
 ```
 
-最近一次较早完整全量基线 `e465772f` 的结果是：Python `851` passed / `1` skipped，Root Node `868/868`，App `405/405`，audit `0`，Vite/Worker/build gates、fresh packaged Worker self-test 与 macOS strict codesign PASS。其后到当前产品代码 `0fed215b` 的 fresh 聚焦门槛包括：审批 Python `55/55`，DTO Node `25/25` + Python `27/27` + 当时 App `408/408`，Provider Python `61/61`，preload/security/navigation `44/44` 与 App `13/13`，live message Node `37/37` + Python `28/28` + focused `32/32` + 当时 App `424/424`，最终审查补强 Python `116/116` + Root/Main `49/49` + Worker materialization `12/12` + 当前 App `432/432`。完整 current-HEAD Python/Root Node/audit/build/package/codesign 仍须在双审及任何有效修复后统一重跑；不得把旧基线或聚焦数量冒充最终全量。
+上一轮 Inline closure 在包含最终未提交修复的工作树上记录了以下 fresh 基线：Python `873`（跳过 `1`）、Root Node `870/870`、App `432/432`、audit `0 vulnerabilities`、Vite PASS（仅已知大 chunk warning）、Worker `684621 bytes` 且 `agent-worker.v1` self-test PASS、8 项 agent build gates PASS、fresh arm64 directory package PASS、包内 Worker self-test PASS、macOS strict codesign PASS。你仍需在现场最终 HEAD 上复跑与你的 verdict 相称的门槛；不要把这些 pre-commit 工作树结果直接替代最终提交验证。
 
-当前 `0fed215b` 仍可引用的最近一次 fresh Electron 证据来自 `d1c978cb`：1XM configured/provider test/model refresh PASS；真实 UI 消息为 1 user、1 assistant、assistant 含 `LIVE-IPC-OK`、3 秒内 completed，页面和控制台均无 clone/Fake-IP/preload/dev-token/连接错误；960×700 收起状态下 rail/composer/workbench 中心均为 `508`、composer bottom gap `18px`、model 在 textarea 下方 footer、附件按钮可用。`d1c978cb..0fed215b` 的 startup/attachment 变更已有自动化任务门槛，但尚未冒充新的 native file-dialog/live-provider 图片验收；macOS 当前会话若仍锁屏，不得声称完成 fresh 原生点击。
+同一 Inline closure 已在 fresh 最终源码 Electron 中完成原生附件点击：TXT 预览为 `文档 · 22 B`，attachment-only turn 出现 `已发送 1 个附件` user 气泡，assistant 读到 `INLINE ATTACHMENT E2E`，turn completed，托盘清空；完整 UI tree 无 structured-clone、Fake-IP、连接或 preload 错误。浏览器预览收起后 rail/composer 底部居中，provider/model 在 textarea 下方 footer。该安全 TXT 已删除。请把这当作需要复核的运行证据，不要用它替代源码审查。
 
 ## 报告格式
 

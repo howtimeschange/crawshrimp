@@ -4,12 +4,13 @@
 
 - 工作区：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 - 分支：`codex/agent-browser-workspace`
-- 最新产品代码 HEAD：`0fed215b2d9912d883c510c542c85da530b81b8f`（本总结提交后 HEAD 会前移，reviewer 必须现场执行 `git rev-parse HEAD`）
+- 本轮 Inline closure 修改前 HEAD：`474310680254fab1829f3fc380090d781cde11d5`；本总结、启动恢复修复与测试会形成新的最终提交，reviewer 必须现场执行 `git rev-parse HEAD`，不能把这里的 pre-commit 快照当成最终 HEAD。
 - 已合入的最新 `origin/main`：`95d549527891c377f1d82444c1f22d8736021baa`
 - main 合并提交：`4bb4d507da0347af893ff9a6c09eae0424b0bba7`
-- 当前产品代码审查范围：`origin/main..0fed215b`，151 commits、202 files、`+52,552/-662`
+- 本轮修改前审查范围：`origin/main..47431068`，152 commits、202 files、`+52,599/-662`；最终审查范围必须从现场 `BASE=$(git merge-base origin/main HEAD)` 到现场 `HEAD` 重新计算。
 - 完整 diff 包：在最终总结提交后，从实际 `BASE=$(git merge-base origin/main HEAD)` 到实际 `HEAD` 重新生成；不得使用旧的 `b6f1b8ab` 包。
 - 当前状态：未 push、未创建 PR、未回合 main。2026-07-13 再次 `git fetch origin main --prune` 后 `origin/main` 仍为 `95d54952` 且已是分支祖先，因此同步仍为 no-op，没有制造空 merge commit。
+- 执行方式：用户已明确暂停 subagent/Grok，最终 closure 改为 Codex 主代理 Inline Execution。本轮没有运行最终 Codex/Grok 双审；下方 review prompt 就是留给下一位独立 agent 的 clean-room 审查入口，不能把更早的 reviewer 结论冒充对最终提交的审查。
 
 两个目录是隔离运行数据，不属于代码，任何 reviewer 或修复 agent 都不得 stage、删除或 `git clean`：
 
@@ -323,42 +324,43 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 - 裁决与计划：`docs/superpowers/reviews/2026-07-13-agent-browser-workspace-final-review-adjudication.md`、`docs/superpowers/plans/2026-07-13-agent-browser-workspace-final-review-remediation.md`。
 - 提交范围：`65e2c90c..0fed215b`。前两次任务审查分别返回 `0/4/0`、`0/2/0` 并触发 RED/GREEN 修复；第三位 fresh reviewer 最终 Spec PASS、Quality PASS、`0 Critical / 0 Important / 0 Minor`。控制器 fresh 复验为 Python `116/116`、Root/Main `49/49`、Worker materialization `12/12`、App `432/432`。
 
+### 3.18 Inline 自查补强：启动恢复的跨事务 crash consistency
+
+**问题**：`AgentService.recover_interrupted_turns()` 原先先调用 store，把 active turn、token 和公开状态提交为 `interrupted`，然后才在另一个持久化步骤终结 pending Adapter 安装审批。若第二步写入失败，turn 已经是终态；下一次启动只枚举 active turn，无法再发现并清理遗留的 pending 安装审批与 waiter。
+
+**根因**：恢复顺序把“可重试枚举条件”提前消费了。两个持久化步骤不是同一事务，但旧实现先提交不可逆的 turn 终态，导致后续审批清理失败时失去重试入口。
+
+**解决**：先通过 `list_active_turns()` 枚举 active turn，并逐一终结 pending Adapter 安装审批；只有全部审批清理成功后，才调用 store 把 turn/token 原子恢复为 `interrupted` 并清理终态附件。审批持久化失败时 turn 保持 active，下一次启动仍能完整重试；成功路径继续保持幂等。
+
+**RED/GREEN**：新增回归先证明旧顺序在模拟审批持久化失败后得到 `turn=interrupted`、`approval=pending`；调整顺序后，同一故障保持 `turn=awaiting_approval`，第二次恢复同时得到 turn/approval `interrupted`，waiter 失败并且 Adapter 目录无副作用。`AgentAuthorInstallApprovalTests` 聚焦套件 `13/13`，最终 Python 全量 `873`、跳过 `1`、失败 `0`。
+
+**改动点**：
+
+- `core/agent/service.py::AgentService.recover_interrupted_turns()`。
+- `tests/test_agent_author_tools.py::test_startup_recovery_retries_install_approval_cleanup_before_terminalizing_turn()`。
+- `tests/test_agent_api.py` 同步 Worker bootstrap 私有 provider 期望，纳入附件 materialization 已存在的 `input_capabilities` 字段，避免精确断言把合法内部字段误报成泄漏。
+
 ## 4. 当前验证证据与待跑门槛
 
-最近一次完整全量基线是在 `HEAD=e465772f`、`origin/main=95d54952` 上重新执行：
+2026-07-13 Inline closure 在包含本轮未提交修复的最终工作树上重新取得以下 fresh 证据；提交后 reviewer 仍需按最终 HEAD 独立复核：
 
-- Python：`851` passed，`1` skipped。
-- 根目录 Node：`868/868` passed。
-- Electron App：`405/405` passed。
-- `npm audit --omit=dev`：`0 vulnerabilities`。
-- Vite production build：PASS（保留已知大 chunk warning）。
-- Agent Worker build + `agent-worker.v1` self-test：PASS。
-- Agent build gates：dependency、license notice、secret、forbidden tool、ASAR、packaged artifacts、size budgets、CJS self-test 全部 PASS。
-- fresh macOS arm64 directory package：PASS；真实 `抓虾.app/Contents/Resources/agent-worker/index.cjs` self-test 返回 `agent-worker.v1`；`codesign --verify --deep --strict` PASS。
-- `git diff --check "$(git merge-base origin/main HEAD)"..HEAD`：PASS。
-- 最新 main 包含关系：`git merge-base --is-ancestor origin/main HEAD` exit `0`。
-- product source/docs tracked 状态 clean；三份受保护的本地 SDD 报告 `.superpowers/sdd/task-1-report.md`、`task-3-report.md`、`task-4-report.md` 保持既有 modified 且排除在本轮提交外；两个受保护运行目录仍未跟踪。
+- Python 全量：`PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py'` → `Ran 873 tests in 45.497s`，`OK (skipped=1)`。
+- 根目录 Node 全量：`node --test --test-reporter=tap tests/*.test.js` → `870/870`，失败/跳过均为 `0`。
+- Electron App 全量：`cd app && npm test` → `432/432`，失败/跳过均为 `0`。
+- 供应链：`cd app && npm audit --omit=dev` → `found 0 vulnerabilities`。
+- Vite production build：PASS；仅保留已知的 `>500 kB` chunk warning，主 JS 约 `2,485.88 kB`、gzip `759.67 kB`。
+- Worker：fresh build 为 `684621 bytes`，自检返回 `agent-worker.v1`。
+- Agent build gates：`pi-dependencies`、`license-notices`、`secret-scan`、`forbidden-tool-scan`、`asar-config`、`packaged-asar-artifacts`、`size-budgets`、`cjs-self-test` 全部 PASS。
+- fresh macOS arm64 directory package：PASS；包内真实 Worker 自检返回 `agent-worker.v1`，打包后再次执行全部 build gates PASS。
+- 签名：`codesign --verify --deep --strict --verbose=2 app/dist/mac-arm64/抓虾.app` PASS；`Identifier=com.crawshrimp.app`，Developer ID/Team ID 为 `yicheng xing (62AR7GLNK3)` / `62AR7GLNK3`。
+- notarization：明确未运行；electron-builder 输出 `skipped macOS notarization`。这仍是 G2 blocker，不能由本地 codesign 替代。
+- 最终源码 Electron：旧混合进程退出后，从当前 worktree 启动 fresh Main/Renderer/Worker；`18765` 后端、`9222` managed Chrome 与 `9223` Electron 调试端口的进程 cwd/owner 均属于当前 worktree。
+- 原生附件现场回归：选择安全 TXT 后预览显示 `inline-e2e-attachment.txt 文档 · 22 B`；attachment-only 发送后出现 user 气泡 `已发送 1 个附件`，模型回复读到 `INLINE ATTACHMENT E2E`，状态为 `任务已完成`，附件托盘清空。完整 UI tree 没有 clone、Fake-IP、连接或 preload 错误；安全测试文件随后已删除。
+- 收起布局现场回归：浏览器预览收起后 conversation rail 与 composer 底部居中；provider/model selector 位于 textarea 下方 footer，附件入口保持可用。
+- main 同步：本轮开始时 fresh fetch 后 `origin/main=95d54952`，且 `git merge-base --is-ancestor origin/main HEAD` 为真，因此同步是 no-op，没有制造空 merge commit。
+- 审查方式：本轮按用户指令仅做 Inline 自查和验证，没有执行最终 Codex/Grok 双审。更早 review 仅是历史证据；最终提交的独立 clean-room review 由同目录 review prompt 交接给下一 agent。
 
-从最终 closure 到当前产品代码 `HEAD=0fed215b` 已有以下 fresh 聚焦证据：
-
-- 审批产品链：Python `55/55`。
-- Approval DTO/UI：Node `25/25`、Python `27/27`、当时 App 全量 `408/408`。
-- Provider global-unicast：Python provider/API `61/61`。
-- Preload fallback：Node preload/security/navigation `25/25`。
-- Root preload 契约：`44/44`；App preload 从 repo root 与 `app/` CWD 都为 `12/12`，sandbox 兼容修复后 App `13/13`。
-- Live message TDD：Node `37/37`、Python `28/28`、focused chat/IPC `32/32`、当时 App 全量 `424/424`。
-- 四任务均经过独立任务 reviewer 的规格/质量双门槛；最终均为 `0 Critical / 0 Important / 0 Minor`。
-- 三项 preload 任务与 live message 任务同样经过 fresh implementer + fresh reviewer；live message 的 controller-only 真实 Electron check 已关闭。
-- 最终审查补强：Python startup/recovery/approval `116/116`、Root/Main start-turn/reducer/navigation `49/49`、Worker 真实附件 schema/预算 `12/12`、App 全量 `432/432`；最终任务 reviewer 双 PASS、`0/0/0`。
-- `git diff --check "$(git merge-base origin/main HEAD)"..HEAD`：PASS；`origin/main` 仍为当前分支祖先。
-
-`0fed215b` 的完整 Python、Root Node、audit、Vite、Worker、build gates、fresh arm64 package、packaged Worker self-test 与 strict codesign 将在本轮 Codex/Grok clean-room 审查及任何有效修复完成后统一重跑。当前 App `432/432` 是 fresh，但不能替代其余尚待执行的 current-HEAD 全量门槛；上述 `e465772f` 全量结果只可作为历史基线。
-
-当前产品代码的 fresh Electron 验收已经确认：1XM credential safe DTO 为 configured、provider test PASS、模型刷新返回 7 个模型；真实消息为 1 user + 1 assistant + completed 且无 clone/Fake-IP/preload/dev-token/连接错误；960×700 收起状态下 conversation rail、composer、workbench 中心点均为 `508`，composer 距底部 `18px`，model selector 位于 footer 且在 textarea 下方，附件按钮可用。原生附件文件对话框因当前 macOS 会话锁屏无法重新人工操作；当前代码的自动化附件矩阵为 PASS，较早同工作区真实附件矩阵也为 PASS，但本总结不把它冒充本次锁屏后的新原生对话框证据。历史证据见：
-
-- `docs/superpowers/verification/2026-07-12-agent-browser-workspace.md`
-- `.superpowers/sdd/clean-room-remediation-live-acceptance.md`
-- `.superpowers/sdd/final-review-fix-report.md`
+G1 结论：当前源码、自动化、构建、打包和本机 Electron 验收门槛 PASS，可作为 source merge candidate 交给下一位独立 reviewer；未发现仍开放的 Critical/Important。G2 结论仍为 NOT READY，见下一节。
 
 ## 5. 尚未完成且不得误报的 G2 门槛
 
@@ -391,6 +393,7 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 16. 生产 Worker 的 `{message_id, role, delta}` 是否经 Gateway public DTO、Main protection 与 reducer 完整保留，同时 token/credential/private material 仍被剥离；每个成功 turn 是否恰好一条 user prompt，失败/重复投影不得产生幽灵或重复消息。
 17. Gateway startup 是否严格按 prepared intent → residual active turn 顺序恢复，并对 `queued/running/awaiting_approval` 撤销 token、终结安装审批与附件；Main create/token/spawn 任一步失败是否保持原错、补偿有界且 cleanup 状态跨 Electron IPC 可见而不泄露 raw `Error.cause`。
 18. Worker 是否消费 Gateway 的真实 `binary/base64`、`pdf_text`、`spreadsheet_preview` 等结构；完整大于 64 KiB 的图片不得套用 text budget，任何截断/非法/超单图/超总量图片不得成为 image block，文本与图片总预算、XLSX 局部省略标记和 text-only 模型行为必须一致。
+19. 启动恢复是否始终先终结 pending Adapter 安装审批、再把 active turn/token 提交为终态；任一审批持久化失败后是否保留 active turn 作为下一次启动的可重试枚举入口，并检查其他跨事务 cleanup 是否存在同类顺序缺口。
 
 ## 7. 审查与修复规则
 
@@ -399,3 +402,4 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 - 外部 reviewer 的结论必须由 Codex 对照源码和可复现实验核验，不能直接采信。
 - 有效 Critical/Important 必须先写失败回归测试，再做最小修复，然后独立复审。
 - G1 与 G2 必须分开给 verdict。
+- 本轮最终 closure 因用户要求采用 Inline Execution，没有新的 Codex/Grok 双审；下一 reviewer 必须对最终 HEAD 独立判断，不能继承历史 `0/0/0`。
