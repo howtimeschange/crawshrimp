@@ -10,7 +10,14 @@ const {
   requirePackagedAppAsar,
   requirePythonBundle,
   requirePythonScriptsBundle,
+  requireProductSkills,
 } = require('./after-pack')
+
+const PRODUCT_SKILL_NAMES = [
+  'crawshrimp-probe-skill',
+  'web-automation-skill',
+  'crawshrimp-adapter-skill',
+]
 
 async function createAsarPackage(sourceDir, asarPath) {
   await asar.createPackage(sourceDir, asarPath)
@@ -109,6 +116,27 @@ test('requirePythonScriptsBundle rejects adapter directories without manifest', 
     assert.throws(
       () => requirePythonScriptsBundle(tmp),
       /missing manifest\.yaml/
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('requireProductSkills fails closed when a packaged product skill is missing', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-resources-'))
+
+  try {
+    const skillsRoot = path.join(tmp, 'python-scripts', 'skills')
+    for (const name of PRODUCT_SKILL_NAMES) {
+      fs.mkdirSync(path.join(skillsRoot, name), { recursive: true })
+      fs.writeFileSync(path.join(skillsRoot, name, 'SKILL.md'), `# ${name}\n`)
+    }
+
+    assert.doesNotThrow(() => requireProductSkills(tmp))
+    fs.rmSync(path.join(skillsRoot, 'web-automation-skill', 'SKILL.md'))
+    assert.throws(
+      () => requireProductSkills(tmp),
+      /product skill missing SKILL\.md: web-automation-skill/i,
     )
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

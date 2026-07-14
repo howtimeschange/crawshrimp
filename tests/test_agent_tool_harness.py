@@ -1,15 +1,27 @@
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
+from core.agent import tool_harness
 from core.agent.tool_harness import (
     build_explore_author_skill,
     build_script_catalog_skill,
     orchestration_system_prompt,
+    packaged_skill_catalog,
     public_tool_definitions,
 )
 from core.agent.tool_registry import build_tool_specs
 
 
 class AgentToolHarnessTests(unittest.TestCase):
+    PRODUCT_SKILL_NAMES = {
+        "crawshrimp-probe-skill",
+        "web-automation-skill",
+        "crawshrimp-adapter-skill",
+    }
+
     def test_public_tools_have_rich_schemas_not_empty_objects(self):
         tools = public_tool_definitions("auto", development_zone=False)
         by_name = {tool["name"]: tool for tool in tools}
@@ -50,6 +62,26 @@ class AgentToolHarnessTests(unittest.TestCase):
             or "web-automation-skill" in skill
             or "crawshrimp-adapter-skill" in skill
         )
+
+    def test_packaged_skill_catalog_is_bounded_and_preferred_over_source_tree(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            resource_root = Path(tmpdir) / "python-scripts"
+            skills_root = resource_root / "skills"
+            for name in self.PRODUCT_SKILL_NAMES:
+                skill_dir = skills_root / name
+                skill_dir.mkdir(parents=True, exist_ok=True)
+                (skill_dir / "SKILL.md").write_text(f"# {name}\n", encoding="utf-8")
+
+            catalog = packaged_skill_catalog(resource_root)
+            self.assertEqual(set(catalog), self.PRODUCT_SKILL_NAMES)
+            self.assertEqual(
+                packaged_skill_catalog(resource_root / "../escape"),
+                {},
+            )
+
+            with patch.dict(os.environ, {"CRAWSHRIMP_PYTHON_SCRIPTS_ROOT": str(resource_root)}):
+                roots = tool_harness._skill_search_roots()
+            self.assertEqual(roots, [skills_root.resolve()])
 
     def test_development_zone_exposes_author_under_cap(self):
         tools = public_tool_definitions("auto", development_zone=True)

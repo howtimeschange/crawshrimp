@@ -52,6 +52,12 @@ const FORBIDDEN_ASAR_ENTRIES = [
   'encrypted_blob',
 ]
 
+const PRODUCT_SKILL_NAMES = [
+  'crawshrimp-probe-skill',
+  'web-automation-skill',
+  'crawshrimp-adapter-skill',
+]
+
 function getPythonExecutable(srcPython, srcKey = '') {
   if (srcKey === 'win-x64') return path.join(srcPython, 'python.exe')
   if (srcKey === 'mac-arm64' || srcKey === 'mac-x64') return path.join(srcPython, 'bin', 'python3')
@@ -126,6 +132,25 @@ function requirePythonScriptsBundle(resourcesPath) {
 
   const adaptersDir = path.join(scriptsDir, 'adapters')
   requireAdapterManifests(adaptersDir)
+  requireProductSkills(resourcesPath)
+}
+
+function requireProductSkills(resourcesPath) {
+  const skillsDir = path.join(resourcesPath, 'python-scripts', 'skills')
+  const missing = PRODUCT_SKILL_NAMES.filter(name => {
+    const skillPath = path.join(skillsDir, name, 'SKILL.md')
+    try {
+      return !fs.statSync(skillPath).isFile()
+    } catch {
+      return true
+    }
+  })
+  if (missing.length) {
+    throw new Error(
+      `[after-pack] bundled product skill missing SKILL.md: ${missing.join(', ')} under ${skillsDir}`
+    )
+  }
+  return PRODUCT_SKILL_NAMES.map(name => path.join(skillsDir, name, 'SKILL.md'))
 }
 
 function requirePackagedAppAsar(resourcesPath) {
@@ -251,6 +276,8 @@ exports.requireAgentWorkerResource = requireAgentWorkerResource
 exports.requirePackagedAppAsar = requirePackagedAppAsar
 exports.requirePythonBundle = requirePythonBundle
 exports.requirePythonScriptsBundle = requirePythonScriptsBundle
+exports.requireProductSkills = requireProductSkills
 exports.REQUIRED_BACKEND_IMPORTS = REQUIRED_BACKEND_IMPORTS
 exports.REQUIRED_ASAR_ENTRIES = REQUIRED_ASAR_ENTRIES
 exports.FORBIDDEN_ASAR_ENTRIES = FORBIDDEN_ASAR_ENTRIES
+exports.PRODUCT_SKILL_NAMES = PRODUCT_SKILL_NAMES

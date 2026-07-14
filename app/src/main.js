@@ -911,6 +911,7 @@ function spawnBackendProcess() {
       CRAWSHRIMP_MAIN_TOKEN: mainToken,
       CRAWSHRIMP_BACKEND_INSTANCE_ID: BACKEND_INSTANCE_ID,
       CRAWSHRIMP_APP_ENV: CLOUD_APPROVAL_APP_ENV,
+      CRAWSHRIMP_PYTHON_SCRIPTS_ROOT: IS_DEV ? '' : scriptsDir,
       ELECTRON_RUN_AS_NODE: '',
       PYTHONPATH: scriptsDir,
     },

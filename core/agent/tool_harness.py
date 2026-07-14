@@ -6,7 +6,20 @@ scripts.search over the full adapter catalog — no per-script tool registration
 
 from __future__ import annotations
 
+import logging
+import os
+from pathlib import Path
+
 from core.agent.tool_registry import ToolSpec, build_tool_specs, wire_name_for
+
+
+logger = logging.getLogger(__name__)
+
+PRODUCT_SKILL_NAMES = (
+    "crawshrimp-probe-skill",
+    "web-automation-skill",
+    "crawshrimp-adapter-skill",
+)
 
 # JSON Schema objects (OpenAI tools parameters). Keep additionalProperties false
 # so models do not invent free-form shell args.
@@ -340,9 +353,42 @@ def build_explore_author_skill(max_chars: int = 6000) -> str:
     return "\n".join(sections)
 
 
-def _skill_search_roots() -> list:
-    from pathlib import Path
+def packaged_skill_catalog(resource_root: Path | str) -> dict[str, Path]:
+    """Return only complete product skills from a packaged python-scripts root."""
+    try:
+        skills_root = Path(resource_root).expanduser().resolve() / "skills"
+    except (OSError, RuntimeError, TypeError):
+        return {}
+    if not skills_root.is_dir():
+        return {}
+    return {
+        name: skill_path
+        for name in PRODUCT_SKILL_NAMES
+        if (skill_path := skills_root / name / "SKILL.md").is_file()
+    }
 
+
+def _packaged_skill_search_roots() -> list[Path] | None:
+    raw_root = str(os.environ.get("CRAWSHRIMP_PYTHON_SCRIPTS_ROOT") or "").strip()
+    if not raw_root:
+        return None
+    try:
+        resource_root = Path(raw_root).expanduser().resolve()
+    except (OSError, RuntimeError):
+        logger.warning("agent packaged skill root is invalid")
+        return []
+    catalog = packaged_skill_catalog(resource_root)
+    missing = [name for name in PRODUCT_SKILL_NAMES if name not in catalog]
+    if missing:
+        logger.warning("agent packaged product skills missing: %s", ", ".join(missing))
+    skills_root = resource_root / "skills"
+    return [skills_root] if skills_root.is_dir() else []
+
+
+def _skill_search_roots() -> list[Path]:
+    packaged_roots = _packaged_skill_search_roots()
+    if packaged_roots is not None:
+        return packaged_roots
     here = Path(__file__).resolve()
     candidates = [
         here.parents[2] / "skills",  # repo_root/skills from core/agent/

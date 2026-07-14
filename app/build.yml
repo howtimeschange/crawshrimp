@@ -88,6 +88,18 @@ extraResources:
       - "!**/notes/**"
       - "!**/.DS_Store"
       - "!**/*.zip"
+  # Product exploration/authoring playbooks. Keep this explicit so developer
+  # skills and local caches never become packaged runtime resources.
+  - from: "../skills"
+    to: python-scripts/skills
+    filter:
+      - "crawshrimp-probe-skill/**"
+      - "web-automation-skill/**"
+      - "crawshrimp-adapter-skill/**"
+      - "!**/.DS_Store"
+      - "!**/__pycache__/**"
+      - "!**/.pytest_cache/**"
+      - "!**/*.pyc"
   # Python interpreter (downloaded by scripts/download-python.sh)
   # Actual copy happens in afterPack hook
 
