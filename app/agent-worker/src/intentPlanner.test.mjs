@@ -1,0 +1,72 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import {
+  collectUserText,
+  parseContinuationDecision,
+  parseTaskIntent,
+} from './intentPlanner.mjs'
+
+test('parseTaskIntent extracts Semir cloud-drive download intent', () => {
+  const intent = parseTaskIntent([
+    { role: 'user', content: '帮我在森马云盘找款号 208326102205，下载这个款的模拍原图和平拍原图两个文件夹' },
+  ])
+
+  assert.equal(intent.goal, '下载森马云盘中指定款号的图片文件夹')
+  assert.deepEqual(intent.platforms, ['semir-cloud-drive'])
+  assert.deepEqual(intent.actions, ['search', 'download'])
+  assert.deepEqual(intent.inputs.item_codes, ['208326102205'])
+  assert.deepEqual(intent.inputs.folder_targets, ['模拍原图', '平拍原图'])
+  assert.deepEqual(intent.missing_inputs, ['cloud_path'])
+  assert.equal(intent.risk.side_effect, 'read_download')
+  assert.equal(intent.requires_clarification, false)
+})
+
+test('parseTaskIntent asks for action when user only sends an item code', () => {
+  const intent = parseTaskIntent([{ role: 'user', content: '208326102205 这个款号' }])
+
+  assert.equal(intent.requires_clarification, true)
+  assert.deepEqual(intent.platforms, [])
+  assert.deepEqual(intent.actions, [])
+  assert.deepEqual(intent.entities[0], { type: 'item_code', values: ['208326102205'], confidence: 0.9 })
+  assert.deepEqual(intent.missing_inputs, ['action'])
+})
+
+test('parseTaskIntent extracts Temu goods export intent', () => {
+  const intent = parseTaskIntent('导出 Temu 近7天商品数据，mode=current')
+
+  assert.deepEqual(intent.platforms, ['temu'])
+  assert.deepEqual(intent.actions, ['export'])
+  assert.equal(intent.inputs.time_range, '近7日')
+  assert.equal(intent.inputs.mode, 'current')
+  assert.equal(intent.outputs[0].type, 'spreadsheet')
+})
+
+test('parseContinuationDecision turns pending input text into params', () => {
+  const decision = parseContinuationDecision('款号是 208326102205', {
+    state: 'awaiting_input',
+    missing_inputs: ['item_codes'],
+  })
+
+  assert.equal(decision.action, 'update_params')
+  assert.deepEqual(decision.params, { item_codes: '208326102205' })
+})
+
+test('parseContinuationDecision turns continue text into approval', () => {
+  const decision = parseContinuationDecision('继续执行', {
+    state: 'awaiting_approval',
+    approval_id: 'ap-1',
+  })
+
+  assert.equal(decision.action, 'decide_approval')
+  assert.equal(decision.decision, 'allow_once')
+})
+
+test('collectUserText accepts mixed message content blocks', () => {
+  const text = collectUserText([
+    { role: 'system', content: 'ignored' },
+    { role: 'user', content: [{ text: '下载' }, { text: '森马云盘' }] },
+  ])
+
+  assert.equal(text, '下载\n森马云盘')
+})
