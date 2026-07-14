@@ -21,6 +21,8 @@ const FORBIDDEN_TOOL_NAMES = new Set([
 const TOOL_ROUND_LIMIT = 12
 const ATTACHMENT_TEXT_LIMIT = 64 * 1024
 const ATTACHMENT_TOTAL_TEXT_LIMIT = 256 * 1024
+const ATTACHMENT_IMAGE_LIMIT = 8 * 1024 * 1024
+const ATTACHMENT_TOTAL_IMAGE_LIMIT = 10 * 1024 * 1024
 
 function normalizeToolName(name) {
   return String(name || '').normalize('NFKC').trim().toLowerCase()
@@ -147,8 +149,9 @@ function utf8Clip(text, maxBytes) {
 }
 
 function safeSheetValue(value) {
-  if (value === undefined || value === null) return ''
-  return String(value).replace(/\s+/g, ' ').slice(0, 120)
+  if (value === undefined || value === null) return { value: '', truncated: false }
+  const normalized = String(value).replace(/\s+/g, ' ')
+  return { value: normalized.slice(0, 120), truncated: normalized.length > 120 }
 }
 
 function spreadsheetText(content) {
@@ -162,19 +165,31 @@ function spreadsheetText(content) {
       truncated: true,
     }
   }
-  const sheets = Array.isArray(content.sheets) ? content.sheets.slice(0, 3) : []
+  const allSheets = Array.isArray(content.sheets) ? content.sheets : []
+  const sheets = allSheets.slice(0, 3)
   const lines = []
+  let locallyTruncated = allSheets.length > sheets.length
   for (const sheet of sheets) {
-    lines.push(`Sheet: ${String(sheet?.name || 'Sheet').slice(0, 80)}`)
-    const rows = Array.isArray(sheet?.rows) ? sheet.rows.slice(0, 20) : []
+    const rawName = String(sheet?.name || 'Sheet')
+    locallyTruncated = locallyTruncated || rawName.length > 80
+    lines.push(`Sheet: ${rawName.slice(0, 80)}`)
+    const allRows = Array.isArray(sheet?.rows) ? sheet.rows : []
+    const rows = allRows.slice(0, 20)
+    locallyTruncated = locallyTruncated || allRows.length > rows.length
     for (const row of rows) {
-      const cells = Array.isArray(row) ? row.slice(0, 10).map(safeSheetValue) : []
+      const allCells = Array.isArray(row) ? row : []
+      const cells = allCells.slice(0, 10).map((value) => {
+        const safe = safeSheetValue(value)
+        locallyTruncated = locallyTruncated || safe.truncated
+        return safe.value
+      })
+      locallyTruncated = locallyTruncated || allCells.length > cells.length
       lines.push(cells.join('\t'))
     }
   }
   return {
     text: lines.join('\n') || '表格预览为空。',
-    truncated: Boolean(content.truncated) || (Array.isArray(content.sheets) && content.sheets.length > sheets.length),
+    truncated: Boolean(content.truncated) || locallyTruncated,
   }
 }
 
@@ -194,7 +209,17 @@ async function materializeAttachmentMessages({ messages, attachments, readAttach
   if (!attachments.length) return Array.isArray(messages) ? messages : []
   const blocks = []
   let totalTextBytes = 0
+  let totalImageBytes = 0
   const allowImages = providerAcceptsImages(provider)
+  const decodedBase64ByteLength = (data) => {
+    const normalized = String(data || '').replace(/\s+/g, '')
+    if (!normalized || normalized.length % 4 === 1 || !/^[A-Za-z0-9+/]*={0,2}$/.test(normalized)) return undefined
+    const decoded = Buffer.from(normalized, 'base64')
+    const recoded = decoded.toString('base64').replace(/=+$/, '')
+    if (recoded !== normalized.replace(/=+$/, '')) return undefined
+    return decoded.length
+  }
+  const isImageAttachment = (attachment) => String(attachment.media_type || '').startsWith('image/')
   const appendTextBlock = (name, body, truncated) => {
     const suffix = truncated ? '\n[内容已截断]' : ''
     const prefix = name ? `附件 ${name}:\n` : '附件:\n'
@@ -219,11 +244,19 @@ async function materializeAttachmentMessages({ messages, attachments, readAttach
   for (const attachment of attachments) {
     const name = attachment.sanitized_name || attachment.attachment_id
     try {
+      if (isImageAttachment(attachment) && !allowImages) {
+        appendTextBlock(name, `图片附件 ${name} 已省略；当前模型不支持图片输入。`, false)
+        continue
+      }
       const remaining = Math.max(0, ATTACHMENT_TOTAL_TEXT_LIMIT - totalTextBytes)
       const fixedTextOverhead = Buffer.byteLength(`附件 ${name}:\n\n[内容已截断]`, 'utf8')
       const readableBudget = remaining > fixedTextOverhead ? remaining - fixedTextOverhead : 0
+      const imageRemaining = Math.max(0, ATTACHMENT_TOTAL_IMAGE_LIMIT - totalImageBytes)
+      const readMaxBytes = isImageAttachment(attachment) && allowImages
+        ? Math.min(attachment.read.max_bytes || ATTACHMENT_IMAGE_LIMIT, ATTACHMENT_IMAGE_LIMIT, imageRemaining, attachment.size || ATTACHMENT_IMAGE_LIMIT)
+        : Math.min(attachment.read.max_bytes || ATTACHMENT_TEXT_LIMIT, ATTACHMENT_TEXT_LIMIT, readableBudget)
       const inspected = await readAttachment(attachment.attachment_id, {
-        maxBytes: Math.min(attachment.read.max_bytes || ATTACHMENT_TEXT_LIMIT, ATTACHMENT_TEXT_LIMIT, readableBudget),
+        maxBytes: readMaxBytes,
       })
       const content = inspected?.content && typeof inspected.content === 'object' ? inspected.content : {}
       const kind = String(content.kind || '')
@@ -233,7 +266,11 @@ async function materializeAttachmentMessages({ messages, attachments, readAttach
         content.data
       const isLegacyImage = kind === 'image' && content.data
       if ((isGatewayImage || isLegacyImage) && allowImages) {
+        if (content.truncated) continue
+        const decodedBytes = decodedBase64ByteLength(content.data)
+        if (decodedBytes === undefined || decodedBytes > readMaxBytes || decodedBytes > imageRemaining) continue
         blocks.push({ type: 'image', data: String(content.data), mimeType: String(content.mimeType || content.mime || attachment.media_type || 'image/png') })
+        totalImageBytes += decodedBytes
         continue
       }
       if ((isGatewayImage || isLegacyImage) && content.data) {

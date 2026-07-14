@@ -35,6 +35,14 @@ function sanitizeDiagnostic(step, error) {
   }
 }
 
+function cleanupStatusMessage(startMessage, diagnostics) {
+  const steps = [...new Set((Array.isArray(diagnostics) ? diagnostics : [])
+    .map(item => String(item?.step || '').replace(/[^A-Za-z0-9_]/g, ''))
+    .filter(Boolean))]
+  const status = steps.length > 0 ? steps.join(',') : 'unknown'
+  return `${String(startMessage || 'start turn failed')}; cleanup incomplete: ${status}`.slice(0, 320)
+}
+
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, Math.max(0, Number(ms || 0) || 0)))
 }
@@ -119,6 +127,9 @@ async function startAgentTurn(deps, sessionId, payload = {}) {
       startError.cleanupDiagnostics = cleanup.diagnostics
       startError.cleanupFailed = !cleanup.interrupted
       startError.operatorVisible = !cleanup.interrupted
+      if (!cleanup.interrupted) {
+        startError.message = cleanupStatusMessage(startError.message, cleanup.diagnostics)
+      }
     }
     throw startError
   }

@@ -3,6 +3,21 @@ import test from 'node:test'
 
 import { createWorkerRuntime, validateBootstrap } from './runtimeAdapter.mjs'
 
+function attachmentRef({ id, turnId = 'turn-1', name, mediaType, size = 16, maxBytes = 1048576, sha = 'a' }) {
+  return {
+    attachment_id: id,
+    turn_id: turnId,
+    sanitized_name: name,
+    media_type: mediaType,
+    size,
+    sha256: sha.repeat(64).slice(0, 64),
+    read: {
+      endpoint: `/agent/worker/turns/${turnId}/attachments/${id}/inspect`,
+      max_bytes: maxBytes,
+    },
+  }
+}
+
 test('validateBootstrap accepts only safe turn-scoped attachment refs without paths', () => {
   const bootstrap = validateBootstrap({
     turnId: 'turn-1',
@@ -108,6 +123,7 @@ test('runtime passes safe attachment metadata and inspect helper but no generic 
 test('runtime materializes supplied attachments once into provider user content blocks across tool rounds', async () => {
   const providerMessages = []
   let inspectCount = 0
+  const imageData = Buffer.from('image bytes').toString('base64')
   const provider = {
     async *stream({ messages, toolResults }) {
       providerMessages.push(messages)
@@ -124,7 +140,7 @@ test('runtime materializes supplied attachments once into provider user content 
       if (attachmentId === 'att_text12345678901234567890') {
         return { content: { kind: 'text', text: 'extracted text body', truncated: false } }
       }
-      return { content: { kind: 'binary', encoding: 'base64', data: 'base64-image-body', truncated: false } }
+      return { content: { kind: 'binary', encoding: 'base64', data: imageData, truncated: false } }
     },
     emit: async () => {},
     callTool: async () => ({ ok: true }),
@@ -176,7 +192,7 @@ test('runtime materializes supplied attachments once into provider user content 
     role: 'user',
     content: [
       { type: 'text', text: '附件 notes.txt:\nextracted text body' },
-      { type: 'image', data: 'base64-image-body', mimeType: 'image/png' },
+      { type: 'image', data: imageData, mimeType: 'image/png' },
     ],
   })
   assert.doesNotMatch(JSON.stringify(providerMessages), /\/Users|inspect|token/)
@@ -184,6 +200,7 @@ test('runtime materializes supplied attachments once into provider user content 
 
 test('runtime maps real Gateway binary image schema only when provider explicitly allows images', async () => {
   const providerMessages = []
+  const imageData = Buffer.from('real gateway image bytes').toString('base64')
   const provider = {
     async *stream({ messages }) {
       providerMessages.push(messages)
@@ -192,7 +209,7 @@ test('runtime maps real Gateway binary image schema only when provider explicitl
   }
   const gateway = {
     inspectAttachment: async () => ({
-      content: { kind: 'binary', encoding: 'base64', data: 'real-gateway-image-bytes', truncated: false },
+      content: { kind: 'binary', encoding: 'base64', data: imageData, truncated: false },
     }),
   }
 
@@ -207,7 +224,7 @@ test('runtime maps real Gateway binary image schema only when provider explicitl
         turn_id: 'turn-vision',
         sanitized_name: 'photo.png',
         media_type: 'image/png',
-        size: 16,
+        size: Buffer.byteLength(Buffer.from(imageData, 'base64')),
         sha256: 'f'.repeat(64),
         read: { endpoint: '/agent/worker/turns/turn-vision/attachments/att_realimage123456789012345/inspect', max_bytes: 1048576 },
       }],
@@ -217,7 +234,7 @@ test('runtime maps real Gateway binary image schema only when provider explicitl
   })
   await visionRuntime.startTurn({ turnId: 'turn-vision', messages: [{ role: 'user', content: '' }] })
   assert.deepEqual(providerMessages.at(-1)[0].content, [
-    { type: 'image', data: 'real-gateway-image-bytes', mimeType: 'image/png' },
+    { type: 'image', data: imageData, mimeType: 'image/png' },
   ])
 
   const textOnlyRuntime = createWorkerRuntime({
@@ -240,6 +257,125 @@ test('runtime maps real Gateway binary image schema only when provider explicitl
     gateway,
   })
   await textOnlyRuntime.startTurn({ turnId: 'turn-text-only', messages: [{ role: 'user', content: '' }] })
+  assert.equal(providerMessages.at(-1)[0].content.some(block => block.type === 'image'), false)
+  assert.match(providerMessages.at(-1)[0].content[0].text, /当前模型不支持图片输入/)
+})
+
+test('runtime forwards complete image bytes above text budget and omits unsafe image payloads before provider request', async () => {
+  const providerMessages = []
+  const inspectCalls = []
+  const oneHundredKiBImage = Buffer.alloc(100 * 1024, 1).toString('base64')
+  const provider = {
+    async *stream({ messages }) {
+      providerMessages.push(messages)
+      yield { type: 'done' }
+    },
+  }
+  const payloads = new Map([
+    ['att_fullimage12345678901234', { kind: 'binary', encoding: 'base64', data: oneHundredKiBImage, truncated: false }],
+    ['att_truncatedimage123456789', { kind: 'binary', encoding: 'base64', data: Buffer.alloc(4).toString('base64'), truncated: true }],
+    ['att_invalidimage12345678901', { kind: 'binary', encoding: 'base64', data: 'not-valid-base64!!', truncated: false }],
+  ])
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-images',
+      provider: { id: '1xm', model: 'gpt-5.6-terra', input_capabilities: { images: true } },
+      credentials: [],
+      tools: [],
+      attachments: [...payloads.keys()].map((id, index) => attachmentRef({
+        id,
+        turnId: 'turn-images',
+        name: ['large.png', 'truncated.png', 'invalid.png'][index],
+        mediaType: 'image/png',
+        size: 100 * 1024,
+        maxBytes: 512 * 1024,
+        sha: String(index + 1),
+      })),
+    },
+    provider,
+    gateway: {
+      inspectAttachment: async (attachmentId, options) => {
+        inspectCalls.push({ attachmentId, maxBytes: options.maxBytes })
+        return { content: payloads.get(attachmentId) }
+      },
+    },
+  })
+
+  await runtime.startTurn({ turnId: 'turn-images', messages: [{ role: 'user', content: '' }] })
+
+  const imageBlocks = providerMessages[0][0].content.filter(block => block.type === 'image')
+  assert.equal(imageBlocks.length, 1)
+  assert.equal(imageBlocks[0].data, oneHundredKiBImage)
+  assert.equal(inspectCalls[0].maxBytes >= 100 * 1024, true)
+  assert.equal(inspectCalls.length, 3)
+  assert.doesNotMatch(JSON.stringify(providerMessages), /not-valid-base64|truncated\.png/)
+})
+
+test('runtime bounds total raw image bytes and skips text-only image reads when image input is disabled', async () => {
+  const providerMessages = []
+  const inspectCalls = []
+  const fiveMiBImage = Buffer.alloc(5 * 1024 * 1024, 2).toString('base64')
+  const provider = {
+    async *stream({ messages }) {
+      providerMessages.push(messages)
+      yield { type: 'done' }
+    },
+  }
+
+  const visionRuntime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-image-total',
+      provider: { id: '1xm', model: 'gpt-5.6-terra', input_capabilities: { images: true } },
+      credentials: [],
+      tools: [],
+      attachments: ['att_totalimage1234567890123', 'att_totalimage2234567890123', 'att_totalimage3234567890123'].map((id, index) => attachmentRef({
+        id,
+        turnId: 'turn-image-total',
+        name: `photo-${index + 1}.png`,
+        mediaType: 'image/png',
+        size: 5 * 1024 * 1024,
+        maxBytes: 8 * 1024 * 1024,
+        sha: String(index + 3),
+      })),
+    },
+    provider,
+    gateway: {
+      inspectAttachment: async (attachmentId, options) => {
+        inspectCalls.push({ attachmentId, maxBytes: options.maxBytes })
+        return { content: { kind: 'binary', encoding: 'base64', data: fiveMiBImage, truncated: false } }
+      },
+    },
+  })
+  await visionRuntime.startTurn({ turnId: 'turn-image-total', messages: [{ role: 'user', content: '' }] })
+  assert.equal(providerMessages[0][0].content.filter(block => block.type === 'image').length, 2)
+  assert.deepEqual(inspectCalls.map(call => call.maxBytes), [5 * 1024 * 1024, 5 * 1024 * 1024, 0])
+
+  const textOnlyRuntime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-image-disabled',
+      provider: { id: 'custom', model: 'vision-name-is-ignored', input_capabilities: { images: false } },
+      credentials: [],
+      tools: [],
+      attachments: [attachmentRef({
+        id: 'att_disabledimage123456789',
+        turnId: 'turn-image-disabled',
+        name: 'danger.png',
+        mediaType: 'image/png',
+        size: 50 * 1024 * 1024,
+        maxBytes: 50 * 1024 * 1024,
+        sha: '6',
+      })],
+    },
+    provider,
+    gateway: {
+      inspectAttachment: async (attachmentId, options) => {
+        inspectCalls.push({ attachmentId, maxBytes: options.maxBytes })
+        return { content: { kind: 'binary', encoding: 'base64', data: fiveMiBImage, truncated: false } }
+      },
+    },
+  })
+  await textOnlyRuntime.startTurn({ turnId: 'turn-image-disabled', messages: [{ role: 'user', content: '' }] })
+  assert.equal(inspectCalls.some(call => call.attachmentId === 'att_disabledimage123456789'), false)
   assert.equal(providerMessages.at(-1)[0].content.some(block => block.type === 'image'), false)
   assert.match(providerMessages.at(-1)[0].content[0].text, /当前模型不支持图片输入/)
 })
@@ -361,4 +497,49 @@ test('runtime enforces UTF-8 byte budgets without half-character clipping or ext
   assert.equal(textBlocks.join('').includes('\uFFFD'), false)
   assert.equal(inspectCalls[1].maxBytes, 0)
   assert.match(textBlocks.join('\n'), /内容已截断|内容已省略/)
+})
+
+test('runtime marks spreadsheet local omissions as truncated for sheets rows cells values and sheet names', async () => {
+  const providerMessages = []
+  const longValue = '值'.repeat(140)
+  const longName = 'SheetName'.repeat(12)
+  const provider = {
+    async *stream({ messages }) {
+      providerMessages.push(messages)
+      yield { type: 'done' }
+    },
+  }
+  const payloads = new Map([
+    ['att_sheetnameomit123456789', [{ name: longName, rows: [['ok']] }]],
+    ['att_sheetrowomit1234567890', [{ name: 'Rows', rows: Array.from({ length: 21 }, (_, index) => [`row-${index}`]) }]],
+    ['att_sheetcellomit123456789', [{ name: 'Cells', rows: [Array.from({ length: 11 }, (_, index) => `cell-${index}`)] }]],
+    ['att_sheetvalueomit12345678', [{ name: 'Values', rows: [[longValue]] }]],
+  ])
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-sheets',
+      provider: { id: 'custom', model: 'text-only', input_capabilities: { images: false } },
+      credentials: [],
+      tools: [],
+      attachments: [...payloads.keys()].map((id, index) => attachmentRef({
+        id,
+        turnId: 'turn-sheets',
+        name: `wide-${index + 1}.xlsx`,
+        mediaType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        sha: String(index + 7),
+      })),
+    },
+    provider,
+    gateway: {
+      inspectAttachment: async (attachmentId) => ({ content: { kind: 'spreadsheet_preview', sheets: payloads.get(attachmentId), truncated: false } }),
+    },
+  })
+
+  await runtime.startTurn({ turnId: 'turn-sheets', messages: [{ role: 'user', content: '' }] })
+
+  const text = providerMessages[0][0].content.map(block => block.text).join('\n')
+  assert.equal((text.match(/\[内容已截断\]/g) || []).length, 4)
+  assert.doesNotMatch(text, /cell-10|row-20/)
+  assert.equal(text.includes(longValue), false)
+  assert.equal(text.includes(longName), false)
 })

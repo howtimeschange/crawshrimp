@@ -156,7 +156,7 @@ test('startAgentTurn preserves original start error and exposes sanitized cleanu
     thrown = error
   }
 
-  assert.equal(thrown.message, 'worker start failed')
+  assert.equal(thrown.message, 'worker start failed; cleanup incomplete: abortTurn,gatewayInterrupt')
   assert.equal(thrown.cleanupFailed, true)
   assert.equal(thrown.cleanupDiagnostics.length, 3)
   assert.deepEqual(fake.calls.filter(call => call[1] === '/agent/turns/turn-cleanup/interrupted').length, 2)
@@ -164,6 +164,36 @@ test('startAgentTurn preserves original start error and exposes sanitized cleanu
   assert.match(serialized, /abortTurn/)
   assert.match(serialized, /gatewayInterrupt/)
   assert.doesNotMatch(serialized, /\/Users|abort-secret|interrupt-secret|runtime|profile/)
+})
+
+test('startAgentTurn keeps cleanup failure visible after structured clone drops custom error props', async () => {
+  const fake = cleanupHarness({
+    abortErrors: [new Error('abort failed /Users/private/profile token=abort-secret-12345678901234567890')],
+    interruptErrors: [
+      new Error('interrupt failed /Users/private/runtime token=interrupt-secret-12345678901234567890'),
+      new Error('interrupt failed again /Users/private/runtime token=interrupt-secret-12345678901234567890'),
+    ],
+  })
+
+  let thrown
+  try {
+    await startAgentTurn({
+      apiCall: fake.apiCall,
+      agentWorkerSupervisor: fake.supervisor,
+      apiPort: 18765,
+      randomUUID: () => 'process-1',
+      cleanupRetryDelayMs: 0,
+    }, 'session-1', { content: 'hello', model: { provider_id: '1xm', model_id: 'gpt' } })
+  } catch (error) {
+    thrown = error
+  }
+
+  const cloned = structuredClone(thrown)
+  assert.equal(cloned.cleanupFailed, undefined)
+  assert.equal(cloned.cleanupDiagnostics, undefined)
+  assert.match(cloned.message, /worker start failed/)
+  assert.match(cloned.message, /cleanup incomplete: abortTurn,gatewayInterrupt/)
+  assert.doesNotMatch(cloned.message, /\/Users|abort-secret|interrupt-secret|runtime|profile|failed again/)
 })
 
 test('startAgentTurn retries transient gateway interrupt cleanup and keeps original start error', async () => {
