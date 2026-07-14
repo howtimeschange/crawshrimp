@@ -16,7 +16,10 @@ _TOOL_HARNESS: dict[str, dict] = {
             "Search ALL installed Crawshrimp adapter scripts/tasks by natural language. "
             "ALWAYS call this first when the user asks to export, scrape, crawl, 抓取, 导出, "
             "or run marketplace/ops automation (Temu, 森马云盘, 天猫, 拼多多, etc.). "
-            "Empty query lists the full catalog."
+            "Returns top hits only (result_count + top_hits); full catalog is not dumped. "
+            "AFTER search: (1) if user only wants discovery → write top hits in chat; "
+            "(2) if user wants to run/export → immediately scripts_inspect then scripts_run. "
+            "Never stop after search with no text and no follow-up tool."
         ),
         "parameters": {
             "type": "object",
@@ -24,7 +27,14 @@ _TOOL_HARNESS: dict[str, dict] = {
                 "query": {
                     "type": "string",
                     "description": "Keywords in Chinese or English, e.g. 'Temu 商品数据 近7日' or '森马 云盘 图片下载'",
-                }
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 12,
+                    "default": 10,
+                    "description": "Max hits to return in results/top_hits (1-12). result_count is always total matches.",
+                },
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -48,8 +58,11 @@ _TOOL_HARNESS: dict[str, dict] = {
     },
     "scripts.run": {
         "description": (
-            "Run a script via the existing Crawshrimp task engine. Requires capability_ref from "
-            "scripts.inspect and params matching the schema. May pause for human approval. "
+            "Run a script via the existing Crawshrimp task engine (inject into managed Chrome). "
+            "Requires capability_ref from scripts.inspect and params matching the schema. "
+            "If params need data tables/config the user has not confirmed, first ask in chat and "
+            "wait for confirmation before calling run. May pause for human approval. "
+            "On success expands the built-in browser preview and attaches result files to chat. "
             "This is the ONLY way to start business scripts — never invent shell/file tools."
         ),
         "parameters": {
@@ -115,7 +128,10 @@ _TOOL_HARNESS: dict[str, dict] = {
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     "data.list_outputs": {
-        "description": "List recent task output artifacts available for analysis.",
+        "description": (
+            "List recent script result files (output_ref) for analysis. Call this when the user "
+            "asks to 分析/汇总/对比 exports, or after scripts_run if you need an output_ref."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -125,7 +141,10 @@ _TOOL_HARNESS: dict[str, dict] = {
         },
     },
     "data.preview_table": {
-        "description": "Preview rows from a prior export (may require approval for business detail).",
+        "description": (
+            "Preview rows from a result file (output_ref). Use as analysis context, then write "
+            "findings in chat as 文案 or structured 分析报告 per user request. May require egress approval."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -137,7 +156,10 @@ _TOOL_HARNESS: dict[str, dict] = {
         },
     },
     "data.summarize_output": {
-        "description": "Summarize fields/row counts of an export (egress policy applies).",
+        "description": (
+            "Summarize fields/row counts of an export (egress policy applies). Good first step "
+            "before a full narrative analysis report in chat."
+        ),
         "parameters": {
             "type": "object",
             "properties": {"output_ref": {"type": "string"}},
@@ -148,7 +170,8 @@ _TOOL_HARNESS: dict[str, dict] = {
     "browser.observe": {
         "description": (
             "Read-only page observation on a bound browser tab when no existing script fits. "
-            "Use after scripts.search finds nothing suitable."
+            "Enter 探查模式: call chrome_ensure_open first, observe, then either one-shot guide "
+            "the user or draft an adapter with author_* tools for solidification."
         ),
         "parameters": {
             "type": "object",
@@ -276,7 +299,114 @@ def build_script_catalog_skill(max_adapters: int = 40, max_tasks_per_adapter: in
     return "\n".join(lines)
 
 
-def orchestration_system_prompt(mode: str, *, include_catalog: bool = True) -> str:
+def build_explore_author_skill(max_chars: int = 6000) -> str:
+    """Package in-repo 抓虾 probe/adapter/web-automation skills for the agent loop.
+
+    Reads skills/*/SKILL.md from the project tree and compresses them into a
+    product-facing playbook that uses Agent tools (not shell harness commands).
+    """
+    roots = _skill_search_roots()
+    sections: list[str] = [
+        "## 探查/编写模式（打包 skill）",
+        "当 scripts_search 无合适命中，或用户明确要「探查 / 写脚本 / 固化 Adapter」时进入本模式。",
+        "交互全程自然语言；用户审查结果后可选择：",
+        "- **单次任务**：完成探查/说明后结束，不安装；",
+        "- **固化为抓虾脚本**：author_draft_adapter → author_validate_adapter → author_install_adapter（需审批）。",
+        "探查工具：chrome_ensure_open → chrome_list_tabs → browser_observe → knowledge_search。",
+        "禁止建议 shell/open/xdg-open；禁止伪造已执行。",
+    ]
+    skill_names = (
+        "crawshrimp-probe-skill",
+        "web-automation-skill",
+        "crawshrimp-adapter-skill",
+    )
+    budget = max(800, int(max_chars or 6000))
+    used = sum(len(line) + 1 for line in sections)
+    for name in skill_names:
+        body = _load_skill_markdown(roots, name)
+        if not body:
+            continue
+        excerpt = _skill_excerpt_for_agent(name, body, max_chars=max(400, (budget - used) // 3))
+        if not excerpt:
+            continue
+        sections.append(excerpt)
+        used += len(excerpt) + 1
+        if used >= budget:
+            break
+    if used <= sum(len(line) + 1 for line in sections[:6]):
+        sections.append(
+            "（仓库 skills 摘要未加载到全文时仍须：先 observe/knowledge，再 draft→validate→install。）"
+        )
+    return "\n".join(sections)
+
+
+def _skill_search_roots() -> list:
+    from pathlib import Path
+
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[2] / "skills",  # repo_root/skills from core/agent/
+        Path.cwd() / "skills",
+    ]
+    roots = []
+    seen = set()
+    for root in candidates:
+        try:
+            resolved = root.resolve()
+        except Exception:
+            continue
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        roots.append(resolved)
+    return roots
+
+
+def _load_skill_markdown(roots: list, skill_name: str) -> str:
+    from pathlib import Path
+
+    for root in roots:
+        path = Path(root) / skill_name / "SKILL.md"
+        try:
+            if path.is_file():
+                return path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return ""
+
+
+def _skill_excerpt_for_agent(skill_name: str, markdown: str, max_chars: int = 1800) -> str:
+    """Turn a SKILL.md into agent-facing guidance without shell-first noise."""
+    text = str(markdown or "")
+    # Drop YAML front matter.
+    if text.startswith("---"):
+        parts = text.split("---", 2)
+        if len(parts) >= 3:
+            text = parts[2]
+    lines_out = [f"### skill:{skill_name}"]
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        stripped = line.strip()
+        if not stripped:
+            continue
+        # Prefer product tools over bash harness snippets.
+        if stripped.startswith("```"):
+            continue
+        if "./venv/" in stripped or "crawshrimp_dev_harness.py" in stripped or "crawshrimp_probe.py" in stripped:
+            continue
+        if stripped.startswith("#"):
+            lines_out.append(stripped.lstrip("# ").strip())
+        elif stripped.startswith(("-", "*", "1.", "2.", "3.", "4.", "5.", "6.", "7.", "8.", "9.")):
+            lines_out.append(stripped)
+        elif len(stripped) < 160:
+            lines_out.append(stripped)
+        if sum(len(item) + 1 for item in lines_out) >= max_chars:
+            break
+    body = "\n".join(lines_out)
+    return body[:max_chars]
+
+
+def orchestration_system_prompt(mode: str, *, include_catalog: bool = True, include_explore_skills: bool = True) -> str:
     from core.agent.policy import normalize_approval_preference
 
     preference = normalize_approval_preference(mode)
@@ -289,17 +419,37 @@ def orchestration_system_prompt(mode: str, *, include_catalog: bool = True) -> s
         "你是抓虾桌面「智能体」编排器，不是通用编程助手。",
         preference_hint,
         "用户 UI 的 auto/ask/manual 只调整审批松紧，不改变你的工具集。",
-        "编排顺序：",
-        "1) 运营/导出/抓取类需求 → 立刻 scripts_search，再 inspect + run；",
-        "2) 现有脚本不够 → browser_observe / knowledge_search；",
-        "3) 只有开发区才考虑 author_* 写新 Adapter。",
+        "",
+        "## 硬性工具闭环（违反即失败）",
+        "- 禁止：只调 scripts_search 后静默结束、无文字、无 inspect/run。",
+        "- 用户说「执行/导出/抓取/跑脚本」→ search 后**必须** scripts_inspect，参数齐则 scripts_run（除非用户明确禁止 run）。",
+        "- 用户说「只搜索/列出脚本/有没有脚本」→ search 后**必须**用文字列出 top 命中（adapter_id/task_id/名称）。",
+        "- 每一轮若调用了 tool，结束后仍要用简短中文向用户汇报结果；不要空完成。",
+        "",
+        "## 三条用户体验流程（必须按判断执行）",
+        "### 流程1 · 已有脚本执行",
+        "1. 用户指令 → 立刻 scripts_search；命中则 **立即** scripts_inspect 读 params schema。",
+        "2. 若 schema 含必填数据表/配置项且用户未提供：在聊天中列出字段请用户确认，**确认后再** scripts_run。",
+        "3. scripts_run 会在**应用内置浏览器预览**中注入执行（不要建议独立 9222/手动 open Chrome）。",
+        "4. 执行完成后结果文件会作为聊天附件下发；向用户说明可打开附件，并可继续流程3分析。",
+        "### 流程2 · 探查/编写（无脚本能力时）",
+        "1. scripts_search 无合适结果 → 进入探查：chrome_ensure_open → browser_observe / knowledge_search。",
+        "2. 用自然语言汇报发现，请用户审查。",
+        "3. 用户选**单次任务**则结束；选**固化脚本**则 author_draft_adapter → validate → install（审批后安装）。",
+        "### 流程3 · 数据分析",
+        "1. 自由调用 data_list_outputs / 使用 scripts_run 返回的 output_ref。",
+        "2. data_preview_table / data_summarize_output 作为上下文，在聊天输出分析文案或结构化报告。",
+        "",
         "绝对不要：建议用户手写 shell、输出 open/xdg-open/start 命令、或声称会用通用爬虫而不调用 tools。",
-        "打开浏览器 / 看页面 → 先 chrome_ensure_open，再 chrome_list_tabs / browser_observe。",
         "若用户问「你会不会用脚本」，回答你会通过 scripts_search 调用项目内 Adapter，然后立即 search。",
-        "成功标准：scripts_run 或 chrome/browser tools 返回可核对结果，而不是空口承诺。",
+        "成功标准：tools 返回可核对结果（run_ref / result_files / observe 摘要）或明确文字命中列表，而不是空口承诺。",
     ]
     if include_catalog:
         catalog = build_script_catalog_skill()
         if catalog:
             parts.append(catalog)
+    if include_explore_skills:
+        explore = build_explore_author_skill()
+        if explore:
+            parts.append(explore)
     return "\n".join(parts)

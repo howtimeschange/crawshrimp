@@ -2474,6 +2474,29 @@ secureHandle('agent:delete-staged-attachment', async (_, sessionId, attachmentId
   }
 })
 
+secureHandle('agent:open-result-file', async (_, sessionId, outputRef) => {
+  const safeSessionId = assertShortText(sessionId, 'sessionId', 160)
+  const safeOutputRef = assertShortText(outputRef, 'outputRef', 200)
+  const payload = await mainApiCall(
+    'POST',
+    `/agent/sessions/${encodeURIComponent(safeSessionId)}/result-files/${encodeURIComponent(safeOutputRef)}/open`,
+  )
+  const filePath = String(payload?.path || '').trim()
+  if (!filePath) {
+    throw new Error('result file path unavailable')
+  }
+  const openError = await shell.openPath(filePath)
+  if (openError) {
+    throw new Error(openError)
+  }
+  // Never return absolute paths to the renderer.
+  return {
+    ok: true,
+    output_ref: String(payload?.output_ref || safeOutputRef),
+    filename: String(payload?.filename || ''),
+  }
+})
+
 secureHandle('agent:cancel-turn', async (_, turnId) => {
   const safeTurnId = assertShortText(turnId, 'turnId', 160)
   return agentWorkerSupervisor.abortTurn(safeTurnId)

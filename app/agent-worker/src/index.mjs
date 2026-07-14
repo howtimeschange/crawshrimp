@@ -46,7 +46,7 @@ function makeProviderFromModels(configuredModels, bootstrap) {
   const model = configuredModels.getModel(bootstrap.provider.id, bootstrap.provider.model)
   if (!model) throw new Error('Selected model is not configured')
   return {
-    async *stream({ messages, tools, toolResults, signal, systemPrompt }) {
+    async *stream({ messages, tools, toolResults, signal, systemPrompt, toolChoice }) {
       // pi-ai only sends tools/systemPrompt from *context*, not from options.
       const context = {
         systemPrompt: String(systemPrompt || '').trim() || undefined,
@@ -58,9 +58,11 @@ function makeProviderFromModels(configuredModels, bootstrap) {
         ],
         tools: Array.isArray(tools) ? tools : [],
       }
+      const choice = toolChoice
+        || (context.tools.length > 0 ? 'auto' : undefined)
       for await (const event of configuredModels.streamSimple(model, context, {
         signal,
-        toolChoice: context.tools.length > 0 ? 'auto' : undefined,
+        toolChoice: choice,
         onPayload: (payload) => adaptProviderPayload(model, payload),
       })) {
         yield event

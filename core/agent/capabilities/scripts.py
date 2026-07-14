@@ -419,7 +419,13 @@ class ScriptCapabilities:
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(body).hexdigest(), snapshots
 
-    def search(self, session_id: str, query: str = "") -> dict:
+    def search(self, session_id: str, query: str = "", limit: int = 10) -> dict:
+        """Search the adapter catalog.
+
+        Full match ids stay on the search_token so inspect can still target any
+        hit; only a short top-N list is returned to the model to keep tool
+        payloads small enough for the next tool round.
+        """
         adapters = list(self.catalog_provider() or [])
         revision, _snapshots = self._capture_catalog(adapters)
         term = str(query or "").strip()
@@ -447,6 +453,9 @@ class ScriptCapabilities:
                 )
         scored.sort(key=lambda item: (-item[0], item[1]["adapter_id"], item[1]["task_id"]))
         results = [item for _score, item in scored]
+        # Keep full ids for inspect; truncate only the model-facing list.
+        safe_limit = max(1, min(int(limit or 10), 12))
+        visible = results[:safe_limit]
         token = secrets.token_urlsafe(32)
         result_ids = [f"{item['adapter_id']}:{item['task_id']}" for item in results]
         self.store.save_capability_token(
@@ -457,11 +466,30 @@ class ScriptCapabilities:
             payload={"result_ids": result_ids, "query": query},
             expires_in=600,
         )
+        top_hits = [
+            {
+                "adapter_id": item["adapter_id"],
+                "adapter_name": item.get("adapter_name") or item["adapter_id"],
+                "task_id": item["task_id"],
+                "task_name": item.get("task_name") or item["task_id"],
+                "score": item.get("score"),
+            }
+            for item in visible
+        ]
         return {
             "search_token": token,
             "catalog_revision": revision,
-            "results": results,
+            "results": visible,
+            "top_hits": top_hits,
             "result_count": len(results),
+            "returned_count": len(visible),
+            "truncated": len(results) > len(visible),
+            "message": (
+                f"共命中 {len(results)} 个任务，已返回 top {len(visible)}。"
+                "接下来：只搜索 → 用文字列出命中；要执行 → scripts_inspect 再 scripts_run。"
+                if results
+                else "未命中脚本。可换关键词再 search，或进入探查/编写模式。"
+            ),
         }
 
     def inspect(self, session_id: str, search_token: str, adapter_id: str, task_id: str) -> dict:

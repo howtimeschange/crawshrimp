@@ -332,6 +332,7 @@ contextBridge.exposeInMainWorld('cs', {
     startTurn: (sessionId, payload) => ipcRenderer.invoke('agent:start-turn', sessionId, payload || {}),
     selectAttachments: sessionId => ipcRenderer.invoke('agent:select-attachments', sessionId),
     deleteStagedAttachment: (sessionId, attachmentId) => ipcRenderer.invoke('agent:delete-staged-attachment', sessionId, attachmentId),
+    openResultFile: (sessionId, outputRef) => ipcRenderer.invoke('agent:open-result-file', sessionId, outputRef),
     cancelTurn: turnId => ipcRenderer.invoke('agent:cancel-turn', turnId),
     listEvents: (turnId, after = 0) => ipcRenderer.invoke('agent:list-events', turnId, after),
     decideApproval: (approvalId, decision) => ipcRenderer.invoke('agent:decide-approval', approvalId, decision),

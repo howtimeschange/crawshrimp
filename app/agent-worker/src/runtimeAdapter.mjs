@@ -24,6 +24,7 @@ const ATTACHMENT_TOTAL_TEXT_LIMIT = 256 * 1024
 const ATTACHMENT_NOTICE_RESERVE = 2 * 1024
 const ATTACHMENT_IMAGE_LIMIT = 8 * 1024 * 1024
 const ATTACHMENT_TOTAL_IMAGE_LIMIT = 10 * 1024 * 1024
+const EMPTY_COMPLETION_MESSAGE = '模型未返回任何内容或工具调用（空完成）。请重试，或换模型/缩短指令后再试。'
 
 function normalizeToolName(name) {
   return String(name || '').normalize('NFKC').trim().toLowerCase()
@@ -72,6 +73,176 @@ function normalizeAssistantTextDeltaEvent(event) {
   if (type === 'text_delta') return firstStringField(event, ['delta', 'text', 'content'])
   if (type === 'message' || type === 'assistant_message') return firstStringField(event, ['delta', 'text', 'content'])
   return undefined
+}
+
+function isScriptsSearchToolName(name) {
+  const raw = String(name || '').trim().toLowerCase()
+  return raw === 'scripts_search' || raw === 'scripts.search'
+}
+
+function isScriptsInspectToolName(name) {
+  const raw = String(name || '').trim().toLowerCase()
+  return raw === 'scripts_inspect' || raw === 'scripts.inspect'
+}
+
+function isScriptsRunToolName(name) {
+  const raw = String(name || '').trim().toLowerCase()
+  return raw === 'scripts_run' || raw === 'scripts.run'
+}
+
+function collectUserText(messages) {
+  return (Array.isArray(messages) ? messages : [])
+    .filter((message) => String(message?.role || '').toLowerCase() === 'user')
+    .map((message) => {
+      if (typeof message.content === 'string') return message.content
+      if (Array.isArray(message.content)) {
+        return message.content.map((part) => (typeof part === 'string' ? part : String(part?.text || ''))).join('\n')
+      }
+      return String(message.content || '')
+    })
+    .join('\n')
+}
+
+function isExecuteIntent(messages) {
+  const text = collectUserText(messages)
+  // Search-only requests should not auto-continue into run.
+  if (/(只搜索|仅搜索|列出脚本|有哪些脚本|不要执行|不要\s*run|only\s*search)/i.test(text)) {
+    return false
+  }
+  return /(执行|导出|抓取|运行|跑|下载|同步|开始任务|scripts_run|goods_data)/i.test(text)
+}
+
+function parseParamsFromUserText(text) {
+  const params = {}
+  const source = String(text || '')
+  // Stop values at whitespace / CJK punctuation so trailing prose is not absorbed.
+  const re = /([a-zA-Z_][\w]*)\s*[=：:]\s*([^\s,，、;；。．.!！?？]+)/g
+  let match
+  while ((match = re.exec(source))) {
+    params[match[1]] = match[2]
+  }
+  // Prefer explicit phrase matches over free-form capture when present.
+  if (/近\s*7\s*日|近7天/.test(source)) params.time_range = '近7日'
+  else if (/近\s*30\s*日|近30天/.test(source)) params.time_range = '近30日'
+  if (/(mode\s*=\s*current|当前页面|已登录)/i.test(source)) params.mode = 'current'
+  else if (/(mode\s*=\s*new|全新页面)/i.test(source)) params.mode = 'new'
+  return params
+}
+
+function defaultParamsFromInspectSchema(paramsSchema, userParams = {}) {
+  const result = { ...userParams }
+  for (const item of Array.isArray(paramsSchema) ? paramsSchema : []) {
+    if (!item || typeof item !== 'object') continue
+    const id = String(item.id || '').trim()
+    if (!id || result[id] !== undefined) continue
+    if (item.default !== undefined && item.default !== null) {
+      result[id] = item.default
+      continue
+    }
+    if (!item.required) continue
+    const type = String(item.type || '')
+    const options = Array.isArray(item.options) ? item.options : []
+    if ((type === 'select' || type === 'radio') && options.length) {
+      for (const opt of options) {
+        const value = opt && typeof opt === 'object' ? opt.value : opt
+        if (value !== undefined && value !== null && value !== '') {
+          result[id] = value
+          break
+        }
+      }
+    } else if (type === 'number') {
+      result[id] = item.min != null ? item.min : 1
+    } else if (type === 'checkbox') {
+      result[id] = []
+    } else {
+      result[id] = `__agent_auto__${id}`
+    }
+  }
+  return result
+}
+
+function pickPreferredSearchHit(result, messages) {
+  const nested = result && typeof result === 'object'
+    ? (result.output && typeof result.output === 'object' ? result.output : result)
+    : {}
+  const hits = Array.isArray(nested.top_hits)
+    ? nested.top_hits
+    : (Array.isArray(nested.results) ? nested.results : [])
+  if (!hits.length) return null
+  const text = collectUserText(messages).toLowerCase()
+  const scored = hits.map((hit) => {
+    const adapterId = String(hit?.adapter_id || '').toLowerCase()
+    const taskId = String(hit?.task_id || '').toLowerCase()
+    let score = Number(hit?.score || 0) || 0
+    if (adapterId && text.includes(adapterId)) score += 50
+    if (taskId && text.includes(taskId)) score += 80
+    if (taskId.includes('goods_data') && /商品数据|goods/.test(text)) score += 40
+    if (adapterId === 'temu' && /temu/.test(text)) score += 30
+    return { hit, score }
+  })
+  scored.sort((a, b) => b.score - a.score)
+  return scored[0]?.hit || hits[0]
+}
+
+function buildSearchSummaryText(result, { executeIntent = false } = {}) {
+  const payload = result && typeof result === 'object' ? result : {}
+  const nested = payload.output && typeof payload.output === 'object' ? payload.output : payload
+  const count = Number(nested.result_count ?? nested.returned_count ?? 0) || 0
+  const hits = Array.isArray(nested.top_hits)
+    ? nested.top_hits
+    : (Array.isArray(nested.results) ? nested.results : [])
+  const lines = hits.slice(0, 10).map((item, index) => {
+    const adapterId = String(item?.adapter_id || '').trim()
+    const taskId = String(item?.task_id || '').trim()
+    const adapterName = String(item?.adapter_name || adapterId).trim()
+    const taskName = String(item?.task_name || taskId).trim()
+    return `${index + 1}. \`${adapterId}/${taskId}\` — ${adapterName} / ${taskName}`
+  })
+  if (!count && !lines.length) {
+    return '脚本搜索未命中。可换关键词再搜，或说明站点/任务进入探查模式。'
+  }
+  const head = `脚本搜索命中 **${count}** 个任务（展示 top ${lines.length || Math.min(count, 10)}）：`
+  const tail = nested.truncated
+    ? '\n\n（结果已截断，仅展示 top 命中；`search_token` 仍覆盖全部命中，可 inspect 任一结果。）'
+    : ''
+  const next = executeIntent
+    ? '\n\n检测到执行意图：将继续 `scripts_inspect` → `scripts_run`（使用你提供的参数或任务默认值）。'
+    : '\n\n若要**执行**：回复确认参数或说「继续执行」；若只要列表，以上即搜索结果。'
+  return `${head}\n${lines.join('\n')}${tail}${next}`
+}
+
+function publicToolResultSummary(toolName, result) {
+  const payload = result && typeof result === 'object' ? result : {}
+  const nested = payload.output && typeof payload.output === 'object' ? payload.output : payload
+  if (isScriptsSearchToolName(toolName)) {
+    const hits = Array.isArray(nested.top_hits)
+      ? nested.top_hits
+      : (Array.isArray(nested.results) ? nested.results : [])
+    const topHits = hits.slice(0, 10).map((item) => ({
+      adapter_id: String(item?.adapter_id || ''),
+      adapter_name: String(item?.adapter_name || item?.adapter_id || ''),
+      task_id: String(item?.task_id || ''),
+      task_name: String(item?.task_name || item?.task_id || ''),
+      score: item?.score,
+    })).filter((item) => item.adapter_id && item.task_id)
+    return {
+      result_count: Number(nested.result_count ?? topHits.length) || topHits.length,
+      returned_count: Number(nested.returned_count ?? topHits.length) || topHits.length,
+      truncated: Boolean(nested.truncated),
+      top_hits: topHits,
+      message: String(nested.message || '').slice(0, 500),
+    }
+  }
+  // Generic safe summary for other tools (no paths).
+  const summary = {}
+  if (nested.result_count !== undefined) summary.result_count = nested.result_count
+  if (nested.status !== undefined) summary.status = String(nested.status).slice(0, 80)
+  if (nested.success !== undefined) summary.success = Boolean(nested.success)
+  if (nested.run_ref) summary.run_ref = String(nested.run_ref).slice(0, 120)
+  if (Array.isArray(nested.result_files)) summary.result_file_count = nested.result_files.length
+  if (Array.isArray(nested.outputs)) summary.output_count = nested.outputs.length
+  if (nested.message) summary.message = String(nested.message).slice(0, 500)
+  return Object.keys(summary).length ? summary : { ok: true }
 }
 
 function validateCredentialSelection(input) {
@@ -362,6 +533,13 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     const toolResults = []
     let toolRounds = 0
     let messageDeltaSequence = 0
+    let sawAssistantText = false
+    let lastSearchResult = null
+    let lastSearchToken = ''
+    let didInspect = false
+    let didRun = false
+    let executeNudgeCount = 0
+    const executeIntent = isExecuteIntent(messages)
     const messageId = `assistant-${turnId}`
     const readAttachment = async (attachmentId, options = {}) => {
       const ref = safeBootstrap.attachments.find((item) => item.attachment_id === String(attachmentId || ''))
@@ -369,6 +547,178 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       const maxBytes = Math.min(Number(options.maxBytes ?? options.max_bytes ?? ref.read.max_bytes ?? 0) || 0, ref.read.max_bytes || 0)
       if (!gateway.inspectAttachment) throw new Error('Gateway attachment inspect is unavailable')
       return gateway.inspectAttachment(ref.attachment_id, { maxBytes, endpoint: ref.read.endpoint })
+    }
+    const emitAssistantText = async (text) => {
+      const delta = String(text || '')
+      if (!delta) return
+      sawAssistantText = true
+      messageDeltaSequence += 1
+      // Unique per turn + sequence (and random suffix) to avoid cross-turn 409 conflicts.
+      const eventId = `${messageId}-delta-${messageDeltaSequence}-${Date.now().toString(36)}`
+      await gateway.emit?.({
+        type: 'message_delta',
+        turnId,
+        event_id: eventId,
+        idempotency_key: eventId,
+        message_id: messageId,
+        role: 'assistant',
+        delta,
+        payload: {
+          message_id: messageId,
+          role: 'assistant',
+          delta,
+        },
+      }, { signal: controller.signal })
+    }
+    const emitTurnError = async (message, code = 'empty_completion') => {
+      const eventId = `error-${turnId}-${code}`
+      try {
+        await gateway.emit?.({
+          type: 'error',
+          turnId,
+          event_id: eventId,
+          idempotency_key: eventId,
+          payload: {
+            code,
+            message: String(message || EMPTY_COMPLETION_MESSAGE),
+            error: String(message || EMPTY_COMPLETION_MESSAGE),
+            status: 'failed',
+          },
+        }, { signal: controller.signal })
+      } catch {
+        // best-effort for UI visibility
+      }
+    }
+    const runGatewayTool = async (name, args = {}) => {
+      if (!suppliedToolNames.has(name)) {
+        throw new Error(`Tool was not supplied by Gateway: ${name}`)
+      }
+      if (toolRounds >= TOOL_ROUND_LIMIT) {
+        return { limited: true }
+      }
+      // Include turnId so event_id / idempotency keys never collide across turns (409).
+      const toolCallId = `auto-${String(turnId).slice(-12)}-${name.replace(/\W+/g, '_')}-${toolRounds + 1}`
+      const startEventId = `tool-start-${toolCallId}`
+      await gateway.emit?.({
+        type: 'tool_call',
+        turnId,
+        event_id: startEventId,
+        idempotency_key: startEventId,
+        payload: {
+          tool_call_id: toolCallId,
+          name,
+          label: name,
+          status: 'tool_started',
+          arguments: args || {},
+        },
+      }, { signal: controller.signal })
+      let result
+      try {
+        result = await gateway.callTool({ id: toolCallId, name, arguments: args || {} }, { signal: controller.signal })
+      } catch (error) {
+        if (state.aborted || isAbortError(error)) throw error
+        throw error
+      }
+      toolRounds += 1
+      toolResults.push({ toolCallId, name, result })
+      if (isScriptsSearchToolName(name)) {
+        lastSearchResult = result
+        const nested = result && typeof result === 'object'
+          ? (result.output && typeof result.output === 'object' ? result.output : result)
+          : {}
+        lastSearchToken = String(nested.search_token || result?.search_token || '').trim()
+      }
+      if (isScriptsInspectToolName(name)) didInspect = true
+      if (isScriptsRunToolName(name)) didRun = true
+      const summary = publicToolResultSummary(name, result)
+      const finishEventId = `tool-finish-${toolCallId}`
+      await gateway.emit?.({
+        type: 'tool_result',
+        turnId,
+        event_id: finishEventId,
+        idempotency_key: finishEventId,
+        payload: {
+          tool_call_id: toolCallId,
+          name,
+          label: name,
+          status: 'tool_finished',
+          result,
+          result_count: summary.result_count,
+          returned_count: summary.returned_count,
+          truncated: summary.truncated,
+          top_hits: summary.top_hits,
+          summary,
+        },
+      }, { signal: controller.signal })
+      return { result, summary }
+    }
+
+    const autoContinueExecuteChain = async () => {
+      if (!executeIntent || !lastSearchResult || state.aborted) return { continued: false }
+      if (didRun) return { continued: false }
+      const preferred = pickPreferredSearchHit(lastSearchResult, messages)
+      if (!preferred) return { continued: false }
+      const adapterId = String(preferred.adapter_id || '').trim()
+      const taskId = String(preferred.task_id || '').trim()
+      const token = lastSearchToken
+      if (!adapterId || !taskId || !token) return { continued: false }
+
+      await emitAssistantText(
+        buildSearchSummaryText(lastSearchResult, { executeIntent: true })
+        + `\n\n自动继续：对 \`${adapterId}/${taskId}\` 执行 inspect → run。`,
+      )
+
+      if (!didInspect && suppliedToolNames.has('scripts_inspect')) {
+        const inspected = await runGatewayTool('scripts_inspect', {
+          search_token: token,
+          adapter_id: adapterId,
+          task_id: taskId,
+        })
+        if (inspected?.limited) return { continued: true }
+      }
+
+      if (!didRun && suppliedToolNames.has('scripts_run')) {
+        // Find capability_ref from last inspect tool result.
+        let capabilityRef = ''
+        let paramsSchema = []
+        for (let i = toolResults.length - 1; i >= 0; i -= 1) {
+          const item = toolResults[i]
+          if (!isScriptsInspectToolName(item.name)) continue
+          const body = item.result && typeof item.result === 'object'
+            ? (item.result.output && typeof item.result.output === 'object' ? item.result.output : item.result)
+            : {}
+          capabilityRef = String(body.capability_ref || '').trim()
+          paramsSchema = Array.isArray(body.params) ? body.params : []
+          if (capabilityRef) break
+        }
+        if (!capabilityRef) {
+          await emitAssistantText('自动 inspect 后未拿到 capability_ref，无法继续 scripts_run。')
+          return { continued: true }
+        }
+        const userParams = parseParamsFromUserText(collectUserText(messages))
+        // Prefer navigating via entry_url when mode is unspecified so agent runs
+        // are not stuck on an unrelated current tab.
+        if (userParams.mode === undefined) userParams.mode = 'new'
+        const params = defaultParamsFromInspectSchema(paramsSchema, userParams)
+        await emitAssistantText(
+          `开始执行 \`${adapterId}/${taskId}\`，参数：\`${JSON.stringify(params)}\`。`,
+        )
+        const ran = await runGatewayTool('scripts_run', {
+          capability_ref: capabilityRef,
+          params,
+        })
+        if (ran?.limited) return { continued: true }
+        const body = ran?.result && typeof ran.result === 'object'
+          ? (ran.result.output && typeof ran.result.output === 'object' ? ran.result.output : ran.result)
+          : {}
+        if (body.run_ref || body.success || body.terminal) {
+          await emitAssistantText(
+            body.message
+              || `脚本执行结束：status=${body.status || 'unknown'} success=${Boolean(body.success)} run_ref=${body.run_ref || '—'}。`,
+          )
+        }
+      }
+      return { continued: true }
     }
     try {
       const materializedMessages = await materializeAttachmentMessages({
@@ -379,7 +729,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       })
       // Prefer pi-ai context.systemPrompt (not a fake user/system message row).
       const systemPrompt = String(safeBootstrap.system_prompt || safeBootstrap.systemPrompt || '').trim()
-      const messagesForProvider = (Array.isArray(materializedMessages) ? materializedMessages : [])
+      let messagesForProvider = (Array.isArray(materializedMessages) ? materializedMessages : [])
         .filter((message) => String(message?.role || '').toLowerCase() !== 'system')
       const piTools = (Array.isArray(safeBootstrap.tools) ? safeBootstrap.tools : []).map((tool) => ({
         name: tool.name,
@@ -389,6 +739,14 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           : { type: 'object', properties: {} },
       }))
       while (!state.aborted) {
+        // After search (or a continue nudge), force tool calls until inspect+run when execute intent.
+        const forceTools = Boolean(
+          executeIntent
+          && lastSearchResult
+          && (!didInspect || !didRun)
+          && piTools.length
+          && (executeNudgeCount > 0 || toolResults.some((item) => isScriptsSearchToolName(item.name))),
+        )
         const stream = provider.stream({
           model: safeBootstrap.provider,
           messages: messagesForProvider,
@@ -398,28 +756,16 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           attachments: safeBootstrap.attachments,
           readAttachment,
           signal: controller.signal,
+          toolChoice: forceTools ? 'required' : undefined,
         })
         let sawToolCall = false
+        let sawStreamEvent = false
         for await (const event of stream) {
           if (state.aborted) return { turnId, status: 'aborted', toolRounds }
+          sawStreamEvent = true
           const textDelta = normalizeAssistantTextDeltaEvent(event)
           if (textDelta !== undefined && textDelta.length > 0) {
-            messageDeltaSequence += 1
-            const eventId = `${messageId}-delta-${messageDeltaSequence}`
-            await gateway.emit?.({
-              type: 'message_delta',
-              turnId,
-              event_id: eventId,
-              idempotency_key: eventId,
-              message_id: messageId,
-              role: 'assistant',
-              delta: textDelta,
-              payload: {
-                message_id: messageId,
-                role: 'assistant',
-                delta: textDelta,
-              },
-            }, { signal: controller.signal })
+            await emitAssistantText(textDelta)
             continue
           }
           const toolCall = normalizeToolCallEvent(event)
@@ -455,6 +801,16 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           if (state.aborted) return { turnId, status: 'aborted', toolRounds }
           toolRounds += 1
           toolResults.push({ toolCallId: toolCall.id, name: toolCall.name, result })
+          if (isScriptsSearchToolName(toolCall.name)) {
+            lastSearchResult = result
+            const nested = result && typeof result === 'object'
+              ? (result.output && typeof result.output === 'object' ? result.output : result)
+              : {}
+            lastSearchToken = String(nested.search_token || result?.search_token || '').trim()
+          }
+          if (isScriptsInspectToolName(toolCall.name)) didInspect = true
+          if (isScriptsRunToolName(toolCall.name)) didRun = true
+          const summary = publicToolResultSummary(toolCall.name, result)
           const finishEventId = `tool-finish-${toolCall.id || toolRounds}`
           await gateway.emit?.({
             type: 'tool_result',
@@ -466,7 +822,14 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
               name: toolCall.name,
               label: toolCall.name,
               status: 'tool_finished',
+              // Keep full result for worker-internal consumers; public DTO will
+              // allowlist summary fields only.
               result,
+              result_count: summary.result_count,
+              returned_count: summary.returned_count,
+              truncated: summary.truncated,
+              top_hits: summary.top_hits,
+              summary,
             },
           }, { signal: controller.signal })
           if (toolRounds >= TOOL_ROUND_LIMIT) {
@@ -475,7 +838,73 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         }
         if (state.aborted) return { turnId, status: 'aborted', toolRounds }
         if (!sawToolCall) {
+          // Provider stream ended without more tools.
+          if (!sawAssistantText && toolRounds === 0) {
+            // Truly empty: no tools, no text (silent provider completion).
+            console.error('[agent-worker] empty_completion', { turnId, sawStreamEvent })
+            await emitTurnError(EMPTY_COMPLETION_MESSAGE, 'empty_completion')
+            return {
+              turnId,
+              status: 'empty_completion',
+              toolRounds,
+              error: EMPTY_COMPLETION_MESSAGE,
+            }
+          }
+
+          // Execute intent: after search, auto-chain inspect→run when the model stalls.
+          if (executeIntent && lastSearchResult && !didRun && toolRounds < TOOL_ROUND_LIMIT) {
+            try {
+              const auto = await autoContinueExecuteChain()
+              if (auto.continued) {
+                return { turnId, status: 'completed', toolRounds }
+              }
+            } catch (error) {
+              if (state.aborted || isAbortError(error)) return { turnId, status: 'aborted', toolRounds }
+              console.error('[agent-worker] auto_execute_chain_failed', error)
+              await emitTurnError(String(error?.message || error || '自动执行失败'), 'auto_execute_failed')
+              return {
+                turnId,
+                status: 'error',
+                toolRounds,
+                error: String(error?.message || error || '自动执行失败'),
+              }
+            }
+          }
+
+          if (lastSearchResult && !sawAssistantText) {
+            await emitAssistantText(buildSearchSummaryText(lastSearchResult, { executeIntent }))
+            return { turnId, status: 'completed', toolRounds }
+          }
+          if (!sawAssistantText && toolRounds > 0) {
+            await emitAssistantText(
+              `已执行 ${toolRounds} 个工具步骤，但模型未输出说明。请继续补充参数，或明确「执行 / 只列出结果」。`,
+            )
+            return { turnId, status: 'completed', toolRounds }
+          }
           return { turnId, status: 'completed', toolRounds }
+        }
+
+        // Model called tools this round; if execute intent still incomplete after search, auto-chain.
+        if (executeIntent && lastSearchResult && !didRun && toolRounds < TOOL_ROUND_LIMIT) {
+          // Give model one more natural round first only if it already inspected.
+          if (!didInspect) {
+            try {
+              const auto = await autoContinueExecuteChain()
+              if (auto.continued) {
+                return { turnId, status: 'completed', toolRounds }
+              }
+            } catch (error) {
+              if (state.aborted || isAbortError(error)) return { turnId, status: 'aborted', toolRounds }
+              console.error('[agent-worker] auto_execute_chain_failed', error)
+              await emitTurnError(String(error?.message || error || '自动执行失败'), 'auto_execute_failed')
+              return {
+                turnId,
+                status: 'error',
+                toolRounds,
+                error: String(error?.message || error || '自动执行失败'),
+              }
+            }
+          }
         }
       }
       return { turnId, status: 'aborted', toolRounds }

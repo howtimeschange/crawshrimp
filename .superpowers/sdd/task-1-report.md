@@ -128,3 +128,129 @@ Result:
 - `app/scripts/agent-build-gates.test.js`: fixture uses the valid FileSet; added invalid glob-in-`from` regression.
 
 Fix commit SHA: eb5dc8ea (`fix(agent): align worker extraResource fileset`)
+
+## Agent Approval Route Closure
+
+STATUS: DONE
+
+### Initial Closure Commit
+
+- Commit: `422cb2cc fix(agent): route install decisions through service`
+- Summary: product approval route delegated all decisions through `AgentService.decide_approval`; product-route tests covered `allow_once`, `reject`, and `allow_session` for `author.install_adapter`.
+
+### Review Fix RED
+
+Command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approvals.AgentApprovalTests.test_http_decision_accepts_allow_session -v
+```
+
+Output:
+
+```text
+test_http_decision_accepts_allow_session (tests.test_agent_approvals.AgentApprovalTests.test_http_decision_accepts_allow_session) ... FAIL
+
+======================================================================
+FAIL: test_http_decision_accepts_allow_session (tests.test_agent_approvals.AgentApprovalTests.test_http_decision_accepts_allow_session)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace/tests/test_agent_approvals.py", line 556, in test_http_decision_accepts_allow_session
+    self.assertEqual(
+AssertionError: {'app[53 chars]', 'session_id': 'session-587ad0d771324360b4e2[842 chars]:00'} != {'app[53 chars]', 'state': 'approved', 'decision': 'allow_ses[149 chars]all'}
+Diff is 1222 characters long. Set self.maxDiff to None to see it.
+
+----------------------------------------------------------------------
+Ran 1 test in 0.185s
+
+FAILED (failures=1)
+```
+
+Why expected:
+
+- After route unification, generic non-prepared/non-`author.install_adapter` approvals were delegated to `AgentService.decide_approval`.
+- The generic branch returned the raw `ApprovalService.decide(...)` row, exposing private approval fields over the public HTTP route instead of the former route DTO.
+
+### Review Fix GREEN
+
+Generic public-contract command:
+
+```bash
+PYTHONPATH=. python3 -m unittest tests.test_agent_approvals.AgentApprovalTests.test_http_decision_accepts_allow_session -v
+```
+
+Output:
+
+```text
+test_http_decision_accepts_allow_session (tests.test_agent_approvals.AgentApprovalTests.test_http_decision_accepts_allow_session) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.143s
+
+OK
+```
+
+Product-route clean-output command:
+
+```bash
+PYTHONPATH=. python3 -m unittest \
+  tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_product_route_allow_once_wakes_install_waiter \
+  tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_product_route_reject_fails_install_waiter \
+  tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_product_route_rejects_allow_session -v
+```
+
+Output:
+
+```text
+test_product_route_allow_once_wakes_install_waiter (tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_product_route_allow_once_wakes_install_waiter) ... ok
+test_product_route_reject_fails_install_waiter (tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_product_route_reject_fails_install_waiter) ... ok
+test_product_route_rejects_allow_session (tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_product_route_rejects_allow_session) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.167s
+
+OK
+```
+
+Focused approval suite command:
+
+```bash
+PYTHONPATH=. python3 -m unittest \
+  tests.test_agent_author_tools.AgentAuthorInstallApprovalTests \
+  tests.test_agent_approvals \
+  tests.test_agent_approval_orchestration -v
+```
+
+Output:
+
+```text
+Ran 55 tests in 2.702s
+
+OK
+```
+
+Whitespace check:
+
+```bash
+git diff --check -- core/agent/service.py tests/test_agent_approvals.py tests/test_agent_author_tools.py .superpowers/sdd/task-1-report.md
+```
+
+Result: exit 0, no output.
+
+### Review Fix Changes
+
+- `core/agent/service.py`: generic approval decisions still use `ApprovalService.decide(...)`, but now return `AgentService._public_approval_decision_payload(...)`; the public DTO includes `scope` to preserve the previous route-compatible shape.
+- `tests/test_agent_approvals.py`: `test_http_decision_accepts_allow_session` now asserts the exact public decision payload and rejects private fields including `args_hash`, `artifact_hash`, `nonce`, browser binding/generation fields, runtime generation, and target generation.
+- `tests/test_agent_author_tools.py`: caches `core.api_server` in setup and imports `HTTPException` outside the pending waiter section, removing the asyncio slow-task diagnostic from the three product-route tests.
+
+### Review Fix Self-Review
+
+- API route remains delegated solely to `AgentService.decide_approval`.
+- Generic public HTTP decisions no longer expose raw approval rows or private binding/hash/nonce fields.
+- `author.install_adapter` behavior remains service-owned: dev-zone-only execution setup unchanged, copy-only install unchanged, exact artifact hash consumption unchanged, no-overwrite behavior unchanged, and `allow_session` remains rejected.
+- Prepared approval behavior remains covered by `tests.test_agent_approval_orchestration`.
+- The focused approval suite and product-route tests now pass with clean output.
+- No Agent Key/provider credential was read, printed, logged, or reported.
+- `.crawshrimp-dev-agent-browser/` and `.electron-user-data-agent-browser/` were not edited, deleted, staged, or cleaned.
+
+Review fix commit SHA: `4b93747e fix(agent): keep generic decisions public`

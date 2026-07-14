@@ -7,7 +7,7 @@
 | 分支 | `codex/agent-browser-workspace` |
 | 主 Spec | [crawshrimp-agent-runtime-design.md](../specs/2026-07-12-crawshrimp-agent-runtime-design.md) |
 | Browser Spec | [crawshrimp-browser-workspace-design.md](../specs/2026-07-12-crawshrimp-browser-workspace-design.md) |
-| 状态 | **产品优先级已由用户锁定；P0 完成；P1a（Temu goods_data）+ L0 矩阵自动化完成** |
+| 状态 | **产品优先级已由用户锁定；P0 完成；全仓 66 tasks L0+L1 矩阵绿；双能力固化 + 三条 UX 主干已落地** |
 
 ---
 
@@ -68,14 +68,15 @@ P0  审批轴纠偏 + 默认 tool 全集（C1+C2）+ 系统提示「脚本优先
  ↓
 P1  全量脚本可路由：search → inspect → run → 回传
      P1a Temu 金路径（goods_data）                              ✅ 自动化
-     P1b 森马云盘（semir-cloud-drive）                           下一步
-     P1c 其余 adapter 矩阵（路由/启动/终态，可抽样深测）          L0 ✅；L1 待真机
+     UX  内置浏览器展开 + 参数确认卡 + 结果附件                  ✅ 主干
+     P1b 森马云盘（semir-cloud-drive）                           ✅ 自动化金路径
+     P1c 全库矩阵 L0+L1（Fake runtime，66/66）                  ✅ 见 full-catalog-matrix
  ↓
-P2  分析：基于脚本产出 data.* + egress
+P2  分析：基于脚本产出 data.* + egress + 聊天报告                 ✅ 编排+产物关联
  ↓
 P3  多供应商多模型：配置 N 家 + 前端切换 + Worker 按 ModelRef 注入
  ↓
-P4  编写：development_zone + C3 + observe→draft→validate→install
+P4  编写：development_zone + C3 + 打包 skill + observe→draft→install ✅ 默认开启开发区
  ↓
 G2  Windows / 公证 / 发布（并行跟踪，不挡 P1）
 ```

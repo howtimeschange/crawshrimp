@@ -18,6 +18,8 @@ const KNOWN_EVENT_TYPES = new Set([
   'error',
   'browser_binding_status',
   'binding_status',
+  'browser_workspace_request',
+  'result_files',
 ])
 const PUBLIC_EVENT_KEYS = new Set([
   'event_id',
@@ -67,6 +69,28 @@ const PUBLIC_PAYLOAD_KEYS = new Set([
   'evidence',
   'evidence_unavailable',
   'captured_at',
+  'expand',
+  'launch_required',
+  'launchChromeRequired',
+  'available',
+  'run_ref',
+  'adapter_id',
+  'task_id',
+  'files',
+  'count',
+  'filename',
+  'label',
+  'kind',
+  'size_bytes',
+  'output_ref',
+  'params',
+  'result_count',
+  'returned_count',
+  'truncated',
+  'top_hits',
+  'summary',
+  'arguments',
+  'code',
 ])
 const PUBLIC_APPROVAL_PAYLOAD_KEYS = new Set([
   'approval_id',
@@ -96,9 +120,11 @@ const PUBLIC_APPROVAL_PAYLOAD_KEYS = new Set([
   'evidence_unavailable',
   'browser_binding_id',
   'adapter_id',
+  'task_id',
   'version',
   'files',
   'content_hash',
+  'params',
 ])
 const PUBLIC_EVIDENCE_KEYS = new Set([
   'mime',
@@ -250,15 +276,122 @@ function pickPublicEvidence(value) {
   return result
 }
 
+function sanitizeResultFiles(value) {
+  if (!Array.isArray(value)) return undefined
+  const files = []
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const outputRef = String(item.output_ref || item.outputRef || '').trim()
+    if (!outputRef) continue
+    const card = {
+      output_ref: outputRef,
+      filename: String(item.filename || item.label || 'result').slice(0, 240),
+      label: String(item.label || item.filename || '结果文件').slice(0, 240),
+      kind: String(item.kind || 'file').slice(0, 40),
+      size_bytes: Math.max(0, Number(item.size_bytes || item.sizeBytes || 0) || 0),
+    }
+    if (item.adapter_id) card.adapter_id = String(item.adapter_id).slice(0, 120)
+    if (item.task_id) card.task_id = String(item.task_id).slice(0, 120)
+    files.push(card)
+    if (files.length >= 50) break
+  }
+  return files.length ? files : undefined
+}
+
+function sanitizeParamsSummary(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const result = {}
+  for (const key of Object.keys(value).slice(0, 40)) {
+    if (isForbiddenPublicKey(key)) continue
+    const raw = value[key]
+    if (raw === null || typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') {
+      const text = raw === null ? '' : String(raw)
+      result[key] = text.length > 240 ? `${text.slice(0, 237)}...` : text
+    } else if (Array.isArray(raw)) {
+      result[key] = `[列表 ${raw.length} 项]`
+    } else if (typeof raw === 'object') {
+      result[key] = `[对象 ${Object.keys(raw).length} 键]`
+    }
+  }
+  return Object.keys(result).length ? result : undefined
+}
+
 function normalizePayloadForRenderer(type, payload = {}) {
   const safePayload = payload && typeof payload === 'object' ? payload : {}
-  if (String(type || '') === 'approval_required') {
-    return pickPublicKeys(safePayload, PUBLIC_APPROVAL_PAYLOAD_KEYS)
+  const eventType = String(type || '')
+  if (eventType === 'approval_required') {
+    const picked = pickPublicKeys(safePayload, PUBLIC_APPROVAL_PAYLOAD_KEYS)
+    if (safePayload.params !== undefined) {
+      const params = sanitizeParamsSummary(safePayload.params)
+      if (params) picked.params = params
+    }
+    return picked
   }
-  if (KNOWN_EVENT_TYPES.has(String(type || ''))) {
+  if (eventType === 'result_files') {
+    const picked = pickPublicKeys(safePayload, PUBLIC_PAYLOAD_KEYS)
+    const files = sanitizeResultFiles(safePayload.files)
+    if (files) picked.files = files
+    return picked
+  }
+  if (eventType === 'tool_result' || eventType === 'tool_finished') {
+    const picked = pickPublicKeys(safePayload, PUBLIC_PAYLOAD_KEYS)
+    delete picked.result
+    if (safePayload.result_count !== undefined) {
+      picked.result_count = Math.max(0, Number(safePayload.result_count) || 0)
+    }
+    if (safePayload.returned_count !== undefined) {
+      picked.returned_count = Math.max(0, Number(safePayload.returned_count) || 0)
+    }
+    if (safePayload.truncated !== undefined) {
+      picked.truncated = Boolean(safePayload.truncated)
+    }
+    const topHits = sanitizeTopHits(safePayload.top_hits)
+    if (topHits) picked.top_hits = topHits
+    const summary = sanitizeToolSummary(safePayload.summary)
+    if (summary) picked.summary = summary
+    return picked
+  }
+  if (KNOWN_EVENT_TYPES.has(eventType)) {
     return pickPublicKeys(safePayload, PUBLIC_PAYLOAD_KEYS)
   }
   return toCloneSafeValue(safePayload) || {}
+}
+
+function sanitizeTopHits(value) {
+  if (!Array.isArray(value)) return undefined
+  const hits = []
+  for (const item of value.slice(0, 12)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const adapterId = String(item.adapter_id || item.adapterId || '').trim()
+    const taskId = String(item.task_id || item.taskId || '').trim()
+    if (!adapterId || !taskId) continue
+    const hit = {
+      adapter_id: adapterId.slice(0, 120),
+      task_id: taskId.slice(0, 120),
+      adapter_name: String(item.adapter_name || item.adapterName || adapterId).slice(0, 160),
+      task_name: String(item.task_name || item.taskName || taskId).slice(0, 160),
+    }
+    if (item.score !== undefined && item.score !== null) {
+      hit.score = Number(item.score) || 0
+    }
+    hits.push(hit)
+  }
+  return hits.length ? hits : undefined
+}
+
+function sanitizeToolSummary(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const result = {}
+  if (value.result_count !== undefined) result.result_count = Math.max(0, Number(value.result_count) || 0)
+  if (value.returned_count !== undefined) result.returned_count = Math.max(0, Number(value.returned_count) || 0)
+  if (value.truncated !== undefined) result.truncated = Boolean(value.truncated)
+  if (value.message) result.message = String(value.message).slice(0, 500)
+  if (value.status) result.status = String(value.status).slice(0, 80)
+  if (value.success !== undefined) result.success = Boolean(value.success)
+  if (value.run_ref) result.run_ref = String(value.run_ref).slice(0, 120)
+  const topHits = sanitizeTopHits(value.top_hits)
+  if (topHits) result.top_hits = topHits
+  return Object.keys(result).length ? result : undefined
 }
 
 function normalizeAgentEventForRenderer(event = {}) {

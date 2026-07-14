@@ -117,7 +117,8 @@ test('runtime passes safe attachment metadata and inspect helper but no generic 
   const result = await runtime.startTurn({ turnId: 'turn-1', messages: [{ role: 'user', content: 'use file' }] })
 
   assert.equal(result.status, 'completed')
-  assert.deepEqual(toolEvents, ['tool_started', 'tool_finished'])
+  // Event types are tool_call/tool_result; after bare search we also inject a summary delta.
+  assert.deepEqual(toolEvents, ['tool_call', 'tool_result', 'message_delta'])
 })
 
 test('runtime materializes supplied attachments once into provider user content blocks across tool rounds', async () => {
@@ -689,4 +690,162 @@ test('runtime marks spreadsheet local omissions as truncated for sheets rows cel
   assert.doesNotMatch(text, /cell-10|row-20/)
   assert.equal(text.includes(longValue), false)
   assert.equal(text.includes(longName), false)
+})
+
+test('empty provider stream settles as empty_completion and emits error', async () => {
+  const emits = []
+  const provider = {
+    async *stream() {
+      yield { type: 'done' }
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-empty',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [{ name: 'scripts_search', description: 'Search', parameters: { type: 'object' } }],
+      attachments: [],
+    },
+    provider,
+    gateway: {
+      emit: async (event) => { emits.push(event) },
+      callTool: async () => ({ ok: true }),
+    },
+  })
+  const result = await runtime.startTurn({ turnId: 'turn-empty', messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(result.status, 'empty_completion')
+  assert.equal(result.toolRounds, 0)
+  assert.match(String(result.error || ''), /空完成|未返回/)
+  assert.equal(emits.some((event) => event.type === 'error'), true)
+})
+
+test('scripts_search without model text emits top-hit summary then completes', async () => {
+  const emits = []
+  let round = 0
+  const provider = {
+    async *stream({ toolResults }) {
+      round += 1
+      if (!toolResults.length) {
+        yield { type: 'tool_call', id: 'call-search', name: 'scripts_search', arguments: { query: 'temu goods' } }
+        return
+      }
+      yield { type: 'done' }
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-search-summary',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [{ name: 'scripts_search', description: 'Search', parameters: { type: 'object' } }],
+      attachments: [],
+    },
+    provider,
+    gateway: {
+      emit: async (event) => { emits.push(event) },
+      callTool: async () => ({
+        search_token: 'tok-search',
+        result_count: 3,
+        returned_count: 2,
+        truncated: true,
+        top_hits: [
+          { adapter_id: 'temu', adapter_name: 'Temu', task_id: 'goods_data', task_name: '商品数据', score: 90 },
+          { adapter_id: 'temu', adapter_name: 'Temu', task_id: 'goods_traffic_list', task_name: '流量列表', score: 80 },
+        ],
+        results: [
+          { adapter_id: 'temu', task_id: 'goods_data', task_name: '商品数据' },
+          { adapter_id: 'temu', task_id: 'goods_traffic_list', task_name: '流量列表' },
+        ],
+      }),
+    },
+  })
+  // Search-only intent: should not force execute continuation.
+  const result = await runtime.startTurn({
+    turnId: 'turn-search-summary',
+    messages: [{ role: 'user', content: '只搜索 Temu 有哪些脚本，不要执行' }],
+  })
+  assert.equal(result.status, 'completed')
+  assert.equal(result.toolRounds, 1)
+  assert.equal(round, 2)
+  const toolResult = emits.find((event) => event.type === 'tool_result')
+  assert.ok(toolResult)
+  assert.equal(toolResult.payload.result_count, 3)
+  assert.equal(toolResult.payload.top_hits.length, 2)
+  const deltas = emits.filter((event) => event.type === 'message_delta').map((event) => event.payload?.delta || event.delta || '').join('')
+  assert.match(deltas, /goods_data/)
+  assert.match(deltas, /命中/)
+})
+
+test('execute intent after search auto-chains inspect and run', async () => {
+  const emits = []
+  const callNames = []
+  const provider = {
+    async *stream({ toolResults }) {
+      if (!toolResults.length) {
+        yield { type: 'tool_call', id: 'call-search', name: 'scripts_search', arguments: { query: 'temu goods_data' } }
+        return
+      }
+      // Model stalls after search — worker must auto-chain.
+      yield { type: 'done' }
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-exec-continue',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [
+        { name: 'scripts_search', description: 'Search', parameters: { type: 'object' } },
+        { name: 'scripts_inspect', description: 'Inspect', parameters: { type: 'object' } },
+        { name: 'scripts_run', description: 'Run', parameters: { type: 'object' } },
+      ],
+      attachments: [],
+    },
+    provider,
+    gateway: {
+      emit: async (event) => { emits.push(event) },
+      callTool: async (toolCall) => {
+        callNames.push(toolCall.name)
+        if (toolCall.name === 'scripts_search') {
+          return {
+            search_token: 'tok',
+            result_count: 1,
+            returned_count: 1,
+            top_hits: [{ adapter_id: 'temu', task_id: 'goods_data', adapter_name: 'Temu', task_name: '商品数据' }],
+            results: [{ adapter_id: 'temu', task_id: 'goods_data' }],
+          }
+        }
+        if (toolCall.name === 'scripts_inspect') {
+          assert.equal(toolCall.arguments.adapter_id, 'temu')
+          assert.equal(toolCall.arguments.task_id, 'goods_data')
+          return {
+            capability_ref: 'cap-1',
+            params: [
+              { id: 'mode', default: 'new' },
+              { id: 'time_range', default: '' },
+            ],
+          }
+        }
+        if (toolCall.name === 'scripts_run') {
+          assert.equal(toolCall.arguments.capability_ref, 'cap-1')
+          assert.equal(toolCall.arguments.params.mode, 'current')
+          assert.equal(toolCall.arguments.params.time_range, '近7日')
+          return { status: 'completed', success: true, terminal: true, run_ref: 'runref-1' }
+        }
+        return { ok: true }
+      },
+    },
+  })
+  const result = await runtime.startTurn({
+    turnId: 'turn-exec-continue',
+    messages: [{ role: 'user', content: '导出 Temu 近7天商品数据 goods_data，mode=current、time_range=近7日' }],
+  })
+  assert.equal(result.status, 'completed')
+  assert.equal(result.toolRounds, 3)
+  assert.deepEqual(callNames, ['scripts_search', 'scripts_inspect', 'scripts_run'])
+  const names = emits.filter((e) => e.type === 'tool_call').map((e) => e.payload?.name)
+  assert.ok(names.includes('scripts_search'))
+  assert.ok(names.includes('scripts_inspect'))
+  assert.ok(names.includes('scripts_run'))
 })

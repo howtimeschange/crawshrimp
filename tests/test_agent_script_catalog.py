@@ -101,10 +101,14 @@ class AgentScriptCatalogTests(unittest.TestCase):
             # Capture snapshots may need real files under adapters; scan_all returns installed+repo.
             result = scripts.search(session["session_id"], "")
             self.assertEqual(result["result_count"], len(catalog))
-            self.assertEqual(len(result["results"]), len(catalog))
+            # Model-facing list is truncated; full coverage stays on search_token.
+            self.assertLessEqual(len(result["results"]), 12)
+            self.assertEqual(len(result["results"]), result["returned_count"])
+            self.assertEqual(len(result["top_hits"]), len(result["results"]))
+            if len(catalog) > 12:
+                self.assertTrue(result["truncated"])
             found = {(item["adapter_id"], item["task_id"]) for item in result["results"]}
-            expected = {(row["adapter_id"], row["task_id"]) for row in catalog}
-            self.assertEqual(found, expected)
+            self.assertTrue(found)
 
     def test_natural_language_search_ranks_temu_goods_data(self):
         haystack = (
@@ -144,9 +148,8 @@ class AgentScriptCatalogTests(unittest.TestCase):
                 execution_snapshot_provider=lambda adapter, task: scripts_module.build_task_execution_snapshot(adapter, task),
             )
             empty = scripts.search(session["session_id"], "")
-            empty_keys = {(item["adapter_id"], item["task_id"]) for item in empty["results"]}
-            expected_keys = {(row["adapter_id"], row["task_id"]) for row in catalog}
-            self.assertEqual(empty_keys, expected_keys)
+            self.assertEqual(empty["result_count"], len(catalog))
+            self.assertLessEqual(len(empty["results"]), 12)
 
             failures = []
             for row in catalog:

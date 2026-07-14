@@ -22,6 +22,8 @@ KNOWN_EVENT_TYPES = {
     "error",
     "browser_binding_status",
     "binding_status",
+    "browser_workspace_request",
+    "result_files",
 }
 PUBLIC_EVENT_KEYS = {
     "event_id",
@@ -71,6 +73,27 @@ PUBLIC_PAYLOAD_KEYS = {
     "evidence",
     "evidence_unavailable",
     "captured_at",
+    "expand",
+    "launch_required",
+    "launchChromeRequired",
+    "available",
+    "run_ref",
+    "adapter_id",
+    "task_id",
+    "files",
+    "count",
+    "filename",
+    "label",
+    "kind",
+    "size_bytes",
+    "output_ref",
+    "params",
+    "result_count",
+    "returned_count",
+    "truncated",
+    "top_hits",
+    "summary",
+    "arguments",
 }
 PUBLIC_APPROVAL_PAYLOAD_KEYS = {
     "approval_id",
@@ -100,9 +123,11 @@ PUBLIC_APPROVAL_PAYLOAD_KEYS = {
     "evidence_unavailable",
     "browser_binding_id",
     "adapter_id",
+    "task_id",
     "version",
     "files",
     "content_hash",
+    "params",
 }
 PUBLIC_EVIDENCE_KEYS = {
     "mime",
@@ -171,6 +196,53 @@ def _sanitize_adapter_files(value: Any) -> list[str] | None:
         return None
     files = [item.strip() for item in value if isinstance(item, str) and _is_safe_relative_adapter_file(item)]
     return files or None
+
+
+def _sanitize_result_files(value: Any) -> list[dict] | None:
+    if not isinstance(value, list):
+        return None
+    files: list[dict] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        output_ref = str(item.get("output_ref") or "").strip()
+        if not output_ref:
+            continue
+        card = {
+            "output_ref": output_ref[:200],
+            "filename": str(item.get("filename") or item.get("label") or "result")[:240],
+            "label": str(item.get("label") or item.get("filename") or "结果文件")[:240],
+            "kind": str(item.get("kind") or "file")[:40],
+            "size_bytes": max(0, int(item.get("size_bytes") or 0)),
+        }
+        adapter_id = str(item.get("adapter_id") or "").strip()
+        task_id = str(item.get("task_id") or "").strip()
+        if adapter_id:
+            card["adapter_id"] = adapter_id[:120]
+        if task_id:
+            card["task_id"] = task_id[:120]
+        files.append(card)
+        if len(files) >= 50:
+            break
+    return files or None
+
+
+def _sanitize_params_summary(value: Any) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    result: dict[str, str] = {}
+    for key, child in list(value.items())[:40]:
+        safe_key = str(key or "")
+        if not safe_key or is_forbidden_public_key(safe_key):
+            continue
+        if child is None or isinstance(child, (str, int, float, bool)):
+            text = "" if child is None else str(child)
+            result[safe_key] = text if len(text) <= 240 else f"{text[:237]}..."
+        elif isinstance(child, list):
+            result[safe_key] = f"[列表 {len(child)} 项]"
+        elif isinstance(child, dict):
+            result[safe_key] = f"[对象 {len(child)} 键]"
+    return result or None
 
 
 def _clone_safe(value: Any, *, seen: set[int] | None = None, allow_evidence_binary: bool = False, allow_binary: bool = False) -> Any:
@@ -257,6 +329,55 @@ def _pick_public_evidence(value: Any) -> dict | None:
     return result
 
 
+def _sanitize_top_hits(value: Any) -> list[dict] | None:
+    if not isinstance(value, list):
+        return None
+    hits: list[dict] = []
+    for item in value[:12]:
+        if not isinstance(item, dict):
+            continue
+        adapter_id = str(item.get("adapter_id") or "").strip()
+        task_id = str(item.get("task_id") or "").strip()
+        if not adapter_id or not task_id:
+            continue
+        hit = {
+            "adapter_id": adapter_id[:120],
+            "task_id": task_id[:120],
+            "adapter_name": str(item.get("adapter_name") or adapter_id)[:160],
+            "task_name": str(item.get("task_name") or task_id)[:160],
+        }
+        if item.get("score") is not None:
+            try:
+                hit["score"] = int(item.get("score"))
+            except (TypeError, ValueError):
+                pass
+        hits.append(hit)
+    return hits or None
+
+
+def _sanitize_tool_summary(value: Any) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    result: dict[str, Any] = {}
+    for key in ("result_count", "returned_count", "truncated", "message", "status", "success", "run_ref", "result_file_count", "output_count", "ok"):
+        if key not in value:
+            continue
+        raw = value.get(key)
+        if key in {"result_count", "returned_count", "result_file_count", "output_count"}:
+            try:
+                result[key] = int(raw)
+            except (TypeError, ValueError):
+                continue
+        elif key in {"truncated", "success", "ok"}:
+            result[key] = bool(raw)
+        else:
+            result[key] = str(raw)[:500]
+    top_hits = _sanitize_top_hits(value.get("top_hits"))
+    if top_hits:
+        result["top_hits"] = top_hits
+    return result or None
+
+
 def public_agent_event(event: dict) -> dict:
     source = event if isinstance(event, dict) else {}
     result = _pick_public(source, PUBLIC_EVENT_KEYS)
@@ -264,9 +385,42 @@ def public_agent_event(event: dict) -> dict:
     result["type"] = event_type
     payload = source.get("payload") if isinstance(source.get("payload"), dict) else {}
     if event_type == "approval_required":
-        result["payload"] = _pick_public(payload, PUBLIC_APPROVAL_PAYLOAD_KEYS)
+        picked = _pick_public(payload, PUBLIC_APPROVAL_PAYLOAD_KEYS)
+        params = _sanitize_params_summary(payload.get("params"))
+        if params:
+            picked["params"] = params
+        result["payload"] = picked
         if "session_id" not in result and "session_id" in result["payload"]:
             result["session_id"] = result["payload"]["session_id"]
+    elif event_type == "result_files":
+        picked = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)
+        files = _sanitize_result_files(payload.get("files"))
+        if files:
+            picked["files"] = files
+        result["payload"] = picked
+    elif event_type in {"tool_result", "tool_finished"}:
+        picked = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)
+        # Never pass raw result (may contain paths); only allowlisted summaries.
+        picked.pop("result", None)
+        if payload.get("result_count") is not None:
+            try:
+                picked["result_count"] = int(payload.get("result_count"))
+            except (TypeError, ValueError):
+                pass
+        if payload.get("returned_count") is not None:
+            try:
+                picked["returned_count"] = int(payload.get("returned_count"))
+            except (TypeError, ValueError):
+                pass
+        if "truncated" in payload:
+            picked["truncated"] = bool(payload.get("truncated"))
+        top_hits = _sanitize_top_hits(payload.get("top_hits"))
+        if top_hits:
+            picked["top_hits"] = top_hits
+        summary = _sanitize_tool_summary(payload.get("summary"))
+        if summary:
+            picked["summary"] = summary
+        result["payload"] = picked
     elif event_type in KNOWN_EVENT_TYPES:
         result["payload"] = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)
     else:

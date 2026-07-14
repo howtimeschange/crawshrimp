@@ -1,0 +1,905 @@
+{
+  "catalog_size": 66,
+  "adapter_count": 20,
+  "l0_search_ok": 66,
+  "l0_inspect_ok": 66,
+  "l1_run_ok": 66,
+  "failures": [],
+  "rows": [
+    {
+      "adapter_id": "aliexpress-ops-assistant",
+      "task_id": "deal_analysis",
+      "adapter_name": "速卖通运营助手",
+      "task_name": "【数据】成交分析",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "aliexpress-ops-assistant",
+      "task_id": "product_cutout_download",
+      "adapter_name": "速卖通运营助手",
+      "task_name": "商品抠图下载",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "aliexpress-ops-assistant",
+      "task_id": "product_ranking",
+      "adapter_name": "速卖通运营助手",
+      "task_name": "【数据】商品排行",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "amazon-ops-assistant",
+      "task_id": "amazon_label_batch_process",
+      "adapter_name": "亚马逊运营助手",
+      "task_name": "亚马逊标签批量处理",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "mapping_file",
+        "label_pdf"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "amazon-ops-assistant",
+      "task_id": "amazon_reviews_full_export",
+      "adapter_name": "亚马逊运营助手",
+      "task_name": "Reviews全量抓取",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "review_urls"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "cross-border-research",
+      "task_id": "macys_kids_shoes_research",
+      "adapter_name": "跨境调研",
+      "task_name": "Macy's 儿童鞋品牌/品类调研",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "category_url"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "cross-border-research",
+      "task_id": "renner_kids_category_research",
+      "adapter_name": "跨境调研",
+      "task_name": "Renner 儿童鞋服类目调研",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "category_url"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "cross-border-research",
+      "task_id": "zara_new_arrival_research",
+      "adapter_name": "跨境调研",
+      "task_name": "Zara 美国/巴西上新与促销调研",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "site_scope",
+        "section_scope"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "dasen-ops-assistant",
+      "task_id": "batch_create_showcase",
+      "adapter_name": "大森运营助手",
+      "task_name": "批量新建案例",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "input_file"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "dasen-ops-assistant",
+      "task_id": "batch_edit_showcase",
+      "adapter_name": "大森运营助手",
+      "task_name": "批量编辑案例",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "input_file"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "dasen-ops-assistant",
+      "task_id": "export_showcase_edit_template",
+      "adapter_name": "大森运营助手",
+      "task_name": "导出案例编辑模板",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "doudian-ops-assistant",
+      "task_id": "mixed_fund_order_replay",
+      "adapter_name": "抖店运营助手",
+      "task_name": "【数据】商城混资订单复盘",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "doudian-ops-assistant",
+      "task_id": "mixed_fund_signup_monitor",
+      "adapter_name": "抖店运营助手",
+      "task_name": "【数据】商城混资报名监控",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "jd",
+      "task_id": "price_check",
+      "adapter_name": "京东价格监控",
+      "task_name": "破价巡检",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "shop_url"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "jd",
+      "task_id": "price_export",
+      "adapter_name": "京东价格监控",
+      "task_name": "导出全店价格",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "shop_url"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "lazada-plus-v1",
+      "task_id": "business_advisor",
+      "adapter_name": "Lazada 运营助手",
+      "task_name": "【数据】生意参谋",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "lazada-plus-v1",
+      "task_id": "voucher_batch_create",
+      "adapter_name": "Lazada 运营助手",
+      "task_name": "批量创建优惠券",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "input_file"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "mop-ops-assistant",
+      "task_id": "cloud_folder_download",
+      "adapter_name": "MOP 运营助手",
+      "task_name": "MOP云盘文件夹下载",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "cloud_path"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "mop-ops-assistant",
+      "task_id": "kol_material_img2video_batch",
+      "adapter_name": "MOP 运营助手",
+      "task_name": "批量KOL素材转短视频",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "input_file"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "mop-ops-assistant",
+      "task_id": "search_recommend_material_publish",
+      "adapter_name": "MOP 运营助手",
+      "task_name": "搜推素材",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "input_file"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "plm-ops-assistant",
+      "task_id": "size_chart_downloader",
+      "adapter_name": "PLM 运营助手",
+      "task_name": "尺码表下载器",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "style_codes"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "semir-cloud-drive",
+      "task_id": "batch_ai_generate",
+      "adapter_name": "森马云盘图片工具",
+      "task_name": "下载素材并自动生图",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "cloud_path",
+        "input_file"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "semir-cloud-drive",
+      "task_id": "batch_image_download",
+      "adapter_name": "森马云盘图片工具",
+      "task_name": "批量下载图片并打包",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "cloud_path",
+        "item_codes"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "semir-cloud-drive",
+      "task_id": "tmall_material_match_buy",
+      "adapter_name": "森马云盘图片工具",
+      "task_name": "森马-天猫素材批量爬取-搭配购",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "input_file",
+        "cloud_path",
+        "upload_time_range"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "semir-cloud-drive",
+      "task_id": "tmall_material_new_624",
+      "adapter_name": "森马云盘图片工具",
+      "task_name": "森马-天猫素材爬取新【6.24】",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "skc_codes",
+        "cloud_path",
+        "upload_time_range"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "semir-cloud-drive",
+      "task_id": "tmall_packaging_upload",
+      "adapter_name": "森马云盘图片工具",
+      "task_name": "森马-天猫包装图片上传",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "style_code",
+        "item_id",
+        "cloud_path"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "shein-helper",
+      "task_id": "commodity_quality",
+      "adapter_name": "Shein 运营助手",
+      "task_name": "商品质量",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "shein-helper",
+      "task_id": "merchandise_details",
+      "adapter_name": "Shein 运营助手",
+      "task_name": "商品分析-商品明细",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "shein-helper",
+      "task_id": "product_feedback",
+      "adapter_name": "Shein 运营助手",
+      "task_name": "商品评价",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "shein-helper",
+      "task_id": "store_search_products",
+      "adapter_name": "Shein 运营助手",
+      "task_name": "公网搜索结果商品导出",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "shenhui-new-arrival",
+      "task_id": "pdf_batch_screenshot",
+      "adapter_name": "深绘上新助手",
+      "task_name": "PDF 批量截图",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "shenhui-new-arrival",
+      "task_id": "prepare_upload_package",
+      "adapter_name": "深绘上新助手",
+      "task_name": "整理深绘上新图包",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "still_cloud_path",
+        "model_cloud_path"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "shenhui-new-arrival",
+      "task_id": "upload_to_deepdraw",
+      "adapter_name": "深绘上新助手",
+      "task_name": "上传深绘图片包",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "package_zip_paths"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "shopee-plus-v2",
+      "task_id": "business_analysis",
+      "adapter_name": "Shopee 运营助手",
+      "task_name": "【数据】商业分析",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "shopee-plus-v2",
+      "task_id": "live_voucher_batch_create",
+      "adapter_name": "Shopee 运营助手",
+      "task_name": "直播优惠券创建",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "input_file"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "shopee-plus-v2",
+      "task_id": "voucher_batch_create",
+      "adapter_name": "Shopee 运营助手",
+      "task_name": "批量创建优惠券",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "input_file"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "shopee-webchat-bulk-reply",
+      "task_id": "bulk_reply",
+      "adapter_name": "Shopee 聊聊批量发信",
+      "task_name": "批量发信",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "input_file"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "shopify-ops-assistant",
+      "task_id": "traffic_data",
+      "adapter_name": "Shopify 运营助手",
+      "task_name": "【数据】客流数据",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "activity_data",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "后台-活动数据",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "aftersales",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "售后数据",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "bill_center",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "后台-对账中心",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "bill_date_range"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "compliant_live_photos_label",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "商品实拍图洗唛合规",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "evaluate_list",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "后台-商品评价",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "fund_limited_list",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "后台-资金限制",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "goods_data",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "商品数据",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "goods_traffic_detail",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "后台-商品流量-详情",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "list_result_file"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "goods_traffic_list",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "后台-商品流量-列表",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "mall_flux",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "【数据】后台-店铺流量",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "qc_detail",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "后台-抽检结果明细",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "quality_dashboard",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "后台-商品品质分析",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "recommended_retail_price",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "后台-建议零售价爬取",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "recommended_retail_price_fill",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "后台-建议零售价填写",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "import_file"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "reviews",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "店铺评价",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "shop_url"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "single_product_reviews",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "商城-单款商品评价",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "store_items",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "站点商品",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "shop_url"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "temu",
+      "task_id": "tax_free_return_confirm",
+      "adapter_name": "Temu 运营助手",
+      "task_name": "后台-保税仓退货",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "tiktok-ops-assistant",
+      "task_id": "creator_video_download",
+      "adapter_name": "Tiktok 运营助手",
+      "task_name": "达人视频下载",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "tiktok-ops-assistant",
+      "task_id": "product_analytics",
+      "adapter_name": "Tiktok 运营助手",
+      "task_name": "【数据】商品数据分析",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "tiktok-ops-assistant",
+      "task_id": "product_management_export",
+      "adapter_name": "Tiktok 运营助手",
+      "task_name": "商品管理导出",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "tiktok-ops-assistant",
+      "task_id": "product_rating",
+      "adapter_name": "Tiktok 运营助手",
+      "task_name": "商品评分抓取",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "tmall-ops-assistant",
+      "task_id": "buyer_reviews",
+      "adapter_name": "天猫运营助手",
+      "task_name": "买家评价抓取",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "item_links"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "tmall-ops-assistant",
+      "task_id": "tmall_ai_image_test_chain",
+      "adapter_name": "天猫运营助手",
+      "task_name": "巴拉-AI测图全链路",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "workflow_file",
+        "prompt_file",
+        "cloud_prompt_library_id"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "tmall-ops-assistant",
+      "task_id": "tmall_material_test_data_export",
+      "adapter_name": "天猫运营助手",
+      "task_name": "巴拉-AI测图数据抓取导出",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "tmall-ops-assistant",
+      "task_id": "tmall_packaging_upload",
+      "adapter_name": "天猫运营助手",
+      "task_name": "天猫包装图片上传",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "input_file",
+        "cloud_path"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "vipshop-ops-assistant",
+      "task_id": "light_supply_goods_report",
+      "adapter_name": "唯品会运营助手",
+      "task_name": "轻供款商品报表",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "input_file"
+      ],
+      "error": "",
+      "phase": "done"
+    },
+    {
+      "adapter_id": "weimob-ops-assistant",
+      "task_id": "goods_new_arrival_automation",
+      "adapter_name": "微盟运营助手",
+      "task_name": "商品上新自动化",
+      "search_ok": true,
+      "inspect_ok": true,
+      "run_ok": true,
+      "required_params": [
+        "style_codes"
+      ],
+      "error": "",
+      "phase": "done"
+    }
+  ],
+  "capabilities": {
+    "script_orchestration": true,
+    "explore_author_skills": true,
+    "development_zone_tools": [
+      "scripts.search",
+      "scripts.inspect",
+      "scripts.run",
+      "scripts.get_run",
+      "scripts.control",
+      "chrome.ensure_open",
+      "chrome.list_tabs",
+      "data.list_outputs",
+      "data.preview_table",
+      "data.summarize_output",
+      "browser.observe",
+      "knowledge.search",
+      "author.draft_adapter",
+      "author.validate_adapter",
+      "author.install_adapter"
+    ]
+  }
+}

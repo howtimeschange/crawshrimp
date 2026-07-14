@@ -30,16 +30,17 @@ APPROVAL_PREFERENCE_MODES = ("auto", "ask", "manual")
 LEGACY_EXECUTION_MODES = ("执行", "编写")
 
 # Default orchestration pack: scripts + observe (C1+C2). C3 author only when
-# development_zone and mode is 编写 (Phase P4).
+# development_zone is enabled (product 探查/编写 path). chrome.health is dropped
+# when author tools are added so the MVP cap of 15 tools is preserved.
 ORCHESTRATION_TOOL_IDS = EXPECTED_C1_IDS + EXPECTED_C2_IDS
+# Redundant with chrome.ensure_open; free a slot for C3 author tools.
+_AUTHOR_ZONE_DROP_IDS = frozenset({"chrome.health"})
 
 TOOL_MODES = {
     "auto": ORCHESTRATION_TOOL_IDS,
     "ask": ORCHESTRATION_TOOL_IDS,
     "manual": ORCHESTRATION_TOOL_IDS,
-    # Legacy: 执行 kept C1-only in old Spec; product now keeps C1+C2 so the
-    # model can still observe when scripts are insufficient. Side-effect
-    # author tools remain off without development_zone+编写.
+    # Legacy labels keep the same orchestration surface as approval prefs.
     "执行": ORCHESTRATION_TOOL_IDS,
     "编写": ORCHESTRATION_TOOL_IDS,
 }
@@ -83,10 +84,15 @@ def is_approval_preference_mode(mode: str) -> bool:
 
 def build_tool_specs(mode: str, development_zone: bool = False) -> list[ToolSpec]:
     normalized = normalize_session_mode(mode)
-    ids = TOOL_MODES.get(normalized, ORCHESTRATION_TOOL_IDS)
-    # Author pack only in development zone under explicit 编写 (Phase P4).
-    if normalized == "编写" and development_zone:
-        ids = ids + EXPECTED_C3_IDS
+    ids = list(TOOL_MODES.get(normalized, ORCHESTRATION_TOOL_IDS))
+    # Author pack (draft/validate/install) when development zone is on —
+    # product 探查/编写 path. Any approval preference may author; risk is
+    # gated by install approval, not by hiding tools.
+    if development_zone:
+        ids = [item for item in ids if item not in _AUTHOR_ZONE_DROP_IDS]
+        for author_id in EXPECTED_C3_IDS:
+            if author_id not in ids:
+                ids.append(author_id)
     if len(ids) > 15:
         raise ValueError("agent MVP tool registry cannot exceed 15 tools")
     return [ToolSpec(canonical_id=item, wire_name=wire_name_for(item)) for item in ids]

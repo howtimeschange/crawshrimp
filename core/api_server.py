@@ -417,6 +417,15 @@ def _is_agent_data_output_path(path: str) -> bool:
     return False
 
 
+def _agent_development_zone_enabled() -> bool:
+    """Desktop product enables 探查/编写 (author tools + packaged skills) by default.
+
+    Override with CRAWSHRIMP_AGENT_DEVELOPMENT_ZONE=0/false/off to disable C3.
+    """
+    raw = str(os.environ.get("CRAWSHRIMP_AGENT_DEVELOPMENT_ZONE", "1") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
 def _get_agent_service() -> AgentService:
     global agent_service
     if agent_service is None:
@@ -428,6 +437,7 @@ def _get_agent_service() -> AgentService:
                     table_reader=_read_local_excel,
                     output_path_checker=_is_agent_data_output_path,
                     provider_environ=os.environ,
+                    development_zone=_agent_development_zone_enabled(),
                 )
     return agent_service
 
@@ -6874,6 +6884,21 @@ def delete_agent_staged_attachment(session_id: str, attachment_id: str, _: None 
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent attachment not found") from exc
     except AttachmentValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/agent/sessions/{session_id}/result-files/{output_ref}/open")
+def open_agent_result_file(session_id: str, output_ref: str, _: None = Depends(require_main_token)):
+    """Main-process only: resolve opaque output_ref to a real path for shell.openPath."""
+    try:
+        return _get_agent_service().open_result_file(session_id, output_ref)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent result file not found") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="agent result file missing on disk") from exc
+    except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

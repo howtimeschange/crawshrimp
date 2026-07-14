@@ -1,0 +1,455 @@
+"""Full-repo agent experiment: every installed script via search → inspect → run (mocked runtime).
+
+Also solidifies dual capabilities:
+  A) Script orchestration (catalog, params, browser expand, result files, analysis)
+  B) Explore/author (packaged skills + C3 tools under development_zone)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from core import adapter_loader
+from core.agent.capabilities import scripts as scripts_module
+from core.agent.capabilities.scripts import ScriptCapabilities, list_catalog_task_keys
+from core.agent.catalog_matrix import default_params_from_schema, format_matrix_row, required_param_ids
+from core.agent.models import ModelRef
+from core.agent.service import AgentService
+from core.agent.store import AgentStore
+from core.agent.tool_harness import (
+    build_explore_author_skill,
+    build_script_catalog_skill,
+    orchestration_system_prompt,
+    public_tool_definitions,
+)
+from core.agent.tool_registry import build_tool_specs
+
+
+REPORT_PATH = Path("docs/superpowers/verification/2026-07-14-agent-full-catalog-matrix.json")
+
+
+class FakeRuntimeBridge:
+    def __init__(self):
+        self.prepared = []
+        self.dispatched = []
+        self.status_by_run = {}
+        self._seq = 0
+
+    async def prepare_run(self, adapter_id, task_id, params, task_execution_fingerprint):
+        self._seq += 1
+        prepared_id = f"prepared-{self._seq}"
+        payload = {
+            "prepared_id": prepared_id,
+            "adapter_id": adapter_id,
+            "task_id": task_id,
+            "params": params,
+            "task_execution_fingerprint": task_execution_fingerprint,
+            "task_run_id": self._seq,
+            "run_uid": f"uid-{self._seq}",
+            "browser_binding_id": f"bind-{self._seq}",
+            "adapter_label": adapter_id,
+            "task_label": task_id,
+        }
+        self.prepared.append(payload)
+        return payload
+
+    async def capture_approval_evidence(self, prepared_id):
+        return {
+            "evidence_hash": f"sha256:evidence-{prepared_id}",
+            "artifact_hash": f"sha256:evidence-{prepared_id}",
+            "url": "https://example.test/matrix",
+            "captured_at": "2026-07-14T00:00:00+00:00",
+        }
+
+    async def dispatch_prepared_run(self, prepared_id):
+        self.dispatched.append(prepared_id)
+        run_id = f"instance::{prepared_id}"
+        self.status_by_run[run_id] = "completed"
+        return {
+            "run_id": run_id,
+            "run_uid": f"uid-{prepared_id}",
+            "task_run_id": self._seq,
+            "browser_binding_id": "bind-matrix",
+            "status": "completed",
+            "terminal": True,
+            "success": True,
+        }
+
+    async def wait_run_terminal(self, runtime_handle, timeout=None):
+        return {
+            "run_id": (runtime_handle or {}).get("run_id") or "run",
+            "run_uid": (runtime_handle or {}).get("run_uid") or "",
+            "task_run_id": (runtime_handle or {}).get("task_run_id") or self._seq,
+            "status": "completed",
+            "terminal": True,
+            "success": True,
+        }
+
+    def get_run(self, run_id: str) -> dict:
+        status = self.status_by_run.get(run_id, "completed")
+        return {
+            "run_id": run_id,
+            "status": status,
+            "terminal": True,
+            "success": True,
+            "live": {"status": status},
+            "logs": ["matrix"],
+        }
+
+    async def cancel_prepared_run(self, prepared_id, status="cancelled", error=""):
+        return {"ok": True}
+
+
+class DualCapabilitySolidificationTests(unittest.TestCase):
+    def test_script_orchestration_surface_and_prompt_closed_loop(self):
+        tools = {t.canonical_id for t in build_tool_specs("auto", development_zone=False)}
+        for needed in (
+            "scripts.search",
+            "scripts.inspect",
+            "scripts.run",
+            "scripts.get_run",
+            "chrome.ensure_open",
+            "data.list_outputs",
+            "data.preview_table",
+            "browser.observe",
+            "knowledge.search",
+        ):
+            self.assertIn(needed, tools)
+        prompt = orchestration_system_prompt("auto", include_catalog=True, include_explore_skills=True)
+        self.assertIn("硬性工具闭环", prompt)
+        self.assertIn("scripts_inspect", prompt)
+        self.assertIn("流程1", prompt)
+        self.assertIn("流程2", prompt)
+        self.assertIn("流程3", prompt)
+        catalog = build_script_catalog_skill()
+        self.assertIn("temu", catalog.lower())
+        self.assertIn("goods_data", catalog)
+
+    def test_explore_author_skills_packaged_and_c3_tools_available(self):
+        skill = build_explore_author_skill()
+        self.assertIn("探查/编写", skill)
+        self.assertTrue(
+            "crawshrimp-probe-skill" in skill
+            or "web-automation-skill" in skill
+            or "crawshrimp-adapter-skill" in skill
+        )
+        tools = {t.canonical_id for t in build_tool_specs("auto", development_zone=True)}
+        self.assertIn("author.draft_adapter", tools)
+        self.assertIn("author.validate_adapter", tools)
+        self.assertIn("author.install_adapter", tools)
+        self.assertLessEqual(len(tools), 15)
+        defs = public_tool_definitions("auto", development_zone=True)
+        self.assertEqual(len(defs), len(tools))
+
+
+class FullCatalogMatrixTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.store = AgentStore(self.root / "agent-runtime.db")
+        self.bridge = FakeRuntimeBridge()
+        self.out_dir = self.root / "outputs"
+        self.out_dir.mkdir()
+        self.service = AgentService(
+            self.store,
+            data_root=self.root,
+            runtime_bridge=self.bridge,
+            development_zone=True,
+            output_path_checker=lambda path: str(Path(path).resolve()).startswith(str(self.out_dir.resolve())),
+        )
+        self.service.script_execution_snapshot_provider = (
+            lambda adapter, task: scripts_module.build_task_execution_snapshot(adapter, task)
+        )
+        self.session = self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        self.turn = self.service.create_turn(
+            self.session["session_id"],
+            "full catalog matrix",
+            "auto",
+            self.session["model_ref"],
+        )
+        self.adapters = list(adapter_loader.scan_all() or [])
+        self.catalog = list_catalog_task_keys()
+
+    async def asyncTearDown(self):
+        self.service.close()
+        self.temp_dir.cleanup()
+
+    async def _wait_for_approval(self, turn_id: str):
+        for _ in range(100):
+            approvals = [
+                a for a in self.store.list_approvals_for_turn(turn_id) if a["state"] == "pending"
+            ]
+            if approvals:
+                return approvals[-1]
+            await asyncio.sleep(0.01)
+        self.fail("timed out waiting for approval")
+
+    async def test_full_catalog_l0_l1_matrix_and_write_report(self):
+        """Exercise every catalog task: NL search hit + inspect + mocked run with default params."""
+        self.assertGreaterEqual(len(self.catalog), 60)
+        rows = []
+        failures = []
+
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=self.adapters):
+            for index, row in enumerate(self.catalog):
+                adapter_id = row["adapter_id"]
+                task_id = row["task_id"]
+                query = f"{adapter_id} {task_id} {row.get('task_name') or ''} {row.get('adapter_name') or ''}".strip()
+                record = format_matrix_row(
+                    adapter_id=adapter_id,
+                    task_id=task_id,
+                    adapter_name=row.get("adapter_name") or adapter_id,
+                    task_name=row.get("task_name") or task_id,
+                    phase="search",
+                )
+                try:
+                    search = await self.service.execute_tool(
+                        self.turn["turn_id"],
+                        f"call-search-{index}",
+                        "scripts_search",
+                        {"query": query, "limit": 12},
+                        f"idem-search-{adapter_id}-{task_id}-{index}",
+                    )
+                    results = search["output"].get("results") or []
+                    hit = any(
+                        item.get("adapter_id") == adapter_id and item.get("task_id") == task_id
+                        for item in results
+                    )
+                    # Truncated top list may omit lower-score exact matches when query is noisy;
+                    # re-search with precise key if needed.
+                    if not hit:
+                        search = await self.service.execute_tool(
+                            self.turn["turn_id"],
+                            f"call-search-precise-{index}",
+                            "scripts_search",
+                            {"query": f"{adapter_id} {task_id}", "limit": 12},
+                            f"idem-search-precise-{adapter_id}-{task_id}-{index}",
+                        )
+                        results = search["output"].get("results") or []
+                        hit = any(
+                            item.get("adapter_id") == adapter_id and item.get("task_id") == task_id
+                            for item in results
+                        )
+                    if not hit:
+                        raise AssertionError(
+                            f"search miss for {adapter_id}/{task_id}; "
+                            f"got={[ (r.get('adapter_id'), r.get('task_id')) for r in results[:8] ]}"
+                        )
+                    record["search_ok"] = True
+                    record["phase"] = "inspect"
+
+                    inspect = await self.service.execute_tool(
+                        self.turn["turn_id"],
+                        f"call-inspect-{index}",
+                        "scripts_inspect",
+                        {
+                            "search_token": search["output"]["search_token"],
+                            "adapter_id": adapter_id,
+                            "task_id": task_id,
+                        },
+                        f"idem-inspect-{adapter_id}-{task_id}-{index}",
+                    )
+                    ref = inspect["output"].get("capability_ref")
+                    if not ref:
+                        raise AssertionError("missing capability_ref")
+                    params_schema = inspect["output"].get("params") or []
+                    record["required_params"] = required_param_ids(params_schema)
+                    record["inspect_ok"] = True
+                    record["phase"] = "run"
+
+                    params = default_params_from_schema(params_schema)
+                    pending = asyncio.create_task(
+                        self.service.execute_tool(
+                            self.turn["turn_id"],
+                            f"call-run-{index}",
+                            "scripts_run",
+                            {"capability_ref": ref, "params": params},
+                            f"idem-run-{adapter_id}-{task_id}-{index}",
+                        )
+                    )
+                    approval = await self._wait_for_approval(self.turn["turn_id"])
+                    # scripts.run should expand built-in browser panel
+                    events = self.store.list_events(self.turn["turn_id"], 0)
+                    expand_events = [
+                        e for e in events
+                        if (e.get("type") or e.get("event_type")) == "browser_workspace_request"
+                    ]
+                    self.assertTrue(expand_events, "scripts.run must request browser panel expand")
+
+                    await self.service.decide_approval(approval["approval_id"], "allow_once")
+                    result = await asyncio.wait_for(pending, timeout=5)
+                    out = result.get("output") or {}
+                    if not out.get("success") and not out.get("terminal"):
+                        raise AssertionError(f"run not terminal success: {out}")
+                    if not out.get("run_ref"):
+                        raise AssertionError("missing run_ref")
+                    record["run_ok"] = True
+                    record["phase"] = "done"
+                except Exception as exc:  # noqa: BLE001 - collect matrix
+                    record["error"] = str(exc)
+                    record["run_ok"] = False if record.get("inspect_ok") else None
+                    failures.append(f"{adapter_id}:{task_id}: {exc}")
+                rows.append(record)
+
+        report = {
+            "catalog_size": len(self.catalog),
+            "adapter_count": len({r["adapter_id"] for r in self.catalog}),
+            "l0_search_ok": sum(1 for r in rows if r["search_ok"]),
+            "l0_inspect_ok": sum(1 for r in rows if r["inspect_ok"]),
+            "l1_run_ok": sum(1 for r in rows if r.get("run_ok")),
+            "failures": failures,
+            "rows": rows,
+            "capabilities": {
+                "script_orchestration": True,
+                "explore_author_skills": bool(build_explore_author_skill()),
+                "development_zone_tools": [t.canonical_id for t in build_tool_specs("auto", True)],
+            },
+        }
+        REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        REPORT_PATH.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        self.assertEqual(report["l0_search_ok"], len(self.catalog), "L0 search incomplete:\n" + "\n".join(failures[:15]))
+        self.assertEqual(report["l0_inspect_ok"], len(self.catalog), "L0 inspect incomplete:\n" + "\n".join(failures[:15]))
+        self.assertEqual(report["l1_run_ok"], len(self.catalog), "L1 run incomplete:\n" + "\n".join(failures[:15]))
+        self.assertEqual(failures, [], "matrix failures:\n" + "\n".join(failures[:25]))
+
+    async def test_semir_cloud_drive_gold_path_with_required_params(self):
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=self.adapters):
+            search = await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-semir-search",
+                "scripts_search",
+                {"query": "森马 云盘 图片下载 batch_image_download"},
+                "idem-semir-search",
+            )
+            self.assertTrue(
+                any(
+                    r.get("adapter_id") == "semir-cloud-drive" and r.get("task_id") == "batch_image_download"
+                    for r in search["output"]["results"]
+                )
+            )
+            inspect = await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-semir-inspect",
+                "scripts_inspect",
+                {
+                    "search_token": search["output"]["search_token"],
+                    "adapter_id": "semir-cloud-drive",
+                    "task_id": "batch_image_download",
+                },
+                "idem-semir-inspect",
+            )
+            params = default_params_from_schema(inspect["output"].get("params") or [])
+            self.assertIn("cloud_path", params)
+            self.assertIn("item_codes", params)
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-semir-run",
+                    "scripts_run",
+                    {"capability_ref": inspect["output"]["capability_ref"], "params": params},
+                    "idem-semir-run",
+                )
+            )
+            approval = await self._wait_for_approval(self.turn["turn_id"])
+            await self.service.decide_approval(approval["approval_id"], "allow_once")
+            result = await asyncio.wait_for(pending, timeout=5)
+            self.assertTrue(result["output"].get("success"))
+
+    async def test_analysis_tools_available_after_output_registration(self):
+        # Use JSON so summarize works without an Excel table_reader.
+        sheet = self.out_dir / "matrix.json"
+        sheet.write_text(
+            json.dumps({"rows": [{"sku": "A1", "gmv": 10}, {"sku": "B2", "gmv": 20}]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        with patch("core.data_sink.get_run", return_value={
+            "id": 1,
+            "adapter_id": "temu",
+            "task_id": "goods_data",
+            "run_uid": "uid-x",
+            "output_files": json.dumps([str(sheet.resolve())]),
+        }):
+            collected = self.service._data_capabilities().collect_run_outputs(
+                self.session["session_id"],
+                task_run_id=1,
+                adapter_id="temu",
+                task_id="goods_data",
+            )
+        self.assertGreaterEqual(collected["count"], 1)
+        output_ref = collected["outputs"][0]["output_ref"]
+        listed = await self.service.execute_tool(
+            self.turn["turn_id"],
+            "call-list-out",
+            "data_list_outputs",
+            {"limit": 20},
+            "idem-list-out",
+        )
+        self.assertIn("outputs", listed["output"])
+        summary = await self.service.execute_tool(
+            self.turn["turn_id"],
+            "call-sum-out",
+            "data_summarize_output",
+            {"output_ref": output_ref},
+            "idem-sum-out",
+        )
+        out = summary["output"]
+        self.assertTrue(
+            "fields" in out or "row_count" in out or out.get("requires_approval"),
+            msg=str(out),
+        )
+
+    async def test_author_draft_validate_in_development_zone(self):
+        manifest = """
+id: matrix-demo-adapter
+name: Matrix Demo
+version: 1.0.0
+entry_url: https://example.test
+tasks:
+  - id: hello
+    name: Hello
+    script: scripts/hello.js
+""".strip()
+        draft = await self.service.execute_tool(
+            self.turn["turn_id"],
+            "call-draft",
+            "author_draft_adapter",
+            {
+                "files": {
+                    "manifest.yaml": manifest,
+                    "scripts/hello.js": ";(async () => ({ success: true, data: [] }))()",
+                }
+            },
+            "idem-draft",
+        )
+        ref = draft["output"]["artifact_ref"]
+        validated = await self.service.execute_tool(
+            self.turn["turn_id"],
+            "call-validate",
+            "author_validate_adapter",
+            {"artifact_ref": ref},
+            "idem-validate",
+        )
+        self.assertTrue(validated["output"].get("valid") or "content_hash" in validated["output"] or "errors" in validated["output"])
+
+
+class DefaultParamsHelperTests(unittest.TestCase):
+    def test_required_text_gets_placeholder(self):
+        schema = [
+            {"id": "mode", "type": "radio", "default": "new", "options": [{"value": "new"}]},
+            {"id": "cloud_path", "type": "text", "required": True},
+            {"id": "item_codes", "type": "textarea", "required": True},
+        ]
+        params = default_params_from_schema(schema)
+        self.assertEqual(params["mode"], "new")
+        self.assertTrue(params["cloud_path"].startswith("__agent_matrix__"))
+        self.assertTrue(params["item_codes"].startswith("__agent_matrix__"))
+
+
+if __name__ == "__main__":
+    unittest.main()

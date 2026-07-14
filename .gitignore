@@ -29,3 +29,7 @@ logs/
 .env
 AuthKey_*.p8
 *.p12
+
+# Worktree-local Electron/runtime data (never commit)
+.crawshrimp-dev-agent-browser/
+.electron-user-data-agent-browser/

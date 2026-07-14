@@ -121,7 +121,14 @@ function createAgentWorkerSupervisor({
   function terminalStatusFromWorker(status) {
     const normalized = String(status || '')
     if (normalized === 'aborted') return 'cancelled'
-    if (normalized === 'error' || normalized === 'tool_round_limit') return 'failed'
+    // empty_completion: provider returned no text and no tools — treat as failed, not success.
+    if (
+      normalized === 'error'
+      || normalized === 'tool_round_limit'
+      || normalized === 'empty_completion'
+    ) {
+      return 'failed'
+    }
     if (TERMINAL_STATUSES.has(normalized)) return normalized
     return ''
   }
