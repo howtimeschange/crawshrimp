@@ -183,7 +183,7 @@
 
 **Produces:** `awaiting_input` prepared intent; a schema-driven form; an immutable reapproval using the user-submitted canonical params.
 
-- [ ] **Step 1: Write failing backend tests for required values.**
+- [x] **Step 1: Write failing backend tests for required values.**
 
   Cover three cases:
 
@@ -195,7 +195,7 @@
 
   Keep the all-catalog fake matrix deterministic by supplying declared fixture values through its test helper rather than production auto-placeholders.
 
-- [ ] **Step 2: Verify the tests fail for the current auto-fill behavior.**
+- [x] **Step 2: Verify the tests fail for the current auto-fill behavior.**
 
   ```bash
   ./venv/bin/python -m unittest \
@@ -205,21 +205,21 @@
 
   Expected: current Worker fills missing required text with `__agent_auto__{field}` and dispatches directly.
 
-- [ ] **Step 3: Add the durable input-pause contract.**
+- [x] **Step 3: Add the durable input-pause contract.**
 
   Add an `awaiting_input` state to the prepared intent lifecycle containing `params_schema`, proposed values, permitted staged `attachment_id`s, a schema fingerprint and expiration. Add a turn-scoped API/IPC method that accepts only public values/attachment IDs, validates them with the same ScriptCapabilities schema used by `scripts.run`, re-creates the canonical args hash and then creates the approval.
 
   Do not allow a Renderer-supplied path, `output_ref`, task ID, capability reference or unlisted field.
 
-- [ ] **Step 4: Replace the display-only approval params with an input form.**
+- [x] **Step 4: Replace the display-only approval params with an input form.**
 
   Render `text`, `number`, `select`, `radio`, `checkbox`, `date_range`, `textarea` and file/table fields from schema. The card must expose “返回修改” before approval, show selected staged filenames rather than paths, and disable submit until all required visible fields pass client-side validation. The server remains authoritative.
 
-- [ ] **Step 5: Stop Worker auto-filling user-required values.**
+- [x] **Step 5: Stop Worker auto-filling user-required values.**
 
   Change `defaultParamsFromSchema()` so it may use an explicit default but returns a `missingRequired` collection. The execute auto-chain must emit a concise chat request and stop after `scripts.inspect` when that collection is nonempty. The existing `mode=new` and `time_range=近7日` example may continue because both values were explicitly supplied.
 
-- [ ] **Step 6: Add component and integration tests.**
+- [x] **Step 6: Add component and integration tests.**
 
   ```js
   assert.equal(form.submitDisabled, true)
@@ -229,7 +229,7 @@
 
   Test stale approval rejection after editing one field and test raw filesystem path rejection.
 
-- [ ] **Step 7: Run the cross-layer suite.**
+- [x] **Step 7: Run the cross-layer suite.**
 
   ```bash
   ./venv/bin/python -m unittest \
@@ -240,13 +240,16 @@
     app/src/renderer/components/AgentApprovalCard.test.js
   ```
 
-- [ ] **Step 8: Commit.**
+- [x] **Step 8: Commit.**
 
   ```bash
   git add core/agent app/agent-worker/src/runtimeAdapter.mjs app/src/main.js app/src/preload.js \
     app/src/renderer/components/AgentApprovalCard.vue app/src/renderer/views/AgentWorkbench.vue tests
   git commit -m "feat(agent): collect required script parameters before approval"
   ```
+
+> **Completed 2026-07-14:** `eb534b1b feat(agent): require editable script params before run`.
+> Verified with 44 focused Python tests, 19 focused Node tests, Vite production build, and `git diff --check`.
 
 ## Task 4: Ship the leased Chrome-backed BrowserInputRelay
 
