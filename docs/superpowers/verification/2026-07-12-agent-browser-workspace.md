@@ -3,13 +3,13 @@
 Worktree: `/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 Branch: `codex/agent-browser-workspace`
 Base observed before work: `7ded89760af6d46c51c229065b2409011b4a8d63`
-Code HEAD verified before this documentation update: `1dd2ba8913174e6b8e125f2d875e6ee7427b63c1`
+Latest product-code HEAD covered by this documentation update: `0fed215b2d9912d883c510c542c85da530b81b8f`
 Latest incorporated `main`: `95d549527891c377f1d82444c1f22d8736021baa` via merge commit `4bb4d507da0347af893ff9a6c09eae0424b0bba7`.
 Machine: macOS local runner, Asia/Shanghai.
 
 ## G1 Integration Gates
 
-Status: PASS for G1/source merge readiness. Final whole-branch re-review returned `Ready to merge: Yes` with `0` Critical and `0` Important. G2 remains separately blocked as recorded below.
+Status: the historical `1dd2ba89` whole-branch G1 gate passed with `0` Critical and `0` Important. The newer `0fed215b` remediation task independently passed Spec and Quality with `0/0/0`; a fresh Codex + Grok whole-branch review and final current-HEAD full verification are still required before renewing the final G1 claim. G2 remains separately blocked as recorded below.
 
 - PASS: `cd app && npm audit --omit=dev`
   - Output: `found 0 vulnerabilities`
@@ -154,7 +154,7 @@ Status: PASS for G1/source merge readiness. Final whole-branch re-review returne
 
 External G2 blockers remain: real Windows x64 startup/browser/performance/installer/update/SQLite-migration acceptance is NOT RUN/BLOCKED, and macOS notarization is NOT RUN/BLOCKED. Local macOS 30-minute CPU/RSS/Screencast evidence is complete but does not substitute for those platform gates.
 
-## 2026-07-14 Preload And Live Message Closure
+## Preload And Live Message Closure
 
 - Root preload contract refresh: PASS, focused Root Node `44/44`; stale assertions were updated to the hardened loopback fallback contract without changing production behavior.
 - App preload CWD portability: PASS, focused App test `12/12` from both repository-root and `app/` working directories; test paths are resolved from the test module instead of the caller CWD.
@@ -164,5 +164,21 @@ External G2 blockers remain: real Windows x64 startup/browser/performance/instal
 - Real Electron message send: PASS. The UI sent `只回复：LIVE-IPC-OK`, displayed one user message and one assistant message containing `LIVE-IPC-OK`, and reached `completed` in about three seconds. Page and console checks found zero structured-clone, `198.18.1.10`/forbidden-address, connection, preload/module-not-found, dev-token fallback, or uncaught-exception signals.
 - Real Electron collapsed layout at `960x700`: PASS. Conversation rail, composer, and Agent workbench center x were all `508`; rail and composer widths were both `848`; composer bottom gap was `18`; provider/model selector was in the composer footer below the textarea; attachment button was enabled.
 - Fresh native attachment-dialog clicking: NOT RUN because the current macOS console session is locked. Current automated attachment matrix and the earlier same-worktree real attachment matrix remain PASS, but neither is represented as a new post-lock native-dialog interaction.
-- Current product code head for this evidence: `d1c978cb967c1d4c26944327bf5b73a2c1bd51e2`; `origin/main=95d549527891c377f1d82444c1f22d8736021baa` remained an ancestor after a fresh 2026-07-14 fetch, so main sync was a verified no-op.
+- Product code head for this Electron evidence: `d1c978cb967c1d4c26944327bf5b73a2c1bd51e2`; it remains historical evidence for the later `0fed215b` head and is not represented as a fresh post-remediation native-dialog/live-provider-image run.
 - Full Python/Root Node/App/audit/Vite/Worker/build-gate/fresh-package/codesign verification for the final review head remains pending until the Codex and Grok whole-branch reviews and any valid remediation are complete.
+
+## Final Review Remediation Task Gate
+
+- Product-code range: `65e2c90c..0fed215b`; current recorded `origin/main=95d549527891c377f1d82444c1f22d8736021baa` is still an ancestor after a fresh 2026-07-13 fetch, so main sync was a verified no-op.
+- Startup recovery: prepared intents recover first; residual `queued`, `running`, and `awaiting_approval` turns become `interrupted`, revoke worker tokens, terminalize pending Adapter-install approval/waiters, and clean terminal attachments idempotently.
+- Main start orchestration: token/Worker-start failure triggers local abort plus bounded Gateway interrupt retry. Public turn DTO is an explicit allowlist. All-cleanup-failed status survives Electron error serialization in the sanitized message, while raw `Error.cause`, token and path material are removed.
+- Attachment provider delivery: actual Gateway `binary/base64`, `pdf_text`, `spreadsheet_preview`, `metadata_only`, and safe error shapes are materialized once before the first provider request and reused across tool rounds. Attachment-only submit no longer injects `start` and projects one deterministic user message only after success.
+- Budgets: text is UTF-8 byte bounded to 64 KiB per read and 256 KiB per turn with a 2 KiB omission reserve; image data uses independent 8 MiB per-image and 10 MiB per-turn worker caps while remaining capped by Gateway `read.max_bytes`. Truncated/invalid/oversize images are omitted with safe fixed notices, never emitted as partial image blocks.
+- Task review sequence: first review `0 Critical / 4 Important / 0 Minor`; second review `0 / 2 / 0`; after RED/GREEN fixes, third fresh review returned Spec PASS, Quality PASS, `0 / 0 / 0`.
+- Controller fresh verification on `0fed215b`:
+  - `PYTHONPATH=. python3 -m unittest tests.test_agent_store tests.test_agent_author_tools tests.test_agent_approval_orchestration tests.test_api_task_lifecycle -v`: PASS, `116/116`.
+  - Root/Main focused start-turn/supervisor/reducer/navigation: PASS, `49/49`.
+  - Worker real attachment schema/budget suite: PASS, `12/12`.
+  - `cd app && npm test`: PASS, `432/432`.
+  - `git diff --check 65e2c90c..0fed215b`: PASS.
+- Still pending at this checkpoint: fresh dual whole-branch reviews; current final-HEAD full Python and Root Node suites; audit/Vite/Worker/build gates; fresh arm64 directory package, packaged Worker self-test and strict codesign; feasible post-remediation Electron chat/attachment delivery check.

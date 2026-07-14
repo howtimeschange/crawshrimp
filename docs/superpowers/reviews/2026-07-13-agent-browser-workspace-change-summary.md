@@ -4,12 +4,12 @@
 
 - 工作区：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 - 分支：`codex/agent-browser-workspace`
-- 最新产品代码 HEAD：`d1c978cb967c1d4c26944327bf5b73a2c1bd51e2`（本总结提交后 HEAD 会前移，reviewer 必须现场执行 `git rev-parse HEAD`）
+- 最新产品代码 HEAD：`0fed215b2d9912d883c510c542c85da530b81b8f`（本总结提交后 HEAD 会前移，reviewer 必须现场执行 `git rev-parse HEAD`）
 - 已合入的最新 `origin/main`：`95d549527891c377f1d82444c1f22d8736021baa`
 - main 合并提交：`4bb4d507da0347af893ff9a6c09eae0424b0bba7`
-- 当前产品代码审查范围：`origin/main..d1c978cb`，145 commits、198 files、`+51,047/-662`
+- 当前产品代码审查范围：`origin/main..0fed215b`，151 commits、202 files、`+52,552/-662`
 - 完整 diff 包：在最终总结提交后，从实际 `BASE=$(git merge-base origin/main HEAD)` 到实际 `HEAD` 重新生成；不得使用旧的 `b6f1b8ab` 包。
-- 当前状态：未 push、未创建 PR、未回合 main。2026-07-14 再次 `git fetch origin main --prune` 后 `origin/main` 仍为 `95d54952` 且已是分支祖先，因此同步仍为 no-op，没有制造空 merge commit。
+- 当前状态：未 push、未创建 PR、未回合 main。2026-07-13 再次 `git fetch origin main --prune` 后 `origin/main` 仍为 `95d54952` 且已是分支祖先，因此同步仍为 no-op，没有制造空 merge commit。
 
 两个目录是隔离运行数据，不属于代码，任何 reviewer 或修复 agent 都不得 stage、删除或 `git clean`：
 
@@ -302,6 +302,27 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 - `app/src/renderer/utils/agentWorkbenchState.js`、`AgentWorkbench.vue` 及对应测试。
 - 计划与提交：`docs/superpowers/plans/2026-07-14-agent-live-message-rendering.md`；`db5613e8..d1c978cb`；fresh task review 为规格 `PASS_WITH_CONTROLLER_CHECK`、质量 `PASS`、`0 Critical / 0 Important / 0 Minor`，controller 已关闭真实 Electron check。
 
+### 3.17 最终全分支审查补强：启动孤儿恢复、补偿事务与真实附件送模
+
+**问题**：在 `f6d14c53` 的 Codex/Grok 独立全分支审查与控制器复核中，又确认了四条跨进程断链：Gateway 重启只恢复 prepared intent，残余 `queued/running/awaiting_approval` turn 会继续占用 token、安装审批和附件；Electron Main 的 create-turn → issue-token → spawn-worker 不是事务，后两步失败可留下活跃 turn；start-turn 原始对象和 attachment-only submit 的公开投影不完整；最关键的是附件虽然完成 staging/bind，却没有被送入真实 provider messages。
+
+**解决**：
+
+- Gateway startup 固定先恢复 prepared intent，再事务性把残余 active turn 标为 `interrupted`，写 public `turn_status`、撤销 worker token、终结 `author.install_adapter` ticket/waiter，并清理终态附件；重复恢复幂等，持久化错误 fail-closed。
+- 新增 `app/src/agentStartTurn.js` 隔离 Main 编排：token/Worker 启动失败时先本地 abort，再对 Gateway `/interrupted` 做有界重试；公开返回值改为显式 DTO allowlist。若两路清理仍失败，Renderer 可见的 Error message 保留脱敏原错误并附固定 cleanup 状态；raw `Error.cause`、token 和路径不能穿过 structured clone。
+- attachment-only submit 保持空 content，不再暗塞 `start`；成功后以 `user-<turn_id>` 幂等显示 `已发送 N 个附件`，启动失败不产生幽灵消息。
+- Worker 在首次 provider request 前、每个 ref 最多一次调用现有 turn-token inspect：真实 `binary/base64` 图片、`pdf_text`、`spreadsheet_preview`、`metadata_only` 和安全错误结构分别物化为 Pi content block；tool round 复用同一 messages，不重复读附件。
+- 文本按 UTF-8 byte 执行 64 KiB/文件、256 KiB/turn，并为图片省略说明保留 2 KiB；图片与文本预算分离，Worker 设 8 MiB/图片、10 MiB/turn 原始字节上限，同时继续受 Gateway `read.max_bytes` 约束。截断、非法 base64、单图/总量超限一律不发送 image block，只输出有界固定省略说明；显式 `images:false` 始终保持 text-only。
+- XLSX 本地 sheet/row/cell/value/name 省略全部带 `[内容已截断]`；backend 任意 error、绝对路径、inspect endpoint、token、credential 和 raw body 都不会进入 provider/public output。
+
+**改动点**：
+
+- Gateway：`core/agent/store.py`、`core/agent/service.py`、`core/api_server.py`、`core/agent/providers.py` 及对应 Python 回归。
+- Main/Renderer：`app/src/agentStartTurn.js`、`app/src/main.js`、`app/src/renderer/utils/agentWorkbenchState.js` 及对应测试。
+- Worker：`app/agent-worker/src/runtimeAdapter.mjs`、`providerRegistry.mjs` 及真实 schema/预算/clone 边界测试。
+- 裁决与计划：`docs/superpowers/reviews/2026-07-13-agent-browser-workspace-final-review-adjudication.md`、`docs/superpowers/plans/2026-07-13-agent-browser-workspace-final-review-remediation.md`。
+- 提交范围：`65e2c90c..0fed215b`。前两次任务审查分别返回 `0/4/0`、`0/2/0` 并触发 RED/GREEN 修复；第三位 fresh reviewer 最终 Spec PASS、Quality PASS、`0 Critical / 0 Important / 0 Minor`。控制器 fresh 复验为 Python `116/116`、Root/Main `49/49`、Worker materialization `12/12`、App `432/432`。
+
 ## 4. 当前验证证据与待跑门槛
 
 最近一次完整全量基线是在 `HEAD=e465772f`、`origin/main=95d54952` 上重新执行：
@@ -318,7 +339,7 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 - 最新 main 包含关系：`git merge-base --is-ancestor origin/main HEAD` exit `0`。
 - product source/docs tracked 状态 clean；三份受保护的本地 SDD 报告 `.superpowers/sdd/task-1-report.md`、`task-3-report.md`、`task-4-report.md` 保持既有 modified 且排除在本轮提交外；两个受保护运行目录仍未跟踪。
 
-从最终 closure 到当前产品代码 `HEAD=d1c978cb` 已有以下 fresh 聚焦证据：
+从最终 closure 到当前产品代码 `HEAD=0fed215b` 已有以下 fresh 聚焦证据：
 
 - 审批产品链：Python `55/55`。
 - Approval DTO/UI：Node `25/25`、Python `27/27`、当时 App 全量 `408/408`。
@@ -328,9 +349,10 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 - Live message TDD：Node `37/37`、Python `28/28`、focused chat/IPC `32/32`、当时 App 全量 `424/424`。
 - 四任务均经过独立任务 reviewer 的规格/质量双门槛；最终均为 `0 Critical / 0 Important / 0 Minor`。
 - 三项 preload 任务与 live message 任务同样经过 fresh implementer + fresh reviewer；live message 的 controller-only 真实 Electron check 已关闭。
+- 最终审查补强：Python startup/recovery/approval `116/116`、Root/Main start-turn/reducer/navigation `49/49`、Worker 真实附件 schema/预算 `12/12`、App 全量 `432/432`；最终任务 reviewer 双 PASS、`0/0/0`。
 - `git diff --check "$(git merge-base origin/main HEAD)"..HEAD`：PASS；`origin/main` 仍为当前分支祖先。
 
-`d1c978cb` 的完整 Python、Root Node、App、audit、Vite、Worker、build gates、fresh arm64 package、packaged Worker self-test 与 strict codesign 将在本轮 Codex/Grok clean-room 审查及任何有效修复完成后统一重跑。上述 `e465772f` 全量结果是已验证基线，不得冒充当前 HEAD 的最终 fresh 全量证据。
+`0fed215b` 的完整 Python、Root Node、audit、Vite、Worker、build gates、fresh arm64 package、packaged Worker self-test 与 strict codesign 将在本轮 Codex/Grok clean-room 审查及任何有效修复完成后统一重跑。当前 App `432/432` 是 fresh，但不能替代其余尚待执行的 current-HEAD 全量门槛；上述 `e465772f` 全量结果只可作为历史基线。
 
 当前产品代码的 fresh Electron 验收已经确认：1XM credential safe DTO 为 configured、provider test PASS、模型刷新返回 7 个模型；真实消息为 1 user + 1 assistant + completed 且无 clone/Fake-IP/preload/dev-token/连接错误；960×700 收起状态下 conversation rail、composer、workbench 中心点均为 `508`，composer 距底部 `18px`，model selector 位于 footer 且在 textarea 下方，附件按钮可用。原生附件文件对话框因当前 macOS 会话锁屏无法重新人工操作；当前代码的自动化附件矩阵为 PASS，较早同工作区真实附件矩阵也为 PASS，但本总结不把它冒充本次锁屏后的新原生对话框证据。历史证据见：
 
@@ -367,6 +389,8 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 14. preload fallback 是否只能连接显式端口 loopback HTTP，是否在读取 token/序列化 provider body 前拒绝 unsafe base 与所有 absolute request URL，并清除不安全 stored state。
 15. sandboxed preload 是否保持单文件/仅 Electron 内建模块依赖，并且 Root/App 测试没有恢复 CWD 或源码形状假设。
 16. 生产 Worker 的 `{message_id, role, delta}` 是否经 Gateway public DTO、Main protection 与 reducer 完整保留，同时 token/credential/private material 仍被剥离；每个成功 turn 是否恰好一条 user prompt，失败/重复投影不得产生幽灵或重复消息。
+17. Gateway startup 是否严格按 prepared intent → residual active turn 顺序恢复，并对 `queued/running/awaiting_approval` 撤销 token、终结安装审批与附件；Main create/token/spawn 任一步失败是否保持原错、补偿有界且 cleanup 状态跨 Electron IPC 可见而不泄露 raw `Error.cause`。
+18. Worker 是否消费 Gateway 的真实 `binary/base64`、`pdf_text`、`spreadsheet_preview` 等结构；完整大于 64 KiB 的图片不得套用 text budget，任何截断/非法/超单图/超总量图片不得成为 image block，文本与图片总预算、XLSX 局部省略标记和 text-only 模型行为必须一致。
 
 ## 7. 审查与修复规则
 

@@ -6,7 +6,7 @@
 
 - Worktree：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 - Branch：`codex/agent-browser-workspace`
-- 最新产品代码 HEAD：`d1c978cb967c1d4c26944327bf5b73a2c1bd51e2`（交接文档提交后 HEAD 会前移，必须现场重取）
+- 最新产品代码 HEAD：`0fed215b2d9912d883c510c542c85da530b81b8f`（交接文档提交后 HEAD 会前移，必须现场重取）
 - 当前记录 `origin/main`：`95d549527891c377f1d82444c1f22d8736021baa`
 - 完整审查包：使用 controller 在 dispatch 时提供的最新绝对路径；如果路径或 HEAD 不一致，运行 Superpowers `review-package "$BASE" HEAD` 重新生成，不得使用旧的 `b6f1b8ab` 包。
 - 改动总结：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace/docs/superpowers/reviews/2026-07-13-agent-browser-workspace-change-summary.md`
@@ -44,6 +44,8 @@ git diff --check "$BASE"..HEAD
 - `docs/superpowers/plans/2026-07-13-agent-browser-workspace-final-dual-review-closure.md`
 - `docs/superpowers/plans/2026-07-13-electron-sandbox-preload-compatibility.md`
 - `docs/superpowers/plans/2026-07-14-agent-live-message-rendering.md`
+- `docs/superpowers/reviews/2026-07-13-agent-browser-workspace-final-review-adjudication.md`
+- `docs/superpowers/plans/2026-07-13-agent-browser-workspace-final-review-remediation.md`
 - `docs/superpowers/specs/2026-07-12-crawshrimp-agent-runtime-design.md`
 - `docs/superpowers/specs/2026-07-12-crawshrimp-browser-workspace-design.md`
 - `docs/superpowers/specs/2026-07-12-agent-browser-workspace-ui-brief.md`
@@ -91,12 +93,17 @@ git diff --check "$BASE"..HEAD
 - unknown event 与 approval hydration 是否在保留安全业务字段时递归剥离 snake/camel/mixed private key，并保持 structured-clone safe。
 - 生产 Worker `message_delta` 的 `message_id`、`role`、`delta` 是否经过 Gateway public DTO、Main protection 与 Renderer reducer 后仍完整，`content` 是否只作为 clone-safe 公共消息字段；token/credential/path/CDP/target/generation 必须继续剥离。
 - 成功 `startTurn` 后是否按 session/turn 只投影一次 `user-<turn_id>`；启动失败、重复 queued projection 或跨 session/turn 不得产生幽灵/重复 user 消息。
+- `create turn → issue worker token → spawn worker` 任一步失败后，Main 是否本地 abort 并有界重试 Gateway interrupt；两路仍失败时 Renderer 可见 message 是否保留脱敏原错和固定 cleanup 状态，同时 `Error.cause`、stack、enumerable props 不得携带 raw token 或绝对路径。
 - sandboxed preload 是否仅依赖 Electron 内建模块，不能恢复相对本地 `require()` 或用 `sandbox:false` 绕过；测试必须同时从 repo root 与 `app/` CWD 读取同一生产 preload。
 
 ### E. 附件与 UI 产品语义
 
 - symlink、TOCTOU、文件类型伪装、20MiB、10 文件、跨 session/turn、terminal cleanup 是否安全。
 - Worker 是否只有 opaque attachment id + bounded inspect，没有 path 或通用 reader。
+- Gateway startup 是否先恢复 prepared intent，再终结残余 `queued/running/awaiting_approval` turn，并在同一恢复语义里撤销 worker token、终结安装审批/waiter、清理终态附件；重复启动必须幂等，持久化异常必须 fail-closed。
+- Worker 是否真实识别 Gateway 的 `binary/base64`、`pdf_text`、`spreadsheet_preview`、`metadata_only` 与错误结构，并在首个 provider request 前每个 ref 最多 inspect 一次、后续 tool round 复用同一 materialized messages。
+- 完整大于 64 KiB 的图片是否使用独立 image budget；truncated、非法/noncanonical base64、超单图/超总量图片是否永不进入 image block且有安全省略说明。文本总量必须按 UTF-8 byte ≤256 KiB，图片原始字节总量必须有界，显式 `images:false` 必须优先且不得读取图片内容。
+- XLSX sheet/row/cell/value/name 的本地省略是否统一标记截断；backend raw error、绝对路径、inspect endpoint、token、credential、attachment raw body 不得进入 provider/public output。
 - expanded/collapsed/narrow 是否保持底部居中 composer；collapsed desktop rail 最大宽度 860px。
 - provider/model selector 是否位于 composer footer。
 - PNG/JPEG/WebP/PDF/TXT/MD/CSV/XLSX 预览、错误与发送后清空是否一致。
@@ -136,9 +143,9 @@ node dist/agent-worker/index.cjs --self-test
 node scripts/agent-build-gates.js
 ```
 
-最近一次较早完整全量基线 `e465772f` 的结果是：Python `851` passed / `1` skipped，Root Node `868/868`，App `405/405`，audit `0`，Vite/Worker/build gates、fresh packaged Worker self-test 与 macOS strict codesign PASS。其后到当前产品代码 `d1c978cb` 的 fresh 聚焦门槛包括：审批 Python `55/55`，DTO Node `25/25` + Python `27/27` + 当时 App `408/408`，Provider Python `61/61`，preload/security/navigation `44/44` 与 App `13/13`，live message Node `37/37` + Python `28/28` + focused `32/32` + 当时 App `424/424`。完整 current-HEAD 全量将在双审及任何有效修复后统一重跑；不得把旧基线数量冒充当前 HEAD 的 fresh 全量。
+最近一次较早完整全量基线 `e465772f` 的结果是：Python `851` passed / `1` skipped，Root Node `868/868`，App `405/405`，audit `0`，Vite/Worker/build gates、fresh packaged Worker self-test 与 macOS strict codesign PASS。其后到当前产品代码 `0fed215b` 的 fresh 聚焦门槛包括：审批 Python `55/55`，DTO Node `25/25` + Python `27/27` + 当时 App `408/408`，Provider Python `61/61`，preload/security/navigation `44/44` 与 App `13/13`，live message Node `37/37` + Python `28/28` + focused `32/32` + 当时 App `424/424`，最终审查补强 Python `116/116` + Root/Main `49/49` + Worker materialization `12/12` + 当前 App `432/432`。完整 current-HEAD Python/Root Node/audit/build/package/codesign 仍须在双审及任何有效修复后统一重跑；不得把旧基线或聚焦数量冒充最终全量。
 
-当前 `d1c978cb` 的 fresh Electron 证据：1XM configured/provider test/model refresh PASS；真实 UI 消息为 1 user、1 assistant、assistant 含 `LIVE-IPC-OK`、3 秒内 completed，页面和控制台均无 clone/Fake-IP/preload/dev-token/连接错误；960×700 收起状态下 rail/composer/workbench 中心均为 `508`、composer bottom gap `18px`、model 在 textarea 下方 footer、附件按钮可用。macOS 当前会话仍锁屏，原生文件对话框不能做新的人工点击；附件自动化矩阵与较早真实同工作区矩阵可作证据，但不得谎称锁屏后的 fresh native-dialog 操作已完成。
+当前 `0fed215b` 仍可引用的最近一次 fresh Electron 证据来自 `d1c978cb`：1XM configured/provider test/model refresh PASS；真实 UI 消息为 1 user、1 assistant、assistant 含 `LIVE-IPC-OK`、3 秒内 completed，页面和控制台均无 clone/Fake-IP/preload/dev-token/连接错误；960×700 收起状态下 rail/composer/workbench 中心均为 `508`、composer bottom gap `18px`、model 在 textarea 下方 footer、附件按钮可用。`d1c978cb..0fed215b` 的 startup/attachment 变更已有自动化任务门槛，但尚未冒充新的 native file-dialog/live-provider 图片验收；macOS 当前会话若仍锁屏，不得声称完成 fresh 原生点击。
 
 ## 报告格式
 
