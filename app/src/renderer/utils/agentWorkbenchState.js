@@ -95,6 +95,135 @@ export function selectAgentSession(state, sessionId) {
   })
 }
 
+export function isLocalAgentSessionId(sessionId) {
+  return String(sessionId || '').trim().startsWith('local-')
+}
+
+export function createLocalAgentSessionId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `local-${crypto.randomUUID()}`
+  }
+  return `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+/**
+ * Upgrade a client-only local session placeholder to a Gateway session id in place.
+ * Prevents "blank local chip forever + chat lives in a brand new chip" on first send.
+ */
+export function promoteLocalSession(state, localSessionId, serverSessionId) {
+  const fromId = String(localSessionId || '').trim()
+  const toId = String(serverSessionId || '').trim()
+  if (!toId) throw new Error('server session id is required')
+  if (!fromId || fromId === toId) {
+    return selectAgentSession(state, toId)
+  }
+
+  const sessions = { ...(state.sessions || {}) }
+  const source = cloneSession(sessions[fromId] || createSessionState(fromId))
+  const existingTarget = sessions[toId] ? cloneSession(sessions[toId]) : null
+
+  // Prefer source messages when promoting; merge if server session already had history.
+  const promoted = createSessionState(toId, {
+    ...source,
+    sessionId: toId,
+    title: source.title || existingTarget?.title || '新会话',
+    turnId: source.turnId || existingTarget?.turnId || '',
+    browser_binding_id: source.browser_binding_id || existingTarget?.browser_binding_id || '',
+    lastSequence: Math.max(Number(source.lastSequence || 0) || 0, Number(existingTarget?.lastSequence || 0) || 0),
+    runStatus: source.runStatus || existingTarget?.runStatus || 'idle',
+    approvalStatus: source.approvalStatus || existingTarget?.approvalStatus || 'idle',
+    messages: mergeMessages(existingTarget?.messages, source.messages),
+    steps: mergeById(existingTarget?.steps, source.steps),
+    pendingApproval: source.pendingApproval || existingTarget?.pendingApproval || null,
+    turnCursors: { ...(existingTarget?.turnCursors || {}), ...(source.turnCursors || {}) },
+    seenSequences: [
+      ...((existingTarget?.seenSequences && Array.from(existingTarget.seenSequences)) || []),
+      ...((source.seenSequences && Array.from(source.seenSequences)) || []),
+    ],
+  })
+
+  sessions[toId] = promoted
+  if (isLocalAgentSessionId(fromId)) delete sessions[fromId]
+
+  return projectSelectedState({
+    ...state,
+    selectedSessionId: toId,
+    sessions,
+  })
+}
+
+export function openNewAgentSession(state, sessionId = createLocalAgentSessionId()) {
+  const safeSessionId = String(sessionId || createLocalAgentSessionId()).trim() || createLocalAgentSessionId()
+  const sessions = { ...(state.sessions || {}) }
+  if (!sessions[safeSessionId]) {
+    sessions[safeSessionId] = createSessionState(safeSessionId, {
+      title: nextSessionTitle(sessions),
+    })
+  }
+  return projectSelectedState({
+    ...state,
+    selectedSessionId: safeSessionId,
+    sessions,
+  })
+}
+
+export function closeAgentSession(state, sessionId) {
+  const safeSessionId = String(sessionId || '').trim()
+  const sessions = { ...(state.sessions || {}) }
+  if (!safeSessionId || !sessions[safeSessionId]) {
+    return projectSelectedState(state)
+  }
+
+  delete sessions[safeSessionId]
+  const remainingIds = Object.keys(sessions)
+  if (remainingIds.length === 0) {
+    const nextId = createLocalAgentSessionId()
+    sessions[nextId] = createSessionState(nextId, { title: '新会话' })
+    return projectSelectedState({
+      ...state,
+      selectedSessionId: nextId,
+      sessions,
+    })
+  }
+
+  const selected = state.selectedSessionId === safeSessionId
+    ? remainingIds[remainingIds.length - 1]
+    : state.selectedSessionId
+  return projectSelectedState({
+    ...state,
+    selectedSessionId: sessions[selected] ? selected : remainingIds[remainingIds.length - 1],
+    sessions,
+  })
+}
+
+export function listAgentSessions(state) {
+  const sessions = state?.sessions || {}
+  return Object.values(sessions)
+    .map(session => cloneSession(session))
+    .sort((left, right) => {
+      // Keep stable insertion-ish order by sessionId then title for local UX.
+      return String(left.sessionId).localeCompare(String(right.sessionId))
+    })
+}
+
+function nextSessionTitle(sessions = {}) {
+  const count = Object.keys(sessions || {}).length + 1
+  return count <= 1 ? '新会话' : `新会话 ${count}`
+}
+
+function mergeById(primary = [], secondary = []) {
+  const map = new Map()
+  for (const item of [...(primary || []), ...(secondary || [])]) {
+    if (!item?.id) continue
+    map.set(item.id, item)
+  }
+  return Array.from(map.values())
+}
+
+function mergeMessages(primary = [], secondary = []) {
+  return mergeById(primary, secondary)
+}
+
 export function reduceAgentEvents(state, events = []) {
   const base = projectSelectedState(state || emptyAgentWorkbenchState())
   let next = base
@@ -132,6 +261,9 @@ export function applyTurnQueued(state, sessionId, turn = {}, userContent) {
         sequence: 0,
       })
     }
+    if (!current.title || current.title === '新会话' || /^新会话\s+\d+$/.test(current.title)) {
+      current.title = deriveSessionTitle(text)
+    }
   }
   sessions[safeSessionId] = current
   return projectSelectedState({
@@ -139,6 +271,12 @@ export function applyTurnQueued(state, sessionId, turn = {}, userContent) {
     selectedSessionId: safeSessionId,
     sessions,
   })
+}
+
+function deriveSessionTitle(text) {
+  const compact = String(text || '').replace(/\s+/g, ' ').trim()
+  if (!compact) return '新会话'
+  return compact.length > 18 ? `${compact.slice(0, 18)}…` : compact
 }
 
 function reduceAgentEvent(state, event) {

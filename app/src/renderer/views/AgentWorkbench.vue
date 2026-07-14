@@ -8,6 +8,8 @@
           :sessions="sessionList"
           :active-id="state.selectedSessionId"
           @select="selectSession"
+          @create="createSession"
+          @close="closeSession"
         />
       </div>
     </header>
@@ -60,7 +62,12 @@ import {
   applyTurnQueued,
   buildLocalApprovalDecisionEvent,
   buildStartTurnDto,
+  closeAgentSession,
   emptyAgentWorkbenchState,
+  isLocalAgentSessionId,
+  listAgentSessions,
+  openNewAgentSession,
+  promoteLocalSession,
   reduceAgentEvents,
   routeAgentEventsForTurn,
   selectAgentSession,
@@ -88,7 +95,7 @@ const selectedProviderModels = computed(() => {
   return models.length ? models : [{ id: state.model.model_id || 'gpt-5.6-terra' }]
 })
 const providerLabel = computed(() => selectedProvider.value?.display_name || selectedProvider.value?.id || '1XM')
-const sessionList = computed(() => Object.values(state.sessions || {}))
+const sessionList = computed(() => listAgentSessions(state))
 const turnBusy = computed(() => Boolean(state.composer?.submitting) || ['queued', 'running', 'awaiting_approval'].includes(state.runStatus))
 const anchorFixture = computed(() => {
   try {
@@ -153,6 +160,26 @@ function selectSession(sessionId) {
   ObjectAssign(state, selectAgentSession(state, sessionId))
 }
 
+function createSession() {
+  ObjectAssign(state, openNewAgentSession(state))
+  draft.value = ''
+  stagedAttachmentIds.value = []
+  composerRef.value?.clearAttachments?.()
+  connection.error = ''
+}
+
+function closeSession(sessionId) {
+  const safeId = String(sessionId || '').trim()
+  if (!safeId) return
+  ObjectAssign(state, closeAgentSession(state, safeId))
+  if (state.selectedSessionId !== safeId) {
+    draft.value = ''
+    stagedAttachmentIds.value = []
+    composerRef.value?.clearAttachments?.()
+  }
+  connection.error = ''
+}
+
 watch(() => state.sessions, () => {
   emit('browser-bindings-change', extractBrowserBindings(state))
 }, { deep: true, immediate: true })
@@ -182,12 +209,17 @@ async function loadProviders() {
 }
 
 async function ensureSession() {
-  const current = state.sessions[state.selectedSessionId]
-  if (current?.sessionId && !current.sessionId.startsWith('local-')) return current.sessionId
+  const currentId = String(state.selectedSessionId || '').trim()
+  const current = state.sessions[currentId]
+  if (current?.sessionId && !isLocalAgentSessionId(current.sessionId)) {
+    return current.sessionId
+  }
   const model = buildStartTurnDto(state, '').model
   const created = await window.cs.agent.createSession({ mode: state.mode, model })
-  const sessionId = created.session_id || created.sessionId
-  ObjectAssign(state, selectAgentSession(state, sessionId))
+  const sessionId = String(created.session_id || created.sessionId || '').trim()
+  if (!sessionId) throw new Error('创建智能体会话失败')
+  // Promote the local placeholder in place so the first reply stays on the same chip.
+  ObjectAssign(state, promoteLocalSession(state, currentId || current?.sessionId, sessionId))
   return sessionId
 }
 
@@ -389,19 +421,23 @@ onUnmounted(() => {
   }
 
   .agent-title-row :deep(.agent-session-chip) {
-    max-width: 56px;
-    min-width: 42px;
-    grid-template-columns: minmax(0, 1fr);
-    justify-items: center;
-    padding: 6px 8px;
+    max-width: 120px;
+    min-width: 72px;
+    padding: 2px 4px 2px 8px;
   }
 
-  .agent-title-row :deep(.agent-session-chip span) {
-    max-width: 38px;
+  .agent-title-row :deep(.agent-session-main) {
+    max-width: 84px;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .agent-title-row :deep(.agent-session-chip small) {
     display: none;
+  }
+
+  .agent-title-row :deep(.agent-session-close) {
+    width: 18px;
+    height: 18px;
   }
 
   .agent-thread-column {

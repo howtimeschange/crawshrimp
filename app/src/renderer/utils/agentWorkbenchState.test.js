@@ -5,8 +5,13 @@ import {
   applyTurnQueued,
   buildLocalApprovalDecisionEvent,
   buildStartTurnDto,
+  closeAgentSession,
   currentTurnCursor,
   emptyAgentWorkbenchState,
+  isLocalAgentSessionId,
+  listAgentSessions,
+  openNewAgentSession,
+  promoteLocalSession,
   reduceAgentEvents,
   routeAgentEventsForTurn,
   selectAgentSession,
@@ -386,4 +391,51 @@ test('targeted backend event routing rejects mismatched turn or session ids', ()
     ], { sessionId: 'session-a', turnId: 'turn-a' }),
     /agent event session mismatch/
   )
+})
+
+test('promoteLocalSession replaces the local placeholder in place without orphaning history', () => {
+  let state = emptyAgentWorkbenchState()
+  assert.equal(isLocalAgentSessionId(state.selectedSessionId), true)
+  state = reduceAgentEvents(state, [
+    { sequence: 1, type: 'message_delta', payload: { message_id: 'm1', text: 'local draft context' } },
+  ])
+  const localId = state.selectedSessionId
+  state = promoteLocalSession(state, localId, 'session-server-1')
+
+  assert.equal(state.selectedSessionId, 'session-server-1')
+  assert.equal(state.sessions[localId], undefined)
+  assert.equal(state.sessions['session-server-1'].messages[0].text, 'local draft context')
+  assert.equal(listAgentSessions(state).length, 1)
+})
+
+test('applyTurnQueued after promote keeps the first user message on the promoted session', () => {
+  let state = emptyAgentWorkbenchState()
+  const localId = state.selectedSessionId
+  state = promoteLocalSession(state, localId, 'session-server-2')
+  state = applyTurnQueued(state, 'session-server-2', { turn_id: 'turn-1', status: 'queued' }, '你好')
+
+  assert.equal(Object.keys(state.sessions).length, 1)
+  assert.equal(state.selectedSessionId, 'session-server-2')
+  assert.equal(state.messages[0].text, '你好')
+  assert.equal(state.sessions['session-server-2'].title, '你好')
+  assert.equal(state.sessions[localId], undefined)
+})
+
+test('openNewAgentSession and closeAgentSession manage many local sessions', () => {
+  let state = emptyAgentWorkbenchState()
+  const first = state.selectedSessionId
+  state = openNewAgentSession(state, 'local-second')
+  state = openNewAgentSession(state, 'local-third')
+  assert.equal(listAgentSessions(state).length, 3)
+  assert.equal(state.selectedSessionId, 'local-third')
+
+  state = closeAgentSession(state, 'local-second')
+  assert.equal(listAgentSessions(state).length, 2)
+  assert.equal(state.sessions['local-second'], undefined)
+  assert.equal(state.selectedSessionId, 'local-third')
+
+  state = closeAgentSession(state, first)
+  state = closeAgentSession(state, 'local-third')
+  assert.equal(listAgentSessions(state).length, 1)
+  assert.equal(isLocalAgentSessionId(state.selectedSessionId), true)
 })

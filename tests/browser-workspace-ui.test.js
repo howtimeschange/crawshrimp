@@ -100,10 +100,22 @@ test('agent narrow workspace keeps content and topbar compact without fixture-on
   assert.match(approval, /agent-approval-card[\s\S]*width:\s*100%/)
   assert.match(agent, /agent-title-row[\s\S]*flex-wrap:\s*nowrap/)
   assert.match(agent, /agent-task-strip-compact/)
+  assert.match(agent, /@create="createSession"/)
+  assert.match(agent, /@close="closeSession"/)
+  assert.match(agent, /promoteLocalSession/)
   assert.match(composer, /AgentAttachmentTray/)
   assert.match(composer, /agent-composer-footer/)
   assert.match(composer, /onDraftKeydown|keydown/)
   assert.match(composer, /Shift|shiftKey/)
+})
+
+test('agent task strip supports many sessions with create and close controls', () => {
+  const strip = read('app/src/renderer/components/AgentTaskStrip.vue')
+  assert.match(strip, /AGENT_SESSION_STRIP_LIMIT\s*=\s*24/)
+  assert.match(strip, /\$emit\('create'\)/)
+  assert.match(strip, /\$emit\('close'/)
+  assert.doesNotMatch(strip, /最多显示 2 个任务/)
+  assert.match(strip, /slice\(0,\s*safeLimit\.value\)|slice\(0,\s*limit/)
 })
 
 test('agent composer supports attachment tray states', () => {
