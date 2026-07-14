@@ -4,12 +4,12 @@
 
 - 工作区：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 - 分支：`codex/agent-browser-workspace`
-- 实现与最终双审 closure 基线 HEAD：`6ca2db365afd88372ea18d8d9a34852917e930c0`（本总结提交后 HEAD 会前移，reviewer 必须现场执行 `git rev-parse HEAD`）
+- 最新产品代码 HEAD：`d1c978cb967c1d4c26944327bf5b73a2c1bd51e2`（本总结提交后 HEAD 会前移，reviewer 必须现场执行 `git rev-parse HEAD`）
 - 已合入的最新 `origin/main`：`95d549527891c377f1d82444c1f22d8736021baa`
 - main 合并提交：`4bb4d507da0347af893ff9a6c09eae0424b0bba7`
-- 当前审查范围：`origin/main..6ca2db36`，132 commits、193 files、`+49,721/-661`
+- 当前产品代码审查范围：`origin/main..d1c978cb`，145 commits、198 files、`+51,047/-662`
 - 完整 diff 包：在最终总结提交后，从实际 `BASE=$(git merge-base origin/main HEAD)` 到实际 `HEAD` 重新生成；不得使用旧的 `b6f1b8ab` 包。
-- 当前状态：未 push、未创建 PR、未回合 main。2026-07-13 重新 fetch 后 `origin/main` 仍为 `95d54952` 且已是分支祖先，因此同步为 no-op，没有制造空 merge commit。
+- 当前状态：未 push、未创建 PR、未回合 main。2026-07-14 再次 `git fetch origin main --prune` 后 `origin/main` 仍为 `95d54952` 且已是分支祖先，因此同步仍为 no-op，没有制造空 merge commit。
 
 两个目录是隔离运行数据，不属于代码，任何 reviewer 或修复 agent 都不得 stage、删除或 `git clean`：
 
@@ -87,12 +87,15 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 
 **解决**：所有 public status、launch result、workbench event、approval、binding 和 attachment 响应都通过显式 allowlist 转换为普通 JSON DTO；后端事件继续作为权威来源，Renderer 不保存或回写私有运行时对象。
 
+后续真实 Electron 回归又发现同一安全改造把生产 Worker 的 `message_id`/`delta` 一并裁掉。最终 DTO 仅补回 clone-safe 的 `message_id`、`delta`、`content`，继续递归拒绝 token/credential/path/CDP/target/generation；成功创建 turn 后，Renderer 以 `user-<turn_id>` 幂等投影一条本地 user 消息。
+
 **改动点**：
 
 - `app/src/desktopStatus.js`、`app/src/main.js`、`app/src/preload.js`。
 - `app/src/renderer/utils/agentWorkbenchState.js`、`browserWorkspaceState.js`。
 - `core/agent/service.py`、`core/api_server.py` 的公开 DTO 路径。
 - `tests/agent-browser-security.test.js`、`tests/agent-workbench-navigation.test.js`、App IPC/状态 reducer 测试。
+- `core/agent/event_dto.py`、`app/src/agentEventDto.js` 与对应 Python/Main/reducer joined regressions。
 
 ### 3.4 Provider 凭证和配置边界不完整
 
@@ -263,6 +266,42 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 - Preload fallback：`app/src/preloadApiSecurity.js`、`app/src/preloadApiSecurity.test.js`、`app/src/preload.js`。
 - 计划与提交：`docs/superpowers/plans/2026-07-13-agent-browser-workspace-final-dual-review-closure.md`；`422cb2cc..6ca2db36`。四个任务最终复审均为规格符合、质量 Approved、`0 Critical / 0 Important / 0 Minor`。
 
+### 3.15 preload 测试契约、CWD 与 Electron sandbox 兼容
+
+**问题**：最终 closure 后，Root Node 中两条 preload 安全测试仍断言旧实现；App preload harness 假定测试总从仓库根运行，从 `app/` CWD 会出现 6 个 `ENOENT`；更关键的是 Electron 43 的 sandboxed preload 无法解析相对 `require('./preloadApiSecurity')`，真实 Renderer 因 preload 加载失败而错误安装 dev bridge。
+
+**解决**：
+
+- 更新 Root Node 契约，使其验证当前 hardened loopback fallback，而不是过期源码形状。
+- App test 使用由测试文件位置解析的绝对 preload 路径，从 repo root 与 `app/` CWD 都运行同一生产文件。
+- 将 URL 安全逻辑收回单文件 `preload.js`，生产 preload 只 `require('electron')`，保持 `contextIsolation`、renderer sandbox 与 `nodeIntegration:false`；没有用 `sandbox:false` 绕过。
+
+**改动点**：
+
+- `tests/agent-workbench-navigation.test.js`、`tests/agent-preload-fallback-security.test.js`。
+- `app/src/preload.test.js`、`app/src/preload.js`；删除 `app/src/preloadApiSecurity.js`。
+- 计划与提交：`33ec771a..4ebf6793`；三项 fresh task review 均为 `0 Critical / 0 Important / 0 Minor`。
+
+### 3.16 真实 turn 完成但聊天窗口仍为空
+
+**问题**：真实 UI 发送 `只回复：LIVE-IPC-OK` 后，Gateway 已创建 turn、Worker 已产生 5 个 `message_delta` 并进入 `completed`，但 public event 中每个增量只剩 `role`；同时成功提交路径没有把 user prompt 投影到会话，所以界面最终显示 0 user / 0 assistant。
+
+**根因**：公开事件 allowlist 与生产 Worker 的实际 payload `{message_id, role, delta}` 不一致；安全测试只覆盖 `{text}` fixture，未做 Worker→Gateway→Main→reducer 的 joined contract。Renderer 又只在 fixture 中显示 user bubble，产品提交链没有对应状态更新。
+
+**解决**：
+
+- Python 与 JavaScript DTO 精确允许 `message_id`、`delta`、`content`，不放宽任何 private-key/clone-safe/evidence/approval 规则。
+- `applyTurnQueued(state, sessionId, turn, userContent)` 在 `startTurn` 成功后追加唯一 `user-<turn_id>`，重复投影不会重复；启动失败不追加。
+- 新增 Worker HTTP event→public GET、Main protection→Renderer reducer、accepted user projection 三层回归。
+- 真实 Electron 当前 HEAD 再发消息：1 user、1 assistant、assistant 含 `LIVE-IPC-OK`，3 秒内 `completed`，页面与控制台 clone/Fake-IP/preload/dev-token/连接错误均为 0。
+
+**改动点**：
+
+- `core/agent/event_dto.py`、`tests/test_agent_api.py`。
+- `app/src/agentEventDto.js`、`app/src/agentEventsMain.test.js`。
+- `app/src/renderer/utils/agentWorkbenchState.js`、`AgentWorkbench.vue` 及对应测试。
+- 计划与提交：`docs/superpowers/plans/2026-07-14-agent-live-message-rendering.md`；`db5613e8..d1c978cb`；fresh task review 为规格 `PASS_WITH_CONTROLLER_CHECK`、质量 `PASS`、`0 Critical / 0 Important / 0 Minor`，controller 已关闭真实 Electron check。
+
 ## 4. 当前验证证据与待跑门槛
 
 最近一次完整全量基线是在 `HEAD=e465772f`、`origin/main=95d54952` 上重新执行：
@@ -277,20 +316,23 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 - fresh macOS arm64 directory package：PASS；真实 `抓虾.app/Contents/Resources/agent-worker/index.cjs` self-test 返回 `agent-worker.v1`；`codesign --verify --deep --strict` PASS。
 - `git diff --check "$(git merge-base origin/main HEAD)"..HEAD`：PASS。
 - 最新 main 包含关系：`git merge-base --is-ancestor origin/main HEAD` exit `0`。
-- tracked 工作区 clean；仅 `.crawshrimp-dev-agent-browser/` 与 `.electron-user-data-agent-browser/` 两个受保护运行目录未跟踪。
+- product source/docs tracked 状态 clean；三份受保护的本地 SDD 报告 `.superpowers/sdd/task-1-report.md`、`task-3-report.md`、`task-4-report.md` 保持既有 modified 且排除在本轮提交外；两个受保护运行目录仍未跟踪。
 
-最终 closure 在 `HEAD=6ca2db36` 上已有以下 fresh 聚焦证据：
+从最终 closure 到当前产品代码 `HEAD=d1c978cb` 已有以下 fresh 聚焦证据：
 
 - 审批产品链：Python `55/55`。
 - Approval DTO/UI：Node `25/25`、Python `27/27`、当时 App 全量 `408/408`。
 - Provider global-unicast：Python provider/API `61/61`。
 - Preload fallback：Node preload/security/navigation `25/25`。
+- Root preload 契约：`44/44`；App preload 从 repo root 与 `app/` CWD 都为 `12/12`，sandbox 兼容修复后 App `13/13`。
+- Live message TDD：Node `37/37`、Python `28/28`、focused chat/IPC `32/32`、当时 App 全量 `424/424`。
 - 四任务均经过独立任务 reviewer 的规格/质量双门槛；最终均为 `0 Critical / 0 Important / 0 Minor`。
+- 三项 preload 任务与 live message 任务同样经过 fresh implementer + fresh reviewer；live message 的 controller-only 真实 Electron check 已关闭。
 - `git diff --check "$(git merge-base origin/main HEAD)"..HEAD`：PASS；`origin/main` 仍为当前分支祖先。
 
-`6ca2db36` 的完整 Python、Root Node、App、audit、Vite、Worker、build gates、fresh arm64 package、packaged Worker self-test、strict codesign 和当前 Electron 五项实机验收将在本轮 Codex/Grok clean-room 审查及任何有效修复完成后统一重跑。上述 `e465772f` 全量结果是已验证基线，不得冒充当前 HEAD 的最终 fresh 全量证据。
+`d1c978cb` 的完整 Python、Root Node、App、audit、Vite、Worker、build gates、fresh arm64 package、packaged Worker self-test 与 strict codesign 将在本轮 Codex/Grok clean-room 审查及任何有效修复完成后统一重跑。上述 `e465772f` 全量结果是已验证基线，不得冒充当前 HEAD 的最终 fresh 全量证据。
 
-较早基线的真实 Electron 验收覆盖过 provider 保存/刷新、流式回复、附件矩阵、expanded/collapsed/narrow 布局、精确目标接管与 macOS 30 分钟 Screencast/CPU/RSS。当前 `6ca2db36` 的五项人工回归（Key 保存、消息 structured clone、窄窗 composer、footer selector、附件预览/删除）在生成本总结时尚待本轮补测；不得把旧证据冒充当前 HEAD 的 fresh UI 证据。历史证据见：
+当前产品代码的 fresh Electron 验收已经确认：1XM credential safe DTO 为 configured、provider test PASS、模型刷新返回 7 个模型；真实消息为 1 user + 1 assistant + completed 且无 clone/Fake-IP/preload/dev-token/连接错误；960×700 收起状态下 conversation rail、composer、workbench 中心点均为 `508`，composer 距底部 `18px`，model selector 位于 footer 且在 textarea 下方，附件按钮可用。原生附件文件对话框因当前 macOS 会话锁屏无法重新人工操作；当前代码的自动化附件矩阵为 PASS，较早同工作区真实附件矩阵也为 PASS，但本总结不把它冒充本次锁屏后的新原生对话框证据。历史证据见：
 
 - `docs/superpowers/verification/2026-07-12-agent-browser-workspace.md`
 - `.superpowers/sdd/clean-room-remediation-live-acceptance.md`
@@ -323,6 +365,8 @@ Managed Chrome 9222 ---- owner-scoped CDP target + Screencast
 12. `browser_binding_id` 是否作为公开 opaque id 保留，同时 Adapter files/content hash 是否经过 Python、Main/Renderer 和显示层的同等过滤。
 13. Provider internet direct route 是否只接受 global-unicast，且 loopback proxy 分支仍完全跳过目标 DNS。
 14. preload fallback 是否只能连接显式端口 loopback HTTP，是否在读取 token/序列化 provider body 前拒绝 unsafe base 与所有 absolute request URL，并清除不安全 stored state。
+15. sandboxed preload 是否保持单文件/仅 Electron 内建模块依赖，并且 Root/App 测试没有恢复 CWD 或源码形状假设。
+16. 生产 Worker 的 `{message_id, role, delta}` 是否经 Gateway public DTO、Main protection 与 reducer 完整保留，同时 token/credential/private material 仍被剥离；每个成功 turn 是否恰好一条 user prompt，失败/重复投影不得产生幽灵或重复消息。
 
 ## 7. 审查与修复规则
 

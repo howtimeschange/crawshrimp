@@ -153,3 +153,16 @@ Status: PASS for G1/source merge readiness. Final whole-branch re-review returne
   - `node --test tests/browser-screencast-ipc.test.js tests/browser-workspace-ui.test.js tests/agent-browser-security.test.js`: PASS, `# tests 16`, `# pass 16`.
 
 External G2 blockers remain: real Windows x64 startup/browser/performance/installer/update/SQLite-migration acceptance is NOT RUN/BLOCKED, and macOS notarization is NOT RUN/BLOCKED. Local macOS 30-minute CPU/RSS/Screencast evidence is complete but does not substitute for those platform gates.
+
+## 2026-07-14 Preload And Live Message Closure
+
+- Root preload contract refresh: PASS, focused Root Node `44/44`; stale assertions were updated to the hardened loopback fallback contract without changing production behavior.
+- App preload CWD portability: PASS, focused App test `12/12` from both repository-root and `app/` working directories; test paths are resolved from the test module instead of the caller CWD.
+- Electron sandbox preload compatibility: PASS, focused App `13/13` and Root preload/navigation `44/44`; real Electron reload had zero preload module-not-found and dev-token fallback errors. Production preload keeps renderer sandbox, context isolation, and `nodeIntegration:false`, and imports only Electron at runtime.
+- Live message rendering TDD: PASS, Node `37/37`, Python `28/28`, focused chat/IPC `32/32`, App `424/424`. Fresh task review: spec `PASS_WITH_CONTROLLER_CHECK`, quality `PASS`, `0 Critical / 0 Important / 0 Minor`.
+- Real Electron provider preflight: PASS. Public provider DTO reported configured, provider test returned success, and the selected provider had seven models; no credential value was read or recorded.
+- Real Electron message send: PASS. The UI sent `只回复：LIVE-IPC-OK`, displayed one user message and one assistant message containing `LIVE-IPC-OK`, and reached `completed` in about three seconds. Page and console checks found zero structured-clone, `198.18.1.10`/forbidden-address, connection, preload/module-not-found, dev-token fallback, or uncaught-exception signals.
+- Real Electron collapsed layout at `960x700`: PASS. Conversation rail, composer, and Agent workbench center x were all `508`; rail and composer widths were both `848`; composer bottom gap was `18`; provider/model selector was in the composer footer below the textarea; attachment button was enabled.
+- Fresh native attachment-dialog clicking: NOT RUN because the current macOS console session is locked. Current automated attachment matrix and the earlier same-worktree real attachment matrix remain PASS, but neither is represented as a new post-lock native-dialog interaction.
+- Current product code head for this evidence: `d1c978cb967c1d4c26944327bf5b73a2c1bd51e2`; `origin/main=95d549527891c377f1d82444c1f22d8736021baa` remained an ancestor after a fresh 2026-07-14 fetch, so main sync was a verified no-op.
+- Full Python/Root Node/App/audit/Vite/Worker/build-gate/fresh-package/codesign verification for the final review head remains pending until the Codex and Grok whole-branch reviews and any valid remediation are complete.

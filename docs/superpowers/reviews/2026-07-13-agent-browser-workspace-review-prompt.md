@@ -6,7 +6,7 @@
 
 - Worktree：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
 - Branch：`codex/agent-browser-workspace`
-- 实现与最终双审 closure 基线 HEAD：`6ca2db365afd88372ea18d8d9a34852917e930c0`（交接文档提交后 HEAD 会前移，必须现场重取）
+- 最新产品代码 HEAD：`d1c978cb967c1d4c26944327bf5b73a2c1bd51e2`（交接文档提交后 HEAD 会前移，必须现场重取）
 - 当前记录 `origin/main`：`95d549527891c377f1d82444c1f22d8736021baa`
 - 完整审查包：使用 controller 在 dispatch 时提供的最新绝对路径；如果路径或 HEAD 不一致，运行 Superpowers `review-package "$BASE" HEAD` 重新生成，不得使用旧的 `b6f1b8ab` 包。
 - 改动总结：`/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace/docs/superpowers/reviews/2026-07-13-agent-browser-workspace-change-summary.md`
@@ -42,6 +42,8 @@ git diff --check "$BASE"..HEAD
 - `docs/superpowers/plans/2026-07-13-agent-browser-workspace-clean-room-remediation.md`
 - `docs/superpowers/plans/2026-07-13-agent-browser-workspace-dual-review-remediation.md`
 - `docs/superpowers/plans/2026-07-13-agent-browser-workspace-final-dual-review-closure.md`
+- `docs/superpowers/plans/2026-07-13-electron-sandbox-preload-compatibility.md`
+- `docs/superpowers/plans/2026-07-14-agent-live-message-rendering.md`
 - `docs/superpowers/specs/2026-07-12-crawshrimp-agent-runtime-design.md`
 - `docs/superpowers/specs/2026-07-12-crawshrimp-browser-workspace-design.md`
 - `docs/superpowers/specs/2026-07-12-agent-browser-workspace-ui-brief.md`
@@ -87,6 +89,9 @@ git diff --check "$BASE"..HEAD
 - preload 是否只暴露产品级安全 API，不能暴露任意 CDP/media bootstrap。
 - preload token-bearing HTTP fallback 是否只接受带显式有效端口的 `http://127.0.0.1`、`http://localhost`、`http://[::1]`；unsafe query/storage/status 必须忽略或删除，任意 absolute/scheme-relative/backslash request URL 必须在取 token、序列化 body 和 fetch 前拒绝。
 - unknown event 与 approval hydration 是否在保留安全业务字段时递归剥离 snake/camel/mixed private key，并保持 structured-clone safe。
+- 生产 Worker `message_delta` 的 `message_id`、`role`、`delta` 是否经过 Gateway public DTO、Main protection 与 Renderer reducer 后仍完整，`content` 是否只作为 clone-safe 公共消息字段；token/credential/path/CDP/target/generation 必须继续剥离。
+- 成功 `startTurn` 后是否按 session/turn 只投影一次 `user-<turn_id>`；启动失败、重复 queued projection 或跨 session/turn 不得产生幽灵/重复 user 消息。
+- sandboxed preload 是否仅依赖 Electron 内建模块，不能恢复相对本地 `require()` 或用 `sandbox:false` 绕过；测试必须同时从 repo root 与 `app/` CWD 读取同一生产 preload。
 
 ### E. 附件与 UI 产品语义
 
@@ -96,6 +101,7 @@ git diff --check "$BASE"..HEAD
 - provider/model selector 是否位于 composer footer。
 - PNG/JPEG/WebP/PDF/TXT/MD/CSV/XLSX 预览、错误与发送后清空是否一致。
 - “直播中”、任务状态、审批按钮语义不得互相混淆。
+- 浏览器预览收起时 conversation rail、composer 与 Agent workbench 必须同中心，composer 贴近底部；provider/model 选择必须在 textarea 下方 footer，附件入口保持可用。
 
 ### F. main 合并、打包、更新、供应链
 
@@ -130,9 +136,9 @@ node dist/agent-worker/index.cjs --self-test
 node scripts/agent-build-gates.js
 ```
 
-最近一次完整全量基线 `e465772f` 的结果是：Python `851` passed / `1` skipped，Root Node `868/868`，App `405/405`，audit `0`，Vite/Worker/build gates、fresh packaged Worker self-test 与 macOS strict codesign PASS。当前 `6ca2db36` 只完成了 closure 聚焦门槛：审批 Python `55/55`，DTO Node `25/25` + Python `27/27` + 当时 App `408/408`，Provider Python `61/61`，preload Node `25/25`。完整 current-HEAD 全量将在双审及任何有效修复后统一重跑；不得把旧基线数量冒充当前 HEAD 的 fresh 全量。
+最近一次较早完整全量基线 `e465772f` 的结果是：Python `851` passed / `1` skipped，Root Node `868/868`，App `405/405`，audit `0`，Vite/Worker/build gates、fresh packaged Worker self-test 与 macOS strict codesign PASS。其后到当前产品代码 `d1c978cb` 的 fresh 聚焦门槛包括：审批 Python `55/55`，DTO Node `25/25` + Python `27/27` + 当时 App `408/408`，Provider Python `61/61`，preload/security/navigation `44/44` 与 App `13/13`，live message Node `37/37` + Python `28/28` + focused `32/32` + 当时 App `424/424`。完整 current-HEAD 全量将在双审及任何有效修复后统一重跑；不得把旧基线数量冒充当前 HEAD 的 fresh 全量。
 
-当前 `6ca2db36` 的 fresh Electron 五项人工回归在 prompt 更新时尚待本轮补测。旧验收可以作历史参考，但不得作为当前 HEAD 的 fresh UI 通过证据；如审查发生在补测之后，以 controller 的最新验收报告为准。
+当前 `d1c978cb` 的 fresh Electron 证据：1XM configured/provider test/model refresh PASS；真实 UI 消息为 1 user、1 assistant、assistant 含 `LIVE-IPC-OK`、3 秒内 completed，页面和控制台均无 clone/Fake-IP/preload/dev-token/连接错误；960×700 收起状态下 rail/composer/workbench 中心均为 `508`、composer bottom gap `18px`、model 在 textarea 下方 footer、附件按钮可用。macOS 当前会话仍锁屏，原生文件对话框不能做新的人工点击；附件自动化矩阵与较早真实同工作区矩阵可作证据，但不得谎称锁屏后的 fresh native-dialog 操作已完成。
 
 ## 报告格式
 
