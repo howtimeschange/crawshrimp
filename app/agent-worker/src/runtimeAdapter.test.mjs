@@ -308,7 +308,10 @@ test('runtime forwards complete image bytes above text budget and omits unsafe i
   assert.equal(imageBlocks[0].data, oneHundredKiBImage)
   assert.equal(inspectCalls[0].maxBytes >= 100 * 1024, true)
   assert.equal(inspectCalls.length, 3)
-  assert.doesNotMatch(JSON.stringify(providerMessages), /not-valid-base64|truncated\.png/)
+  const text = providerMessages[0][0].content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+  assert.match(text, /truncated\.png:[\s\S]*图片附件已省略，未发送/)
+  assert.match(text, /invalid\.png:[\s\S]*图片附件已省略，未发送/)
+  assert.doesNotMatch(JSON.stringify(providerMessages), /not-valid-base64/)
 })
 
 test('runtime bounds total raw image bytes and skips text-only image reads when image input is disabled', async () => {
@@ -378,6 +381,150 @@ test('runtime bounds total raw image bytes and skips text-only image reads when 
   assert.equal(inspectCalls.some(call => call.attachmentId === 'att_disabledimage123456789'), false)
   assert.equal(providerMessages.at(-1)[0].content.some(block => block.type === 'image'), false)
   assert.match(providerMessages.at(-1)[0].content[0].text, /当前模型不支持图片输入/)
+})
+
+test('runtime reports every omitted image safely within text budget and rejects legacy image data for non-image media', async () => {
+  const providerMessages = []
+  const inspectCalls = []
+  const hugeText = '汉'.repeat(120000)
+  const validSmallImage = Buffer.alloc(8, 3).toString('base64')
+  const tooLargeForRead = Buffer.alloc(16, 4).toString('base64')
+  const payloads = new Map([
+    ['att_noticehugetext123456789', { kind: 'text', text: hugeText, truncated: true }],
+    ['att_noticetruncated12345678', { kind: 'binary', encoding: 'base64', data: validSmallImage, truncated: true }],
+    ['att_noticeinvalid1234567890', { kind: 'binary', encoding: 'base64', data: 'not-canonical-base64!!', truncated: false }],
+    ['att_noticeoversize123456789', { kind: 'binary', encoding: 'base64', data: tooLargeForRead, truncated: false }],
+    ['att_noticelegacy12345678901', { kind: 'image', data: validSmallImage, truncated: false }],
+  ])
+  const provider = {
+    async *stream({ messages }) {
+      providerMessages.push(messages)
+      yield { type: 'done' }
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-image-omissions',
+      provider: { id: '1xm', model: 'gpt-5.6-terra', input_capabilities: { images: true } },
+      credentials: [],
+      tools: [],
+      attachments: [
+        attachmentRef({
+          id: 'att_noticehugetext123456789',
+          turnId: 'turn-image-omissions',
+          name: 'large.txt',
+          mediaType: 'text/plain',
+          size: 900000,
+          maxBytes: 1048576,
+          sha: '8',
+        }),
+        attachmentRef({
+          id: 'att_noticetruncated12345678',
+          turnId: 'turn-image-omissions',
+          name: 'truncated.png',
+          mediaType: 'image/png',
+          size: 8,
+          maxBytes: 1024,
+          sha: '9',
+        }),
+        attachmentRef({
+          id: 'att_noticeinvalid1234567890',
+          turnId: 'turn-image-omissions',
+          name: 'invalid.png',
+          mediaType: 'image/png',
+          size: 8,
+          maxBytes: 1024,
+          sha: 'a',
+        }),
+        attachmentRef({
+          id: 'att_noticeoversize123456789',
+          turnId: 'turn-image-omissions',
+          name: 'oversize.png',
+          mediaType: 'image/png',
+          size: 16,
+          maxBytes: 8,
+          sha: 'b',
+        }),
+        attachmentRef({
+          id: 'att_noticelegacy12345678901',
+          turnId: 'turn-image-omissions',
+          name: 'legacy.bin',
+          mediaType: 'application/octet-stream',
+          size: 8,
+          maxBytes: 1024,
+          sha: 'c',
+        }),
+      ],
+    },
+    provider,
+    gateway: {
+      inspectAttachment: async (attachmentId, options) => {
+        inspectCalls.push({ attachmentId, maxBytes: options.maxBytes })
+        return { content: payloads.get(attachmentId) }
+      },
+    },
+  })
+
+  await runtime.startTurn({ turnId: 'turn-image-omissions', messages: [{ role: 'user', content: '' }] })
+
+  const content = providerMessages[0][0].content
+  const text = content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+  assert.equal(content.some(block => block.type === 'image'), false)
+  assert.match(text, /truncated\.png:[\s\S]*图片附件已省略，未发送/)
+  assert.match(text, /invalid\.png:[\s\S]*图片附件已省略，未发送/)
+  assert.match(text, /oversize\.png:[\s\S]*图片附件已省略，未发送/)
+  assert.match(text, /legacy\.bin:[\s\S]*二进制附件/)
+  assert.match(text, /\[内容已截断\]/)
+  assert.ok(Buffer.byteLength(text, 'utf8') <= 256 * 1024, `provider attachment text used ${Buffer.byteLength(text, 'utf8')} bytes`)
+  assert.ok(inspectCalls[0].maxBytes > 0)
+  assert.deepEqual(inspectCalls.slice(1, 4).map(call => call.maxBytes), [8, 8, 8])
+  assert.ok(inspectCalls[4].maxBytes <= 64 * 1024)
+  assert.doesNotMatch(text, /not-canonical-base64|\/Users|C:\\|token|credential/)
+})
+
+test('runtime reports image total-budget exhaustion instead of silently dropping the omitted image', async () => {
+  const providerMessages = []
+  const inspectCalls = []
+  const fiveMiBImage = Buffer.alloc(5 * 1024 * 1024, 5).toString('base64')
+  const provider = {
+    async *stream({ messages }) {
+      providerMessages.push(messages)
+      yield { type: 'done' }
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-image-total-notice',
+      provider: { id: '1xm', model: 'gpt-5.6-terra', input_capabilities: { images: true } },
+      credentials: [],
+      tools: [],
+      attachments: ['att_totalnotice1234567890', 'att_totalnotice2234567890', 'att_totalnotice3234567890'].map((id, index) => attachmentRef({
+        id,
+        turnId: 'turn-image-total-notice',
+        name: `total-${index + 1}.png`,
+        mediaType: 'image/png',
+        size: 5 * 1024 * 1024,
+        maxBytes: 8 * 1024 * 1024,
+        sha: String(index + 13),
+      })),
+    },
+    provider,
+    gateway: {
+      inspectAttachment: async (attachmentId, options) => {
+        inspectCalls.push({ attachmentId, maxBytes: options.maxBytes })
+        return { content: { kind: 'binary', encoding: 'base64', data: fiveMiBImage, truncated: false } }
+      },
+    },
+  })
+
+  await runtime.startTurn({ turnId: 'turn-image-total-notice', messages: [{ role: 'user', content: '' }] })
+
+  const content = providerMessages[0][0].content
+  const text = content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+  assert.equal(content.filter(block => block.type === 'image').length, 2)
+  assert.deepEqual(inspectCalls.map(call => call.maxBytes), [5 * 1024 * 1024, 5 * 1024 * 1024, 0])
+  assert.match(text, /total-3\.png:[\s\S]*图片附件已省略，未发送/)
+  assert.ok(Buffer.byteLength(text, 'utf8') <= 256 * 1024)
 })
 
 test('runtime renders real Gateway pdf xlsx metadata and safe extraction failure schemas', async () => {

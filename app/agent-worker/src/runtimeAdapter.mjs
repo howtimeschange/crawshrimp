@@ -21,6 +21,7 @@ const FORBIDDEN_TOOL_NAMES = new Set([
 const TOOL_ROUND_LIMIT = 12
 const ATTACHMENT_TEXT_LIMIT = 64 * 1024
 const ATTACHMENT_TOTAL_TEXT_LIMIT = 256 * 1024
+const ATTACHMENT_NOTICE_RESERVE = 2 * 1024
 const ATTACHMENT_IMAGE_LIMIT = 8 * 1024 * 1024
 const ATTACHMENT_TOTAL_IMAGE_LIMIT = 10 * 1024 * 1024
 
@@ -220,17 +221,18 @@ async function materializeAttachmentMessages({ messages, attachments, readAttach
     return decoded.length
   }
   const isImageAttachment = (attachment) => String(attachment.media_type || '').startsWith('image/')
-  const appendTextBlock = (name, body, truncated) => {
+  const appendTextBlock = (name, body, truncated, { reserveNotice = false } = {}) => {
     const suffix = truncated ? '\n[内容已截断]' : ''
     const prefix = name ? `附件 ${name}:\n` : '附件:\n'
     const remaining = ATTACHMENT_TOTAL_TEXT_LIMIT - totalTextBytes
-    if (remaining <= 0) return false
+    const usableRemaining = reserveNotice ? Math.max(0, remaining - ATTACHMENT_NOTICE_RESERVE) : remaining
+    if (usableRemaining <= 0) return false
     const fixedBytes = Buffer.byteLength(prefix + suffix, 'utf8')
-    const clipped = utf8Clip(body || '(无可用文本内容)', Math.max(0, remaining - fixedBytes))
+    const clipped = utf8Clip(body || '(无可用文本内容)', Math.max(0, usableRemaining - fixedBytes))
     const block = { type: 'text', text: `${prefix}${clipped.text || '(无可用文本内容)'}${suffix || (clipped.truncated ? '\n[内容已截断]' : '')}` }
     const blockBytes = Buffer.byteLength(block.text, 'utf8')
-    if (blockBytes > remaining) {
-      const fallback = { type: 'text', text: utf8Clip('[内容已省略]', remaining).text }
+    if (blockBytes > usableRemaining) {
+      const fallback = { type: 'text', text: utf8Clip('[内容已省略]', usableRemaining).text }
       if (fallback.text) {
         blocks.push(fallback)
         totalTextBytes += Buffer.byteLength(fallback.text, 'utf8')
@@ -241,7 +243,13 @@ async function materializeAttachmentMessages({ messages, attachments, readAttach
     totalTextBytes += blockBytes
     return true
   }
-  for (const attachment of attachments) {
+  const appendImageOmissionBlock = (name, reason) => appendTextBlock(
+    name,
+    `图片附件已省略，未发送：${reason}。`,
+    true,
+  )
+  for (let index = 0; index < attachments.length; index += 1) {
+    const attachment = attachments[index]
     const name = attachment.sanitized_name || attachment.attachment_id
     try {
       if (isImageAttachment(attachment) && !allowImages) {
@@ -264,11 +272,29 @@ async function materializeAttachmentMessages({ messages, attachments, readAttach
         String(content.encoding || '').toLowerCase() === 'base64' &&
         String(attachment.media_type || '').startsWith('image/') &&
         content.data
-      const isLegacyImage = kind === 'image' && content.data
+      const isLegacyImage = kind === 'image' && isImageAttachment(attachment) && content.data
+      if (kind === 'image' && !isImageAttachment(attachment)) {
+        appendTextBlock(name, `二进制附件 ${name} 已省略。`, false)
+        continue
+      }
+      if (isImageAttachment(attachment) && allowImages && readMaxBytes <= 0) {
+        appendImageOmissionBlock(name, '图片输入总量已达上限')
+        continue
+      }
       if ((isGatewayImage || isLegacyImage) && allowImages) {
-        if (content.truncated) continue
+        if (content.truncated) {
+          appendImageOmissionBlock(name, '读取内容已截断')
+          continue
+        }
         const decodedBytes = decodedBase64ByteLength(content.data)
-        if (decodedBytes === undefined || decodedBytes > readMaxBytes || decodedBytes > imageRemaining) continue
+        if (decodedBytes === undefined) {
+          appendImageOmissionBlock(name, '图片内容编码无效')
+          continue
+        }
+        if (decodedBytes > readMaxBytes || decodedBytes > imageRemaining) {
+          appendImageOmissionBlock(name, '图片大小超出安全限制')
+          continue
+        }
         blocks.push({ type: 'image', data: String(content.data), mimeType: String(content.mimeType || content.mime || attachment.media_type || 'image/png') })
         totalImageBytes += decodedBytes
         continue
@@ -278,7 +304,8 @@ async function materializeAttachmentMessages({ messages, attachments, readAttach
         continue
       }
       const materialized = attachmentContentText(attachment, content)
-      appendTextBlock(name, materialized.text, materialized.truncated)
+      const reserveNotice = attachments.slice(index + 1).some(isImageAttachment)
+      appendTextBlock(name, materialized.text, materialized.truncated, { reserveNotice })
     } catch (error) {
       appendTextBlock(name, '附件读取失败：无法安全提取内容。', true)
     }

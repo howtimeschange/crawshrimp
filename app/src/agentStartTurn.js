@@ -21,7 +21,7 @@ function sanitizeError(error) {
     .replace(/[A-Za-z0-9_-]{24,}/g, '[redacted]')
     .slice(0, 240)
   const next = new Error(sanitized || 'start turn failed')
-  next.cause = error
+  next.stack = `${next.name}: ${next.message}`
   return next
 }
 
@@ -129,6 +129,7 @@ async function startAgentTurn(deps, sessionId, payload = {}) {
       startError.operatorVisible = !cleanup.interrupted
       if (!cleanup.interrupted) {
         startError.message = cleanupStatusMessage(startError.message, cleanup.diagnostics)
+        startError.stack = `${startError.name}: ${startError.message}`
       }
     }
     throw startError

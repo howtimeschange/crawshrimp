@@ -39,7 +39,7 @@ function harness({ failToken = false, failWorker = false } = {}) {
   return { apiCall, supervisor, calls }
 }
 
-function cleanupHarness({ abortErrors = [], interruptErrors = [] } = {}) {
+function cleanupHarness({ abortErrors = [], interruptErrors = [], startError = new Error('worker start failed') } = {}) {
   const calls = []
   const supervisor = {
     abortTurn: async (turnId) => {
@@ -50,7 +50,7 @@ function cleanupHarness({ abortErrors = [], interruptErrors = [] } = {}) {
     },
     startTurn: async (turnId) => {
       calls.push(['startTurn', turnId])
-      throw new Error('worker start failed')
+      throw startError
     },
   }
   const apiCall = async (method, path, body) => {
@@ -194,6 +194,46 @@ test('startAgentTurn keeps cleanup failure visible after structured clone drops 
   assert.match(cloned.message, /worker start failed/)
   assert.match(cloned.message, /cleanup incomplete: abortTurn,gatewayInterrupt/)
   assert.doesNotMatch(cloned.message, /\/Users|abort-secret|interrupt-secret|runtime|profile|failed again/)
+})
+
+test('startAgentTurn structured clone contains no raw path or token in message cause stack or enumerable props', async () => {
+  const rawSecret = 'raw-secret-token-12345678901234567890'
+  const rawPosixPath = '/Users/private/profile/agent-state.json'
+  const rawWindowsPath = 'C:\\Users\\Alice\\AppData\\agent-state.json'
+  const fake = cleanupHarness({
+    startError: new Error(`spawn failed at ${rawPosixPath} and ${rawWindowsPath} token=${rawSecret}`),
+    abortErrors: [new Error(`abort failed at ${rawPosixPath} token=${rawSecret}`)],
+    interruptErrors: [
+      new Error(`interrupt failed at ${rawWindowsPath} token=${rawSecret}`),
+      new Error(`interrupt failed again at ${rawWindowsPath} token=${rawSecret}`),
+    ],
+  })
+
+  let thrown
+  try {
+    await startAgentTurn({
+      apiCall: fake.apiCall,
+      agentWorkerSupervisor: fake.supervisor,
+      apiPort: 18765,
+      randomUUID: () => 'process-1',
+      cleanupRetryDelayMs: 0,
+    }, 'session-1', { content: 'hello', model: { provider_id: '1xm', model_id: 'gpt' } })
+  } catch (error) {
+    thrown = error
+  }
+
+  const cloned = structuredClone(thrown)
+  assert.match(cloned.message, /spawn failed at \[path\] and \[path\] token=\[redacted\]/)
+  assert.match(cloned.message, /cleanup incomplete: abortTurn,gatewayInterrupt/)
+  const serialized = [
+    cloned.message,
+    cloned.stack,
+    cloned.cause?.message,
+    cloned.cause?.stack,
+    JSON.stringify(cloned),
+    JSON.stringify(Object.fromEntries(Object.entries(cloned))),
+  ].join('\n')
+  assert.doesNotMatch(serialized, /raw-secret-token|\/Users\/private|C:\\Users\\Alice|agent-state\.json/)
 })
 
 test('startAgentTurn retries transient gateway interrupt cleanup and keeps original start error', async () => {
