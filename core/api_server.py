@@ -55,7 +55,7 @@ from core.agent.capabilities.scripts import (
 )
 from core.agent.models import AgentStateConflict, ModelRef, ToolInvocation
 from core.agent.providers import ProviderDisabledError, ProviderNetworkError, UnknownProviderError
-from core.agent.service import AgentService
+from core.agent.service import AgentService, public_terminal_failure
 from core.agent.store import AgentIdempotencyConflict, AgentStore, AgentToolCallInProgress
 from core.config import load_config, patch_config, save_config
 from core.cloud_approval_client import CloudApprovalClient, CloudApprovalError
@@ -373,6 +373,10 @@ class AgentRuntimeBridge:
                 }
             if status in {"error", "rejected", "expired", "cancelled", "canceled", "stopped", "failed"}:
                 normalized = "cancelled" if status == "canceled" else status
+                failure = public_terminal_failure(
+                    phase=str((run or {}).get("phase") or ""),
+                    error=str((run or {}).get("error") or normalized),
+                )
                 return {
                     "status": normalized,
                     "terminal": True,
@@ -381,7 +385,8 @@ class AgentRuntimeBridge:
                     "run_uid": handle.get("run_uid") or (run or {}).get("run_uid") or "",
                     "task_run_id": int(task_run_id),
                     "browser_binding_id": handle.get("browser_binding_id") or (run or {}).get("browser_binding_id") or "",
-                    "error": (run or {}).get("error") or normalized,
+                    "failure_code": failure["code"],
+                    "error": failure["message"],
                 }
             await asyncio.sleep(self._POLL_INTERVAL_SECONDS)
 

@@ -266,6 +266,37 @@ test('gateway requests time out and do not follow redirects with Authorization',
   }
 })
 
+test('gateway failures retain only safe JSON copy and HTTP status metadata', async () => {
+  const safeClient = new GatewayClient({
+    baseUrl: 'http://127.0.0.1:9',
+    workerToken: 'worker-token',
+    fetchImpl: async () => new Response(JSON.stringify({
+      detail: { message: '页面未加载或未登录，请在抓虾内完成登录后重试。' },
+    }), { status: 409, headers: { 'content-type': 'application/json', 'x-private': 'secret' } }),
+  })
+  const unsafeClient = new GatewayClient({
+    baseUrl: 'http://127.0.0.1:9',
+    workerToken: 'worker-token',
+    fetchImpl: async () => new Response(JSON.stringify({
+      error: 'ws://127.0.0.1:9222/private /Users/example/secret',
+    }), { status: 500, headers: { 'content-type': 'application/json', 'x-private': 'secret' } }),
+  })
+
+  await assert.rejects(
+    () => safeClient.callTool({ id: 'tool-safe', name: 'scripts_search', arguments: {} }),
+    error => error?.message === '页面未加载或未登录，请在抓虾内完成登录后重试。'
+      && error?.status === 409
+      && !Object.prototype.hasOwnProperty.call(error, 'headers')
+      && !Object.prototype.hasOwnProperty.call(error, 'body'),
+  )
+  await assert.rejects(
+    () => unsafeClient.callTool({ id: 'tool-unsafe', name: 'scripts_search', arguments: {} }),
+    error => error?.message === 'Gateway request failed: 500'
+      && error?.status === 500
+      && !/ws:|\/Users\//.test(String(error?.message || '')),
+  )
+})
+
 test('gateway callTool uses an extended timeout while bootstrap keeps the short timeout', async () => {
   const requests = []
   const client = new GatewayClient({

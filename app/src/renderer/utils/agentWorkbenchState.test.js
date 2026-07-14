@@ -104,6 +104,34 @@ test('approval decision events clear approval without erasing run status', () =>
   assert.equal(state.runStatus, 'awaiting_approval')
 })
 
+test('run_failed stores only public retry state and keeps the browser binding for recovery', () => {
+  const state = reduceAgentEvents(emptyAgentWorkbenchState(), [
+    {
+      sequence: 1,
+      type: 'run_failed',
+      payload: {
+        run_ref: 'runref-opaque',
+        browser_binding_id: 'bb-public',
+        code: 'target_not_ready',
+        message: '页面未加载或未登录，请在抓虾内完成登录后重试。',
+        can_request_control: true,
+        phase: 'ensure_target',
+        error: 'ws://127.0.0.1:9222/private /Users/example/secret',
+      },
+    },
+  ])
+
+  assert.equal(state.runStatus, 'failed')
+  assert.equal(state.sessions[state.selectedSessionId].browser_binding_id, 'bb-public')
+  assert.deepEqual(state.sessions[state.selectedSessionId].runFailure, {
+    code: 'target_not_ready',
+    message: '页面未加载或未登录，请在抓虾内完成登录后重试。',
+    can_request_control: true,
+    browser_binding_id: 'bb-public',
+  })
+  assert.doesNotMatch(JSON.stringify(state.sessions[state.selectedSessionId].runFailure), /ws:|\/Users\//)
+})
+
 test('event reducer de-duplicates by turn and sequence inside one session', () => {
   const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-a'), [
     { sequence: 1, session_id: 'session-a', turn_id: 'turn-a', type: 'message_delta', payload: { message_id: 'msg-a', text: 'A' } },

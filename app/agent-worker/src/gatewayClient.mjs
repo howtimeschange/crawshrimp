@@ -3,6 +3,27 @@ import { getUnroutedFetch } from './providerFetch.mjs'
 const DEFAULT_TIMEOUT_MS = 30000
 const DEFAULT_TOOL_TIMEOUT_MS = 30 * 60 * 1000
 
+function gatewayFailureMessage(payload, status) {
+  const detail = payload && typeof payload === 'object' ? payload.detail : undefined
+  const candidates = [
+    typeof detail === 'string' ? detail : detail?.message,
+    payload?.error,
+    payload?.message,
+  ]
+  const message = candidates.find(value => typeof value === 'string' && value.trim())?.trim() || ''
+  if (!message || message.length > 600 || /(?:ws|wss):\/\/|\/Users\/|\\Users\\|(?:authorization|bearer|token|secret|password)\s*[:=]/i.test(message)) {
+    return `Gateway request failed: ${status}`
+  }
+  return message
+}
+
+function gatewayRequestError(message, status) {
+  const error = new Error(message)
+  error.name = 'GatewayRequestError'
+  error.status = Number(status)
+  return error
+}
+
 function combineAbortSignals(signal, timeoutMs) {
   const controller = new AbortController()
   let timeout
@@ -101,10 +122,11 @@ export class GatewayClient {
         },
       })
       if (response.status >= 300 && response.status < 400) {
-        throw new Error(`Gateway redirect rejected: ${response.status}`)
+        throw gatewayRequestError(`Gateway redirect rejected: ${response.status}`, response.status)
       }
       if (!response.ok) {
-        throw new Error(`Gateway request failed: ${response.status}`)
+        const payload = await response.json().catch(() => null)
+        throw gatewayRequestError(gatewayFailureMessage(payload, response.status), response.status)
       }
       if (response.status === 204) return undefined
       return response.json()

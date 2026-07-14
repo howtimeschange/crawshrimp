@@ -34,6 +34,43 @@ CLAIMABLE_PREPARED_STATES = {"awaiting_input", "awaiting_approval", "dispatching
 NONTERMINAL_PREPARED_STATES = CLAIMABLE_PREPARED_STATES | {PREPARED_CLEANUP_STATE}
 FILE_INPUT_TYPES = {"file", "file_excel", "file_csv"}
 
+_PUBLIC_TERMINAL_FAILURES = {
+    "target_not_ready": {
+        "message": "页面未加载或未登录，请在抓虾内完成登录后重试。",
+        "can_request_control": True,
+    },
+    "browser_unavailable": {
+        "message": "内置浏览器暂不可用，请稍后重试。",
+        "can_request_control": False,
+    },
+    "user_verification_required": {
+        "message": "页面需要人工验证，请在真实 Chrome 中完成后重试。",
+        "can_request_control": True,
+    },
+    "script_failed": {
+        "message": "脚本未能完成，请检查页面状态后重试。",
+        "can_request_control": False,
+    },
+}
+_TERMINAL_PHASE_CODES = {
+    "ensure_target": "target_not_ready",
+    "ensure_login": "target_not_ready",
+    "wait_for_login": "target_not_ready",
+    "connect_browser": "browser_unavailable",
+    "ensure_browser": "browser_unavailable",
+    "captcha": "user_verification_required",
+}
+
+
+def public_terminal_failure(*, phase: str = "", failure_code: str = "", error: str = "") -> dict:
+    """Return the fixed, Renderer-safe shape for a terminal task failure."""
+    requested_code = str(failure_code or "").strip().lower()
+    phase_code = _TERMINAL_PHASE_CODES.get(str(phase or "").strip().lower(), "")
+    code = requested_code if requested_code in _PUBLIC_TERMINAL_FAILURES else phase_code
+    if not code:
+        code = "script_failed"
+    return {"code": code, **_PUBLIC_TERMINAL_FAILURES[code]}
+
 
 def _redact_text(value: str, known_secrets: list[str] | None = None) -> str:
     result = str(value or "")
@@ -912,13 +949,14 @@ class AgentService:
                 if not terminal["terminal"]:
                     raise RuntimeError("prepared run ended without terminal status")
                 if not terminal["success"]:
-                    detail = str(
-                        terminal.get("error")
-                        or terminal.get("message")
-                        or terminal.get("status")
-                        or "unknown"
-                    ).strip()
-                    raise RuntimeError(f"script run failed: {detail}")
+                    failure = self._emit_run_failed(
+                        turn_id=turn_id,
+                        tool_call_id=tool_call_id,
+                        terminal=terminal,
+                        runtime_handle=runtime_handle,
+                        run_ref=reserved_run_ref,
+                    )
+                    raise RuntimeError(failure["message"])
                 saved = self.store.attach_reserved_run_ref(reserved_run_ref, runtime_handle)
                 self.store.update_prepared_intent_state(
                     self.store.get_prepared_intent_by_approval(approval_id)["intent_id"],
@@ -1128,8 +1166,14 @@ class AgentService:
             self.runtime_bridge.wait_run_terminal(runtime_handle)
         ) or {}))
         if not terminal["terminal"] or not terminal["success"]:
-            detail = str(terminal.get("error") or terminal.get("message") or terminal.get("status") or "unknown")
-            raise RuntimeError(f"script run failed: {detail}")
+            failure = self._emit_run_failed(
+                turn_id=turn_id,
+                tool_call_id=tool_call_id,
+                terminal=terminal,
+                runtime_handle=runtime_handle,
+                run_ref=reserved["run_ref"],
+            )
+            raise RuntimeError(failure["message"])
         saved = self.store.attach_reserved_run_ref(reserved["run_ref"], runtime_handle)
         self.store.update_prepared_intent_state(
             self.store.get_prepared_intent_by_approval(approval_id)["intent_id"],
@@ -1574,6 +1618,44 @@ class AgentService:
             )
         except Exception:
             pass
+
+    def _emit_run_failed(
+        self,
+        *,
+        turn_id: str,
+        tool_call_id: str,
+        terminal: dict,
+        runtime_handle: dict | None,
+        run_ref: str = "",
+    ) -> dict:
+        """Publish only a retry-safe failure event; terminal internals stay Gateway-private."""
+        safe_terminal = terminal if isinstance(terminal, dict) else {}
+        safe_handle = runtime_handle if isinstance(runtime_handle, dict) else {}
+        failure = public_terminal_failure(
+            phase=str(safe_terminal.get("phase") or ""),
+            failure_code=str(safe_terminal.get("failure_code") or ""),
+            error=str(safe_terminal.get("error") or safe_terminal.get("message") or ""),
+        )
+        binding_id = str(
+            safe_terminal.get("browser_binding_id")
+            or safe_handle.get("browser_binding_id")
+            or ""
+        ).strip()
+        payload = {
+            "run_ref": str(run_ref or "").strip(),
+            "browser_binding_id": binding_id,
+            "code": failure["code"],
+            "message": failure["message"],
+            "can_request_control": bool(failure["can_request_control"]),
+        }
+        self.store.append_worker_event(
+            turn_id=turn_id,
+            event_id=f"run-failed-{tool_call_id}-{secrets.token_hex(6)}",
+            event_type="run_failed",
+            payload=payload,
+            idempotency_key=f"run-failed:{tool_call_id}:{secrets.token_hex(6)}",
+        )
+        return payload
 
     def _collect_and_publish_result_files(
         self,

@@ -514,6 +514,7 @@ class FakeRuntimeBridge:
         self.controls = []
         self.fail_start = False
         self.status_by_run = {}
+        self.terminal_by_run = {}
         self.prepared = []
         self.evidence = []
         self.dispatched = []
@@ -565,6 +566,9 @@ class FakeRuntimeBridge:
 
     async def wait_run_terminal(self, runtime_handle: dict, signal=None) -> dict:
         run_id = str((runtime_handle or {}).get("run_id") or "")
+        terminal = self.terminal_by_run.get(run_id)
+        if terminal is not None:
+            return {"run_id": run_id, **dict(terminal)}
         status = self.status_by_run.get(run_id, "completed")
         return {"run_id": run_id, "status": status, "terminal": status in {"completed", "failed"}, "success": status == "completed"}
 
@@ -778,6 +782,73 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
         retry_ref = await self._capability_ref("retry-after-fail")
         retried = await self._approved_script_run("call-run-after-fail", "idem-run-after-fail", retry_ref, {"time_range": "近7日"})
         self.assertEqual(retried["status"], "completed")
+
+    async def test_scripts_run_target_not_ready_emits_redacted_public_failure(self):
+        ref = await self._capability_ref("target-not-ready")
+        self.bridge.terminal_by_run["temu::goods_data"] = {
+            "status": "error",
+            "terminal": True,
+            "success": False,
+            "error": "页面未加载或未登录，请先打开 Temu 商品数据页面 ws://127.0.0.1:9222/private /Users/example/secret",
+            "phase": "ensure_target",
+            "browser_binding_id": "binding-1",
+        }
+
+        with self.assertRaisesRegex(RuntimeError, "未登录") as raised:
+            await self._approved_script_run(
+                "call-run-target-not-ready",
+                "idem-run-target-not-ready",
+                ref,
+                {"time_range": "近7日"},
+            )
+
+        self.assertNotIn("ws://", str(raised.exception))
+        self.assertNotIn("/Users/", str(raised.exception))
+        event = next(
+            item for item in self.service.list_events(self.turn["turn_id"])
+            if item["type"] == "run_failed"
+        )
+        self.assertTrue(event["payload"]["run_ref"])
+        self.assertEqual({key: value for key, value in event["payload"].items() if key != "run_ref"}, {
+            "browser_binding_id": "binding-1",
+            "code": "target_not_ready",
+            "message": "页面未加载或未登录，请在抓虾内完成登录后重试。",
+            "can_request_control": True,
+        })
+        self.assertNotIn("phase", event["payload"])
+        self.assertNotIn("error", event["payload"])
+        persisted = self.store.get_tool_call("call-run-target-not-ready")
+        self.assertNotIn("ws://", persisted["error"])
+        self.assertNotIn("/Users/", persisted["error"])
+
+    async def test_runtime_bridge_terminal_error_maps_known_phase_without_raw_details(self):
+        bridge = api_server.AgentRuntimeBridge()
+        raw_error = "页面未加载或未登录，请先打开 Temu 商品数据页面 ws://127.0.0.1:9222/private /Users/example/secret"
+        with patch.object(api_server.data_sink, "get_run", return_value={
+            "status": "error",
+            "phase": "ensure_target",
+            "error": raw_error,
+            "run_uid": "run-private",
+            "browser_binding_id": "binding-1",
+        }):
+            terminal = await bridge.wait_run_terminal({"task_run_id": 1, "run_id": "run-private"})
+
+        self.assertEqual(terminal["failure_code"], "target_not_ready")
+        self.assertEqual(terminal["error"], "页面未加载或未登录，请在抓虾内完成登录后重试。")
+        self.assertNotIn("ws://", json.dumps(terminal))
+        self.assertNotIn("/Users/", json.dumps(terminal))
+
+        with patch.object(api_server.data_sink, "get_run", return_value={
+            "status": "error",
+            "phase": "private_internal_phase",
+            "error": "ws://127.0.0.1:9222/private /Users/example/secret",
+        }):
+            unknown_terminal = await bridge.wait_run_terminal({"task_run_id": 2, "run_id": "run-private"})
+
+        self.assertEqual(unknown_terminal["failure_code"], "script_failed")
+        self.assertEqual(unknown_terminal["error"], "脚本未能完成，请检查页面状态后重试。")
+        self.assertNotIn("ws://", json.dumps(unknown_terminal))
+        self.assertNotIn("/Users/", json.dumps(unknown_terminal))
 
     async def test_scripts_run_compensates_started_runtime_when_run_ref_attach_fails(self):
         ref = await self._capability_ref()

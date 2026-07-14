@@ -37,6 +37,7 @@ export function createSessionState(sessionId, patch = {}) {
     steps: Array.isArray(patch.steps) ? patch.steps : [],
     resultFiles: Array.isArray(patch.resultFiles) ? patch.resultFiles : [],
     pendingApproval: patch.pendingApproval || null,
+    runFailure: normalizeRunFailure(patch.runFailure),
     turnCursors: patch.turnCursors && typeof patch.turnCursors === 'object' ? { ...patch.turnCursors } : {},
     seenSequences: new Set(Array.isArray(patch.seenSequences) ? patch.seenSequences.map(String) : []),
   }
@@ -414,8 +415,20 @@ function reduceAgentEvent(state, event) {
     const bindingId = normalizeBindingId(payload)
     if (bindingId) current.browser_binding_id = bindingId
     current.runStatus = String(payload.status || payload.state || current.runStatus || 'idle')
+    if (current.runStatus !== 'failed') current.runFailure = null
     // Keep binding after terminal so the in-app preview can still show the last page
     // (e.g. login required). Explicit binding lifecycle events clear it.
+  } else if (type === 'run_failed') {
+    const bindingId = normalizeBindingId(payload)
+    if (bindingId) current.browser_binding_id = bindingId
+    current.runStatus = 'failed'
+    current.runFailure = normalizeRunFailure({
+      code: payload.code,
+      message: payload.message,
+      can_request_control: payload.can_request_control,
+      browser_binding_id: bindingId || current.browser_binding_id,
+    })
+    appendMessage(current, event, { text: current.runFailure?.message || '智能体运行失败', role: 'system' })
   } else if (isBindingLifecycleClearEvent(type, payload)) {
     current.browser_binding_id = ''
   } else if (type === 'error') {
@@ -495,6 +508,18 @@ function normalizeApprovalDecision(decision) {
 
 function normalizeBindingId(payload = {}) {
   return String(payload.browser_binding_id || payload.browserBindingId || payload.binding_id || '').trim()
+}
+
+function normalizeRunFailure(value) {
+  if (!value || typeof value !== 'object') return null
+  const message = String(value.message || '').trim().slice(0, 600)
+  if (!message) return null
+  return {
+    code: String(value.code || 'script_failed').trim().slice(0, 80) || 'script_failed',
+    message,
+    can_request_control: Boolean(value.can_request_control),
+    browser_binding_id: String(value.browser_binding_id || value.browserBindingId || '').trim(),
+  }
 }
 
 function isTerminalRunStatus(status) {
@@ -728,6 +753,7 @@ function projectSelectedState(state) {
     steps: session.steps || [],
     resultFiles: session.resultFiles || [],
     pendingApproval: session.pendingApproval || null,
+    runFailure: session.runFailure || null,
     runStatus: session.runStatus || 'idle',
   }
 }
