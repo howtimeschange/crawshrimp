@@ -2,6 +2,10 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**Execution Branch:** `codex/agent-browser-workspace`
+
+**Execution Worktree:** `/Users/xingyicheng/Documents/crawshrimp/.worktrees/agent-browser-workspace`
+
 **Goal:** Make the script-first Agent experience complete from natural-language request through editable confirmation, Chrome-backed in-app interaction, result attachment and analysis, or a deliberate one-off/solidified authoring flow.
 
 **Architecture:** Preserve the current headed Google Chrome, isolated profile, Gateway, BrowserBinding and CDP Adapter runtime. The Renderer stays a projection surface and sends only normalized input through a new Electron Main relay after Gateway grants an owner-scoped control lease; it never receives CDP details. Parameter collection becomes a paused prepared-intent state whose submitted values are schema-validated, re-bound to the approval fingerprint, and only then dispatched.
