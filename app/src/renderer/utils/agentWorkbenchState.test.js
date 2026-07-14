@@ -439,3 +439,27 @@ test('openNewAgentSession and closeAgentSession manage many local sessions', () 
   assert.equal(listAgentSessions(state).length, 1)
   assert.equal(isLocalAgentSessionId(state.selectedSessionId), true)
 })
+
+test('openNewAgentSession appends chips at the end instead of reordering by id', () => {
+  let state = emptyAgentWorkbenchState()
+  const first = state.selectedSessionId
+  state = openNewAgentSession(state, 'local-zzz')
+  state = openNewAgentSession(state, 'local-aaa')
+  assert.deepEqual(
+    listAgentSessions(state).map(session => session.sessionId),
+    [first, 'local-zzz', 'local-aaa'],
+  )
+  assert.deepEqual(state.sessionOrder, [first, 'local-zzz', 'local-aaa'])
+})
+
+test('promoteLocalSession keeps the original strip position', () => {
+  let state = emptyAgentWorkbenchState()
+  const first = state.selectedSessionId
+  state = openNewAgentSession(state, 'local-middle')
+  state = openNewAgentSession(state, 'local-tail')
+  state = promoteLocalSession(state, 'local-middle', 'session-server-middle')
+  assert.deepEqual(
+    listAgentSessions(state).map(session => session.sessionId),
+    [first, 'session-server-middle', 'local-tail'],
+  )
+})

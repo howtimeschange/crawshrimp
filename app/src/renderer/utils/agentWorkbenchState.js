@@ -8,6 +8,8 @@ export function emptyAgentWorkbenchState() {
     providers: [],
     selectedSessionId: session.sessionId,
     sessions: { [session.sessionId]: session },
+    // Explicit insertion order so new chats always append at the strip end.
+    sessionOrder: [session.sessionId],
     lastSequence: 0,
     messages: session.messages,
     steps: session.steps,
@@ -25,6 +27,7 @@ export function createSessionState(sessionId, patch = {}) {
     turnId: patch.turnId || '',
     browser_binding_id: String(patch.browser_binding_id || patch.browserBindingId || ''),
     lastSequence: Number(patch.lastSequence || 0) || 0,
+    createdAt: Number(patch.createdAt || Date.now()) || Date.now(),
     runStatus: patch.runStatus || 'idle',
     approvalStatus: patch.approvalStatus || 'idle',
     messages: Array.isArray(patch.messages) ? patch.messages : [],
@@ -86,12 +89,17 @@ export function routeAgentEventsForTurn(events = [], target = {}) {
 export function selectAgentSession(state, sessionId) {
   const safeSessionId = String(sessionId || '').trim() || 'local-agent-session'
   const sessions = { ...(state.sessions || {}) }
+  const existed = Boolean(sessions[safeSessionId])
   const session = sessions[safeSessionId] || createSessionState(safeSessionId)
   sessions[safeSessionId] = session
+  const sessionOrder = existed
+    ? normalizeSessionOrder(state.sessionOrder, sessions)
+    : appendSessionOrder(state.sessionOrder, sessions, safeSessionId)
   return projectSelectedState({
     ...state,
     selectedSessionId: safeSessionId,
     sessions,
+    sessionOrder,
   })
 }
 
@@ -130,6 +138,7 @@ export function promoteLocalSession(state, localSessionId, serverSessionId) {
     turnId: source.turnId || existingTarget?.turnId || '',
     browser_binding_id: source.browser_binding_id || existingTarget?.browser_binding_id || '',
     lastSequence: Math.max(Number(source.lastSequence || 0) || 0, Number(existingTarget?.lastSequence || 0) || 0),
+    createdAt: Number(source.createdAt || existingTarget?.createdAt || Date.now()) || Date.now(),
     runStatus: source.runStatus || existingTarget?.runStatus || 'idle',
     approvalStatus: source.approvalStatus || existingTarget?.approvalStatus || 'idle',
     messages: mergeMessages(existingTarget?.messages, source.messages),
@@ -145,25 +154,34 @@ export function promoteLocalSession(state, localSessionId, serverSessionId) {
   sessions[toId] = promoted
   if (isLocalAgentSessionId(fromId)) delete sessions[fromId]
 
+  // Keep the promoted chip in the same strip slot; only swap the id.
+  const sessionOrder = replaceSessionOrderId(state.sessionOrder, fromId, toId, sessions)
+
   return projectSelectedState({
     ...state,
     selectedSessionId: toId,
     sessions,
+    sessionOrder,
   })
 }
 
 export function openNewAgentSession(state, sessionId = createLocalAgentSessionId()) {
   const safeSessionId = String(sessionId || createLocalAgentSessionId()).trim() || createLocalAgentSessionId()
   const sessions = { ...(state.sessions || {}) }
-  if (!sessions[safeSessionId]) {
+  const isNew = !sessions[safeSessionId]
+  if (isNew) {
     sessions[safeSessionId] = createSessionState(safeSessionId, {
       title: nextSessionTitle(sessions),
     })
   }
+  const sessionOrder = isNew
+    ? appendSessionOrder(state.sessionOrder, sessions, safeSessionId)
+    : normalizeSessionOrder(state.sessionOrder, sessions)
   return projectSelectedState({
     ...state,
     selectedSessionId: safeSessionId,
     sessions,
+    sessionOrder,
   })
 }
 
@@ -175,40 +193,88 @@ export function closeAgentSession(state, sessionId) {
   }
 
   delete sessions[safeSessionId]
-  const remainingIds = Object.keys(sessions)
-  if (remainingIds.length === 0) {
+  let sessionOrder = normalizeSessionOrder(state.sessionOrder, sessions)
+  if (Object.keys(sessions).length === 0) {
     const nextId = createLocalAgentSessionId()
     sessions[nextId] = createSessionState(nextId, { title: '新会话' })
+    sessionOrder = [nextId]
     return projectSelectedState({
       ...state,
       selectedSessionId: nextId,
       sessions,
+      sessionOrder,
     })
   }
 
   const selected = state.selectedSessionId === safeSessionId
-    ? remainingIds[remainingIds.length - 1]
+    ? sessionOrder[sessionOrder.length - 1]
     : state.selectedSessionId
   return projectSelectedState({
     ...state,
-    selectedSessionId: sessions[selected] ? selected : remainingIds[remainingIds.length - 1],
+    selectedSessionId: sessions[selected] ? selected : sessionOrder[sessionOrder.length - 1],
     sessions,
+    sessionOrder,
   })
 }
 
 export function listAgentSessions(state) {
   const sessions = state?.sessions || {}
-  return Object.values(sessions)
-    .map(session => cloneSession(session))
-    .sort((left, right) => {
-      // Keep stable insertion-ish order by sessionId then title for local UX.
-      return String(left.sessionId).localeCompare(String(right.sessionId))
-    })
+  const order = normalizeSessionOrder(state?.sessionOrder, sessions)
+  return order.map(sessionId => cloneSession(sessions[sessionId])).filter(Boolean)
 }
 
 function nextSessionTitle(sessions = {}) {
   const count = Object.keys(sessions || {}).length + 1
   return count <= 1 ? '新会话' : `新会话 ${count}`
+}
+
+function normalizeSessionOrder(order, sessions = {}) {
+  const seen = new Set()
+  const next = []
+  for (const raw of Array.isArray(order) ? order : []) {
+    const id = String(raw || '').trim()
+    if (!id || seen.has(id) || !sessions[id]) continue
+    seen.add(id)
+    next.push(id)
+  }
+  // Append any sessions missing from the order list (legacy state recovery).
+  for (const id of Object.keys(sessions || {})) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    next.push(id)
+  }
+  return next
+}
+
+function appendSessionOrder(order, sessions, sessionId) {
+  const id = String(sessionId || '').trim()
+  const next = normalizeSessionOrder(order, sessions)
+  if (!id || !sessions[id]) return next
+  if (next.includes(id)) return next
+  next.push(id)
+  return next
+}
+
+function replaceSessionOrderId(order, fromId, toId, sessions) {
+  const from = String(fromId || '').trim()
+  const to = String(toId || '').trim()
+  const base = Array.isArray(order) ? order.map(String) : []
+  let replaced = false
+  const next = []
+  for (const id of base) {
+    if (id === from) {
+      if (to && sessions[to] && !next.includes(to)) next.push(to)
+      replaced = true
+      continue
+    }
+    if (id === to) {
+      if (sessions[to] && !next.includes(to)) next.push(to)
+      continue
+    }
+    if (sessions[id] && !next.includes(id)) next.push(id)
+  }
+  if (!replaced && to && sessions[to] && !next.includes(to)) next.push(to)
+  return normalizeSessionOrder(next, sessions)
 }
 
 function mergeById(primary = [], secondary = []) {
@@ -473,14 +539,19 @@ function appendStep(session, event, payload, type) {
 }
 
 function projectSelectedState(state) {
-  const sessionId = state.selectedSessionId || Object.keys(state.sessions || {})[0] || 'local-agent-session'
   const sessions = { ...(state.sessions || {}) }
-  const session = sessions[sessionId] || createSessionState(sessionId)
-  sessions[sessionId] = session
+  let sessionOrder = normalizeSessionOrder(state.sessionOrder, sessions)
+  let sessionId = state.selectedSessionId || sessionOrder[0] || Object.keys(sessions)[0] || 'local-agent-session'
+  if (!sessions[sessionId]) {
+    sessions[sessionId] = createSessionState(sessionId)
+    sessionOrder = appendSessionOrder(sessionOrder, sessions, sessionId)
+  }
+  const session = sessions[sessionId]
   return {
     ...state,
     selectedSessionId: sessionId,
     sessions,
+    sessionOrder,
     lastSequence: session.lastSequence || state.lastSequence || 0,
     messages: session.messages || [],
     steps: session.steps || [],
