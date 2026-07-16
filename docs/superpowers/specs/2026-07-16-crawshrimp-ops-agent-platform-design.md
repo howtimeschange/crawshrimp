@@ -7,7 +7,7 @@
 | 分支 | `codex/agent-browser-workspace` |
 | 状态 | 定稿；进入实施计划前需用户复核 |
 | 首个标杆场景 | 新后台接入：把未知页面沉淀为可复用抓虾导出能力 |
-| 核心体验要求 | 有记忆、有人格、有灵魂、会使用和沉淀 skills |
+| 核心体验要求 | 有记忆、有人格、有灵魂、会使用和沉淀 skills、支持定时任务和心跳 |
 
 ## 1. 结论
 
@@ -17,12 +17,13 @@
 
 现有 adapter/task 仍是核心资产，但它们在新平台中是 `Capability`，不是产品心智。平台心智从“我知道要跑哪个脚本”升级为“我知道要完成哪个运营目标”。
 
-智能体必须具备四个产品特征：
+智能体必须具备以下五个产品特征：
 
 - **记忆**：能记住运营上下文、历史任务、用户偏好、页面经验和已沉淀流程，并在后续任务中主动复用。
 - **人格**：有稳定、可感知的交互风格，像一个可靠运营同事，而不是每次随机口吻的工具调用器。
 - **灵魂**：有一组不可随意漂移的工作原则，例如证据优先、不伪装成功、尊重审批、帮助用户沉淀能力。
 - **Skills**：能按任务选择合适技能包，遵守技能步骤完成网页观察、脚本固化、数据分析，并把成功流程反向沉淀成新 skill 或 adapter 经验。
+- **持续性**：能把稳定任务配置成定时数据抓取，用心跳判断长跑任务是否健康，并在卡住、跳过、失败时给出可复盘证据。
 
 ## 2. 背景
 
@@ -33,6 +34,8 @@
 - `author.draft_adapter -> author.validate_adapter -> author.install_adapter` 可在受控开发区写入、校验、审批安装 adapter。
 - `data.list_outputs`、`data.preview_table`、`data.summarize_output` 可基于 `output_ref` 分析导出结果。
 - Gateway/SQLite 是会话、turn、事件、审批、附件、worker token、prepared intent 的唯一事务权威。
+- `core/scheduler.py` 已基于 APScheduler 支持 persisted task schedule；`task_schedules`、Task Center、`run-now`、daily/weekly、UTC+8 时间和启停归档已经存在。
+- `task_runs.last_seen_at`、`phase`、`current_row`、`records_count` 与 `data_sink.heartbeat_run` 已提供基础心跳；云任务侧也已有 lease renew/heartbeat 语义。
 
 当前脚本资产约为 20 个 adapter、65 个任务，覆盖 Temu、天猫、Shopee、TikTok、Shein、Lazada、速卖通、京东、唯品会、森马云盘、MOP、PLM、Amazon、跨境调研、微盟等场景。继续把这些能力堆成菜单会增加使用负担；需要上移到运营目标层。
 
@@ -52,6 +55,7 @@
 | 证据闭环 | 结论必须引用 event、review、output_ref、截图、页面观察或运行结果 |
 | 可复盘 | 任务结束后自动生成 review，说明达成情况、阻塞点、产物和下一步 |
 | 可沉淀 | 一次性网页探索可被用户选择固化为 adapter，但不能绕过校验和审批 |
+| 可持续运行 | 可把已验证的数据抓取任务设为定时任务，并用心跳/看门狗发现卡住、跳过、失败和需要登录 |
 
 ### 3.3 非目标
 
@@ -105,6 +109,7 @@ User Goal
   -> Planner Layer
   -> Skill Layer
   -> Capability Graph
+  -> Schedule / Heartbeat Layer
   -> Gateway Tool Execution
   -> Evidence / Output / Review
   -> Memory / Knowledge
@@ -215,14 +220,15 @@ AgentSkill {
 }
 ```
 
-P0 必备 skills：
+平台首批定义的 skills。P0 必须启用前三个；数据分析和定时抓取按后续分期开启，但 schema 和 trace 边界从一开始保留：
 
 | Skill | 用途 | 关系 |
 |---|---|---|
 | `web-onboarding-skill` | 新后台页面观察、判断导出路径、形成 explore review | 驱动首个标杆场景 |
 | `crawshrimp-adapter-skill` | 生成 manifest/task/script 草稿并解释校验要求 | 约束 `author.*` 路径 |
 | `web-automation-skill` | 选择 API-first、DOM、下载、分页、表格读取等网页操作策略 | 约束观察和一次性操作 |
-| `data-analysis-skill` | 基于 output_ref 做表格预览、摘要、诊断和报告 | 服务后续 P2/P3 |
+| `data-analysis-skill` | 基于 output_ref 做表格预览、摘要、诊断和报告 | 服务后续数据分析与组合任务 |
+| `scheduled-data-crawl-skill` | 把稳定导出任务配置为定时抓取，定义心跳、跳过策略、失败复盘 | 服务 P2 定时数据抓取 |
 
 Skill 使用规则：
 
@@ -353,6 +359,78 @@ OpsReview {
 - 哪些动作需要用户授权。
 - 为什么不能直接执行或安装。
 
+### 5.9 Schedule / Heartbeat Layer
+
+定时任务和心跳是一等平台能力，主要服务“每天/每周自动抓取数据”“定时巡检价格/评价/素材状态”“长跑任务异常提醒”等运营场景。
+
+智能体不新造一套后台调度器。实现时复用现有：
+
+- `core/scheduler.py` / APScheduler。
+- `task_schedules`、`task_instances`、`task_runs`。
+- Task Center 的 schedule 创建、启停、归档、run-now。
+- `data_sink.heartbeat_run` 写入 `last_seen_at`、`phase`、`current_row`、`records_count`。
+- cloud job 的 `lease_id`、renew、progress 语义。
+
+智能体新增的是目标理解、审批解释、风险复核、复盘和对话管理。
+
+```text
+OpsSchedule {
+  schedule_uid           // 复用 task_schedules.schedule_uid
+  goal_id
+  plan_id
+  capability_id
+  adapter_id
+  task_id
+  title
+  frequency             // daily | weekly
+  time_of_day            // HH:mm, Asia/Shanghai / UTC+8
+  weekday
+  params_summary
+  capability_profile_hash
+  approval_id
+  enabled
+  next_run_at
+}
+
+OpsHeartbeatPolicy {
+  schedule_uid
+  stale_after_seconds
+  max_silent_seconds
+  expected_phase_progress[]
+  on_stale             // mark_blocked | notify_user | retry_if_idempotent | require_login
+  retry_policy
+}
+
+OpsRunHeartbeat {
+  run_id
+  schedule_uid
+  instance_uid
+  phase
+  current_row
+  records_count
+  last_seen_at
+  health              // healthy | slow | stale | blocked | failed | completed
+}
+```
+
+定时任务创建流程：
+
+1. 用户在对话里说“以后每天 9 点导出这个页面 / 每周一抓一次竞品价格”。
+2. Planner 判断这是 `schedule_data_crawl` goal，并先确认已有 capability 是否稳定。
+3. 如果能力来自现有 adapter/task，生成 schedule preview：任务、参数、频率、时间、通知、输出位置、风险。
+4. 如果能力来自新后台接入，必须先完成 `solidify -> validate -> install approval`，不能直接把一次性探索设为定时。
+5. 创建或启用 schedule 前必须有用户确认；高风险参数变化、能力 profile hash 变化、adapter/task schema 变化必须重新确认。
+6. 每次触发创建 `task_instance` 和 `task_run`，并在对话/Task Center 中留下 trace。
+
+心跳与看门狗规则：
+
+- 每个长跑 run 必须定期更新 `last_seen_at` 和 `phase`；页面分页、下载、API polling、文件导出等阶段都应有 phase。
+- 心跳超时只说明“当前运行不健康”，不能直接判定业务成功或失败；最终状态仍以任务引擎/output/review 为准。
+- 如果检测到已有同任务运行中，本次定时触发应记录为 `skipped`，不能并发抢同一浏览器会话或同一导出目录。
+- 如果浏览器登录态缺失、验证码、文件选择器、权限弹窗、站点风控导致卡住，应进入 `blocked/require_login`，在对话或 Task Center 提醒用户处理。
+- 自动重试只允许用于幂等、只读、无远端写入的数据抓取；上传、发布、删除、提交等动作不得静默重试。
+- 后端重启后，active run 若没有恢复依据，应标记 `stopped/orphaned` 并生成复盘，不伪装成功。
+
 ## 6. 现有能力映射
 
 当前 65 个任务可先粗分为以下运营域：
@@ -362,6 +440,7 @@ OpsReview {
 | 商品/经营数据 | Temu 商品数据、TikTok 商品分析、Shopee 商业分析、Lazada 生意参谋、Shopify 客流 |
 | 评价/售后 | Temu 店铺评价/商品评价/售后、Amazon Reviews、TikTok 商品评分 |
 | 价格/监控 | 京东价格导出/破价巡检、Temu 建议零售价 |
+| 定时数据抓取 | 天猫 AI 测图数据定时导出、可配置 daily/weekly schedule、Task Center run-now |
 | 素材/云盘 | 森马云盘下载、MOP 云盘下载、素材发布、达人视频下载 |
 | AI 生产 | 天猫 AI 测图链路、森马素材生图、MOP KOL 图转视频 |
 | 上新/包装 | 深绘上新、微盟商品上新、天猫包装图上传 |
@@ -388,6 +467,8 @@ P0 页面结构：
 | Explore Review | 在对话中展示页面观察结果、固化选择、风险提示和 `one_off` / `solidify` 操作 |
 | Approval | 继续沿用现有 approval UI，作为对话中的确认卡片 |
 | Browser Workspace | 仅在 `browser.observe`、网页执行、截图证据、审批取证等浏览器任务发生时展开内置浏览器窗口 |
+| Schedule | 用户要求“以后每天/每周自动导出”时，在对话里展示定时任务预览、启停、下次运行时间和 Task Center 深链 |
+| Heartbeat / Watchdog | 长跑或定时任务运行时，在对话/任务中心显示最近心跳、当前 phase、是否 stale/blocked |
 | Memory / Ops Review | 在任务结束时以对话复盘形式展示；可进入详情，但不作为主页面常驻模块 |
 | 我的脚本 / 任务中心 | 仍是权威运行和历史详情入口；智能体对话可以深链过去，但不把用户默认带离对话 |
 
@@ -397,6 +478,8 @@ P0 交互规则：
 - Planner 需要观察网页时，先在对话里说明原因，再展开内置浏览器窗口。
 - Browser Workspace 绑定当前 session/turn/run，必须仍使用已有 Browser Binding 和安全事件流。
 - 浏览器窗口可以由用户手动收起；收起不等于取消任务。
+- 定时任务创建、启用、停用和立即运行可以在对话中完成，但必须同步到 Task Center 权威 schedule。
+- 心跳状态可以在对话里摘要展示；完整运行历史仍深链到任务中心或 run detail。
 - 任务完成、阻塞或失败后，智能体在对话中给出复盘摘要；浏览器窗口可保持收起状态。
 - “目标 -> 计划 -> 证据 -> 复盘”的主线必须可见，但承载方式是对话流中的结构化消息，而不是独立工作台布局。
 
@@ -461,7 +544,7 @@ AgentPublicTraceItem {
 - Renderer 只消费 `AgentPublicTrace` 或等价 public event DTO，不读取私有 checkpoint、worker 内存或原始 provider payload。
 - 公开思路摘要不得成为权限依据；真实权限仍由 Gateway tool policy、Browser Binding、egress、approval 和 install policy 决定。
 
-P0 最少需要支持四种结构化消息：
+结构化消息最少包含以下类型；P0 首批必须支持前四种，P2 开启 schedule/heartbeat 后补齐后两种：
 
 | 消息 | 触发时机 | 最低内容 |
 |---|---|---|
@@ -469,6 +552,8 @@ P0 最少需要支持四种结构化消息：
 | `toolchain_trace` | tool call 开始/完成/失败 | 工具名、目的、状态、安全参数摘要、证据/产物引用 |
 | `capability_match_summary` | 搜索现有能力后 | 命中项、匹配依据、未满足项、是否复用 |
 | `evidence_chain` | review 或任务结束时 | review_id、output_ref、截图/页面摘要、事件引用 |
+| `schedule_summary` | 创建/更新/触发定时任务后 | schedule_uid、频率、下次运行、参数摘要、启停状态 |
+| `heartbeat_summary` | 长跑任务或定时任务运行中 | run_id、phase、last_seen_at、health、stale/blocked 原因 |
 
 ## 9. 基于现有智能体架构的改造清单
 
@@ -607,6 +692,8 @@ core/agent/soul_policy.py
 core/agent/skills.py
 core/agent/review.py
 core/agent/public_trace.py
+core/agent/schedules.py
+core/agent/heartbeat.py
 ```
 
 建议扩展：
@@ -618,6 +705,8 @@ core/agent/event_dto.py
 core/agent/capabilities/scripts.py
 core/agent/capabilities/knowledge.py
 core/agent/capabilities/author.py
+core/scheduler.py
+core/data_sink.py
 ```
 
 Worker 侧建议新增：
@@ -628,6 +717,7 @@ app/agent-worker/src/capabilityGraphClient.mjs
 app/agent-worker/src/skillSelector.mjs
 app/agent-worker/src/personaPolicy.mjs
 app/agent-worker/src/opsReview.mjs
+app/agent-worker/src/schedulePlanner.mjs
 ```
 
 Renderer 侧建议复用和扩展：
@@ -642,6 +732,8 @@ app/src/renderer/components/AgentInlineExploreReview.vue    // 对话内探查 r
 app/src/renderer/components/AgentInlineOpsReview.vue        // 对话内任务复盘
 app/src/renderer/components/AgentInlineMemoryNote.vue       // 对话内记忆引用/写入说明
 app/src/renderer/components/AgentInlineTraceCard.vue        // 对话内公开思路摘要/工具链轨迹
+app/src/renderer/components/AgentInlineScheduleCard.vue     // 对话内定时任务摘要/启停/下次运行
+app/src/renderer/components/AgentInlineHeartbeatCard.vue    // 对话内运行心跳/卡住状态
 ```
 
 不建议新增 `AgentGoalHeader`、`Persona Strip`、`Memory Panel` 这类常驻工作台模块；这些信息应进入对话消息或可展开详情。
@@ -680,9 +772,29 @@ agent_ops_reviews
 agent_public_traces
   trace_id, session_id, turn_id, goal_id, kind, title, summary,
   payload_json, created_at
+
+task_schedules                      // existing; Task Center 权威定时任务
+  schedule_uid, adapter_id, task_id, title, enabled, frequency, time_of_day,
+  weekday, params_json, notify_channel, notify_template, last_run_id,
+  last_instance_uid, last_status, last_error, last_triggered_at, archived
+
+task_runs                           // existing; run heartbeat 基础
+  id, adapter_id, task_id, status, last_seen_at, phase, current_row,
+  records_count, run_uid, browser_binding_id
+
+agent_schedule_bindings
+  binding_id, schedule_uid, goal_id, plan_id, capability_id, skill_id,
+  capability_profile_hash, approval_id, heartbeat_policy_json,
+  created_at, updated_at
+
+agent_heartbeat_reviews
+  heartbeat_review_id, schedule_uid, run_id, instance_uid, health,
+  stale_after_seconds, last_seen_at, finding_json, created_at
 ```
 
 P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public trace，再在迁移中落正式表；但 schema 设计必须从一开始稳定，避免后续难以迁移。
+
+定时任务优先复用现有 `task_schedules` 和 `task_runs`，不要复制一套并行 scheduler schema。`agent_schedule_bindings` 只保存智能体目标、能力、审批和心跳策略的绑定关系。
 
 ## 12. 安全边界
 
@@ -697,6 +809,11 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public
 - Skill 只能影响规划和证据要求，不能绕过 Gateway tool allowlist。
 - 对话内“思路摘要”只能展示公开决策依据，不展示模型隐藏逐步推理、系统提示词、provider 原始 payload、凭证、绝对路径、CDP/WebSocket/token。
 - 工具链轨迹只能由 Gateway 事件和 tool_call/approval/output/review 记录生成，不能由模型自由补写“已执行”状态。
+- 定时任务创建、启用、参数修改、立即运行必须由 Gateway/Task Center 权威 API 落库；智能体不能只在聊天记忆中“约定定时执行”。
+- 定时任务执行前必须复核 capability profile hash、adapter/task schema、风险等级和必要登录态；变化时 fail closed 并要求重新确认。
+- 定时任务只默认允许只读数据抓取/导出/分析；远端写入、上传、发布、删除、提交等动作不得静默定时执行。
+- 心跳 stale 只能触发 blocked/notify/review；不能让模型口头把 stale run 标成成功。
+- 自动重试必须绑定幂等策略和 retry limit；非幂等任务只能提醒用户或等待人工处理。
 - 后端重启、Worker 崩溃、取消、interrupt 后必须清理 approval、token、attachment、prepared intent。
 
 ## 13. 实施分期
@@ -720,13 +837,23 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public
 - 复盘卡支持“记住这个流程/别再这样做/下次默认此参数”。
 - 支持用户调整人格偏好，例如“更简洁”“更解释原因”“更主动建议沉淀”。
 
-### P2：多能力组合任务
+### P2：定时数据抓取与心跳
+
+- 支持用户在对话中说“以后每天/每周自动导出”，智能体生成 schedule preview。
+- 复用现有 `task_schedules`、APScheduler、Task Center 和 run-now。
+- 增加 `scheduled-data-crawl-skill`，只允许稳定 capability 进入定时。
+- 每次 schedule 触发创建 `task_instance/task_run`，并把 run_id/output_ref/review 关联回 goal。
+- 使用 `last_seen_at/phase/current_row/records_count` 生成 heartbeat summary。
+- Watchdog 识别 stale、skipped、require_login、blocked、failed、completed。
+- 支持定时任务启用/停用/立即运行/查看下次运行时间的对话内卡片。
+
+### P3：多能力组合任务
 
 - 支持一个 goal 下多个 scripts/data/browser 步骤。
 - 支持导出结果后自动分析，生成带 evidence 的运营结论。
 - 支持 blocked 状态恢复。
 
-### P3：更多业务智能体
+### P4：更多业务智能体
 
 - 商品/SKU 经营诊断。
 - 素材/云盘/AI 生产。
@@ -748,6 +875,10 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public
 - Toolchain trace 的 completed/failed 状态必须来自 `agent_tool_calls` 或 Gateway event，不能来自模型文本。
 - Memory 写入拒绝敏感字段。
 - Memory 读取低置信内容时不能触发副作用。
+- Schedule planner 只允许已验证 capability 创建定时任务；一次性 explore review 不能直接定时。
+- Schedule create/patch 会复核 frequency、time_of_day、weekday、params、capability profile hash。
+- Heartbeat policy 能把超时 run 标为 stale/blocked，而不是 completed。
+- Retry policy 对非幂等能力 fail closed。
 
 ### 集成
 
@@ -757,10 +888,14 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public
 - cancel/interrupt/recovery 后无 dangling 状态。
 - Renderer 能从事件重放出 Goal/Plan/Review 卡片。
 - Renderer 能从事件重放出对话内 Trace 卡片；收起/展开不影响任务状态。
+- FakeRuntimeBridge 跑通 schedule preview -> approval -> create task_schedule -> run-now -> heartbeat -> review。
+- 定时任务触发时若同任务已 active，记录 skipped review，不并发抢浏览器。
+- 心跳超时生成 heartbeat review，并在对话/Task Center 中显示 blocked/stale。
+- 后端重启后 orphaned active run 不伪装成功，能生成可复盘状态。
 
 ### L2 边界
 
-真实浏览器 L2 不作为 P0 自动测试默认项。若运行，必须使用独立端口、独立 data_root、独立 Electron user-data，且不复用正在运行的开发前后端。必须由用户明确提供安全页面、账号、allowlist 和执行授权。
+真实浏览器 L2 不作为 P0 自动测试默认项。若运行，必须使用独立端口、独立 data_root、独立 Electron user-data，且不复用正在运行的开发前后端。必须由用户明确提供安全页面、账号、allowlist 和执行授权。定时任务 L2 还必须使用短周期测试 schedule、明确的测试输出目录和可清理的测试账号/页面。
 
 ## 15. 决策
 
@@ -772,10 +907,11 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public
 6. UI 以智能体对话为主，不做独立运营工作台；内置浏览器只在执行浏览器任务时按需展开。
 7. 所有真实副作用继续走现有 Gateway 权限和审批。
 8. 允许重构现有智能体架构，但重构目标是产品级 goal/skill/memory/review 平台；不是把后端整体改写成另一个壳。
+9. 定时数据抓取与心跳是平台一等能力；实现必须复用现有 Task Schedule / Task Center / `task_runs` heartbeat 底座。
 
 ## 16. 给实施计划的边界
 
-实施计划必须先做 P0 新后台接入，不得同时展开 SKU 诊断、AI 生产、定时监控等 P1/P2/P3 能力。
+实施计划必须先做 P0 新后台接入，不得同时展开 SKU 诊断、AI 生产、定时监控等 P1/P2/P3/P4 能力。P0 需要为 schedule/heartbeat 预留 DTO/schema 边界，但不要求一次实现完整定时抓取。
 
 每个实现项必须保留以下原则：
 
@@ -789,5 +925,7 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public
 - 证据可追溯。
 - 复盘可保存。
 - 记忆可查看和删除。
+- 定时任务可启停、可复盘、可追溯。
+- 心跳能发现卡住，不能伪造成成功。
 - 固化需审批。
 - 失败不伪装成功。
