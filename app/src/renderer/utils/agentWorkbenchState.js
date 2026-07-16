@@ -38,6 +38,9 @@ export function createSessionState(sessionId, patch = {}) {
     resultFiles: Array.isArray(patch.resultFiles) ? patch.resultFiles : [],
     pendingApproval: patch.pendingApproval || null,
     exploreReview: normalizeExploreReview(patch.exploreReview),
+    permissions: Array.isArray(patch.permissions) ? patch.permissions : [],
+    shellTasks: Array.isArray(patch.shellTasks) ? patch.shellTasks : [],
+    workspaceDiffs: Array.isArray(patch.workspaceDiffs) ? patch.workspaceDiffs : [],
     pendingAnalysisSource: normalizeAnalysisSource(patch.pendingAnalysisSource),
     runFailure: normalizeRunFailure(patch.runFailure),
     turnCursors: patch.turnCursors && typeof patch.turnCursors === 'object' ? { ...patch.turnCursors } : {},
@@ -402,6 +405,14 @@ function reduceAgentEvent(state, event) {
     current.pendingAnalysisSource = normalizeAnalysisSource(payload)
   } else if (type.startsWith('explore_')) {
     current.exploreReview = mergeExploreReview(current.exploreReview, payload)
+  } else if (type === 'permission_request') {
+    current.permissions = upsertById(current.permissions, normalizePermission(payload), 'permission_id').slice(-20)
+  } else if (type === 'permission_decided') {
+    current.permissions = upsertById(current.permissions, normalizePermission(payload), 'permission_id').slice(-20)
+  } else if (type === 'shell_task') {
+    current.shellTasks = upsertById(current.shellTasks, normalizeShellTask(payload), 'shell_task_id').slice(-20)
+  } else if (type === 'workspace_diff') {
+    current.workspaceDiffs = upsertById(current.workspaceDiffs, normalizeWorkspaceDiff(payload), 'checkpoint_id').slice(-20)
   } else if (type === 'approval_required') {
     const evidence = normalizeApprovalEvidence(payload)
     const bindingId = normalizeBindingId(payload)
@@ -460,6 +471,9 @@ function cloneSession(session) {
     messages: [...(session.messages || [])],
     steps: [...(session.steps || [])],
     resultFiles: [...(session.resultFiles || [])],
+    permissions: [...(session.permissions || [])],
+    shellTasks: [...(session.shellTasks || [])],
+    workspaceDiffs: [...(session.workspaceDiffs || [])],
     exploreReview: normalizeExploreReview(session.exploreReview),
     pendingAnalysisSource: normalizeAnalysisSource(session.pendingAnalysisSource),
     turnCursors: { ...(session.turnCursors || {}) },
@@ -577,6 +591,52 @@ function mergeExploreReview(current, payload) {
   const existing = normalizeExploreReview(current)
   if (!existing || existing.review_id !== incoming.review_id) return incoming
   return { ...existing, ...incoming }
+}
+
+function upsertById(rows = [], item = {}, key = 'id') {
+  if (!item?.[key]) return Array.isArray(rows) ? rows : []
+  const source = Array.isArray(rows) ? rows : []
+  const existing = source.find(row => row?.[key] === item[key])
+  const next = source.filter(row => row?.[key] !== item[key])
+  next.push(existing ? { ...existing, ...item } : item)
+  return next
+}
+
+function normalizePermission(payload = {}) {
+  return {
+    permission_id: String(payload.permission_id || payload.id || ''),
+    tool_name: String(payload.tool_name || payload.canonical_tool || ''),
+    summary: String(payload.summary || payload.description || '').slice(0, 600),
+    state: String(payload.state || payload.decision || 'pending'),
+    decision_options: Array.isArray(payload.decision_options)
+      ? payload.decision_options.map(String)
+      : ['allow_once', 'allow_session', 'deny'],
+  }
+}
+
+function normalizeShellTask(payload = {}) {
+  return {
+    shell_task_id: String(payload.shell_task_id || payload.id || ''),
+    status: String(payload.status || ''),
+    exit_code: Number(payload.exit_code || 0) || 0,
+    cwd: String(payload.cwd || '.'),
+    output: String(payload.output || '').slice(0, 4000),
+    truncated: Boolean(payload.truncated),
+  }
+}
+
+function normalizeWorkspaceDiff(payload = {}) {
+  return {
+    checkpoint_id: String(payload.checkpoint_id || payload.id || ''),
+    summary: String(payload.summary || '').slice(0, 600),
+    files: Array.isArray(payload.files)
+      ? payload.files.slice(0, 20).map(file => ({
+          path: String(file.path || ''),
+          lines_added: Number(file.lines_added || 0) || 0,
+          lines_removed: Number(file.lines_removed || 0) || 0,
+        }))
+      : [],
+  }
 }
 
 function normalizeAnalysisSource(value) {
@@ -844,6 +904,9 @@ function projectSelectedState(state) {
     runFailure: session.runFailure || null,
     runStatus: session.runStatus || 'idle',
     exploreReview: session.exploreReview || null,
+    permissions: session.permissions || [],
+    shellTasks: session.shellTasks || [],
+    workspaceDiffs: session.workspaceDiffs || [],
   }
 }
 
@@ -889,6 +952,9 @@ export function serializeWorkbenchSessions(state) {
           }))
         : [],
       exploreReview: normalizeExploreReview(session.exploreReview),
+      permissions: Array.isArray(session.permissions) ? session.permissions.slice(-20).map(normalizePermission) : [],
+      shellTasks: Array.isArray(session.shellTasks) ? session.shellTasks.slice(-20).map(normalizeShellTask) : [],
+      workspaceDiffs: Array.isArray(session.workspaceDiffs) ? session.workspaceDiffs.slice(-20).map(normalizeWorkspaceDiff) : [],
       pendingAnalysisSource: normalizeAnalysisSource(session.pendingAnalysisSource),
       pendingApproval: null,
       turnCursors: session.turnCursors && typeof session.turnCursors === 'object' ? { ...session.turnCursors } : {},
@@ -923,6 +989,9 @@ export function hydrateWorkbenchSessions(raw, base = emptyAgentWorkbenchState())
       steps: value.steps,
       resultFiles: value.resultFiles,
       exploreReview: value.exploreReview,
+      permissions: value.permissions,
+      shellTasks: value.shellTasks,
+      workspaceDiffs: value.workspaceDiffs,
       pendingAnalysisSource: value.pendingAnalysisSource,
       pendingApproval: null,
       turnCursors: value.turnCursors,

@@ -70,6 +70,52 @@ test('approval_required normalizes real backend evidence payload for the approva
   })
 })
 
+test('reduceAgentEvents stores permission shell and diff cards', () => {
+  const state = emptyAgentWorkbenchState()
+  const next = reduceAgentEvents(state, [
+    {
+      sequence: 1,
+      session_id: 's1',
+      turn_id: 't1',
+      type: 'permission_request',
+      payload: {
+        permission_id: 'perm-1',
+        tool_name: 'shell.exec',
+        summary: 'Run tests',
+        decision_options: ['allow_once', 'allow_session', 'deny'],
+      },
+    },
+    {
+      sequence: 2,
+      session_id: 's1',
+      turn_id: 't1',
+      type: 'shell_task',
+      payload: {
+        shell_task_id: 'shell-1',
+        status: 'completed',
+        exit_code: 0,
+        output: 'ok',
+      },
+    },
+    {
+      sequence: 3,
+      session_id: 's1',
+      turn_id: 't1',
+      type: 'workspace_diff',
+      payload: {
+        checkpoint_id: 'ck-1',
+        summary: '1 file changed',
+        files: [{ path: 'notes.txt', lines_added: 1, lines_removed: 0 }],
+      },
+    },
+  ])
+
+  const session = next.sessions.s1
+  assert.equal(session.permissions[0].permission_id, 'perm-1')
+  assert.equal(session.shellTasks[0].shell_task_id, 'shell-1')
+  assert.equal(session.workspaceDiffs[0].checkpoint_id, 'ck-1')
+})
+
 test('event reducer keeps sessions and turns isolated while sharing provider selection', () => {
   let state = emptyAgentWorkbenchState()
   state = selectAgentSession(state, 'session-a')

@@ -104,6 +104,25 @@
         @choose="$emit('choose-explore', $event)"
       />
 
+      <AgentPermissionCard
+        v-for="permission in permissions"
+        :key="permission.permission_id"
+        :permission="permission"
+        @decide="$emit('decide-permission', $event)"
+      />
+
+      <AgentShellCard
+        v-for="task in shellTasks"
+        :key="task.shell_task_id"
+        :task="task"
+      />
+
+      <AgentDiffCard
+        v-for="diff in workspaceDiffs"
+        :key="diff.checkpoint_id"
+        :diff="diff"
+      />
+
       <div v-if="showTaskCompleted" class="agent-state ok">任务已完成</div>
     </template>
   </section>
@@ -113,6 +132,9 @@
 import { computed } from 'vue'
 import AgentApprovalCard from './AgentApprovalCard.vue'
 import AgentExploreReviewCard from './AgentExploreReviewCard.vue'
+import AgentPermissionCard from './AgentPermissionCard.vue'
+import AgentShellCard from './AgentShellCard.vue'
+import AgentDiffCard from './AgentDiffCard.vue'
 import { renderAgentMessageMarkdown } from '../utils/agentMessageMarkdown.js'
 
 const props = defineProps({
@@ -122,11 +144,14 @@ const props = defineProps({
   resultFiles: { type: Array, default: () => [] },
   approval: { type: Object, default: null },
   exploreReview: { type: Object, default: null },
+  permissions: { type: Array, default: () => [] },
+  shellTasks: { type: Array, default: () => [] },
+  workspaceDiffs: { type: Array, default: () => [] },
   pendingApproval: { type: Object, default: null },
   runStatus: { type: String, default: 'idle' },
   openingRef: { type: String, default: '' },
 })
-defineEmits(['retry-connection', 'decide', 'update-params', 'pick-attachment', 'choose-explore', 'open-result-file', 'analyze-result-file'])
+defineEmits(['retry-connection', 'decide', 'update-params', 'pick-attachment', 'choose-explore', 'decide-permission', 'open-result-file', 'analyze-result-file'])
 
 // Files already embedded in a system message should not double-render below.
 const orphanResultFiles = computed(() => {
