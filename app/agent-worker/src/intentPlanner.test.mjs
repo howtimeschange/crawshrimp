@@ -56,6 +56,24 @@ test('parseTaskIntent extracts Temu goods export intent', () => {
   assert.equal(intent.outputs[0].type, 'spreadsheet')
 })
 
+test('parseTaskIntent classifies only explicit platform aliases', () => {
+  const cases = [
+    ['MOP 云盘下载文件夹', ['mop-ops-assistant'], ['download']],
+    ['唯品会导出商品数据', ['vipshop-ops-assistant'], ['export']],
+    ['抖音下载商品数据', ['tiktok-ops-assistant'], ['download']],
+    ['用森马云盘批量下载商品图', ['semir-cloud-drive'], ['download']],
+  ]
+
+  for (const [text, platforms, actions] of cases) {
+    const intent = parseTaskIntent(text)
+    assert.deepEqual(intent.platforms, platforms, text)
+    assert.deepEqual(intent.actions, actions, text)
+  }
+
+  assert.deepEqual(parseTaskIntent('从云盘下载文件夹').platforms, [])
+  assert.deepEqual(parseTaskIntent('导出商品数据').platforms, [])
+})
+
 test('parseContinuationDecision turns pending input text into params', () => {
   const decision = parseContinuationDecision('款号是 208326102205', {
     state: 'awaiting_input',
@@ -74,6 +92,25 @@ test('parseContinuationDecision turns continue text into approval', () => {
 
   assert.equal(decision.action, 'decide_approval')
   assert.equal(decision.decision, 'allow_once')
+})
+
+test('parseContinuationDecision rejects negated execution before positive keyword matching', () => {
+  for (const text of [
+    '先不要执行',
+    '不要继续',
+    '不执行',
+    '别执行',
+    '可以不执行吗',
+    '好的，但先不要执行',
+  ]) {
+    const decision = parseContinuationDecision(text, {
+      state: 'awaiting_approval',
+      approval_id: 'ap-1',
+    })
+
+    assert.equal(decision.action, 'decide_approval', text)
+    assert.equal(decision.decision, 'reject', text)
+  }
 })
 
 test('parseContinuationDecision updates params while awaiting approval when user changes item code', () => {

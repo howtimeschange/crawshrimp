@@ -15,6 +15,7 @@ const KNOWN_EVENT_TYPES = new Set([
   'approval_resolved',
   'run_status',
   'turn_status',
+  'run_failed',
   'error',
   'browser_binding_status',
   'binding_status',
@@ -126,6 +127,15 @@ const PUBLIC_APPROVAL_PAYLOAD_KEYS = new Set([
   'content_hash',
   'params',
 ])
+const PUBLIC_RUN_FAILURE_PAYLOAD_KEYS = new Set([
+  'run_ref',
+  'browser_binding_id',
+  'code',
+  'message',
+  'can_request_control',
+  'takeover_reason',
+])
+const PUBLIC_TAKEOVER_REASONS = new Set(['file_chooser', 'os_permission', 'captcha', 'complex_ime', 'site_blocked'])
 const PUBLIC_EVIDENCE_KEYS = new Set([
   'mime',
   'bytes',
@@ -331,6 +341,16 @@ function normalizePayloadForRenderer(type, payload = {}) {
     const picked = pickPublicKeys(safePayload, PUBLIC_PAYLOAD_KEYS)
     const files = sanitizeResultFiles(safePayload.files)
     if (files) picked.files = files
+    return picked
+  }
+  if (eventType === 'run_failed') {
+    const picked = pickPublicKeys(safePayload, PUBLIC_RUN_FAILURE_PAYLOAD_KEYS)
+    if (safePayload.can_request_control !== undefined) {
+      picked.can_request_control = Boolean(safePayload.can_request_control)
+    }
+    const takeoverReason = String(safePayload.takeover_reason || '').trim()
+    if (PUBLIC_TAKEOVER_REASONS.has(takeoverReason)) picked.takeover_reason = takeoverReason
+    else delete picked.takeover_reason
     return picked
   }
   if (eventType === 'tool_result' || eventType === 'tool_finished') {

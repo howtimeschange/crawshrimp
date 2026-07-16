@@ -7,6 +7,7 @@ class ManagedRuntimeIdentity(BaseModel):
     runtime_id: str
     profile_id: str = "default"
     runtime_generation: str
+    runtime_kind: str = "managed_chrome"
     pid: int
     profile_path: str
     port: int = 9222

@@ -29,6 +29,60 @@ class BrowserBindingStore:
     def _connect(self) -> sqlite3.Connection:
         return data_sink._get_conn()
 
+    @staticmethod
+    def _reap_expired_control_leases(
+        conn: sqlite3.Connection,
+        now: str,
+        *,
+        binding_id: str | None = None,
+    ) -> None:
+        """Expire stale leases and restore lease-less human-controlled bindings."""
+        if binding_id:
+            conn.execute(
+                """
+                UPDATE browser_control_leases
+                SET state = 'expired', released_at = COALESCE(released_at, ?)
+                WHERE binding_id = ? AND state = 'active' AND expires_at <= ?
+                """,
+                (now, binding_id, now),
+            )
+            conn.execute(
+                """
+                UPDATE browser_bindings
+                SET state = 'paused'
+                WHERE binding_id = ?
+                  AND state = 'human_controlled'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM browser_control_leases
+                      WHERE browser_control_leases.binding_id = browser_bindings.binding_id
+                        AND browser_control_leases.state = 'active'
+                  )
+                """,
+                (binding_id,),
+            )
+            return
+
+        conn.execute(
+            """
+            UPDATE browser_control_leases
+            SET state = 'expired', released_at = COALESCE(released_at, ?)
+            WHERE state = 'active' AND expires_at <= ?
+            """,
+            (now, now),
+        )
+        conn.execute(
+            """
+            UPDATE browser_bindings
+            SET state = 'paused'
+            WHERE state = 'human_controlled'
+              AND NOT EXISTS (
+                  SELECT 1 FROM browser_control_leases
+                  WHERE browser_control_leases.binding_id = browser_bindings.binding_id
+                    AND browser_control_leases.state = 'active'
+              )
+            """
+        )
+
     def upsert_runtime(self, identity: ManagedRuntimeIdentity, identity_hash: str) -> dict[str, Any]:
         now = utc_now()
         with self._connect() as conn:
@@ -290,14 +344,7 @@ class BrowserBindingStore:
         lease_id = f"bcl_{uuid.uuid4().hex}"
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                """
-                UPDATE browser_control_leases
-                SET state = 'expired', released_at = COALESCE(released_at, ?)
-                WHERE binding_id = ? AND state = 'active' AND expires_at <= ?
-                """,
-                (issued_at, binding_id, issued_at),
-            )
+            self._reap_expired_control_leases(conn, issued_at, binding_id=binding_id)
             existing = conn.execute(
                 "SELECT lease_id FROM browser_control_leases WHERE binding_id = ? AND state = 'active' LIMIT 1",
                 (binding_id,),
@@ -334,14 +381,7 @@ class BrowserBindingStore:
     def get_current_control_lease(self, lease_id: str, now: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                """
-                UPDATE browser_control_leases
-                SET state = 'expired', released_at = COALESCE(released_at, ?)
-                WHERE lease_id = ? AND state = 'active' AND expires_at <= ?
-                """,
-                (now, lease_id, now),
-            )
+            self._reap_expired_control_leases(conn, now)
             row = conn.execute("SELECT * FROM browser_control_leases WHERE lease_id = ?", (lease_id,)).fetchone()
             return dict(row) if row else None
 

@@ -807,5 +807,55 @@ class AgentExploreChoiceTests(unittest.TestCase):
         self.assertNotIn("/Users/alice/.crawshrimp-dev/chrome-profile", rendered)
 
 
+class AgentExploreNoMatchToolTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.env = patch.dict(os.environ, {"CRAWSHRIMP_DATA": str(self.root)}, clear=False)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.store = AgentStore(self.root / "agent-runtime.db")
+        self.addCleanup(self.store.close)
+        self.service = AgentService(self.store, data_root=self.root, development_zone=True)
+        self.addCleanup(self.service.close)
+        self.session = self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        self.turn = self.service.create_turn(
+            self.session["session_id"],
+            "找一个当前没有脚本的网页自动化任务",
+            "auto",
+            self.session["model_ref"],
+        )
+
+    async def test_scripts_search_no_match_creates_durable_explore_review(self):
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[]):
+            result = await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-search-no-match",
+                "scripts_search",
+                {"query": "一个完全不存在的站点自动化任务", "limit": 5},
+                "idem-search-no-match",
+            )
+
+        self.assertEqual(result["output"]["result_count"], 0)
+        review = self.store.get_explore_review_for_turn(self.turn["turn_id"])
+        self.assertIsNotNone(review)
+        self.assertEqual(review["state"], "exploring")
+        events = [
+            event
+            for event in self.store.list_events(self.turn["turn_id"])
+            if event["type"].startswith("explore_")
+        ]
+        self.assertEqual([event["type"] for event in events], [
+            "explore_started",
+            "explore_findings",
+            "explore_choice_required",
+        ])
+        public_text = json.dumps([event["payload"] for event in events], ensure_ascii=False)
+        self.assertIn("未找到可复用脚本", public_text)
+        self.assertIn("solidify", public_text)
+        self.assertNotRegex(public_text, r"ws://|/Users/|C:\\Users")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -260,3 +260,20 @@ test('preload rejects unsafe request paths before token lookup, body serializati
   assert.equal(harness.invokes.some(invoke => invoke.channel === 'get-api-token'), false)
   assert.equal(harness.fetches.length, 0)
 })
+
+test('preload exposes only binding, bounds, and visibility for the native embedded browser surface', async () => {
+  const harness = loadPreloadHarness({
+    ipcResponses: {
+      'browser:set-embedded-view': { ok: true, browser_binding_id: 'bb-public', visible: true },
+    },
+  })
+
+  await harness.cs.setEmbeddedBrowserView('bb-public', { x: 400, y: 80, width: 600, height: 620 }, true)
+
+  assert.deepEqual(harness.invokes, [{
+    channel: 'browser:set-embedded-view',
+    args: ['bb-public', { x: 400, y: 80, width: 600, height: 620 }, true],
+  }])
+  const serialized = JSON.stringify(harness.cs)
+  assert.doesNotMatch(serialized, /target_id|webSocketDebuggerUrl|cdp_base_url|browser_ws_url|profile|token/i)
+})

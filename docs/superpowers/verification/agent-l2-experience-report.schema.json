@@ -17,6 +17,17 @@
       "type": "string",
       "enum": [
         "opt_in_required",
+        "execute_opt_in_required",
+        "scripts_run_unavailable",
+        "run_ref_missing",
+        "run_status_unavailable",
+        "run_status_invalid",
+        "run_timeout",
+        "run_not_terminal",
+        "run_failed",
+        "result_files_missing",
+        "task_params_invalid",
+        "item_code_required",
         "allowlist_required",
         "invalid_allowlist",
         "login_required",
@@ -46,7 +57,7 @@
       "type": "array",
       "items": {
         "type": "string",
-          "enum": ["preflight", "search_inspect", "browser_frame", "control_lease", "required_events"]
+          "enum": ["preflight", "search_inspect", "browser_frame", "control_lease", "scripts_run", "terminal_success", "result_files", "required_events"]
       }
     },
     "checked_tasks": {
@@ -58,12 +69,71 @@
     },
     "resume_required": {
       "type": "boolean"
+    },
+    "execution_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["execute_opt_in", "scripts_run_called", "runs", "required_events", "observed_events"],
+      "properties": {
+        "execute_opt_in": { "const": true },
+        "scripts_run_called": { "const": true },
+        "runs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["task_key", "run_ref", "terminal_status", "terminal", "success", "result_files"],
+            "properties": {
+              "task_key": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,79}/[A-Za-z0-9][A-Za-z0-9_-]{0,119}$"
+              },
+              "run_ref": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$"
+              },
+              "terminal_status": { "const": "completed" },
+              "terminal": { "const": true },
+              "success": { "const": true },
+              "result_files": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["output_ref", "filename", "kind", "size_bytes"],
+                  "properties": {
+                    "output_ref": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$"
+                    },
+                    "filename": { "type": "string", "minLength": 1, "maxLength": 240 },
+                    "kind": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,39}$" },
+                    "size_bytes": { "type": "integer", "minimum": 0 }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "required_events": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,79}$" }
+        },
+        "observed_events": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,79}$" }
+        }
+      }
     }
   },
   "allOf": [
     {
       "if": { "properties": { "status": { "const": "passed" } } },
-      "then": { "required": ["checks", "checked_tasks", "resume_required"] },
+      "then": { "required": ["checks", "checked_tasks", "resume_required", "execution_evidence"] },
       "else": { "required": ["reason"] }
     }
   ]

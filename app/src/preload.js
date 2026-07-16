@@ -293,20 +293,6 @@ function createLocalPromptFallbackLibrary(payload = {}) {
   })
 }
 
-function onBrowserWatchPort(cb) {
-  if (typeof cb !== 'function') return () => {}
-  const listener = (event, message = {}) => {
-    const port = event.ports?.[0] || null
-    if (!port) return
-    cb({
-      subscriptionId: String(message?.subscriptionId || ''),
-      port,
-    })
-  }
-  ipcRenderer.on('browser:watch-port', listener)
-  return () => ipcRenderer.removeListener('browser:watch-port', listener)
-}
-
 contextBridge.exposeInMainWorld('cs', {
   getStatus:       () => ipcRenderer.invoke('get-status').then(rememberApiConnectionFromStatus),
   restartBackend:  () => ipcRenderer.invoke('restart-backend').then(rememberApiConnectionFromStatus),
@@ -323,13 +309,15 @@ contextBridge.exposeInMainWorld('cs', {
   launchChrome:    (path) => ipcRenderer.invoke('launch-chrome', path),
   checkChrome:     () => ipcRenderer.invoke('check-chrome'),
   getCurrentChromeTab: () => ipcRenderer.invoke('get-current-chrome-tab'),
-  startBrowserWatch: bindingId => ipcRenderer.invoke('browser:start-watch', bindingId),
-  stopBrowserWatch: subscriptionId => ipcRenderer.invoke('browser:stop-watch', subscriptionId),
+  setEmbeddedBrowserView: (bindingId, bounds, visible) => ipcRenderer.invoke(
+    'browser:set-embedded-view',
+    bindingId,
+    bounds || {},
+    visible !== false,
+  ),
   requestBrowserControl: (bindingId, sessionId) => ipcRenderer.invoke('browser:request-control', bindingId, sessionId),
-  sendBrowserInput: (leaseId, input) => ipcRenderer.invoke('browser:send-input', leaseId, input || {}),
   releaseBrowserControl: leaseId => ipcRenderer.invoke('browser:release-control', leaseId),
   openBrowserRealWindow: (bindingId, reason) => ipcRenderer.invoke('browser:open-real-window', bindingId, reason),
-  onBrowserWatchPort: onBrowserWatchPort,
   agent: Object.freeze({
     createSession: payload => ipcRenderer.invoke('agent:create-session', payload || {}),
     startTurn: (sessionId, payload) => ipcRenderer.invoke('agent:start-turn', sessionId, payload || {}),

@@ -31,17 +31,14 @@
       />
       <BrowserViewport
         :binding="focusedBinding"
-        :watch-state="watchState"
-        :last-frame="lastFrameForFocused"
         @open-real-window="pauseAndOpenRealWindow"
-        @retry="retryWatch"
       />
     </section>
   </div>
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import BrowserSessionStrip from '../components/BrowserSessionStrip.vue'
 import BrowserViewport from '../components/BrowserViewport.vue'
 import {
@@ -52,17 +49,9 @@ import {
   publicBindingId,
   saveBrowserWorkspacePreferences,
   setBrowserPanelExpanded,
-  shouldWatchFocusedBinding,
   stateWithRuns,
   updateLeftPanePercent,
-  isCurrentWatchRequest,
-  nextWatchRequest,
 } from '../utils/browserWorkspaceState.js'
-import {
-  createBrowserWatchPortBuffer,
-  createBrowserWatchFrameGuard,
-  normalizeBrowserWatchFrame,
-} from '../utils/browserViewport.js'
 
 const props = defineProps({
   leftComponent: { type: [Object, Function, String], default: null },
@@ -80,22 +69,11 @@ const localExpanded = ref(props.browserPanelExpanded ?? prefs.browserPanelExpand
 const leftPanePercent = ref(prefs.leftPanePercent || DEFAULT_LEFT_PANE_PERCENT)
 const activeFocusedBindingId = ref(props.focusedBindingId || '')
 const mobileView = ref('control')
-const watchState = reactive({ status: 'idle', error: '', subscriptionId: '', bindingId: '' })
-const framesByBinding = reactive({})
-let activeSubscriptionId = ''
-let unlistenWatchPort = null
-let activePort = null
 let resizeStart = null
-let activeWatchRequest = null
-let firstFrameTimer = null
-const FIRST_FRAME_TIMEOUT_MS = 8000
-const frameGuard = createBrowserWatchFrameGuard()
-const portBuffer = createBrowserWatchPortBuffer()
 
 const normalizedBindings = computed(() => normalizeBrowserBindings(props.bindings))
 const browserPanelExpanded = computed(() => localExpanded.value)
 const focusedBinding = computed(() => normalizedBindings.value.find(binding => publicBindingId(binding) === activeFocusedBindingId.value) || normalizedBindings.value[0] || null)
-const lastFrameForFocused = computed(() => focusedBinding.value ? framesByBinding[publicBindingId(focusedBinding.value)] || null : null)
 const workspaceStyle = computed(() => ({
   '--browser-left-pane': `${leftPanePercent.value}%`,
 }))
@@ -117,16 +95,11 @@ watch(() => props.focusedBindingId, bindingId => {
 watch(normalizedBindings, bindings => {
   if (!bindings.length) {
     activeFocusedBindingId.value = ''
-    void stopActiveWatch()
     return
   }
   if (!bindings.some(binding => publicBindingId(binding) === activeFocusedBindingId.value)) {
     activeFocusedBindingId.value = publicBindingId(bindings[0])
   }
-}, { immediate: true })
-
-watch([focusedBinding, browserPanelExpanded], () => {
-  void syncWatch()
 }, { immediate: true })
 
 watch([browserPanelExpanded, leftPanePercent], () => {
@@ -136,192 +109,25 @@ watch([browserPanelExpanded, leftPanePercent], () => {
   })
 })
 
-onMounted(() => {
-  if (typeof window.cs?.onBrowserWatchPort === 'function') {
-    unlistenWatchPort = window.cs.onBrowserWatchPort(({ subscriptionId, port }) => {
-      if (!subscriptionId) return portBuffer.receive(subscriptionId, port)
-      if (subscriptionId === activeSubscriptionId) attachPort(port, subscriptionId)
-      else portBuffer.receive(subscriptionId, port)
-    })
-  }
-})
-
 onUnmounted(() => {
   window.removeEventListener('pointermove', onResizeMove)
   window.removeEventListener('pointerup', endResize)
-  if (typeof unlistenWatchPort === 'function') unlistenWatchPort()
-  portBuffer.clear()
-  void stopActiveWatch()
 })
 
 function handleFocus(bindingId) {
   const next = focusBinding(watchPlanState.value, bindingId)
   if (next.focusedBindingId === activeFocusedBindingId.value) return
-  void stopActiveWatch().finally(() => {
-    activeFocusedBindingId.value = next.focusedBindingId
-    emit('focus-binding', next.focusedBindingId)
-    void nextTick(syncWatch)
-  })
+  activeFocusedBindingId.value = next.focusedBindingId
+  emit('focus-binding', next.focusedBindingId)
 }
 
 function setExpanded(expanded) {
   const next = setBrowserPanelExpanded(watchPlanState.value, expanded)
   localExpanded.value = next.browserPanelExpanded
   emit('browser-panel-expanded-change', next.browserPanelExpanded)
-  if (!next.browserPanelExpanded) void stopActiveWatch()
 }
 
 defineExpose({ setExpanded })
-
-async function syncWatch() {
-  const binding = focusedBinding.value
-  const bindingId = binding ? publicBindingId(binding) : ''
-  const request = nextWatchRequest(activeWatchRequest, bindingId)
-  activeWatchRequest = request
-  if (!bindingId || !shouldWatchFocusedBinding(watchPlanState.value)) {
-    await stopActiveWatch()
-    watchState.status = bindingId ? 'idle' : 'empty'
-    return
-  }
-  if (binding.devFixture === 'anchor') {
-    await stopActiveWatch()
-    watchState.status = 'live'
-    watchState.error = ''
-    watchState.bindingId = bindingId
-    return
-  }
-  if (watchState.subscriptionId && watchState.bindingId === bindingId) return
-  await stopActiveWatch()
-  if (typeof window.cs?.startBrowserWatch !== 'function') {
-    watchState.status = 'error'
-    watchState.error = '浏览器预览接口不可用'
-    return
-  }
-  watchState.status = 'starting'
-  watchState.error = ''
-  try {
-    const result = await window.cs.startBrowserWatch(bindingId)
-    if (!isCurrentWatchRequest(request, activeWatchRequest, bindingId) || !browserPanelExpanded.value) {
-      const staleSubscriptionId = String(result?.subscriptionId || '')
-      if (staleSubscriptionId && typeof window.cs?.stopBrowserWatch === 'function') {
-        await window.cs.stopBrowserWatch(staleSubscriptionId)
-      }
-      return
-    }
-    activeSubscriptionId = String(result?.subscriptionId || '')
-    watchState.subscriptionId = activeSubscriptionId
-    watchState.bindingId = bindingId
-    armFirstFrameTimer(activeSubscriptionId)
-    const bufferedPort = portBuffer.claim(activeSubscriptionId)
-    if (bufferedPort) attachPort(bufferedPort, activeSubscriptionId)
-  } catch (error) {
-    if (!isCurrentWatchRequest(request, activeWatchRequest, bindingId)) return
-    activeSubscriptionId = ''
-    watchState.subscriptionId = ''
-    clearFirstFrameTimer()
-    watchState.status = 'error'
-    watchState.error = error?.message || '启动浏览器预览失败'
-  }
-}
-
-function clearFirstFrameTimer() {
-  if (firstFrameTimer) {
-    clearTimeout(firstFrameTimer)
-    firstFrameTimer = null
-  }
-}
-
-function armFirstFrameTimer(subscriptionId) {
-  clearFirstFrameTimer()
-  firstFrameTimer = setTimeout(() => {
-    if (subscriptionId !== activeSubscriptionId) return
-    if (watchState.status !== 'starting') return
-    watchState.status = 'error'
-    watchState.error = '浏览器预览长时间未收到画面，请重试或点击「在真实 Chrome 中打开」确认页面。'
-  }, FIRST_FRAME_TIMEOUT_MS)
-}
-
-async function stopActiveWatch() {
-  const subscriptionId = activeSubscriptionId || watchState.subscriptionId
-  activeSubscriptionId = ''
-  watchState.subscriptionId = ''
-  watchState.bindingId = ''
-  clearFirstFrameTimer()
-  frameGuard.clearSubscription(subscriptionId)
-  if (activePort) {
-    try { activePort.close?.() } catch {}
-    activePort = null
-  }
-  const bufferedPort = portBuffer.claim(subscriptionId)
-  if (bufferedPort) {
-    try { bufferedPort.close?.() } catch {}
-  }
-  if (subscriptionId && typeof window.cs?.stopBrowserWatch === 'function') {
-    try {
-      await window.cs.stopBrowserWatch(subscriptionId)
-    } catch (error) {
-      console.warn('Failed to stop browser preview', error)
-    }
-  }
-}
-
-function attachPort(port, subscriptionId) {
-  activePort = port
-  postPort({ type: 'consumer-ready', subscriptionId }, port)
-  port.onmessage = event => {
-    const data = event.data || {}
-    if (data.type === 'error') {
-      if (subscriptionId !== activeSubscriptionId) return
-      clearFirstFrameTimer()
-      watchState.status = 'error'
-      watchState.error = String(data.message || '浏览器预览连接失败')
-      return
-    }
-    const frame = normalizeBrowserWatchFrame(data)
-    if (frame.type !== 'frame' || !frame.bindingId || !frame.jpeg) return
-    const decision = frameGuard.accept(frame, {
-      subscriptionId,
-      activeSubscriptionId,
-      expectedBindingId: watchState.bindingId,
-      browserPanelExpanded: browserPanelExpanded.value,
-      shouldWatch: shouldWatchFocusedBinding(watchPlanState.value),
-    })
-    if (!decision.accept) {
-      if (decision.reason === 'stale') {
-        postPort({ type: 'ack', subscriptionId, frameSeq: frame.frameSeq, stale: true }, port)
-      }
-      return
-    }
-    framesByBinding[frame.bindingId] = frame
-    clearFirstFrameTimer()
-    watchState.status = 'live'
-    postPort({ type: 'ack', subscriptionId, frameSeq: frame.frameSeq, viewportRevision: frame.viewportRevision }, port)
-  }
-  port.onmessageerror = () => {
-    if (subscriptionId !== activeSubscriptionId) return
-    clearFirstFrameTimer()
-    watchState.status = 'reconnecting'
-  }
-  if (typeof port.addEventListener === 'function') {
-    port.addEventListener('close', () => {
-      if (subscriptionId !== activeSubscriptionId) return
-      if (watchState.status === 'live' || watchState.status === 'starting' || watchState.status === 'reconnecting') {
-        clearFirstFrameTimer()
-        if (watchState.status !== 'error') {
-          watchState.status = 'error'
-          watchState.error = '浏览器预览连接已断开'
-        }
-      }
-    })
-  }
-  port.start?.()
-}
-
-function postPort(message, targetPort = activePort) {
-  try {
-    targetPort?.postMessage?.(message)
-  } catch {}
-}
 
 async function pauseAndOpenRealWindow(bindingId, reason) {
   const safeBindingId = String(bindingId || activeFocusedBindingId.value || '')
@@ -330,13 +136,8 @@ async function pauseAndOpenRealWindow(bindingId, reason) {
   try {
     await window.cs.openBrowserRealWindow(safeBindingId, safeReason)
   } catch (error) {
-    watchState.status = 'error'
-    watchState.error = error?.message || '打开真实 Chrome 失败'
+    console.warn('Failed to focus embedded browser', error)
   }
-}
-
-function retryWatch() {
-  void stopActiveWatch().finally(syncWatch)
 }
 
 function beginResize(event) {

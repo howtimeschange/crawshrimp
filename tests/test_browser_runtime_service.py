@@ -12,7 +12,13 @@ from core.agent.models import ModelRef
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
-from core.browser_workspace.service import BrowserRuntimeService, BindingNotActive, BindingStaleGeneration, InvalidRuntimeIdentity
+from core.browser_workspace.service import (
+    BrowserRuntimeService,
+    BindingNotActive,
+    BindingStaleGeneration,
+    InvalidRuntimeIdentity,
+    ProcessIdentityVerifier,
+)
 from core.browser_workspace.store import BrowserBindingStore
 
 
@@ -23,6 +29,9 @@ class BrowserRuntimeServiceTests(unittest.TestCase):
         self.profile = self.root / "chrome-profile"
         self.profile.mkdir()
         self.profile.chmod(0o700)
+        self.embedded_profile = self.root / "embedded-browser-profile"
+        self.embedded_profile.mkdir()
+        self.embedded_profile.chmod(0o700)
         self.runtime_patcher = patch("core.runtime_paths.data_root", return_value=self.root)
         self.runtime_patcher.start()
         data_sink.init_db()
@@ -69,6 +78,40 @@ class BrowserRuntimeServiceTests(unittest.TestCase):
             main=True,
             owner="owner-1",
         )
+
+    def embedded_identity(
+        self,
+        *,
+        pid=None,
+        port=43127,
+        profile_path=None,
+        cdp_base_url=None,
+        browser_ws_url=None,
+        runtime_kind="embedded_electron",
+    ):
+        safe_pid = int(pid or os.getpid())
+        return ManagedRuntimeIdentity(
+            runtime_id="embedded-electron",
+            profile_id="embedded",
+            runtime_generation=f"pid-{safe_pid}-embedded",
+            runtime_kind=runtime_kind,
+            pid=safe_pid,
+            profile_path=str(profile_path or self.embedded_profile),
+            port=port,
+            cdp_base_url=cdp_base_url or f"http://127.0.0.1:{port}",
+            browser_ws_url=browser_ws_url or f"ws://127.0.0.1:{port}/devtools/browser/browser-one?token=embedded-secret",
+            managed=True,
+        )
+
+    def embedded_env(self, *, pid=None, port=43127, profile_path=None, token="embedded-secret"):
+        safe_pid = int(pid or os.getpid())
+        return {
+            "CRAWSHRIMP_EMBEDDED_BROWSER_PID": str(safe_pid),
+            "CRAWSHRIMP_EMBEDDED_BROWSER_PORT": str(port),
+            "CRAWSHRIMP_EMBEDDED_BROWSER_PROFILE": str(profile_path or self.embedded_profile),
+            "CRAWSHRIMP_EMBEDDED_BROWSER_CDP_URL": f"http://127.0.0.1:{port}",
+            "CRAWSHRIMP_EMBEDDED_BROWSER_TOKEN": token,
+        }
 
     def test_runtime_restart_invalidates_old_bindings(self):
         self.service.ensure_runtime(self.identity(runtime_generation="g1"))
@@ -140,6 +183,32 @@ class BrowserRuntimeServiceTests(unittest.TestCase):
                 with self.assertRaises(InvalidRuntimeIdentity):
                     self.service.ensure_runtime(identity)
 
+    def test_embedded_runtime_identity_accepts_only_main_injected_dynamic_loopback_identity(self):
+        env = self.embedded_env()
+        with patch.dict(os.environ, env, clear=False), patch("os.kill") as kill:
+            runtime = self.service.ensure_runtime(self.embedded_identity())
+
+        self.assertEqual(runtime["runtime_id"], "embedded-electron")
+        self.assertEqual(runtime["port"], 43127)
+        kill.assert_called_once_with(os.getpid(), 0)
+
+    def test_embedded_runtime_identity_rejects_pid_port_profile_host_and_token_mismatch(self):
+        outside = self.root / "outside-embedded"
+        outside.mkdir()
+        outside.chmod(0o700)
+        invalid_cases = [
+            self.embedded_identity(pid=os.getpid() + 1),
+            self.embedded_identity(port=43128),
+            self.embedded_identity(profile_path=outside),
+            self.embedded_identity(cdp_base_url="http://localhost:43127"),
+            self.embedded_identity(browser_ws_url="ws://127.0.0.1:43127/devtools/browser/browser-one?token=wrong"),
+            self.embedded_identity(runtime_kind="unknown_runtime"),
+        ]
+        with patch.dict(os.environ, self.embedded_env(), clear=False), patch("os.kill"):
+            for identity in invalid_cases:
+                with self.subTest(identity=identity), self.assertRaises(InvalidRuntimeIdentity):
+                    self.service.ensure_runtime(identity)
+
     def test_identity_profile_must_be_expected_existing_private_directory(self):
         outside = self.root / "outside-profile"
         outside.mkdir()
@@ -151,6 +220,16 @@ class BrowserRuntimeServiceTests(unittest.TestCase):
         with self.assertRaises(InvalidRuntimeIdentity):
             self.service.ensure_runtime(self.identity())
 
+    def test_identity_profile_allows_explicit_private_override(self):
+        outside = self.root / "outside-profile"
+        outside.mkdir()
+        outside.chmod(0o700)
+
+        with patch.dict(os.environ, {"CRAWSHRIMP_MANAGED_CHROME_PROFILE_PATH": str(outside)}, clear=False):
+            runtime = self.service.ensure_runtime(self.identity(profile_path=outside))
+
+        self.assertEqual(runtime["runtime_id"], "managed-chrome-9222")
+
     def test_identity_process_verifier_must_accept_pid_and_command_line(self):
         def reject(_identity):
             raise InvalidRuntimeIdentity("bad pid")
@@ -159,6 +238,40 @@ class BrowserRuntimeServiceTests(unittest.TestCase):
 
         with self.assertRaises(InvalidRuntimeIdentity):
             service.ensure_runtime(self.identity())
+
+    def test_process_verifier_parses_exact_equals_and_split_flags(self):
+        profile = str(self.profile.resolve())
+        commands = [
+            f'chrome --remote-debugging-port=9222 --user-data-dir="{profile}"',
+            f'chrome --remote-debugging-port 9222 --user-data-dir "{profile}"',
+        ]
+
+        for command in commands:
+            with self.subTest(command=command), patch("os.kill"), patch.object(
+                ProcessIdentityVerifier,
+                "_read_command_line",
+                return_value=command,
+            ):
+                ProcessIdentityVerifier().verify(self.identity())
+
+    def test_process_verifier_rejects_port_profile_and_argument_substring_collisions(self):
+        profile = str(self.profile.resolve())
+        commands = [
+            f"chrome --remote-debugging-port=92220 --user-data-dir={profile}",
+            f"chrome --remote-debugging-port=9222 --user-data-dir={profile}-other",
+            f"chrome --remote-debugging-port=9222 --user-data-dir=/tmp/other --log-file=contains-{profile}",
+            f"chrome --user-data-dir={profile}",
+            "chrome --remote-debugging-port=9222",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command), patch("os.kill"), patch.object(
+                ProcessIdentityVerifier,
+                "_read_command_line",
+                return_value=command,
+            ):
+                with self.assertRaises(InvalidRuntimeIdentity):
+                    ProcessIdentityVerifier().verify(self.identity())
 
 
 class BrowserRuntimeApiTests(unittest.TestCase):

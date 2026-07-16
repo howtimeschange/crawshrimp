@@ -26,26 +26,18 @@
           @click="releaseControl"
         >结束控制</button>
         <button v-if="takeoverReason" type="button" class="open-real" :disabled="!bindingId" @click="$emit('open-real-window', bindingId, takeoverReason)">
-          在真实 Chrome 中继续
+          聚焦内嵌浏览器
         </button>
       </div>
     </header>
 
     <div class="browser-canvas-shell">
-      <canvas
-        ref="canvasRef"
-        class="browser-canvas"
-        :class="{ controllable: isControlling }"
-        :tabindex="isControlling ? 0 : -1"
-        :aria-label="isControlling ? '你正在控制浏览器预览' : '只读浏览器预览'"
-        @pointerdown="sendPointer('down', $event)"
-        @pointermove="sendPointer('move', $event)"
-        @pointerup="sendPointer('up', $event)"
-        @wheel.prevent="sendWheel"
-        @keydown="sendKey('keyDown', $event)"
-        @keyup="sendKey('keyUp', $event)"
-        @compositionend="sendComposition"
-      ></canvas>
+      <div
+        v-if="!devFixture"
+        ref="nativeSlotRef"
+        class="native-browser-slot"
+        :aria-label="isControlling ? '你正在控制内嵌浏览器' : '只读内嵌浏览器'"
+      ></div>
 
       <div v-if="devFixture" class="fixture-page" aria-hidden="true">
         <div class="fixture-top">
@@ -102,105 +94,137 @@
 
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import {
-  browserMediaStatusLabel,
-  browserPreviewErrorCopy,
-  createBrowserFrameRenderer,
-} from '../utils/browserViewport.js'
 
 const props = defineProps({
   binding: { type: Object, default: null },
-  watchState: { type: Object, default: () => ({ status: 'idle' }) },
-  lastFrame: { type: Object, default: null },
 })
 
-defineEmits(['start-watch', 'stop-watch', 'open-real-window', 'retry'])
+defineEmits(['open-real-window'])
 
-const canvasRef = ref(null)
-const frameRenderer = createBrowserFrameRenderer()
+const nativeSlotRef = ref(null)
 let resizeObserver = null
+let intersectionObserver = null
+let mounted = false
+let shownBindingId = ''
 const controlLease = ref(null)
 const controlBusy = ref(false)
 const controlError = ref('')
+const surfaceStatus = ref('idle')
+const surfaceError = ref('')
+const surfaceBounds = ref(null)
 const TAKEOVER_REASONS = new Set(['file_chooser', 'os_permission', 'captcha', 'complex_ime', 'site_blocked'])
 
 const bindingId = computed(() => props.binding?.browser_binding_id || '')
 const devFixture = computed(() => props.binding?.devFixture === 'anchor')
-const metadata = computed(() => props.lastFrame?.metadata || {})
-const displayTitle = computed(() => props.binding?.pageTitle || metadata.value.title || props.binding?.title || '浏览器预览')
-const displayUrl = computed(() => props.binding?.url || metadata.value.url || '等待浏览器页面')
-const isLive = computed(() => props.watchState?.status === 'live' || devFixture.value)
+const displayTitle = computed(() => props.binding?.pageTitle || props.binding?.title || '内嵌浏览器')
+const displayUrl = computed(() => props.binding?.url || '等待浏览器页面')
+const isLive = computed(() => surfaceStatus.value === 'live' || devFixture.value)
 const sessionId = computed(() => String(props.binding?.session_id || props.binding?.sessionId || '').trim())
 const isControlling = computed(() => Boolean(controlLease.value?.lease_id))
 const controlLabel = computed(() => isControlling.value ? '你正在控制' : '只读')
 const canRequestControl = computed(() => Boolean(
-  bindingId.value && sessionId.value && props.lastFrame?.viewportRevision && !devFixture.value && !isControlling.value
+  bindingId.value && sessionId.value && surfaceStatus.value === 'live' && !devFixture.value && !isControlling.value
 ))
 const takeoverReason = computed(() => {
   const reason = String(props.binding?.takeover_reason || props.binding?.takeoverReason || '').trim()
   return TAKEOVER_REASONS.has(reason) ? reason : ''
 })
-const mediaLabel = computed(() => browserMediaStatusLabel(isLive.value ? 'live' : props.watchState?.status))
+const mediaLabel = computed(() => isLive.value ? '内嵌浏览器 · 已连接' : '内嵌浏览器')
 const taskLabel = computed(() => props.binding?.status === 'awaiting_approval' ? '已暂停 · 等待确认' : '')
 const latencyLabel = computed(() => {
-  const value = props.binding?.latencyMs ?? props.binding?.latency_ms ?? metadata.value.latency_ms ?? metadata.value.latencyMs
+  const value = props.binding?.latencyMs ?? props.binding?.latency_ms
   return Number.isFinite(Number(value)) ? `${Number(value)} ms` : ''
 })
 const footerLabel = computed(() => {
   if (devFixture.value) return '1280×720 · 最新帧 0.1s 前'
-  const viewport = metadata.value.viewport || props.binding?.viewport
-  if (!viewport && !props.lastFrame) return ''
-  const age = props.lastFrame?.receivedAt ? Math.max(0, (Date.now() - props.lastFrame.receivedAt) / 1000).toFixed(1) : ''
-  return `${viewport || ''}${viewport && age ? ' · ' : ''}${age ? `最新帧 ${age}s 前` : ''}`
+  if (!surfaceBounds.value) return ''
+  return `${surfaceBounds.value.width}×${surfaceBounds.value.height} · 原生视图`
 })
-const statusClass = computed(() => `state-${props.watchState?.status || 'idle'}`)
+const statusClass = computed(() => `state-${surfaceStatus.value}`)
 const overlayState = computed(() => {
   if (!props.binding) return { title: '暂无浏览器任务', copy: '当前智能体还没有可观看的浏览器绑定。', retry: false }
   const state = String(props.binding.state || props.binding.status || '')
   if (state === 'allocating') return { title: '正在分配浏览器', copy: '任务已创建，正在等待可用的抓虾浏览器。', retry: false }
   if (state === 'invalid') return { title: '浏览器已重启，请重新运行任务', copy: '当前预览对应的浏览器会话已失效。', retry: false }
-  if (state === 'closed') return { title: '目标页面已关闭', copy: '任务保留，但当前浏览器页面不可继续观看。', retry: true }
+  if (state === 'closed') return { title: '目标页面已关闭', copy: '任务保留，但当前浏览器页面不可继续观看。', retry: false }
   if (state === 'concurrency_full') return { title: '当前已有 2 个任务运行', copy: '请等待或停止一个任务后再启动新的浏览器任务。', retry: false }
-  if (props.watchState?.status === 'error') return { title: '浏览器预览连接失败', copy: browserPreviewErrorCopy(props.watchState.error), retry: true }
-  if (props.watchState?.status === 'starting') return { title: '正在连接浏览器预览', copy: '正在建立只读画面流。', retry: false }
-  if (props.watchState?.status === 'reconnecting') return { title: '正在重连...', copy: '保留最后一帧，等待媒体流恢复。', retry: false }
-  if (!props.lastFrame) return { title: '等待浏览器画面', copy: '收到第一帧后会显示只读预览。', retry: true }
+  if (surfaceStatus.value === 'error') return { title: '内嵌浏览器连接失败', copy: surfaceError.value || '请重新运行任务。', retry: false }
+  if (surfaceStatus.value === 'starting') return { title: '正在连接内嵌浏览器', copy: '正在把任务页面挂载到当前工作区。', retry: false }
+  if (surfaceStatus.value !== 'live' && !devFixture.value) return { title: '等待内嵌浏览器', copy: '任务页面准备好后会直接显示在这里。', retry: false }
   return null
 })
 
-watch(() => props.lastFrame, () => {
-  void renderFrame()
-})
-
-watch(() => props.lastFrame?.viewportRevision, revision => {
-  if (isControlling.value && Number(revision || 0) !== Number(controlLease.value?.viewport_revision || 0)) {
-    void releaseControl()
+watch(bindingId, async (nextBindingId, previousBindingId) => {
+  if (previousBindingId && previousBindingId !== nextBindingId) {
+    await releaseControl()
+    await hideEmbeddedSurface(previousBindingId)
   }
+  await nextTick(syncEmbeddedSurface)
 })
 
 onMounted(() => {
-  frameRenderer.setMounted(true)
-  resizeObserver = new ResizeObserver(() => {
-    void renderFrame()
+  mounted = true
+  resizeObserver = new ResizeObserver(() => { void syncEmbeddedSurface() })
+  intersectionObserver = new IntersectionObserver(entries => {
+    if (entries.some(entry => entry.isIntersecting && entry.intersectionRatio > 0)) void syncEmbeddedSurface()
+    else void hideEmbeddedSurface(shownBindingId)
   })
-  if (canvasRef.value) resizeObserver.observe(canvasRef.value)
-  void nextTick(renderFrame)
+  if (nativeSlotRef.value) {
+    resizeObserver.observe(nativeSlotRef.value)
+    intersectionObserver.observe(nativeSlotRef.value)
+  }
+  void nextTick(syncEmbeddedSurface)
 })
 
 onUnmounted(() => {
-  frameRenderer.setMounted(false)
+  mounted = false
   resizeObserver?.disconnect()
+  intersectionObserver?.disconnect()
   void releaseControl()
+  void hideEmbeddedSurface(shownBindingId)
 })
 
-async function renderFrame() {
-  const frame = props.lastFrame
-  if (!canvasRef.value || !frame?.jpeg || devFixture.value) return
-  try {
-    await frameRenderer.render(canvasRef.value, frame, bindingId.value)
-  } catch (error) {
-    console.warn('Failed to draw browser preview frame', error)
+async function syncEmbeddedSurface() {
+  if (!mounted || devFixture.value || !bindingId.value || !nativeSlotRef.value) return
+  if (typeof window.cs?.setEmbeddedBrowserView !== 'function') {
+    surfaceStatus.value = 'error'
+    surfaceError.value = '内嵌浏览器接口不可用'
+    return
   }
+  const rect = nativeSlotRef.value.getBoundingClientRect?.()
+  if (!rect || rect.width < 2 || rect.height < 2) {
+    await hideEmbeddedSurface(shownBindingId || bindingId.value)
+    return
+  }
+  const bounds = {
+    x: Math.round(rect.left),
+    y: Math.round(rect.top),
+    width: Math.round(rect.width),
+    height: Math.round(rect.height),
+  }
+  surfaceStatus.value = 'starting'
+  surfaceError.value = ''
+  try {
+    const result = await window.cs.setEmbeddedBrowserView(bindingId.value, bounds, true)
+    if (!mounted || bindingId.value !== String(result?.browser_binding_id || bindingId.value)) return
+    shownBindingId = bindingId.value
+    surfaceBounds.value = bounds
+    surfaceStatus.value = 'live'
+  } catch (error) {
+    surfaceStatus.value = 'error'
+    surfaceError.value = error?.message || '内嵌浏览器挂载失败'
+  }
+}
+
+async function hideEmbeddedSurface(targetBindingId) {
+  const safeBindingId = String(targetBindingId || '').trim()
+  if (!safeBindingId || typeof window.cs?.setEmbeddedBrowserView !== 'function') return
+  try {
+    await window.cs.setEmbeddedBrowserView(safeBindingId, {}, false)
+  } catch {}
+  if (shownBindingId === safeBindingId) shownBindingId = ''
+  surfaceBounds.value = null
+  if (mounted && bindingId.value) surfaceStatus.value = 'idle'
 }
 
 async function requestControl() {
@@ -209,7 +233,6 @@ async function requestControl() {
   controlError.value = ''
   try {
     controlLease.value = await window.cs.requestBrowserControl(bindingId.value, sessionId.value)
-    canvasRef.value?.focus?.()
   } catch (error) {
     controlError.value = error?.message || '无法获取浏览器控制权'
   } finally {
@@ -228,61 +251,6 @@ async function releaseControl() {
   } finally {
     controlLease.value = null
     controlBusy.value = false
-  }
-}
-
-function canvasPayload(event) {
-  const rect = canvasRef.value?.getBoundingClientRect?.()
-  const revision = Number(props.lastFrame?.viewportRevision || 0)
-  if (!rect || !revision) return null
-  return {
-    x: Number(event.clientX) - rect.left,
-    y: Number(event.clientY) - rect.top,
-    canvas: { width: rect.width, height: rect.height },
-    viewportRevision: revision,
-  }
-}
-
-function sendPointer(phase, event) {
-  if (!isControlling.value) return
-  if (phase === 'down') event.currentTarget?.setPointerCapture?.(event.pointerId)
-  const payload = canvasPayload(event)
-  if (!payload) return
-  void sendBrowserInput({ type: 'mouse', phase, ...payload })
-}
-
-function sendWheel(event) {
-  if (!isControlling.value) return
-  const payload = canvasPayload(event)
-  if (!payload) return
-  void sendBrowserInput({ type: 'wheel', deltaX: event.deltaX, deltaY: event.deltaY, ...payload })
-}
-
-function sendKey(typeCode, event) {
-  if (!isControlling.value) return
-  if (event.isComposing) return
-  void sendBrowserInput({
-    type: 'key', typeCode, key: event.key, code: event.code,
-    text: typeCode === 'keyDown' && event.key.length === 1 ? event.key : '',
-    modifiers: (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0),
-    viewportRevision: Number(props.lastFrame?.viewportRevision || 0),
-  })
-}
-
-function sendComposition(event) {
-  if (!isControlling.value) return
-  const text = String(event.data || '')
-  if (text) void sendBrowserInput({ type: 'text', text, viewportRevision: Number(props.lastFrame?.viewportRevision || 0) })
-}
-
-async function sendBrowserInput(payload) {
-  const leaseId = String(controlLease.value?.lease_id || '')
-  if (!leaseId || typeof window.cs?.sendBrowserInput !== 'function') return
-  try {
-    await window.cs.sendBrowserInput(leaseId, payload)
-  } catch (error) {
-    controlError.value = error?.message || '浏览器输入未送达'
-    if (/lease|viewport|owner/i.test(controlError.value)) controlLease.value = null
   }
 }
 
@@ -422,16 +390,12 @@ async function sendBrowserInput(payload) {
   container-type: inline-size;
 }
 
-.browser-canvas {
+.native-browser-slot {
   width: 100%;
   height: 100%;
-  display: block;
-  pointer-events: none;
-}
-
-.browser-canvas.controllable {
-  pointer-events: auto;
-  cursor: default;
+  min-width: 0;
+  min-height: 0;
+  background: #07090d;
 }
 
 .viewport-overlay {

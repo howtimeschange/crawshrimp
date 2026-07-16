@@ -5861,19 +5861,23 @@ def _browser_workspace_http_error(exc: BrowserWorkspaceError) -> HTTPException:
     return HTTPException(status_code=status, detail={"code": exc.code, "message": str(exc)})
 
 
-def _agent_session_owns_browser_binding(binding_id: str, session_id: str) -> bool:
+def _agent_session_active_browser_binding_intent(binding_id: str, session_id: str) -> dict | None:
     safe_binding_id = str(binding_id or "").strip()
     safe_session_id = str(session_id or "").strip()
     if not safe_binding_id or not safe_session_id:
-        return False
+        return None
     try:
-        return bool(_get_agent_service().store.get_active_prepared_intent_for_binding_session(
+        return _get_agent_service().store.get_active_prepared_intent_for_binding_session(
             safe_binding_id,
             safe_session_id,
-        ))
+        )
     except Exception:
         logger.debug("browser control session lookup failed", exc_info=True)
-        return False
+        return None
+
+
+def _agent_session_owns_browser_binding(binding_id: str, session_id: str) -> bool:
+    return bool(_agent_session_active_browser_binding_intent(binding_id, session_id))
 
 
 @app.post("/browser/runtime/ensure")
@@ -5939,14 +5943,16 @@ def request_browser_control_lease(
     _: None = Depends(require_main_token),
 ):
     try:
-        if not _agent_session_owns_browser_binding(binding_id, req.session_id):
+        intent = _agent_session_active_browser_binding_intent(binding_id, req.session_id)
+        if not intent:
             raise BrowserControlLeaseDenied("browser control session does not own this binding")
         binding = browser_workspace.get_current(binding_id)
-        jid = _run_jid(binding.adapter_id, binding.task_id, binding.instance_uid)
-        pause_result = _pause_run_jid(jid)
-        pause_status = str((pause_result or {}).get("status") or "").strip()
-        if pause_status not in {"paused", "pausing"}:
-            raise BrowserControlLeaseDenied("binding owner run did not enter paused state")
+        if str(intent.get("state") or "") != "awaiting_approval":
+            jid = _run_jid(binding.adapter_id, binding.task_id, binding.instance_uid)
+            pause_result = _pause_run_jid(jid)
+            pause_status = str((pause_result or {}).get("status") or "").strip()
+            if pause_status not in {"paused", "pausing"}:
+                raise BrowserControlLeaseDenied("binding owner run did not enter paused state")
         return browser_workspace.request_control(
             binding_id,
             session_id=req.session_id,
@@ -7427,7 +7433,7 @@ def health(probe: bool = False):
 
     warnings = []
     try:
-        chrome_ok = CDPBridge().is_available(timeout=0.2)
+        chrome_ok = get_bridge().is_available(timeout=0.2)
     except Exception as e:
         logger.debug("health chrome probe failed", exc_info=True)
         warnings.append(str(e))

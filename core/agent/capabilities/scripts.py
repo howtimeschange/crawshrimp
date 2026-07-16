@@ -12,6 +12,11 @@ import yaml
 
 from core import adapter_loader
 from core.agent.capabilities.capability_atoms import task_to_capability_atom
+from core.agent.capabilities.script_profiles import (
+    build_script_capability_profile,
+    compact_capability_profile,
+    profile_hash,
+)
 from core.agent.policy import task_risk
 from core.agent.store import AgentStore, CapabilityRefInProgress
 from core.models import AdapterManifest
@@ -288,8 +293,6 @@ _SEARCH_NOISE_TOKENS = {
     "帮我",
     "帮忙",
     "一下",
-    "导出",
-    "抓取",
     "运行",
     "启动",
     "执行",
@@ -298,9 +301,90 @@ _SEARCH_NOISE_TOKENS = {
     "数据抓取",
 }
 
+_SEARCH_QUERY_ALIASES = {
+    "唯品会": ("唯品会", "vipshop", "vipshop-ops-assistant"),
+    "抖音": ("抖音", "tiktok", "tiktok-ops-assistant"),
+    "森马云盘": ("森马云盘", "semir", "semir-cloud-drive"),
+    "特穆": ("特穆", "temu"),
+}
 
-def _script_search_haystack(adapter: object, task: object) -> str:
+_SEARCH_SEMANTIC_TOKENS = (
+    "商品数据",
+    "商品流量",
+    "商品图",
+    "文件夹",
+    "云盘",
+    "下载",
+    "导出",
+    "抓取",
+    "上传",
+    "发布",
+    "分析",
+    "报告",
+)
+
+
+def _snapshot_executable_files(snapshot: object) -> dict[str, bytes]:
+    files = getattr(snapshot, "executable_files", ())
+    if isinstance(snapshot, dict):
+        files = snapshot.get("executable_files") or ()
+    result: dict[str, bytes] = {}
+    if isinstance(files, dict):
+        for path, content in files.items():
+            result[str(path).replace("\\", "/")] = bytes(content)
+        return result
+    for item in files or ():
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        path, content = item
+        result[str(path).replace("\\", "/")] = bytes(content)
+    return result
+
+
+def _read_task_executable_files(adapter: object, task: object) -> dict[str, bytes]:
+    adapter_id = _adapter_id(adapter)
+    adapter_dir = adapter_loader.get_adapter_dir(adapter_id)
+    if not adapter_dir:
+        return {}
+    paths = [str(_item_value(task, "script", "") or "").strip()]
+    if _item_value(task, "param_probe_script"):
+        paths.append(str(_item_value(task, "param_probe_script") or "").strip())
+    auth = _item_value(adapter, "auth")
+    check_script = _item_value(auth, "check_script", "") if auth else ""
+    if check_script:
+        paths.append(str(check_script).strip())
+    files: dict[str, bytes] = {}
+    for relative_path in dict.fromkeys(path for path in paths if path):
+        try:
+            resolved = adapter_loader.resolve_adapter_relative_file(
+                adapter_dir,
+                relative_path,
+                allowed_suffixes=adapter_loader.SCRIPT_SUFFIXES,
+            )
+        except Exception:
+            continue
+        files[relative_path.replace("\\", "/")] = resolved.read_bytes()
+    return files
+
+
+def _profile_from_snapshot(adapter: object, task: object, snapshot: object) -> dict:
+    files = _snapshot_executable_files(snapshot)
+    if not files:
+        files = _read_task_executable_files(adapter, task)
+    manifest_sha = str(getattr(snapshot, "manifest_sha256", "") or "")
+    if isinstance(snapshot, dict):
+        manifest_sha = str(snapshot.get("manifest_sha256") or manifest_sha)
+    return build_script_capability_profile(
+        adapter,
+        task,
+        executable_files=files,
+        manifest_sha256=manifest_sha,
+    )
+
+
+def _script_search_haystack(adapter: object, task: object, profile: dict | None = None) -> str:
     task_id = _task_id(task)
+    profile = profile if isinstance(profile, dict) else {}
     parts = [
         _adapter_id(adapter),
         _adapter_name(adapter),
@@ -310,6 +394,15 @@ def _script_search_haystack(adapter: object, task: object) -> str:
         _task_name(task),
         _task_description(task),
         _task_entry_url(task),
+        profile.get("purpose_summary"),
+        profile.get("platform_aliases"),
+        profile.get("supported_actions"),
+        profile.get("supported_entities"),
+        profile.get("required_inputs"),
+        profile.get("optional_inputs"),
+        profile.get("outputs"),
+        profile.get("runtime_actions"),
+        profile.get("examples"),
     ]
     return " ".join(str(part or "") for part in parts).lower()
 
@@ -318,14 +411,25 @@ def _tokenize_script_query(query: str) -> list[str]:
     term = str(query or "").strip().lower()
     if not term:
         return []
-    tokens = re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]+", term)
+    tokens = re.findall(r"[a-z0-9_]+", term)
+    for marker, aliases in _SEARCH_QUERY_ALIASES.items():
+        if marker.lower() in term:
+            tokens.extend(aliases)
+    tokens.extend(token for token in _SEARCH_SEMANTIC_TOKENS if token in term)
+    for run in re.findall(r"[\u4e00-\u9fff]+", term):
+        if not any(token in run for token in _SEARCH_SEMANTIC_TOKENS) and not any(marker in run for marker in _SEARCH_QUERY_ALIASES):
+            tokens.append(run)
     cleaned = []
     for token in tokens:
+        token = str(token or "").strip().lower()
         if not token or token in _SEARCH_NOISE_TOKENS:
             continue
         if token.isdigit() and len(token) <= 2:
             continue
-        cleaned.append(token)
+        if len(token) < 2 and not token.isascii():
+            continue
+        if token not in cleaned:
+            cleaned.append(token)
     return cleaned
 
 
@@ -428,7 +532,7 @@ class ScriptCapabilities:
         payloads small enough for the next tool round.
         """
         adapters = list(self.catalog_provider() or [])
-        revision, _snapshots = self._capture_catalog(adapters)
+        revision, snapshots = self._capture_catalog(adapters)
         term = str(query or "").strip()
         scored: list[tuple[int, dict]] = []
         for adapter in adapters:
@@ -436,11 +540,13 @@ class ScriptCapabilities:
             adapter_name = _adapter_name(adapter)
             for task in _adapter_tasks(adapter):
                 task_id = _task_id(task)
-                haystack = _script_search_haystack(adapter, task)
+                profile = _profile_from_snapshot(adapter, task, snapshots[(adapter_id, task_id)])
+                haystack = _script_search_haystack(adapter, task, profile)
                 score = score_script_search_match(haystack, term)
                 if score <= 0:
                     continue
-                atom = task_to_capability_atom(adapter, task)
+                atom = task_to_capability_atom(adapter, task, profile=profile)
+                compact_profile = compact_capability_profile(profile)
                 scored.append(
                     (
                         score,
@@ -451,6 +557,7 @@ class ScriptCapabilities:
                             "task_name": _task_name(task),
                             "score": score,
                             "capability_atom": atom,
+                            "capability_profile": compact_profile,
                         },
                     )
                 )
@@ -477,6 +584,7 @@ class ScriptCapabilities:
                 "task_name": item.get("task_name") or item["task_id"],
                 "score": item.get("score"),
                 "capability_atom": item.get("capability_atom") or {},
+                "capability_profile": item.get("capability_profile") or {},
             }
             for item in visible
         ]
@@ -515,6 +623,9 @@ class ScriptCapabilities:
         params_schema = _task_params_schema(task)
         normalized_risk = task_risk(task).model_dump(mode="json")
         execution_fingerprint = _snapshot_fingerprint(snapshots[(adapter_id, task_id)])
+        profile = _profile_from_snapshot(adapter, task, snapshots[(adapter_id, task_id)])
+        safe_profile = profile
+        safe_profile_hash = profile_hash(safe_profile)
         self.store.save_capability_ref(
             ref,
             session_id=session_id,
@@ -527,6 +638,7 @@ class ScriptCapabilities:
                 "params_schema_hash": self._hash_payload(params_schema),
                 "risk": normalized_risk,
                 "task_execution_fingerprint": execution_fingerprint,
+                "profile_hash": safe_profile_hash,
             },
             expires_in=600,
         )
@@ -537,6 +649,8 @@ class ScriptCapabilities:
             "params": params_schema,
             "risk": normalized_risk,
             "task_execution_fingerprint": execution_fingerprint,
+            "capability_profile": safe_profile,
+            "profile_hash": safe_profile_hash,
         }
 
     async def run(self, session_id: str, turn_id: str, tool_call_id: str, capability_ref: str, params: dict) -> dict:

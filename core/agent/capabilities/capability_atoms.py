@@ -140,24 +140,44 @@ def _examples(adapter: object, task: object) -> list[str]:
     return _uniq(examples)
 
 
-def task_to_capability_atom(adapter: object, task: object) -> dict:
+def _profile_input_atoms(profile: dict) -> list[dict]:
+    atoms: list[dict] = []
+    for item in list(profile.get("required_inputs") or []) + list(profile.get("optional_inputs") or []):
+        if not isinstance(item, dict):
+            continue
+        param_id = str(item.get("id") or "").strip()
+        if not param_id:
+            continue
+        atom = {
+            "id": param_id,
+            "type": str(item.get("type") or "text"),
+            "required": bool(item.get("required")),
+        }
+        if "default" in item:
+            atom["default"] = item.get("default")
+        atoms.append(atom)
+    return atoms
+
+
+def task_to_capability_atom(adapter: object, task: object, profile: dict | None = None) -> dict:
     adapter_id = str(_get(adapter, "id") or "").strip()
     task_id = str(_get(task, "id") or "").strip()
+    profile = profile if isinstance(profile, dict) else {}
     return {
         "capability_id": f"script:{adapter_id}/{task_id}",
         "source": "script",
         "adapter_id": adapter_id,
         "task_id": task_id,
         "label": str(_get(task, "name") or task_id),
-        "platform_atoms": _platform_atoms(adapter, task),
-        "action_atoms": _action_atoms(adapter, task),
-        "object_atoms": _object_atoms(task),
-        "input_atoms": _input_atoms(task),
-        "output_atoms": _output_atoms(task),
-        "preconditions": ["logged_in_browser_session"] if not bool(_get(task, "skip_auth", False)) else [],
-        "side_effects": ["read_remote", "download_local"] if "download" in _action_atoms(adapter, task) else ["read_remote"],
-        "risk": _risk(task),
-        "examples": _examples(adapter, task),
+        "platform_atoms": _uniq(list(profile.get("platform_aliases") or []) + _platform_atoms(adapter, task)),
+        "action_atoms": _uniq(list(profile.get("supported_actions") or []) + _action_atoms(adapter, task)),
+        "object_atoms": _uniq(list(profile.get("supported_entities") or []) + _object_atoms(task)),
+        "input_atoms": _profile_input_atoms(profile) or _input_atoms(task),
+        "output_atoms": list(profile.get("outputs") or []) or _output_atoms(task),
+        "preconditions": list(profile.get("preconditions") or []) or (["logged_in_browser_session"] if not bool(_get(task, "skip_auth", False)) else []),
+        "side_effects": list(profile.get("side_effects") or []) or (["read_remote", "download_local"] if "download" in _action_atoms(adapter, task) else ["read_remote"]),
+        "risk": str(profile.get("risk") or _risk(task)),
+        "examples": _uniq(list(profile.get("examples") or []) + _examples(adapter, task)),
         "catalog_revision": _catalog_revision(adapter, task),
     }
 

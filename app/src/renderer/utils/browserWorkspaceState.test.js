@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 
 import {
   BROWSER_WORKSPACE_PREFS_KEY,
+  extractBrowserBindingsFromSessions,
   focusBinding,
   loadBrowserWorkspacePreferences,
   normalizeBrowserBindings,
@@ -103,6 +104,8 @@ test('normalizes browser bindings with a fail-closed public allowlist', () => {
       viewport: '1280×720',
       thumbnailUrl: 'data:image/png;base64,public',
       watchable: true,
+      session_id: 'session-public',
+      takeover_reason: 'captcha',
       devFixture: 'anchor',
       target_id: 'target-private',
       targetId: 'target-private-camel',
@@ -140,6 +143,41 @@ test('normalizes browser bindings with a fail-closed public allowlist', () => {
     viewport: '1280×720',
     thumbnailUrl: 'data:image/png;base64,public',
     watchable: true,
+    session_id: 'session-public',
+    takeover_reason: 'captcha',
     devFixture: 'anchor',
   })
+})
+
+test('extracts the real session key and allowlisted takeover reason for viewport controls', () => {
+  const bindings = extractBrowserBindingsFromSessions({
+    'session-real': {
+      sessionId: '',
+      title: '验证任务',
+      browser_binding_id: 'bb-captcha',
+      runStatus: 'failed',
+      runFailure: {
+        browser_binding_id: 'bb-captcha',
+        takeover_reason: 'captcha',
+      },
+    },
+  })
+
+  assert.deepEqual(bindings, [{
+    browser_binding_id: 'bb-captcha',
+    session_id: 'session-real',
+    title: '验证任务',
+    status: 'failed',
+    state: 'bound',
+    watchable: true,
+    takeover_reason: 'captcha',
+  }])
+
+  const [invalid] = normalizeBrowserBindings([{
+    browser_binding_id: 'bb-invalid',
+    session_id: 'session-real',
+    takeover_reason: 'arbitrary-private-value',
+  }])
+  assert.equal(invalid.session_id, 'session-real')
+  assert.equal(invalid.takeover_reason, undefined)
 })

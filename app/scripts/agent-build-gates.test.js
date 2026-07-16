@@ -23,12 +23,14 @@ function withFixture(callback) {
     fs.mkdirSync(path.join(root, 'dist', 'renderer', 'assets'), { recursive: true })
     fs.mkdirSync(path.join(root, 'dist', 'agent-worker'), { recursive: true })
     fs.mkdirSync(path.join(root, 'agent-worker', 'src'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'core'), { recursive: true })
     fs.mkdirSync(path.join(root, 'src', 'renderer', 'components'), { recursive: true })
     fs.copyFileSync(path.join(__dirname, '..', 'src', 'browserMediaManager.js'), path.join(root, 'src', 'browserMediaManager.js'))
     fs.copyFileSync(path.join(__dirname, '..', 'src', 'screencastPump.js'), path.join(root, 'src', 'screencastPump.js'))
     fs.writeFileSync(path.join(root, 'dist', 'renderer', 'assets', 'index.js'), 'console.log("safe renderer")')
     fs.writeFileSync(path.join(root, 'dist', 'agent-worker', 'index.cjs'), 'console.log("safe worker")')
     fs.writeFileSync(path.join(root, 'agent-worker', 'src', 'runtimeAdapter.mjs'), 'const FORBIDDEN_TOOL_NAMES = new Set(["bash", "read_file", "write_file", "edit_file", "pi-coding-agent"])')
+    fs.writeFileSync(path.join(root, 'core', 'api_server.py'), 'run_concurrency = RunConcurrency(global_limit=2)\n')
     fs.writeFileSync(path.join(root, 'src', 'renderer', 'components', 'AgentTaskStrip.vue'), 'const visibleSessions = computed(() => props.sessions.slice(0, 2))')
     fs.writeFileSync(path.join(root, 'THIRD_PARTY_NOTICES.txt'), [
       'THIRD PARTY NOTICES',
@@ -220,6 +222,25 @@ test('build budgets enforce worker bundle size and browser workspace limits', ()
   fs.writeFileSync(path.join(root, 'dist', 'agent-worker', 'index.cjs'), Buffer.alloc(BUDGETS.agentWorkerBundleBytes + 1))
   assert.throws(() => assertBudgets(root), /agent worker bundle exceeds budget/)
 }))
+
+test('parallel run budget follows Gateway RunConcurrency instead of the task-strip display limit', () => withFixture(root => {
+  fs.writeFileSync(
+    path.join(root, 'src', 'renderer', 'components', 'AgentTaskStrip.vue'),
+    'const AGENT_SESSION_STRIP_LIMIT = 24\nconst visibleSessions = computed(() => props.sessions.slice(0, AGENT_SESSION_STRIP_LIMIT))',
+  )
+  assert.doesNotThrow(() => assertBudgets(root))
+
+  fs.writeFileSync(path.join(root, 'core', 'api_server.py'), 'run_concurrency = RunConcurrency(global_limit=3)\n')
+  assert.throws(() => assertBudgets(root), /maxParallelRuns|RunConcurrency/)
+}))
+
+test('default app test command discovers Renderer component and Worker source tests', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'))
+  const command = String(pkg.scripts?.test || '')
+
+  assert.match(command, /src\/renderer\/components\/\*\.test\.js/)
+  assert.match(command, /agent-worker\/src\/\*\.test\.mjs/)
+})
 
 test('browser workspace budgets are executable behavior checks, not source regex', () => withFixture(root => {
   fs.writeFileSync(

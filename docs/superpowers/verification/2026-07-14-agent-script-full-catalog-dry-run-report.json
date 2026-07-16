@@ -1,0 +1,1311 @@
+{
+  "generated_at": "2026-07-14T15:40:25.022910+00:00",
+  "execution_kind": "full_catalog_fake_runtime_dry_run",
+  "total_cases": 68,
+  "search_ok": 68,
+  "route_expected_in_top_hits": 68,
+  "inspect_ok": 68,
+  "params_ok": 68,
+  "approval_ok": 68,
+  "run_ok": 68,
+  "browser_workspace_request_ok": 68,
+  "failures": [],
+  "rows": [
+    {
+      "case_id": "mop-ops-assistant/cloud_folder_download",
+      "adapter_id": "mop-ops-assistant",
+      "task_id": "cloud_folder_download",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "mop-ops-assistant/search_recommend_material_publish",
+      "adapter_id": "mop-ops-assistant",
+      "task_id": "search_recommend_material_publish",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "mop-ops-assistant/kol_material_img2video_batch",
+      "adapter_id": "mop-ops-assistant",
+      "task_id": "kol_material_img2video_batch",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "shopee-plus-v2/business_analysis",
+      "adapter_id": "shopee-plus-v2",
+      "task_id": "business_analysis",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "shopee-plus-v2/voucher_batch_create",
+      "adapter_id": "shopee-plus-v2",
+      "task_id": "voucher_batch_create",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "shopee-plus-v2/live_voucher_batch_create",
+      "adapter_id": "shopee-plus-v2",
+      "task_id": "live_voucher_batch_create",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "semir-cloud-drive/batch_image_download",
+      "adapter_id": "semir-cloud-drive",
+      "task_id": "batch_image_download",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "semir-cloud-drive/tmall_material_match_buy",
+      "adapter_id": "semir-cloud-drive",
+      "task_id": "tmall_material_match_buy",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "semir-cloud-drive/tmall_material_new_624",
+      "adapter_id": "semir-cloud-drive",
+      "task_id": "tmall_material_new_624",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "semir-cloud-drive/tmall_packaging_upload",
+      "adapter_id": "semir-cloud-drive",
+      "task_id": "tmall_packaging_upload",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "semir-cloud-drive/batch_ai_generate",
+      "adapter_id": "semir-cloud-drive",
+      "task_id": "batch_ai_generate",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "doudian-ops-assistant/mixed_fund_signup_monitor",
+      "adapter_id": "doudian-ops-assistant",
+      "task_id": "mixed_fund_signup_monitor",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "doudian-ops-assistant/mixed_fund_order_replay",
+      "adapter_id": "doudian-ops-assistant",
+      "task_id": "mixed_fund_order_replay",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "weimob-ops-assistant/goods_new_arrival_automation",
+      "adapter_id": "weimob-ops-assistant",
+      "task_id": "goods_new_arrival_automation",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "cross-border-research/renner_kids_category_research",
+      "adapter_id": "cross-border-research",
+      "task_id": "renner_kids_category_research",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "cross-border-research/zara_new_arrival_research",
+      "adapter_id": "cross-border-research",
+      "task_id": "zara_new_arrival_research",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "cross-border-research/macys_kids_shoes_research",
+      "adapter_id": "cross-border-research",
+      "task_id": "macys_kids_shoes_research",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "lazada-plus-v1/business_advisor",
+      "adapter_id": "lazada-plus-v1",
+      "task_id": "business_advisor",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "lazada-plus-v1/voucher_batch_create",
+      "adapter_id": "lazada-plus-v1",
+      "task_id": "voucher_batch_create",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "dasen-ops-assistant/batch_create_showcase",
+      "adapter_id": "dasen-ops-assistant",
+      "task_id": "batch_create_showcase",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "dasen-ops-assistant/export_showcase_edit_template",
+      "adapter_id": "dasen-ops-assistant",
+      "task_id": "export_showcase_edit_template",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "dasen-ops-assistant/batch_edit_showcase",
+      "adapter_id": "dasen-ops-assistant",
+      "task_id": "batch_edit_showcase",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "aliexpress-ops-assistant/deal_analysis",
+      "adapter_id": "aliexpress-ops-assistant",
+      "task_id": "deal_analysis",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "aliexpress-ops-assistant/product_ranking",
+      "adapter_id": "aliexpress-ops-assistant",
+      "task_id": "product_ranking",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "aliexpress-ops-assistant/product_cutout_download",
+      "adapter_id": "aliexpress-ops-assistant",
+      "task_id": "product_cutout_download",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "shopify-ops-assistant/traffic_data",
+      "adapter_id": "shopify-ops-assistant",
+      "task_id": "traffic_data",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "vipshop-ops-assistant/light_supply_goods_report",
+      "adapter_id": "vipshop-ops-assistant",
+      "task_id": "light_supply_goods_report",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/single_product_reviews",
+      "adapter_id": "temu",
+      "task_id": "single_product_reviews",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/goods_data",
+      "adapter_id": "temu",
+      "task_id": "goods_data",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/reviews",
+      "adapter_id": "temu",
+      "task_id": "reviews",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/aftersales",
+      "adapter_id": "temu",
+      "task_id": "aftersales",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/evaluate_list",
+      "adapter_id": "temu",
+      "task_id": "evaluate_list",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/goods_traffic_list",
+      "adapter_id": "temu",
+      "task_id": "goods_traffic_list",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/bill_center",
+      "adapter_id": "temu",
+      "task_id": "bill_center",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/activity_data",
+      "adapter_id": "temu",
+      "task_id": "activity_data",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/mall_flux",
+      "adapter_id": "temu",
+      "task_id": "mall_flux",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/goods_traffic_detail",
+      "adapter_id": "temu",
+      "task_id": "goods_traffic_detail",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/tax_free_return_confirm",
+      "adapter_id": "temu",
+      "task_id": "tax_free_return_confirm",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/fund_limited_list",
+      "adapter_id": "temu",
+      "task_id": "fund_limited_list",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/recommended_retail_price",
+      "adapter_id": "temu",
+      "task_id": "recommended_retail_price",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/qc_detail",
+      "adapter_id": "temu",
+      "task_id": "qc_detail",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/recommended_retail_price_fill",
+      "adapter_id": "temu",
+      "task_id": "recommended_retail_price_fill",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/quality_dashboard",
+      "adapter_id": "temu",
+      "task_id": "quality_dashboard",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/compliant_live_photos_label",
+      "adapter_id": "temu",
+      "task_id": "compliant_live_photos_label",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "temu/store_items",
+      "adapter_id": "temu",
+      "task_id": "store_items",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "shenhui-new-arrival/pdf_batch_screenshot",
+      "adapter_id": "shenhui-new-arrival",
+      "task_id": "pdf_batch_screenshot",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "shenhui-new-arrival/prepare_upload_package",
+      "adapter_id": "shenhui-new-arrival",
+      "task_id": "prepare_upload_package",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "shenhui-new-arrival/upload_to_deepdraw",
+      "adapter_id": "shenhui-new-arrival",
+      "task_id": "upload_to_deepdraw",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "amazon-ops-assistant/amazon_label_batch_process",
+      "adapter_id": "amazon-ops-assistant",
+      "task_id": "amazon_label_batch_process",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "amazon-ops-assistant/amazon_reviews_full_export",
+      "adapter_id": "amazon-ops-assistant",
+      "task_id": "amazon_reviews_full_export",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "tmall-ops-assistant/buyer_reviews",
+      "adapter_id": "tmall-ops-assistant",
+      "task_id": "buyer_reviews",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "tmall-ops-assistant/tmall_packaging_upload",
+      "adapter_id": "tmall-ops-assistant",
+      "task_id": "tmall_packaging_upload",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "tmall-ops-assistant/tmall_ai_image_test_chain",
+      "adapter_id": "tmall-ops-assistant",
+      "task_id": "tmall_ai_image_test_chain",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "tmall-ops-assistant/tmall_material_test_data_export",
+      "adapter_id": "tmall-ops-assistant",
+      "task_id": "tmall_material_test_data_export",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "tiktok-ops-assistant/product_analytics",
+      "adapter_id": "tiktok-ops-assistant",
+      "task_id": "product_analytics",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "tiktok-ops-assistant/product_management_export",
+      "adapter_id": "tiktok-ops-assistant",
+      "task_id": "product_management_export",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "tiktok-ops-assistant/product_rating",
+      "adapter_id": "tiktok-ops-assistant",
+      "task_id": "product_rating",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "tiktok-ops-assistant/creator_video_download",
+      "adapter_id": "tiktok-ops-assistant",
+      "task_id": "creator_video_download",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "jd/price_export",
+      "adapter_id": "jd",
+      "task_id": "price_export",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "jd/price_check",
+      "adapter_id": "jd",
+      "task_id": "price_check",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "bala-ai-video-assistant/semir_video_material_prepare",
+      "adapter_id": "bala-ai-video-assistant",
+      "task_id": "semir_video_material_prepare",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "bala-ai-video-assistant/bala_ai_face_background_generate",
+      "adapter_id": "bala-ai-video-assistant",
+      "task_id": "bala_ai_face_background_generate",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "plm-ops-assistant/size_chart_downloader",
+      "adapter_id": "plm-ops-assistant",
+      "task_id": "size_chart_downloader",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "shopee-webchat-bulk-reply/bulk_reply",
+      "adapter_id": "shopee-webchat-bulk-reply",
+      "task_id": "bulk_reply",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "shein-helper/product_feedback",
+      "adapter_id": "shein-helper",
+      "task_id": "product_feedback",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "shein-helper/merchandise_details",
+      "adapter_id": "shein-helper",
+      "task_id": "merchandise_details",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "shein-helper/commodity_quality",
+      "adapter_id": "shein-helper",
+      "task_id": "commodity_quality",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    },
+    {
+      "case_id": "shein-helper/store_search_products",
+      "adapter_id": "shein-helper",
+      "task_id": "store_search_products",
+      "search_ok": true,
+      "route_expected_in_top_hits": true,
+      "inspect_ok": true,
+      "params_ok": true,
+      "approval_ok": true,
+      "run_ok": true,
+      "browser_workspace_request_ok": true,
+      "error": ""
+    }
+  ],
+  "ai_broker_route_ok": 68,
+  "ai_broker_failures": [],
+  "ai_broker_rows": [
+    {
+      "case_id": "mop-ops-assistant/cloud_folder_download",
+      "fit": "fully_satisfies",
+      "capability_id": "script:mop-ops-assistant/cloud_folder_download",
+      "reason": "已通过能力画像匹配 script:mop-ops-assistant/cloud_folder_download，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "mop-ops-assistant/search_recommend_material_publish",
+      "fit": "fully_satisfies",
+      "capability_id": "script:mop-ops-assistant/search_recommend_material_publish",
+      "reason": "已通过能力画像匹配 script:mop-ops-assistant/search_recommend_material_publish，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "mop-ops-assistant/kol_material_img2video_batch",
+      "fit": "fully_satisfies",
+      "capability_id": "script:mop-ops-assistant/kol_material_img2video_batch",
+      "reason": "已通过能力画像匹配 script:mop-ops-assistant/kol_material_img2video_batch，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "shopee-plus-v2/business_analysis",
+      "fit": "fully_satisfies",
+      "capability_id": "script:shopee-plus-v2/business_analysis",
+      "reason": "已通过能力画像匹配 script:shopee-plus-v2/business_analysis，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "shopee-plus-v2/voucher_batch_create",
+      "fit": "fully_satisfies",
+      "capability_id": "script:shopee-plus-v2/voucher_batch_create",
+      "reason": "已通过能力画像匹配 script:shopee-plus-v2/voucher_batch_create，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "shopee-plus-v2/live_voucher_batch_create",
+      "fit": "fully_satisfies",
+      "capability_id": "script:shopee-plus-v2/live_voucher_batch_create",
+      "reason": "已通过能力画像匹配 script:shopee-plus-v2/live_voucher_batch_create，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "semir-cloud-drive/batch_image_download",
+      "fit": "fully_satisfies",
+      "capability_id": "script:semir-cloud-drive/batch_image_download",
+      "reason": "已通过能力画像匹配 script:semir-cloud-drive/batch_image_download，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "semir-cloud-drive/tmall_material_match_buy",
+      "fit": "fully_satisfies",
+      "capability_id": "script:semir-cloud-drive/tmall_material_match_buy",
+      "reason": "已通过能力画像匹配 script:semir-cloud-drive/tmall_material_match_buy，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "semir-cloud-drive/tmall_material_new_624",
+      "fit": "fully_satisfies",
+      "capability_id": "script:semir-cloud-drive/tmall_material_new_624",
+      "reason": "已通过能力画像匹配 script:semir-cloud-drive/tmall_material_new_624，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "semir-cloud-drive/tmall_packaging_upload",
+      "fit": "fully_satisfies",
+      "capability_id": "script:semir-cloud-drive/tmall_packaging_upload",
+      "reason": "已通过能力画像匹配 script:semir-cloud-drive/tmall_packaging_upload，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "semir-cloud-drive/batch_ai_generate",
+      "fit": "fully_satisfies",
+      "capability_id": "script:semir-cloud-drive/batch_ai_generate",
+      "reason": "已通过能力画像匹配 script:semir-cloud-drive/batch_ai_generate，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "doudian-ops-assistant/mixed_fund_signup_monitor",
+      "fit": "fully_satisfies",
+      "capability_id": "script:doudian-ops-assistant/mixed_fund_signup_monitor",
+      "reason": "已通过能力画像匹配 script:doudian-ops-assistant/mixed_fund_signup_monitor，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "doudian-ops-assistant/mixed_fund_order_replay",
+      "fit": "fully_satisfies",
+      "capability_id": "script:doudian-ops-assistant/mixed_fund_order_replay",
+      "reason": "已通过能力画像匹配 script:doudian-ops-assistant/mixed_fund_order_replay，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "weimob-ops-assistant/goods_new_arrival_automation",
+      "fit": "fully_satisfies",
+      "capability_id": "script:weimob-ops-assistant/goods_new_arrival_automation",
+      "reason": "已通过能力画像匹配 script:weimob-ops-assistant/goods_new_arrival_automation，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "cross-border-research/renner_kids_category_research",
+      "fit": "fully_satisfies",
+      "capability_id": "script:cross-border-research/renner_kids_category_research",
+      "reason": "已通过能力画像匹配 script:cross-border-research/renner_kids_category_research，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "cross-border-research/zara_new_arrival_research",
+      "fit": "fully_satisfies",
+      "capability_id": "script:cross-border-research/zara_new_arrival_research",
+      "reason": "已通过能力画像匹配 script:cross-border-research/zara_new_arrival_research，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "cross-border-research/macys_kids_shoes_research",
+      "fit": "fully_satisfies",
+      "capability_id": "script:cross-border-research/macys_kids_shoes_research",
+      "reason": "已通过能力画像匹配 script:cross-border-research/macys_kids_shoes_research，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "lazada-plus-v1/business_advisor",
+      "fit": "fully_satisfies",
+      "capability_id": "script:lazada-plus-v1/business_advisor",
+      "reason": "已通过能力画像匹配 script:lazada-plus-v1/business_advisor，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "lazada-plus-v1/voucher_batch_create",
+      "fit": "fully_satisfies",
+      "capability_id": "script:lazada-plus-v1/voucher_batch_create",
+      "reason": "已通过能力画像匹配 script:lazada-plus-v1/voucher_batch_create，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "dasen-ops-assistant/batch_create_showcase",
+      "fit": "fully_satisfies",
+      "capability_id": "script:dasen-ops-assistant/batch_create_showcase",
+      "reason": "已通过能力画像匹配 script:dasen-ops-assistant/batch_create_showcase，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "dasen-ops-assistant/export_showcase_edit_template",
+      "fit": "fully_satisfies",
+      "capability_id": "script:dasen-ops-assistant/export_showcase_edit_template",
+      "reason": "已通过能力画像匹配 script:dasen-ops-assistant/export_showcase_edit_template，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "dasen-ops-assistant/batch_edit_showcase",
+      "fit": "fully_satisfies",
+      "capability_id": "script:dasen-ops-assistant/batch_edit_showcase",
+      "reason": "已通过能力画像匹配 script:dasen-ops-assistant/batch_edit_showcase，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "aliexpress-ops-assistant/deal_analysis",
+      "fit": "fully_satisfies",
+      "capability_id": "script:aliexpress-ops-assistant/deal_analysis",
+      "reason": "已通过能力画像匹配 script:aliexpress-ops-assistant/deal_analysis，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "aliexpress-ops-assistant/product_ranking",
+      "fit": "fully_satisfies",
+      "capability_id": "script:aliexpress-ops-assistant/product_ranking",
+      "reason": "已通过能力画像匹配 script:aliexpress-ops-assistant/product_ranking，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "aliexpress-ops-assistant/product_cutout_download",
+      "fit": "fully_satisfies",
+      "capability_id": "script:aliexpress-ops-assistant/product_cutout_download",
+      "reason": "已通过能力画像匹配 script:aliexpress-ops-assistant/product_cutout_download，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "shopify-ops-assistant/traffic_data",
+      "fit": "fully_satisfies",
+      "capability_id": "script:shopify-ops-assistant/traffic_data",
+      "reason": "已通过能力画像匹配 script:shopify-ops-assistant/traffic_data，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "vipshop-ops-assistant/light_supply_goods_report",
+      "fit": "fully_satisfies",
+      "capability_id": "script:vipshop-ops-assistant/light_supply_goods_report",
+      "reason": "已通过能力画像匹配 script:vipshop-ops-assistant/light_supply_goods_report，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/single_product_reviews",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/single_product_reviews",
+      "reason": "已通过能力画像匹配 script:temu/single_product_reviews，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/goods_data",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/goods_data",
+      "reason": "已通过能力画像匹配 script:temu/goods_data，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/reviews",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/reviews",
+      "reason": "已通过能力画像匹配 script:temu/reviews，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/aftersales",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/aftersales",
+      "reason": "已通过能力画像匹配 script:temu/aftersales，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/evaluate_list",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/evaluate_list",
+      "reason": "已通过能力画像匹配 script:temu/evaluate_list，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/goods_traffic_list",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/goods_traffic_list",
+      "reason": "已通过能力画像匹配 script:temu/goods_traffic_list，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/bill_center",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/bill_center",
+      "reason": "已通过能力画像匹配 script:temu/bill_center，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/activity_data",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/activity_data",
+      "reason": "已通过能力画像匹配 script:temu/activity_data，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/mall_flux",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/mall_flux",
+      "reason": "已通过能力画像匹配 script:temu/mall_flux，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/goods_traffic_detail",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/goods_traffic_detail",
+      "reason": "已通过能力画像匹配 script:temu/goods_traffic_detail，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/tax_free_return_confirm",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/tax_free_return_confirm",
+      "reason": "已通过能力画像匹配 script:temu/tax_free_return_confirm，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/fund_limited_list",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/fund_limited_list",
+      "reason": "已通过能力画像匹配 script:temu/fund_limited_list，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/recommended_retail_price",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/recommended_retail_price",
+      "reason": "已通过能力画像匹配 script:temu/recommended_retail_price，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/qc_detail",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/qc_detail",
+      "reason": "已通过能力画像匹配 script:temu/qc_detail，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/recommended_retail_price_fill",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/recommended_retail_price_fill",
+      "reason": "已通过能力画像匹配 script:temu/recommended_retail_price_fill，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/quality_dashboard",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/quality_dashboard",
+      "reason": "已通过能力画像匹配 script:temu/quality_dashboard，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/compliant_live_photos_label",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/compliant_live_photos_label",
+      "reason": "已通过能力画像匹配 script:temu/compliant_live_photos_label，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "temu/store_items",
+      "fit": "fully_satisfies",
+      "capability_id": "script:temu/store_items",
+      "reason": "已通过能力画像匹配 script:temu/store_items，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "shenhui-new-arrival/pdf_batch_screenshot",
+      "fit": "fully_satisfies",
+      "capability_id": "script:shenhui-new-arrival/pdf_batch_screenshot",
+      "reason": "已通过能力画像匹配 script:shenhui-new-arrival/pdf_batch_screenshot，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "shenhui-new-arrival/prepare_upload_package",
+      "fit": "fully_satisfies",
+      "capability_id": "script:shenhui-new-arrival/prepare_upload_package",
+      "reason": "已通过能力画像匹配 script:shenhui-new-arrival/prepare_upload_package，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "shenhui-new-arrival/upload_to_deepdraw",
+      "fit": "fully_satisfies",
+      "capability_id": "script:shenhui-new-arrival/upload_to_deepdraw",
+      "reason": "已通过能力画像匹配 script:shenhui-new-arrival/upload_to_deepdraw，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "amazon-ops-assistant/amazon_label_batch_process",
+      "fit": "fully_satisfies",
+      "capability_id": "script:amazon-ops-assistant/amazon_label_batch_process",
+      "reason": "已通过能力画像匹配 script:amazon-ops-assistant/amazon_label_batch_process，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "amazon-ops-assistant/amazon_reviews_full_export",
+      "fit": "fully_satisfies",
+      "capability_id": "script:amazon-ops-assistant/amazon_reviews_full_export",
+      "reason": "已通过能力画像匹配 script:amazon-ops-assistant/amazon_reviews_full_export，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "tmall-ops-assistant/buyer_reviews",
+      "fit": "fully_satisfies",
+      "capability_id": "script:tmall-ops-assistant/buyer_reviews",
+      "reason": "已通过能力画像匹配 script:tmall-ops-assistant/buyer_reviews，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "tmall-ops-assistant/tmall_packaging_upload",
+      "fit": "fully_satisfies",
+      "capability_id": "script:tmall-ops-assistant/tmall_packaging_upload",
+      "reason": "已通过能力画像匹配 script:tmall-ops-assistant/tmall_packaging_upload，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "tmall-ops-assistant/tmall_ai_image_test_chain",
+      "fit": "fully_satisfies",
+      "capability_id": "script:tmall-ops-assistant/tmall_ai_image_test_chain",
+      "reason": "已通过能力画像匹配 script:tmall-ops-assistant/tmall_ai_image_test_chain，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "tmall-ops-assistant/tmall_material_test_data_export",
+      "fit": "fully_satisfies",
+      "capability_id": "script:tmall-ops-assistant/tmall_material_test_data_export",
+      "reason": "已通过能力画像匹配 script:tmall-ops-assistant/tmall_material_test_data_export，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "tiktok-ops-assistant/product_analytics",
+      "fit": "fully_satisfies",
+      "capability_id": "script:tiktok-ops-assistant/product_analytics",
+      "reason": "已通过能力画像匹配 script:tiktok-ops-assistant/product_analytics，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "tiktok-ops-assistant/product_management_export",
+      "fit": "fully_satisfies",
+      "capability_id": "script:tiktok-ops-assistant/product_management_export",
+      "reason": "已通过能力画像匹配 script:tiktok-ops-assistant/product_management_export，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "tiktok-ops-assistant/product_rating",
+      "fit": "fully_satisfies",
+      "capability_id": "script:tiktok-ops-assistant/product_rating",
+      "reason": "已通过能力画像匹配 script:tiktok-ops-assistant/product_rating，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "tiktok-ops-assistant/creator_video_download",
+      "fit": "fully_satisfies",
+      "capability_id": "script:tiktok-ops-assistant/creator_video_download",
+      "reason": "已通过能力画像匹配 script:tiktok-ops-assistant/creator_video_download，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "jd/price_export",
+      "fit": "fully_satisfies",
+      "capability_id": "script:jd/price_export",
+      "reason": "已通过能力画像匹配 script:jd/price_export，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "jd/price_check",
+      "fit": "fully_satisfies",
+      "capability_id": "script:jd/price_check",
+      "reason": "已通过能力画像匹配 script:jd/price_check，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "bala-ai-video-assistant/semir_video_material_prepare",
+      "fit": "fully_satisfies",
+      "capability_id": "script:bala-ai-video-assistant/semir_video_material_prepare",
+      "reason": "已通过能力画像匹配 script:bala-ai-video-assistant/semir_video_material_prepare，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "bala-ai-video-assistant/bala_ai_face_background_generate",
+      "fit": "fully_satisfies",
+      "capability_id": "script:bala-ai-video-assistant/bala_ai_face_background_generate",
+      "reason": "已通过能力画像匹配 script:bala-ai-video-assistant/bala_ai_face_background_generate，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "plm-ops-assistant/size_chart_downloader",
+      "fit": "fully_satisfies",
+      "capability_id": "script:plm-ops-assistant/size_chart_downloader",
+      "reason": "已通过能力画像匹配 script:plm-ops-assistant/size_chart_downloader，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "shopee-webchat-bulk-reply/bulk_reply",
+      "fit": "fully_satisfies",
+      "capability_id": "script:shopee-webchat-bulk-reply/bulk_reply",
+      "reason": "已通过能力画像匹配 script:shopee-webchat-bulk-reply/bulk_reply，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "shein-helper/product_feedback",
+      "fit": "fully_satisfies",
+      "capability_id": "script:shein-helper/product_feedback",
+      "reason": "已通过能力画像匹配 script:shein-helper/product_feedback，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "shein-helper/merchandise_details",
+      "fit": "fully_satisfies",
+      "capability_id": "script:shein-helper/merchandise_details",
+      "reason": "已通过能力画像匹配 script:shein-helper/merchandise_details，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "shein-helper/commodity_quality",
+      "fit": "fully_satisfies",
+      "capability_id": "script:shein-helper/commodity_quality",
+      "reason": "已通过能力画像匹配 script:shein-helper/commodity_quality，平台和动作与用户目标一致。"
+    },
+    {
+      "case_id": "shein-helper/store_search_products",
+      "fit": "fully_satisfies",
+      "capability_id": "script:shein-helper/store_search_products",
+      "reason": "已通过能力画像匹配 script:shein-helper/store_search_products，平台和动作与用户目标一致。"
+    }
+  ]
+}

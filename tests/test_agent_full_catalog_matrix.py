@@ -22,6 +22,7 @@ from jsonschema import Draft202012Validator
 from core import adapter_loader
 from core.agent.capabilities.capability_atoms import task_to_capability_atom
 from core.agent.capabilities import scripts as scripts_module
+from core.agent.capabilities.script_profiles import build_script_capability_profile
 from core.agent.capabilities.scripts import ScriptCapabilities, list_catalog_task_keys
 from core.agent.catalog_matrix import default_params_from_schema, format_matrix_row, required_param_ids
 from core.agent.models import ModelRef
@@ -149,6 +150,10 @@ class DualCapabilitySolidificationTests(unittest.TestCase):
         prompt = orchestration_system_prompt("auto", include_catalog=True, include_explore_skills=True)
         self.assertIn("硬性工具闭环", prompt)
         self.assertIn("scripts_inspect", prompt)
+        self.assertIn("capability_profile", prompt)
+        self.assertIn("manifest", prompt.lower())
+        self.assertIn("脚本文件", prompt)
+        self.assertIn("不要只按脚本名称关键词", prompt)
         self.assertIn("流程1", prompt)
         self.assertIn("流程2", prompt)
         self.assertIn("流程3", prompt)
@@ -248,12 +253,20 @@ class FullCatalogMatrixTests(unittest.IsolatedAsyncioTestCase):
                 )
                 if adapter is not None and task is not None:
                     atom = task_to_capability_atom(adapter, task)
+                    profile = build_script_capability_profile(adapter, task)
                     record["capability_atom_ok"] = bool(
                         atom["platform_atoms"] and atom["action_atoms"] and atom["object_atoms"]
                     )
                     record["capability_id"] = atom["capability_id"]
+                    record["capability_profile_ok"] = bool(
+                        profile.get("purpose_summary")
+                        and profile.get("supported_actions")
+                        and profile.get("outputs")
+                    )
+                    self.assertNotIn("/Users/", json.dumps(profile, ensure_ascii=False))
                 else:
                     record["capability_atom_ok"] = False
+                    record["capability_profile_ok"] = False
                     record["capability_id"] = ""
                 try:
                     search = await self.service.execute_tool(
@@ -306,6 +319,13 @@ class FullCatalogMatrixTests(unittest.IsolatedAsyncioTestCase):
                     if not ref:
                         raise AssertionError("missing capability_ref")
                     params_schema = inspect["output"].get("params") or []
+                    inspected_profile = inspect["output"].get("capability_profile") or {}
+                    record["capability_profile_ok"] = bool(
+                        inspected_profile.get("purpose_summary")
+                        and inspected_profile.get("supported_actions")
+                        and inspected_profile.get("outputs")
+                    )
+                    record["capability_profile_hash"] = inspect["output"].get("profile_hash") or ""
                     record["required_params"] = required_param_ids(params_schema)
                     record["inspect_ok"] = True
                     record["phase"] = "run"
@@ -383,6 +403,7 @@ class FullCatalogMatrixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["l0_inspect_ok"], len(self.catalog), "L0 inspect incomplete:\n" + "\n".join(failures[:15]))
         self.assertEqual(report["l1_run_ok"], len(self.catalog), "L1 run incomplete:\n" + "\n".join(failures[:15]))
         self.assertFalse([row for row in rows if not row.get("capability_atom_ok")])
+        self.assertFalse([row for row in rows if not row.get("capability_profile_ok")])
         self.assertEqual(failures, [], "matrix failures:\n" + "\n".join(failures[:25]))
 
     async def test_semir_cloud_drive_gold_path_with_required_params(self):
@@ -519,6 +540,22 @@ class DefaultParamsHelperTests(unittest.TestCase):
 
 
 class L2ExperienceSmokeTests(unittest.TestCase):
+    def test_l2_semir_missing_item_code_blocked_report_matches_schema(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner, "Task 8 requires scripts/agent-l2-experience-smoke.py")
+        schema = json.loads(L2_REPORT_SCHEMA_PATH.read_text(encoding="utf-8"))
+
+        result = runner.run_l2(
+            profile_ready=True,
+            allowlist=[],
+            scenario="semir-planner-broker",
+            item_code="",
+        )
+
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["reason"], "item_code_required")
+        Draft202012Validator(schema).validate(result)
+
     def test_l2_runner_blocks_missing_login_without_private_state_leakage(self):
         runner = load_l2_runner()
         self.assertIsNotNone(runner, "Task 8 requires scripts/agent-l2-experience-smoke.py")
@@ -560,15 +597,92 @@ class L2ExperienceSmokeTests(unittest.TestCase):
 
         self.assertEqual(seen_headers.get("X-crawshrimp-token".lower()), "public-token")
 
-    def test_l2_runner_uses_only_non_destructive_search_inspect_and_lease_checks(self):
+    def test_l2_local_client_uses_bounded_execution_timeout_for_scripts_run_transport(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner, "Task 8 requires scripts/agent-l2-experience-smoke.py")
+        seen_timeouts = []
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _limit):
+                return b'{"output":{"run_ref":"runref-success"}}'
+
+        def fake_urlopen(_request, timeout=0):
+            seen_timeouts.append(timeout)
+            return FakeResponse()
+
+        with patch.object(runner, "urlopen", side_effect=fake_urlopen):
+            client = runner.LocalGatewayClient(
+                base_url="http://127.0.0.1:18766",
+                session_id="session-l2",
+                provider_id="1xm",
+                model_id="gpt-5.6-terra",
+            )
+            client.turn_id = "turn-l2"
+            client.configure_execution_timeout(37.0)
+            result = client.run("capability-ref", {"date_range": "7d"})
+
+        self.assertEqual(result["output"]["run_ref"], "runref-success")
+        self.assertEqual(seen_timeouts, [37.0])
+
+    def test_l2_local_client_bounds_each_status_poll_by_remaining_terminal_timeout(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner, "Task 8 requires scripts/agent-l2-experience-smoke.py")
+        seen_timeouts = []
+        response_bodies = [
+            b'{"output":{"run_ref":"runref-success","terminal":false}}',
+            b'{"output":{"run_ref":"runref-success","terminal":true,"success":true}}',
+        ]
+
+        class FakeResponse:
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _limit):
+                return self.body
+
+        def fake_urlopen(_request, timeout=0):
+            seen_timeouts.append(timeout)
+            return FakeResponse(response_bodies.pop(0))
+
+        with patch.object(runner, "urlopen", side_effect=fake_urlopen):
+            client = runner.LocalGatewayClient(
+                base_url="http://127.0.0.1:18766",
+                session_id="session-l2",
+                provider_id="1xm",
+                model_id="gpt-5.6-terra",
+            )
+            client.turn_id = "turn-l2"
+            terminal = client.wait_run_terminal(
+                "runref-success",
+                timeout_seconds=0.25,
+                poll_interval_seconds=0.001,
+            )
+
+        self.assertIs(terminal["output"]["terminal"], True)
+        self.assertEqual(len(seen_timeouts), 2)
+        self.assertTrue(all(0 < timeout <= 0.25 for timeout in seen_timeouts), seen_timeouts)
+
+    def test_l2_runner_preflight_cannot_pass_without_independent_execute_opt_in(self):
         runner = load_l2_runner()
         self.assertIsNotNone(runner, "Task 8 requires scripts/agent-l2-experience-smoke.py")
         parameters = inspect.signature(runner.run_l2).parameters
         self.assertTrue(
-            {"client", "session_id", "binding_id", "window_id"} <= set(parameters),
-            "L2 runner must accept an injected Gateway client and the explicit active binding context",
+            {"client", "session_id", "binding_id", "window_id", "execute"} <= set(parameters),
+            "L2 runner must require an execute opt-in independent from environment preflight opt-in",
         )
-        if not {"client", "session_id", "binding_id", "window_id"} <= set(parameters):
+        if not {"client", "session_id", "binding_id", "window_id", "execute"} <= set(parameters):
             return
 
         class RecordingClient:
@@ -608,10 +722,11 @@ class L2ExperienceSmokeTests(unittest.TestCase):
                 session_id="session-l2",
                 binding_id="bb_l2",
                 window_id="window-l2",
+                execute=False,
             )
-        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["reason"], "execute_opt_in_required")
         self.assertEqual(result["execution_kind"], "local_chrome")
-        self.assertEqual(result["checks"], ["preflight", "search_inspect", "browser_frame", "control_lease"])
         self.assertEqual(
             client.calls,
             [
@@ -625,6 +740,445 @@ class L2ExperienceSmokeTests(unittest.TestCase):
         )
         self.assertNotIn("private", json.dumps(result, ensure_ascii=False))
         self.assertNotIn("ws://", json.dumps(result, ensure_ascii=False))
+
+    def test_l2_runner_execute_opt_in_without_scripts_run_cannot_pass(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner)
+
+        class PreflightOnlyClient:
+            def health(self):
+                return {"chrome": True}
+
+            def search(self, adapter_id, task_id):
+                return {"search_token": "search-token"}
+
+            def inspect(self, search_token, adapter_id, task_id):
+                return {"capability_ref": "capability-ref"}
+
+            def media_bootstrap(self, binding_id):
+                return {"target_generation": 7}
+
+            def request_control(self, binding_id, session_id, window_id, viewport_revision):
+                return {"lease_id": "lease-id"}
+
+            def release_control(self, lease_id, binding_id, session_id, window_id):
+                return {"state": "released"}
+
+        with patch.dict(os.environ, {"CRAWSHRIMP_AGENT_L2": "1"}, clear=False):
+            result = runner.run_l2(
+                profile_ready=True,
+                allowlist=["temu/goods_data"],
+                client=PreflightOnlyClient(),
+                session_id="session-l2",
+                binding_id="bb_l2",
+                window_id="window-l2",
+                execute=True,
+            )
+
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["reason"], "scripts_run_unavailable")
+
+    def test_l2_runner_rejects_nonterminal_failed_and_timed_out_runs(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner)
+
+        class ExecutionClient:
+            def __init__(self, terminal=None, wait_error=None):
+                self.terminal = terminal
+                self.wait_error = wait_error
+                self.calls = []
+
+            def health(self):
+                return {"chrome": True}
+
+            def search(self, adapter_id, task_id):
+                return {"search_token": "search-token"}
+
+            def inspect(self, search_token, adapter_id, task_id):
+                return {"capability_ref": "capability-ref"}
+
+            def media_bootstrap(self, binding_id):
+                return {"target_generation": 7}
+
+            def request_control(self, binding_id, session_id, window_id, viewport_revision):
+                return {"lease_id": "lease-id"}
+
+            def release_control(self, lease_id, binding_id, session_id, window_id):
+                return {"state": "released"}
+
+            def run(self, capability_ref, params):
+                self.calls.append(("scripts.run", capability_ref, params))
+                return {"run_ref": "run-ref"}
+
+            def wait_run_terminal(self, run_ref, *, timeout_seconds, poll_interval_seconds):
+                self.calls.append(("wait", run_ref, timeout_seconds, poll_interval_seconds))
+                if self.wait_error:
+                    raise self.wait_error
+                return self.terminal
+
+        cases = [
+            ("nonterminal", {"status": "running", "terminal": False, "success": False}, None, "run_not_terminal"),
+            ("failed", {"status": "failed", "terminal": True, "success": False}, None, "run_failed"),
+            ("timeout", None, TimeoutError("bounded fake timeout"), "run_timeout"),
+        ]
+        with patch.dict(os.environ, {"CRAWSHRIMP_AGENT_L2": "1"}, clear=False):
+            for label, terminal, wait_error, reason in cases:
+                with self.subTest(label=label):
+                    client = ExecutionClient(terminal=terminal, wait_error=wait_error)
+                    result = runner.run_l2(
+                        profile_ready=True,
+                        allowlist=["temu/goods_data"],
+                        client=client,
+                        session_id="session-l2",
+                        binding_id="bb_l2",
+                        window_id="window-l2",
+                        execute=True,
+                        terminal_timeout_seconds=0.05,
+                    )
+                    self.assertEqual(result["status"], "blocked")
+                    self.assertEqual(result["reason"], reason)
+                    self.assertTrue(any(call[0] == "scripts.run" for call in client.calls))
+
+    def test_l2_runner_rejects_terminal_success_without_result_files(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner)
+
+        class EmptyResultClient:
+            def health(self):
+                return {"chrome": True}
+
+            def search(self, adapter_id, task_id):
+                return {"search_token": "search-token"}
+
+            def inspect(self, search_token, adapter_id, task_id):
+                return {"capability_ref": "capability-ref"}
+
+            def media_bootstrap(self, binding_id):
+                return {"target_generation": 7}
+
+            def request_control(self, binding_id, session_id, window_id, viewport_revision):
+                return {"lease_id": "lease-id"}
+
+            def release_control(self, lease_id, binding_id, session_id, window_id):
+                return {"state": "released"}
+
+            def run(self, capability_ref, params):
+                return {"run_ref": "run-ref"}
+
+            def wait_run_terminal(self, run_ref, *, timeout_seconds, poll_interval_seconds):
+                return {
+                    "status": "completed",
+                    "terminal": True,
+                    "success": True,
+                    "result_files": [],
+                }
+
+        with patch.dict(os.environ, {"CRAWSHRIMP_AGENT_L2": "1"}, clear=False):
+            result = runner.run_l2(
+                profile_ready=True,
+                allowlist=["temu/goods_data"],
+                client=EmptyResultClient(),
+                session_id="session-l2",
+                binding_id="bb_l2",
+                window_id="window-l2",
+                execute=True,
+            )
+
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["reason"], "result_files_missing")
+
+    def test_l2_runner_requires_execution_event_evidence_before_pass(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner)
+
+        class MissingEventsClient:
+            def health(self):
+                return {"chrome": True}
+
+            def search(self, adapter_id, task_id):
+                return {"search_token": "search-token"}
+
+            def inspect(self, search_token, adapter_id, task_id):
+                return {"capability_ref": "capability-ref"}
+
+            def media_bootstrap(self, binding_id):
+                return {"target_generation": 7}
+
+            def request_control(self, binding_id, session_id, window_id, viewport_revision):
+                return {"lease_id": "lease-id"}
+
+            def release_control(self, lease_id, binding_id, session_id, window_id):
+                return {"state": "released"}
+
+            def run(self, capability_ref, params):
+                return {"run_ref": "run-ref"}
+
+            def wait_run_terminal(self, run_ref, *, timeout_seconds, poll_interval_seconds):
+                return {
+                    "status": "completed",
+                    "terminal": True,
+                    "success": True,
+                    "result_files": [{"sanitized_name": "result.xlsx", "output_ref": "out-result"}],
+                }
+
+            def events(self):
+                return {"events": []}
+
+        with patch.dict(os.environ, {"CRAWSHRIMP_AGENT_L2": "1"}, clear=False):
+            result = runner.run_l2(
+                profile_ready=True,
+                allowlist=["temu/goods_data"],
+                client=MissingEventsClient(),
+                session_id="session-l2",
+                binding_id="bb_l2",
+                window_id="window-l2",
+                execute=True,
+            )
+
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["reason"], "missing_required_l2_events")
+
+    def test_l2_runner_pass_requires_run_artifacts_events_and_emits_only_sanitized_evidence(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner)
+        schema = json.loads(L2_REPORT_SCHEMA_PATH.read_text(encoding="utf-8"))
+
+        class SuccessfulClient:
+            def __init__(self):
+                self.run_params = None
+                self.execution_timeout_seconds = None
+
+            def configure_execution_timeout(self, timeout_seconds):
+                self.execution_timeout_seconds = timeout_seconds
+
+            def health(self):
+                return {"chrome": True, "profile_path": "/private/chrome-profile"}
+
+            def search(self, adapter_id, task_id):
+                return {"search_token": "search-token"}
+
+            def inspect(self, search_token, adapter_id, task_id):
+                return {"capability_ref": "capability-ref"}
+
+            def media_bootstrap(self, binding_id):
+                return {"target_generation": 7, "browser_ws_url": "ws://private-cdp"}
+
+            def request_control(self, binding_id, session_id, window_id, viewport_revision):
+                return {"lease_id": "lease-id"}
+
+            def release_control(self, lease_id, binding_id, session_id, window_id):
+                return {"state": "released"}
+
+            def run(self, capability_ref, params):
+                self.run_params = params
+                return {"run_ref": "runref-success"}
+
+            def wait_run_terminal(self, run_ref, *, timeout_seconds, poll_interval_seconds):
+                return {
+                    "status": "succeeded",
+                    "terminal": True,
+                    "success": True,
+                    "result_files": [{
+                        "output_ref": "outref-abcdefgh",
+                        "filename": "goods.xlsx",
+                        "label": "商品数据",
+                        "kind": "spreadsheet",
+                        "size_bytes": 128,
+                        "path": "/private/results/goods.xlsx",
+                        "download_url": "https://private.example/results/goods.xlsx",
+                    }],
+                }
+
+            def events(self):
+                return {"events": [
+                    {"type": "approval_required"},
+                    {"type": "browser_workspace_request"},
+                    {"type": "result_files"},
+                ]}
+
+        client = SuccessfulClient()
+        with patch.dict(os.environ, {"CRAWSHRIMP_AGENT_L2": "1"}, clear=False):
+            result = runner.run_l2(
+                profile_ready=True,
+                allowlist=["temu/goods_data"],
+                client=client,
+                session_id="session-l2",
+                binding_id="bb_l2",
+                window_id="window-l2",
+                execute=True,
+                task_params={"temu/goods_data": {"date_range": "7d"}},
+                terminal_timeout_seconds=37.0,
+            )
+
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(client.run_params, {"date_range": "7d"})
+        self.assertEqual(client.execution_timeout_seconds, 37.0)
+        evidence = result["execution_evidence"]
+        self.assertIs(evidence["execute_opt_in"], True)
+        self.assertIs(evidence["scripts_run_called"], True)
+        self.assertEqual(evidence["runs"][0]["run_ref"], "runref-success")
+        self.assertEqual(evidence["runs"][0]["terminal_status"], "completed")
+        self.assertEqual(evidence["runs"][0]["result_files"], [{
+            "output_ref": "outref-abcdefgh",
+            "filename": "goods.xlsx",
+            "kind": "spreadsheet",
+            "size_bytes": 128,
+        }])
+        self.assertEqual(
+            set(evidence["required_events"]),
+            {"approval_required", "browser_workspace", "result_files"},
+        )
+        serialized = json.dumps(result, ensure_ascii=False)
+        self.assertNotIn("/private", serialized)
+        self.assertNotIn("ws://", serialized)
+        self.assertNotIn("download_url", serialized)
+        Draft202012Validator(schema).validate(result)
+
+    def test_l2_runner_rejects_unrecognized_success_status_without_leaking_it(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner)
+
+        class InvalidStatusClient:
+            def health(self):
+                return {"chrome": True}
+
+            def search(self, adapter_id, task_id):
+                return {"search_token": "search-token"}
+
+            def inspect(self, search_token, adapter_id, task_id):
+                return {"capability_ref": "capability-ref"}
+
+            def media_bootstrap(self, binding_id):
+                return {"target_generation": 7}
+
+            def request_control(self, binding_id, session_id, window_id, viewport_revision):
+                return {"lease_id": "lease-id"}
+
+            def release_control(self, lease_id, binding_id, session_id, window_id):
+                return {"state": "released"}
+
+            def run(self, capability_ref, params):
+                return {"run_ref": "runref-success"}
+
+            def wait_run_terminal(self, run_ref, *, timeout_seconds, poll_interval_seconds):
+                return {
+                    "status": "completed-/private/secret",
+                    "terminal": True,
+                    "success": True,
+                    "result_files": [{"output_ref": "outref-abcdefgh", "filename": "goods.xlsx"}],
+                }
+
+            def events(self):
+                return {"events": [
+                    {"type": "approval_required"},
+                    {"type": "browser_workspace_request"},
+                    {"type": "result_files"},
+                ]}
+
+        with patch.dict(os.environ, {"CRAWSHRIMP_AGENT_L2": "1"}, clear=False):
+            result = runner.run_l2(
+                profile_ready=True,
+                allowlist=["temu/goods_data"],
+                client=InvalidStatusClient(),
+                session_id="session-l2",
+                binding_id="bb_l2",
+                window_id="window-l2",
+                execute=True,
+            )
+
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["reason"], "run_status_invalid")
+        self.assertNotIn("private", json.dumps(result, ensure_ascii=False))
+        runner.validate_l2_report(result)
+
+    def test_l2_cli_requires_explicit_execute_and_bounded_json_task_params(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner)
+        parse_task_params_json = getattr(runner, "parse_task_params_json", None)
+        self.assertTrue(callable(parse_task_params_json), "L2 CLI must parse bounded JSON task parameters")
+        if not callable(parse_task_params_json):
+            return
+
+        payload = '{"temu/goods_data":{"date_range":"7d"}}'
+        self.assertEqual(parse_task_params_json(payload), {"temu/goods_data": {"date_range": "7d"}})
+        with self.assertRaisesRegex(runner.L2RunnerError, "task_params_invalid"):
+            parse_task_params_json('{"temu/goods_data":{"value":"' + ("x" * (runner.MAX_TASK_PARAMS_BYTES + 1)) + '"}}')
+
+        args = runner.parse_args([
+            "--allow", "temu/goods_data",
+            "--profile-ready",
+            "--execute",
+            "--task-params-json", payload,
+            "--terminal-timeout-seconds", "30",
+            "--session-id", "session-l2",
+            "--binding-id", "bb_l2",
+            "--window-id", "window-l2",
+        ])
+        self.assertIs(args.execute, True)
+        self.assertEqual(args.task_params_json, payload)
+        self.assertEqual(args.terminal_timeout_seconds, 30.0)
+
+    def test_l2_local_client_calls_scripts_run_and_polls_scripts_get_run_to_terminal(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner)
+        client = runner.LocalGatewayClient(
+            base_url="http://127.0.0.1:18766",
+            session_id="session-l2",
+            provider_id="1xm",
+            model_id="gpt-5.6-terra",
+        )
+        calls = []
+        statuses = [
+            {"output": {"run_ref": "runref-success", "status": "running", "terminal": False}},
+            {"output": {
+                "run_ref": "runref-success",
+                "status": "completed",
+                "terminal": True,
+                "success": True,
+                "result_files": [{"output_ref": "outref-abcdefgh", "filename": "goods.xlsx"}],
+            }},
+        ]
+
+        def fake_execute_tool(name, args, **_kwargs):
+            calls.append((name, args))
+            if name == "scripts_run":
+                return {"output": {"run_ref": "runref-success"}}
+            return statuses.pop(0)
+
+        client._execute_tool = fake_execute_tool
+        self.assertEqual(
+            client.run("capability-ref", {"date_range": "7d"}),
+            {"output": {"run_ref": "runref-success"}},
+        )
+        terminal = client.wait_run_terminal(
+            "runref-success",
+            timeout_seconds=1,
+            poll_interval_seconds=0.001,
+        )
+
+        self.assertIs(terminal["output"]["terminal"], True)
+        self.assertEqual(calls, [
+            ("scripts_run", {"capability_ref": "capability-ref", "params": {"date_range": "7d"}}),
+            ("scripts_get_run", {"run_ref": "runref-success"}),
+            ("scripts_get_run", {"run_ref": "runref-success"}),
+        ])
+
+    def test_l2_report_writer_validates_schema_before_creating_file(self):
+        runner = load_l2_runner()
+        self.assertIsNotNone(runner)
+        invalid_pass = {
+            "status": "passed",
+            "outcome": "passed",
+            "execution_kind": "local_chrome",
+            "checks": ["preflight"],
+            "checked_tasks": ["temu/goods_data"],
+            "resume_required": True,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "l2-report.json"
+            with self.assertRaisesRegex(ValueError, "schema"):
+                runner._write_report(report_path, invalid_pass)
+            self.assertFalse(report_path.exists())
 
     def test_l2_runner_semir_planner_broker_requires_named_events(self):
         runner = load_l2_runner()
@@ -652,6 +1206,17 @@ class L2ExperienceSmokeTests(unittest.TestCase):
             def release_control(self, lease_id, binding_id, session_id, window_id):
                 return {"state": "released"}
 
+            def run(self, capability_ref, params):
+                return {"run_ref": "runref-semir"}
+
+            def wait_run_terminal(self, run_ref, *, timeout_seconds, poll_interval_seconds):
+                return {
+                    "status": "completed",
+                    "terminal": True,
+                    "success": True,
+                    "result_files": [{"output_ref": "outref-abcdefgh", "filename": "semir.xlsx"}],
+                }
+
             def events(self):
                 return {"events": [{"type": item} for item in self._events]}
 
@@ -667,6 +1232,8 @@ class L2ExperienceSmokeTests(unittest.TestCase):
                 scenario="semir-planner-broker",
                 item_code="208326102205",
                 require_events=required,
+                execute=True,
+                task_params={"semir-cloud-drive/batch_image_download": {"item_codes": "208326102205"}},
             )
             blocked = runner.run_l2(
                 profile_ready=True,
@@ -678,6 +1245,8 @@ class L2ExperienceSmokeTests(unittest.TestCase):
                 scenario="semir-planner-broker",
                 item_code="208326102205",
                 require_events=required,
+                execute=True,
+                task_params={"semir-cloud-drive/batch_image_download": {"item_codes": "208326102205"}},
             )
 
         self.assertEqual(passed["status"], "passed")
@@ -715,6 +1284,17 @@ class L2ExperienceSmokeTests(unittest.TestCase):
             def release_control(self, lease_id, binding_id, session_id, window_id):
                 return {"state": "released"}
 
+            def run(self, capability_ref, params):
+                return {"run_ref": "runref-semir"}
+
+            def wait_run_terminal(self, run_ref, *, timeout_seconds, poll_interval_seconds):
+                return {
+                    "status": "completed",
+                    "terminal": True,
+                    "success": True,
+                    "result_files": [{"output_ref": "outref-abcdefgh", "filename": "semir.xlsx"}],
+                }
+
             def events(self):
                 return {"events": [{"type": item} for item in self._events]}
 
@@ -731,6 +1311,8 @@ class L2ExperienceSmokeTests(unittest.TestCase):
                     scenario="semir-planner-broker",
                     item_code="208326102205",
                     require_events=required,
+                    execute=True,
+                    task_params={"semir-cloud-drive/batch_image_download": {"item_codes": "208326102205"}},
                 ),
                 runner.run_l2(
                     profile_ready=True,
@@ -742,6 +1324,8 @@ class L2ExperienceSmokeTests(unittest.TestCase):
                     scenario="semir-planner-broker",
                     item_code="208326102205",
                     require_events=required,
+                    execute=True,
+                    task_params={"semir-cloud-drive/batch_image_download": {"item_codes": "208326102205"}},
                 ),
             ]
 

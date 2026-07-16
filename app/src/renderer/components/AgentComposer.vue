@@ -297,7 +297,7 @@ defineExpose({ clearAttachments, pickAttachments, markSubmitFailed })
 }
 
 .agent-model-pill {
-  max-width: min(280px, 46vw);
+  max-width: min(260px, 44vw);
   padding-left: 12px;
 }
 
@@ -333,6 +333,7 @@ defineExpose({ clearAttachments, pickAttachments, markSubmitFailed })
   width: 100%;
   min-width: 120px;
   color: var(--text);
+  text-overflow: ellipsis;
 }
 
 .agent-compose-tool,
@@ -366,6 +367,36 @@ defineExpose({ clearAttachments, pickAttachments, markSubmitFailed })
 }
 
 @container agent-workspace (max-width: 620px) {
+  .agent-composer-footer {
+    flex-wrap: nowrap;
+    gap: 8px;
+    padding: 8px 10px 10px;
+  }
+
+  .agent-composer-footer-left {
+    flex: 0 0 auto;
+    gap: 6px;
+  }
+
+  .agent-composer-footer-right {
+    flex: 1 1 auto;
+    gap: 6px;
+    justify-content: flex-end;
+  }
+
+  .agent-mode {
+    width: 64px;
+  }
+
+  .agent-model-pill {
+    flex: 0 1 auto;
+    max-width: min(220px, 40vw);
+    min-width: 150px;
+    padding-left: 10px;
+  }
+}
+
+@container agent-workspace (max-width: 360px) {
   .agent-composer-footer {
     flex-wrap: wrap;
   }

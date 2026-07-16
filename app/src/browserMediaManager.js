@@ -3,10 +3,22 @@
 const crypto = require('node:crypto')
 const { ScreencastPump, createCdpSession } = require('./screencastPump')
 
-function sameSender(left, right) {
+function sameSenderFrame(left, right) {
   if (!left || !right) return false
-  if (left === right) return true
-  return Boolean(left.id && right.id && left.id === right.id)
+  const leftProcessId = Number(left.processId)
+  const rightProcessId = Number(right.processId)
+  const leftRoutingId = Number(left.routingId)
+  const rightRoutingId = Number(right.routingId)
+  if (
+    Number.isInteger(leftProcessId) && Number.isInteger(rightProcessId) &&
+    Number.isInteger(leftRoutingId) && Number.isInteger(rightRoutingId)
+  ) {
+    return leftProcessId === rightProcessId && leftRoutingId === rightRoutingId
+  }
+  const leftFrameTreeNodeId = Number(left.frameTreeNodeId)
+  const rightFrameTreeNodeId = Number(right.frameTreeNodeId)
+  return Number.isInteger(leftFrameTreeNodeId) && Number.isInteger(rightFrameTreeNodeId) &&
+    leftFrameTreeNodeId === rightFrameTreeNodeId
 }
 
 function isSenderDestroyed(senderFrame) {
@@ -115,7 +127,7 @@ class BrowserMediaManager {
     const subscription = this.subscriptions.get(String(subscriptionId || ''))
     if (!subscription) return { ok: true }
     this.assertTrusted(senderFrame)
-    if (!sameSender(subscription.senderFrame, senderFrame)) {
+    if (!sameSenderFrame(subscription.senderFrame, senderFrame)) {
       throw new Error('subscription owner sender mismatch')
     }
     await this.stopSubscription(subscription)
@@ -127,7 +139,7 @@ class BrowserMediaManager {
     this.assertTrusted(senderFrame)
     const subscription = this.active
     if (!subscription) throw new Error('no active watch subscription')
-    if (subscription.bindingId !== safeBindingId || !sameSender(subscription.senderFrame, senderFrame)) {
+    if (subscription.bindingId !== safeBindingId || !sameSenderFrame(subscription.senderFrame, senderFrame)) {
       throw new Error('binding owner mismatch')
     }
     return true
@@ -156,7 +168,7 @@ class BrowserMediaManager {
     this.assertTrusted(senderFrame)
     const subscription = this.active
     if (!subscription) throw new Error('no active watch subscription')
-    if (subscription.bindingId !== safeBindingId || !sameSender(subscription.senderFrame, senderFrame)) {
+    if (subscription.bindingId !== safeBindingId || !sameSenderFrame(subscription.senderFrame, senderFrame)) {
       throw new Error('binding owner mismatch')
     }
     const token = `bh_${crypto.randomUUID()}`
@@ -185,7 +197,7 @@ class BrowserMediaManager {
       this.handoffLeases.delete(safeBindingId)
       throw new Error('browser handoff lease expired')
     }
-    if (!sameSender(lease.senderFrame, senderFrame)) throw new Error('browser handoff owner mismatch')
+    if (!sameSenderFrame(lease.senderFrame, senderFrame)) throw new Error('browser handoff owner mismatch')
     if (isSenderDestroyed(lease.senderFrame)) throw new Error('browser handoff owner destroyed')
     this.handoffLeases.delete(safeBindingId)
     return {
@@ -215,7 +227,7 @@ class BrowserMediaManager {
     if (isSenderDestroyed(senderFrame)) throw new Error('browser handoff sender destroyed')
 
     const subscription = this.active
-    if (!subscription || subscription.bindingId !== safeBindingId || !sameSender(subscription.senderFrame, senderFrame)) {
+    if (!subscription || subscription.bindingId !== safeBindingId || !sameSenderFrame(subscription.senderFrame, senderFrame)) {
       return { ok: true, stopped: false }
     }
 
@@ -233,7 +245,7 @@ class BrowserMediaManager {
   }
 
   async stopForSenderFrame(senderFrame) {
-    const active = Array.from(this.subscriptions.values()).filter(subscription => sameSender(subscription.senderFrame, senderFrame))
+    const active = Array.from(this.subscriptions.values()).filter(subscription => sameSenderFrame(subscription.senderFrame, senderFrame))
     for (const subscription of active) await this.stopSubscription(subscription, { allowAnySender: true })
     this.clearHandoffLeasesForSender(senderFrame)
   }
@@ -265,7 +277,7 @@ class BrowserMediaManager {
 
   clearHandoffLeasesForSender(senderFrame) {
     for (const [bindingId, lease] of this.handoffLeases.entries()) {
-      if (sameSender(lease.senderFrame, senderFrame)) this.handoffLeases.delete(bindingId)
+      if (sameSenderFrame(lease.senderFrame, senderFrame)) this.handoffLeases.delete(bindingId)
     }
   }
 
@@ -350,4 +362,5 @@ class BrowserMediaManager {
 module.exports = {
   BrowserMediaManager,
   resolveTargetWebSocket,
+  sameSenderFrame,
 }

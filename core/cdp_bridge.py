@@ -6,6 +6,7 @@ import json
 import logging
 import asyncio
 import base64
+import os
 from typing import Optional
 from urllib.request import build_opener, ProxyHandler, Request
 from urllib.error import URLError
@@ -23,19 +24,34 @@ def cdp_urlopen(url_or_request, timeout: int = 5):
 
 
 class CDPBridge:
-    def __init__(self, cdp_url: str = "http://127.0.0.1:9222"):
-        self.cdp_url = cdp_url.rstrip("/")
+    def __init__(self, cdp_url: str | None = None, token: str | None = None):
+        if cdp_url is None:
+            from core.config import get
+            cdp_url = str(
+                os.environ.get("CRAWSHRIMP_EMBEDDED_BROWSER_CDP_URL")
+                or get("chrome.remote_debugging_url", "http://127.0.0.1:9222")
+            )
+        self.cdp_url = str(cdp_url).rstrip("/")
+        self.token = str(
+            token if token is not None
+            else os.environ.get("CRAWSHRIMP_EMBEDDED_BROWSER_TOKEN") or ""
+        ).strip()
         self._tabs: list = []
+
+    def _request(self, url: str, *, method: str = "GET") -> Request:
+        headers = {}
+        if self.token:
+            headers["X-Crawshrimp-Browser-Token"] = self.token
+        return Request(url, headers=headers, method=method)
 
     def get_tabs(self, timeout: float = 5) -> list:
         try:
-            resp = cdp_urlopen(f"{self.cdp_url}/json", timeout=timeout)
+            resp = cdp_urlopen(self._request(f"{self.cdp_url}/json"), timeout=timeout)
             self._tabs = json.loads(resp.read())
             return self._tabs
         except URLError as e:
             raise ConnectionError(
-                f"无法连接 Chrome CDP ({self.cdp_url}). "
-                f"请以 --remote-debugging-port=9222 启动 Chrome. 详情: {e}"
+                f"无法连接抓虾浏览器运行时 ({self.cdp_url})。详情: {e}"
             )
 
     def get_tab(self, tab_id: str) -> Optional[dict]:
@@ -153,7 +169,7 @@ class CDPBridge:
 
     def new_tab(self, url: str) -> dict:
         encoded = quote(url, safe='')
-        req = Request(f"{self.cdp_url}/json/new?{encoded}", method="PUT")
+        req = self._request(f"{self.cdp_url}/json/new?{encoded}", method="PUT")
         try:
             resp = cdp_urlopen(req, timeout=8)
             return json.loads(resp.read())
@@ -164,7 +180,8 @@ class CDPBridge:
         safe_tab_id = str(tab_id or "").strip()
         if not safe_tab_id:
             return
-        cdp_urlopen(f"{self.cdp_url}/json/close/{quote(safe_tab_id, safe='')}", timeout=3)
+        req = self._request(f"{self.cdp_url}/json/close/{quote(safe_tab_id, safe='')}")
+        cdp_urlopen(req, timeout=3)
 
 
 _bridge: Optional[CDPBridge] = None
@@ -174,10 +191,14 @@ def get_bridge() -> CDPBridge:
     global _bridge
     from core.config import get
     if _bridge is None:
-        cdp_url = get("chrome.remote_debugging_url", "http://127.0.0.1:9222")
+        cdp_url = str(
+            os.environ.get("CRAWSHRIMP_EMBEDDED_BROWSER_CDP_URL")
+            or get("chrome.remote_debugging_url", "http://127.0.0.1:9222")
+        )
         if isinstance(cdp_url, str) and "://localhost:" in cdp_url:
             cdp_url = cdp_url.replace("://localhost:", "://127.0.0.1:")
-        _bridge = CDPBridge(cdp_url)
+        token = str(os.environ.get("CRAWSHRIMP_EMBEDDED_BROWSER_TOKEN") or "").strip()
+        _bridge = CDPBridge(cdp_url, token=token)
     return _bridge
 
 

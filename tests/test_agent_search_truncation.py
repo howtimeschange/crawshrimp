@@ -50,6 +50,10 @@ class ScriptSearchTruncationTests(unittest.TestCase):
                             "task_id": "goods_data",
                             "task_name": "商品数据",
                             "score": 90,
+                            "capability_profile": {
+                                "purpose_summary": "导出 Temu 商品数据",
+                                "supported_actions": ["export"],
+                            },
                         }
                     ],
                     "summary": {
@@ -70,6 +74,8 @@ class ScriptSearchTruncationTests(unittest.TestCase):
         self.assertNotIn("result", payload)
         self.assertEqual(payload["result_count"], 12)
         self.assertEqual(payload["top_hits"][0]["task_id"], "goods_data")
+        self.assertIn("capability_profile", payload["top_hits"][0])
+        self.assertNotIn("raw_source", str(payload["top_hits"][0]["capability_profile"]))
         self.assertIn("summary", payload)
 
 

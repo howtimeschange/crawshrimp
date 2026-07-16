@@ -435,6 +435,7 @@ function reduceAgentEvent(state, event) {
       message: payload.message,
       can_request_control: payload.can_request_control,
       browser_binding_id: bindingId || current.browser_binding_id,
+      takeover_reason: payload.takeover_reason,
     })
     appendMessage(current, event, { text: current.runFailure?.message || '智能体运行失败', role: 'system' })
   } else if (isBindingLifecycleClearEvent(type, payload)) {
@@ -524,12 +525,17 @@ function normalizeRunFailure(value) {
   if (!value || typeof value !== 'object') return null
   const message = String(value.message || '').trim().slice(0, 600)
   if (!message) return null
-  return {
+  const result = {
     code: String(value.code || 'script_failed').trim().slice(0, 80) || 'script_failed',
     message,
     can_request_control: Boolean(value.can_request_control),
     browser_binding_id: String(value.browser_binding_id || value.browserBindingId || '').trim(),
   }
+  const takeoverReason = String(value.takeover_reason || value.takeoverReason || '').trim()
+  if (['file_chooser', 'os_permission', 'captcha', 'complex_ime', 'site_blocked'].includes(takeoverReason)) {
+    result.takeover_reason = takeoverReason
+  }
+  return result
 }
 
 function normalizeExploreReview(value) {

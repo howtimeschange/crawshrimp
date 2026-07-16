@@ -1,10 +1,6 @@
 'use strict'
 
-function sameSender(left, right) {
-  if (!left || !right) return false
-  if (left === right) return true
-  return Boolean(left.id && right.id && left.id === right.id)
-}
+const { sameSenderFrame } = require('./browserMediaManager')
 
 function finitePositive(value) {
   const number = Number(value)
@@ -72,7 +68,7 @@ function normalizeInput(input = {}, metadata = {}) {
     if (!Number.isFinite(deltaX) || !Number.isFinite(deltaY)) throw new Error('browser wheel input is invalid')
     return {
       viewportRevision,
-      method: 'Input.dispatchWheelEvent',
+      method: 'Input.dispatchMouseEvent',
       params: { type: 'mouseWheel', x: point.x, y: point.y, deltaX, deltaY },
       viewport: { width: point.width, height: point.height },
     }
@@ -107,12 +103,13 @@ function normalizeInput(input = {}, metadata = {}) {
 }
 
 class BrowserInputRelay {
-  constructor({ mediaManager, requestLease, authorizeInput, releaseLease } = {}) {
+  constructor({ mediaManager, getSurfaceRuntime, requestLease, authorizeInput, releaseLease } = {}) {
     if (!mediaManager) throw new Error('mediaManager is required')
     if (typeof requestLease !== 'function' || typeof authorizeInput !== 'function' || typeof releaseLease !== 'function') {
       throw new Error('browser input relay Gateway methods are required')
     }
     this.mediaManager = mediaManager
+    this.getSurfaceRuntime = typeof getSurfaceRuntime === 'function' ? getSurfaceRuntime : () => null
     this.requestLease = requestLease
     this.authorizeInput = authorizeInput
     this.releaseLease = releaseLease
@@ -124,8 +121,15 @@ class BrowserInputRelay {
     const safeSessionId = String(sessionId || '').trim()
     const safeWindowId = String(windowId || '').trim()
     if (!safeBindingId || !safeSessionId || !safeWindowId) throw new Error('browser control request is invalid')
-    this.mediaManager.assertBindingOwner(safeBindingId, senderFrame)
-    const context = this.mediaManager.getFrameContext(safeBindingId, senderFrame)
+    const surfaceRuntime = this.getSurfaceRuntime()
+    const useNativeSurface = Boolean(surfaceRuntime && (
+      typeof surfaceRuntime.hasBinding !== 'function' || surfaceRuntime.hasBinding(safeBindingId)
+    ))
+    const owner = useNativeSurface ? surfaceRuntime : this.mediaManager
+    owner.assertBindingOwner(safeBindingId, senderFrame)
+    const context = useNativeSurface
+      ? surfaceRuntime.getBindingContext(safeBindingId, senderFrame)
+      : this.mediaManager.getFrameContext(safeBindingId, senderFrame)
     const revision = Number(context?.viewportRevision || 0)
     if (!Number.isInteger(revision) || revision <= 0) throw new Error('browser preview frame is not ready for control')
     const lease = await this.requestLease({
@@ -144,8 +148,27 @@ class BrowserInputRelay {
       senderFrame,
       viewportRevision: revision,
       cdpSession: null,
+      surfaceRuntime: useNativeSurface ? surfaceRuntime : null,
     }
     this.leases.set(leaseId, record)
+    if (record.surfaceRuntime) {
+      try {
+        record.surfaceRuntime.grantControl({
+          bindingId: safeBindingId,
+          leaseId,
+          senderFrame,
+          expiresAt: String(lease?.expires_at || ''),
+        })
+      } catch (error) {
+        this.leases.delete(leaseId)
+        await this.releaseLease(leaseId, {
+          binding_id: safeBindingId,
+          session_id: safeSessionId,
+          window_id: safeWindowId,
+        }).catch(() => {})
+        throw error
+      }
+    }
     return {
       lease_id: leaseId,
       browser_binding_id: safeBindingId,
@@ -157,6 +180,9 @@ class BrowserInputRelay {
 
   async sendInput(leaseId, input, senderFrame) {
     const lease = this._ownedLease(leaseId, senderFrame)
+    if (lease.surfaceRuntime) {
+      throw new Error('native embedded surface accepts input directly while its control lease is active')
+    }
     const context = this.mediaManager.getFrameContext(lease.bindingId, senderFrame)
     if (!context || Number(context.viewportRevision || 0) !== lease.viewportRevision) {
       throw new Error('browser input viewport is stale')
@@ -201,11 +227,25 @@ class BrowserInputRelay {
   }
 
   async releaseForSenderFrame(senderFrame) {
-    const leases = [...this.leases.values()].filter(lease => sameSender(lease.senderFrame, senderFrame))
+    const leases = [...this.leases.values()].filter(lease => sameSenderFrame(lease.senderFrame, senderFrame))
     await Promise.all(leases.map(lease => this.releaseControl(lease.leaseId, senderFrame).catch(() => {
       this.leases.delete(lease.leaseId)
       return this._closeSession(lease)
     })))
+  }
+
+  async releaseForBinding(bindingId, senderFrame) {
+    const safeBindingId = String(bindingId || '').trim()
+    if (!safeBindingId) throw new Error('bindingId is required')
+    const leases = [...this.leases.values()].filter(lease => (
+      lease.bindingId === safeBindingId && sameSenderFrame(lease.senderFrame, senderFrame)
+    ))
+    if (!leases.length) return { ok: true, released: false }
+    await Promise.all(leases.map(lease => this.releaseControl(lease.leaseId, senderFrame).catch(() => {
+      this.leases.delete(lease.leaseId)
+      return this._closeSession(lease)
+    })))
+    return { ok: true, released: true }
   }
 
   async releaseAll() {
@@ -219,11 +259,15 @@ class BrowserInputRelay {
   _ownedLease(leaseId, senderFrame) {
     const lease = this.leases.get(String(leaseId || ''))
     if (!lease) throw new Error('browser control lease is not active')
-    if (!sameSender(lease.senderFrame, senderFrame)) throw new Error('browser control lease owner mismatch')
+    if (!sameSenderFrame(lease.senderFrame, senderFrame)) throw new Error('browser control lease owner mismatch')
     return lease
   }
 
   async _closeSession(lease) {
+    if (lease?.surfaceRuntime) {
+      try { lease.surfaceRuntime.revokeControl(lease.leaseId, lease.senderFrame) } catch {}
+      lease.surfaceRuntime = null
+    }
     const session = lease?.cdpSession
     lease.cdpSession = null
     if (session?.close) await session.close()

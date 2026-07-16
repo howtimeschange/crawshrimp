@@ -84,6 +84,7 @@ import {
   updateAgentModel,
   currentTurnCursor,
 } from '../utils/agentWorkbenchState.js'
+import { extractBrowserBindingsFromSessions } from '../utils/browserWorkspaceState.js'
 
 const state = reactive(loadWorkbenchSessions() || emptyAgentWorkbenchState())
 const emit = defineEmits(['browser-bindings-change', 'browser-panel-request'])
@@ -411,28 +412,7 @@ async function chooseExploreReview(choice) {
 }
 
 function extractBrowserBindings(nextState) {
-  const bindings = []
-  for (const session of Object.values(nextState.sessions || {})) {
-    const candidates = [
-      session.browser_binding_id,
-      session.browserBindingId,
-      session.pendingApproval?.browser_binding_id,
-      session.pendingApproval?.browserBindingId,
-    ]
-    for (const id of candidates) {
-      const safeId = String(id || '').trim()
-      if (!safeId || bindings.some(binding => binding.browser_binding_id === safeId)) continue
-      bindings.push({
-        browser_binding_id: safeId,
-        session_id: String(session.sessionId || ''),
-        title: session.title || '智能体浏览器任务',
-        status: session.runStatus || 'running',
-        state: 'bound',
-        watchable: true,
-      })
-    }
-  }
-  return bindings.slice(0, 2)
+  return extractBrowserBindingsFromSessions(nextState.sessions)
 }
 
 onMounted(async () => {

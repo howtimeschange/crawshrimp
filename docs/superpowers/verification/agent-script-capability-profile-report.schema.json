@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["generated_at", "total_tasks", "profile_ok", "failures", "profiles"],
+  "properties": {
+    "generated_at": { "type": "string" },
+    "total_tasks": { "type": "integer", "minimum": 1 },
+    "profile_ok": { "type": "boolean" },
+    "failures": { "type": "array", "items": { "type": "string" } },
+    "weak_profiles": { "type": "array", "items": { "type": "string" } },
+    "profiles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["adapter_id", "task_id", "capability_id", "profile_hash", "supported_actions", "outputs"],
+        "properties": {
+          "adapter_id": { "type": "string" },
+          "task_id": { "type": "string" },
+          "capability_id": { "type": "string" },
+          "profile_hash": { "type": "string" },
+          "purpose_summary": { "type": "string" },
+          "supported_actions": { "type": "array", "items": { "type": "string" } },
+          "supported_entities": { "type": "array", "items": { "type": "string" } },
+          "outputs": { "type": "array" },
+          "preconditions": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  }
+}

@@ -1393,6 +1393,42 @@ class AgentApprovalOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "interrupted")
         self.assertEqual(self.store.get_tool_call("call-run-recover")["status"], "failed")
 
+    async def test_startup_recovery_treats_missing_old_prepared_run_as_idempotent_cleanup(self):
+        class MissingPreparedRuntimeBridge(PreparedRuntimeBridge):
+            async def cancel_prepared_run(self, prepared_id, status="cancelled", error="cancelled"):
+                raise RuntimeError("prepared run is unknown or no longer cancellable")
+
+        ref = await self._capability_ref(suffix="missing-old-prepared")
+        with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):
+            pending = asyncio.create_task(
+                self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-run-recover-missing-prepared",
+                    "scripts_run",
+                    {"capability_ref": ref, "params": {"time_range": "近7日"}},
+                    "idem-run-recover-missing-prepared",
+                )
+            )
+            approval = await self._wait_for_approval()
+
+        fresh_bridge = MissingPreparedRuntimeBridge()
+        replacement = AgentService(self.store, runtime_bridge=fresh_bridge)
+        try:
+            recovered = await replacement.recover_prepared_intents()
+            recovered_again = await replacement.recover_prepared_intents()
+        finally:
+            replacement.close()
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered_again, [])
+        self.assertEqual(len(fresh_bridge.recovered), 1)
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "interrupted")
+        self.assertEqual(self.store.get_prepared_intent_by_approval(approval["approval_id"])["state"], "interrupted")
+        self.assertEqual(self.store.get_tool_call("call-run-recover-missing-prepared")["status"], "failed")
+
     async def test_recovery_bridge_failure_leaves_retryable_cleanup_claim_then_retries_once(self):
         ref = await self._capability_ref()
         with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[self.adapter]):

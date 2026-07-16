@@ -4,7 +4,11 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
-const { buildManagedRuntimeIdentity, stopManagedChrome } = require('./managedChrome')
+const {
+  buildManagedRuntimeIdentity,
+  commandLineMatchesManagedChrome,
+  stopManagedChrome,
+} = require('./managedChrome')
 
 test('stopManagedChrome kills only the recorded managed Chrome instance', async () => {
   const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-chrome-'))
@@ -133,6 +137,68 @@ test('buildManagedRuntimeIdentity fails closed for non-localhost CDP material', 
     cdpPort: 9333,
     cdpBaseUrl: 'http://127.0.0.1:9333',
   }), /9222/)
+})
+
+test('commandLineMatchesManagedChrome accepts only the expected 9222 profile', () => {
+  const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-chrome-'))
+  const profileDir = path.join(tmpdir, 'crawshrimp-cdp-9222')
+  const otherProfile = path.join(tmpdir, 'other-profile')
+  fs.mkdirSync(profileDir)
+  fs.mkdirSync(otherProfile)
+  const commandLine = [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '--remote-debugging-port=9222',
+    `--user-data-dir=${fs.realpathSync.native(profileDir)}`,
+    '--no-first-run',
+  ].join(' ')
+
+  assert.equal(commandLineMatchesManagedChrome(commandLine, profileDir, 9222), true)
+  assert.equal(commandLineMatchesManagedChrome(commandLine, otherProfile, 9222), false)
+  assert.equal(commandLineMatchesManagedChrome(commandLine.replace('9222', '9223'), profileDir, 9222), false)
+})
+
+test('commandLineMatchesManagedChrome parses exact equals and split argv flags', () => {
+  const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp chrome '))
+  const profileDir = path.join(tmpdir, 'profile with spaces')
+  fs.mkdirSync(profileDir)
+  const quotedProfile = `"${fs.realpathSync.native(profileDir)}"`
+
+  assert.equal(commandLineMatchesManagedChrome([
+    '"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"',
+    '--remote-debugging-port=9222',
+    `--user-data-dir=${quotedProfile}`,
+  ].join(' '), profileDir, 9222), true)
+
+  assert.equal(commandLineMatchesManagedChrome([
+    '"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"',
+    '--remote-debugging-port',
+    '9222',
+    '--user-data-dir',
+    quotedProfile,
+  ].join(' '), profileDir, 9222), true)
+})
+
+test('commandLineMatchesManagedChrome rejects substring collisions and missing flags', () => {
+  const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-chrome-'))
+  const profileDir = path.join(tmpdir, 'profile')
+  fs.mkdirSync(profileDir)
+
+  const command = (...args) => ['chrome', ...args].join(' ')
+  assert.equal(commandLineMatchesManagedChrome(command(
+    '--remote-debugging-port=92220',
+    `--user-data-dir=${profileDir}`,
+  ), profileDir, 9222), false)
+  assert.equal(commandLineMatchesManagedChrome(command(
+    '--remote-debugging-port=9222',
+    `--user-data-dir=${profileDir}-other`,
+  ), profileDir, 9222), false)
+  assert.equal(commandLineMatchesManagedChrome(command(
+    '--remote-debugging-port=9222',
+    '--user-data-dir=/tmp/unrelated-profile',
+    `--log-file=contains-${profileDir}`,
+  ), profileDir, 9222), false)
+  assert.equal(commandLineMatchesManagedChrome(command(`--user-data-dir=${profileDir}`), profileDir, 9222), false)
+  assert.equal(commandLineMatchesManagedChrome(command('--remote-debugging-port=9222'), profileDir, 9222), false)
 })
 
 test('main token is backend-env only and not exposed through renderer surfaces', () => {

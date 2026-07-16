@@ -56,6 +56,30 @@ class CapabilityAtomTests(unittest.TestCase):
         self.assertNotIn("semir-cloud-drive", atom["platform_atoms"])
         self.assertNotIn("森马云盘", atom["platform_atoms"])
 
+    def test_atom_uses_profile_actions_outputs_and_examples(self):
+        adapter, task = find_task("semir-cloud-drive", "batch_image_download")
+        profile = {
+            "capability_id": "script:semir-cloud-drive/batch_image_download",
+            "platform_aliases": ["semir-cloud-drive", "森马云盘"],
+            "supported_actions": ["search", "download"],
+            "supported_entities": ["item_code", "image_folder"],
+            "required_inputs": [{"id": "item_codes", "type": "textarea", "required": True}],
+            "optional_inputs": [{"id": "mode", "type": "radio", "required": False, "default": "current"}],
+            "outputs": [{"type": "file_folder", "delivery": ["chat_attachment"]}],
+            "preconditions": ["logged_in_browser_session"],
+            "side_effects": ["read_remote", "download_local"],
+            "risk": "L2",
+            "examples": ["下载款号 208326102205 的模拍原图和平拍原图"],
+        }
+
+        atom = task_to_capability_atom(adapter, task, profile=profile)
+
+        self.assertIn("download", atom["action_atoms"])
+        self.assertIn("item_code", atom["object_atoms"])
+        self.assertIn("item_codes", [item["id"] for item in atom["input_atoms"]])
+        self.assertIn("file_folder", [item["type"] for item in atom["output_atoms"]])
+        self.assertIn("208326102205", " ".join(atom["examples"]))
+
     def test_catalog_atoms_cover_every_installed_task(self):
         atoms = catalog_capability_atoms()
         self.assertGreaterEqual(len(atoms), 60)

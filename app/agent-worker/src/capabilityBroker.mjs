@@ -15,6 +15,42 @@ function atomFromHit(hit = {}) {
   return hit.capability_atom || hit.capabilityAtom || {}
 }
 
+function profileFromHit(hit = {}) {
+  return hit.capability_profile || hit.capabilityProfile || {}
+}
+
+function combinedCapability(hit = {}) {
+  const atom = atomFromHit(hit)
+  const profile = profileFromHit(hit)
+  return {
+    capability_id: String(profile.capability_id || atom.capability_id || ''),
+    platform_atoms: [
+      ...(Array.isArray(atom.platform_atoms) ? atom.platform_atoms : []),
+      ...(Array.isArray(profile.platform_aliases) ? profile.platform_aliases : []),
+    ],
+    action_atoms: [
+      ...(Array.isArray(atom.action_atoms) ? atom.action_atoms : []),
+      ...(Array.isArray(profile.supported_actions) ? profile.supported_actions : []),
+    ],
+    object_atoms: [
+      ...(Array.isArray(atom.object_atoms) ? atom.object_atoms : []),
+      ...(Array.isArray(profile.supported_entities) ? profile.supported_entities : []),
+    ],
+    output_atoms: [
+      ...(Array.isArray(atom.output_atoms) ? atom.output_atoms : []),
+      ...(Array.isArray(profile.outputs) ? profile.outputs : []),
+    ],
+    input_atoms: [
+      ...(Array.isArray(atom.input_atoms) ? atom.input_atoms : []),
+      ...(Array.isArray(profile.required_inputs) ? profile.required_inputs : []),
+      ...(Array.isArray(profile.optional_inputs) ? profile.optional_inputs : []),
+    ],
+    risk: profile.risk || atom.risk || 'L2',
+    purpose_summary: profile.purpose_summary || '',
+    hasProfile: Boolean(Object.keys(profile || {}).length),
+  }
+}
+
 function intersection(left, right) {
   const rightSet = new Set(normalize(right))
   return normalize(left).filter(value => rightSet.has(value))
@@ -26,11 +62,11 @@ function missingActions(intentActions, atomActions) {
 }
 
 function scoreHit(intent = {}, hit = {}) {
-  const atom = atomFromHit(hit)
-  const platformMatches = intersection(intent.platforms, atom.platform_atoms)
-  const actionMatches = intersection(intent.actions, atom.action_atoms)
-  const objectMatches = intersection((intent.entities || []).map(item => item.type), atom.object_atoms)
-  const outputTypes = normalize((atom.output_atoms || []).map(item => item.type))
+  const capability = combinedCapability(hit)
+  const platformMatches = intersection(intent.platforms, capability.platform_atoms)
+  const actionMatches = intersection(intent.actions, capability.action_atoms)
+  const objectMatches = intersection((intent.entities || []).map(item => item.type), capability.object_atoms)
+  const outputTypes = normalize((capability.output_atoms || []).map(item => item.type))
   let score = 0
   score += platformMatches.length * 45
   score += actionMatches.length * 25
@@ -38,7 +74,19 @@ function scoreHit(intent = {}, hit = {}) {
   if ((intent.outputs || []).some(item => outputTypes.includes(String(item.type || '').toLowerCase()))) score += 10
   if (!platformMatches.length && normalize(intent.platforms).length) score -= 60
   if (!actionMatches.length && normalize(intent.actions).length) score -= 30
-  return { score, platformMatches, actionMatches, objectMatches, missing: missingActions(intent.actions, atom.action_atoms), atom }
+  const requestedActions = new Set(normalize(intent.actions))
+  for (const action of ['generate', 'upload']) {
+    if (normalize(capability.action_atoms).includes(action) && !requestedActions.has(action)) score -= 35
+  }
+  if (capability.hasProfile && (platformMatches.length || actionMatches.length || objectMatches.length)) score += 8
+  return {
+    score,
+    platformMatches,
+    actionMatches,
+    objectMatches,
+    missing: missingActions(intent.actions, capability.action_atoms),
+    atom: capability,
+  }
 }
 
 export function resolveCapabilityFit(intent = {}, searchResult = {}) {
@@ -71,6 +119,7 @@ export function resolveCapabilityFit(intent = {}, searchResult = {}) {
       : 'no_match'
   const displayCapability = capabilityId || `${best.hit.adapter_id}/${best.hit.task_id}`
   const missingText = best.missing.length ? `，但缺少 ${best.missing.join('、')} 能力` : ''
+  const evidenceLabel = best.atom.hasProfile ? '能力画像' : '能力原子'
   return {
     fit,
     capability_id: fit === 'no_match' ? '' : capabilityId,
@@ -86,8 +135,8 @@ export function resolveCapabilityFit(intent = {}, searchResult = {}) {
     reason: fit === 'no_match'
       ? '现有搜索命中与任务平台或动作不匹配。'
       : fit === 'partially_satisfies'
-        ? `已部分匹配 ${displayCapability}${missingText}，需要用户确认先执行可完成部分，或进入探查/编写补齐。`
-        : `已匹配 ${displayCapability}，平台和动作与用户目标一致。`,
+        ? `已通过${evidenceLabel}部分匹配 ${displayCapability}${missingText}，需要用户确认先执行可完成部分，或进入探查/编写补齐。`
+        : `已通过${evidenceLabel}匹配 ${displayCapability}，平台和动作与用户目标一致。`,
     next_action: fit === 'no_match'
       ? 'enter_observe_author_mode'
       : fit === 'partially_satisfies'
@@ -100,7 +149,7 @@ export function pickHitFromFit(searchResult = {}, fit = {}) {
   const wanted = String(fit.capability_id || '')
   if (!wanted) return null
   return listHits(searchResult).find((hit) => {
-    const atom = atomFromHit(hit)
-    return String(atom.capability_id || '') === wanted
+    const capability = combinedCapability(hit)
+    return String(capability.capability_id || '') === wanted
   }) || null
 }

@@ -1,0 +1,6288 @@
+{
+  "generated_at": "2026-07-14T15:39:37.073481+00:00",
+  "execution_kind": "test_cases_only",
+  "total_cases": 68,
+  "cases": [
+    {
+      "case_id": "mop-ops-assistant/cloud_folder_download",
+      "user_text": "请帮我用MOP 运营助手的「MOP云盘文件夹下载」完成：输入森马云盘目录地址或“挂载点//目录”路径，可只导出搭配表、按指定款号下载匹配文件夹，或全量下载目录内容。。目标动作：search、download、export；对象：item_code、image_folder、product。",
+      "expected": {
+        "adapter_id": "mop-ops-assistant",
+        "task_id": "cloud_folder_download",
+        "capability_id": "script:mop-ops-assistant/cloud_folder_download"
+      },
+      "intent": {
+        "goal": "输入森马云盘目录地址或“挂载点//目录”路径，可只导出搭配表、按指定款号下载匹配文件夹，或全量下载目录内容。",
+        "platforms": [
+          "mop-ops-assistant",
+          "MOP 运营助手",
+          "yunpan",
+          "cloud-drive"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "new",
+        "cloud_path": "品牌电商项目部//MOP品牌/MOP_26 模拍图/26ss/1月拍摄电商专供0121/",
+        "task_mode": "relationship_only",
+        "style_codes": "__dry_run__style_codes",
+        "max_depth": 12,
+        "max_files": 10000,
+        "download_concurrency": 6,
+        "package_name": "MOP云盘模拍图包",
+        "export_folder": "/tmp/crawshrimp-dry-run-export_folder"
+      },
+      "profile_summary": {
+        "profile_hash": "4a7fdfc2252a6b1e38ab98af2ce493aa2394950bd3c9bdf1bf6683c1268c9047",
+        "purpose_summary": "输入森马云盘目录地址或“挂载点//目录”路径，可只导出搭配表、按指定款号下载匹配文件夹，或全量下载目录内容。",
+        "supported_actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "product"
+        ],
+        "required_inputs": [
+          "cloud_path"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "mop-ops-assistant/search_recommend_material_publish",
+      "user_text": "请帮我用MOP 运营助手的「搜推素材」完成：读取 Excel 商品 ID 或商家编码、图片、标题和内容描述，调用千牛素材中心搜推素材图文发布接口逐行提交。。目标动作：search、export、upload；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "mop-ops-assistant",
+        "task_id": "search_recommend_material_publish",
+        "capability_id": "script:mop-ops-assistant/search_recommend_material_publish"
+      },
+      "intent": {
+        "goal": "读取 Excel 商品 ID 或商家编码、图片、标题和内容描述，调用千牛素材中心搜推素材图文发布接口逐行提交。",
+        "platforms": [
+          "mop-ops-assistant",
+          "MOP 运营助手",
+          "yunpan",
+          "cloud-drive"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "upload"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "new",
+        "input_file": "/tmp/crawshrimp-dry-run-input_file.xlsx",
+        "execute_mode": "plan",
+        "material_root": "/tmp/crawshrimp-dry-run-material_root",
+        "material_images": [
+          "/tmp/crawshrimp-dry-run-material_images.png"
+        ],
+        "default_material_count": 3,
+        "crop_ratio": "3:4",
+        "submit_delay_ms": 2500
+      },
+      "profile_summary": {
+        "profile_hash": "eee323cf1b745c601e97fe539722c9241b773ada9a6f9830d4d6279b75b5d6b9",
+        "purpose_summary": "读取 Excel 商品 ID 或商家编码、图片、标题和内容描述，调用千牛素材中心搜推素材图文发布接口逐行提交。",
+        "supported_actions": [
+          "search",
+          "export",
+          "upload"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "input_file"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "mop-ops-assistant/kol_material_img2video_batch",
+      "user_text": "请帮我用MOP 运营助手的「批量KOL素材转短视频」完成：读取 Excel 商品 ID 或商家编码和素材图片，调用千牛素材中心展示视频接口逐行提交生成任务。。目标动作：search、export、generate；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "mop-ops-assistant",
+        "task_id": "kol_material_img2video_batch",
+        "capability_id": "script:mop-ops-assistant/kol_material_img2video_batch"
+      },
+      "intent": {
+        "goal": "读取 Excel 商品 ID 或商家编码和素材图片，调用千牛素材中心展示视频接口逐行提交生成任务。",
+        "platforms": [
+          "mop-ops-assistant",
+          "MOP 运营助手",
+          "yunpan",
+          "cloud-drive"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "generate"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "new",
+        "input_file": "/tmp/crawshrimp-dry-run-input_file.xlsx",
+        "execute_mode": "plan",
+        "material_root": "/tmp/crawshrimp-dry-run-material_root",
+        "material_images": [
+          "/tmp/crawshrimp-dry-run-material_images.png"
+        ],
+        "default_material_count": 3,
+        "ratio": "3:4",
+        "use_item_pics_fallback": false,
+        "submit_delay_ms": 2500
+      },
+      "profile_summary": {
+        "profile_hash": "42b66ac2b074017532476e834d154321ad75436de406809665cd165c796711f9",
+        "purpose_summary": "读取 Excel 商品 ID 或商家编码和素材图片，调用千牛素材中心展示视频接口逐行提交生成任务。",
+        "supported_actions": [
+          "search",
+          "export",
+          "generate"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "input_file"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "shopee-plus-v2/business_analysis",
+      "user_text": "请帮我用Shopee 运营助手的「【数据】商业分析」完成：导出 Shopee 卖家中心「商业分析」当前筛选下的官方 Excel，默认沿用页面店铺、统计时间和订单类型筛选，并可同步至数仓。。目标动作：search、download、export、analyze；对象：spreadsheet。",
+      "expected": {
+        "adapter_id": "shopee-plus-v2",
+        "task_id": "business_analysis",
+        "capability_id": "script:shopee-plus-v2/business_analysis"
+      },
+      "intent": {
+        "goal": "导出 Shopee 卖家中心「商业分析」当前筛选下的官方 Excel，默认沿用页面店铺、统计时间和订单类型筛选，并可同步至数仓。",
+        "platforms": [
+          "shopee-plus-v2",
+          "Shopee 运营助手"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "shop_scope": "page",
+        "time_range": "page",
+        "date_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        },
+        "order_type": "page"
+      },
+      "profile_summary": {
+        "profile_hash": "e1c3d4a781e1f43b7b9273a001cbdd91a32c3aaf8ae249c4e3ab25faf6f5fa2c",
+        "purpose_summary": "导出 Shopee 卖家中心「商业分析」当前筛选下的官方 Excel，默认沿用页面店铺、统计时间和订单类型筛选，并可同步至数仓。",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "spreadsheet"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "shopee-plus-v2/voucher_batch_create",
+      "user_text": "请帮我用Shopee 运营助手的「批量创建优惠券」完成：根据 Excel 模板逐行在 Shopee 营销中心创建优惠券，支持商店优惠券 / 新买家优惠券 / 回购买家优惠券 / 关注礼优惠券。按站点和店铺自动分组，同店内按 Excel 原顺序执行。。目标动作：search、export、analyze、generate；对象：item_code、spreadsheet。",
+      "expected": {
+        "adapter_id": "shopee-plus-v2",
+        "task_id": "voucher_batch_create",
+        "capability_id": "script:shopee-plus-v2/voucher_batch_create"
+      },
+      "intent": {
+        "goal": "根据 Excel 模板逐行在 Shopee 营销中心创建优惠券，支持商店优惠券 / 新买家优惠券 / 回购买家优惠券 / 关注礼优惠券。按站点和店铺自动分组，同店内按 Excel 原顺序执行。",
+        "platforms": [
+          "shopee-plus-v2",
+          "Shopee 运营助手"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze",
+          "generate"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "input_file": "/tmp/crawshrimp-dry-run-input_file.xlsx"
+      },
+      "profile_summary": {
+        "profile_hash": "89f600ecb734833e61869545cc91bf97d8944cf8fefc2c36785b6493334230c4",
+        "purpose_summary": "根据 Excel 模板逐行在 Shopee 营销中心创建优惠券，支持商店优惠券 / 新买家优惠券 / 回购买家优惠券 / 关注礼优惠券。按站点和店铺自动分组，同店内按 Excel 原顺序执行。",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze",
+          "generate"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet"
+        ],
+        "required_inputs": [
+          "input_file"
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "shopee-plus-v2/live_voucher_batch_create",
+      "user_text": "请帮我用Shopee 运营助手的「直播优惠券创建」完成：根据 Excel 模板批量创建 Shopee 直播优惠券，支持“直播优惠券 / 限定的主播优惠券”两种类型。复用多店铺切换、整表串行和覆盖已有券逻辑；当前版本固定按“全部商品”创建。。目标动作：search、export、analyze、generate；对象：item_code、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "shopee-plus-v2",
+        "task_id": "live_voucher_batch_create",
+        "capability_id": "script:shopee-plus-v2/live_voucher_batch_create"
+      },
+      "intent": {
+        "goal": "根据 Excel 模板批量创建 Shopee 直播优惠券，支持“直播优惠券 / 限定的主播优惠券”两种类型。复用多店铺切换、整表串行和覆盖已有券逻辑；当前版本固定按“全部商品”创建。",
+        "platforms": [
+          "shopee-plus-v2",
+          "Shopee 运营助手"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze",
+          "generate"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "input_file": "/tmp/crawshrimp-dry-run-input_file.xlsx"
+      },
+      "profile_summary": {
+        "profile_hash": "4b87022ca76a78bf557c5b9fbd2d79d1db53c890a09c569dd45a8eb119227f20",
+        "purpose_summary": "根据 Excel 模板批量创建 Shopee 直播优惠券，支持“直播优惠券 / 限定的主播优惠券”两种类型。复用多店铺切换、整表串行和覆盖已有券逻辑；当前版本固定按“全部商品”创建。",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze",
+          "generate"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "input_file"
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "semir-cloud-drive/batch_image_download",
+      "user_text": "请帮我用森马云盘图片工具的「批量下载图片并打包」完成：按款号或款色编码检索森马云盘图片，下载后整理并打包导出。目标动作：search、download、export；对象：item_code、image_folder。",
+      "expected": {
+        "adapter_id": "semir-cloud-drive",
+        "task_id": "batch_image_download",
+        "capability_id": "script:semir-cloud-drive/batch_image_download"
+      },
+      "intent": {
+        "goal": "按款号或款色编码检索森马云盘图片，下载后整理并打包导出",
+        "platforms": [
+          "semir-cloud-drive",
+          "森马云盘图片工具",
+          "森马云盘",
+          "semir",
+          "yunpan",
+          "cloud-drive"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "cloud_path": "__dry_run__cloud_path",
+        "item_codes": "__dry_run__item_codes",
+        "spu_match_mode": "color_skc_all",
+        "duplicate_mode": "first_per_stem",
+        "package_layout": "by_code",
+        "export_folder": "/tmp/crawshrimp-dry-run-export_folder",
+        "package_name": "__dry_run__package_name"
+      },
+      "profile_summary": {
+        "profile_hash": "d3a07eae5e53868703d5794908d877422f8cbed54935a816f43b4e9de28380aa",
+        "purpose_summary": "按款号或款色编码检索森马云盘图片，下载后整理并打包导出",
+        "supported_actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder"
+        ],
+        "required_inputs": [
+          "cloud_path",
+          "item_codes"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "semir-cloud-drive/tmall_material_match_buy",
+      "user_text": "请帮我用森马云盘图片工具的「森马-天猫素材批量爬取-搭配购」完成：读取款号、款色与对应ID，在森马视觉模拍目录按 SPU 或 SKC 维度检索搭配购 3 系列素材图，按对应ID命名并打包导出。目标动作：search、download、export；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "semir-cloud-drive",
+        "task_id": "tmall_material_match_buy",
+        "capability_id": "script:semir-cloud-drive/tmall_material_match_buy"
+      },
+      "intent": {
+        "goal": "读取款号、款色与对应ID，在森马视觉模拍目录按 SPU 或 SKC 维度检索搭配购 3 系列素材图，按对应ID命名并打包导出",
+        "platforms": [
+          "semir-cloud-drive",
+          "森马云盘图片工具",
+          "森马云盘",
+          "semir",
+          "yunpan",
+          "cloud-drive"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "input_file": "/tmp/crawshrimp-dry-run-input_file.xlsx",
+        "match_dimension": "spu",
+        "cloud_path": "森马视觉//01-拍摄企划/01-服饰/00-季度所有图片/2026年/26Q2/模拍/",
+        "upload_time_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        },
+        "folder_scan_depth": 3,
+        "export_folder": "/tmp/crawshrimp-dry-run-export_folder",
+        "package_name": "搭配购素材包"
+      },
+      "profile_summary": {
+        "profile_hash": "715fdc7a8983748df6ec3a5ce731dec43963c989804db2378e038dcfba97cc18",
+        "purpose_summary": "读取款号、款色与对应ID，在森马视觉模拍目录按 SPU 或 SKC 维度检索搭配购 3 系列素材图，按对应ID命名并打包导出",
+        "supported_actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "input_file",
+          "cloud_path",
+          "upload_time_range"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "semir-cloud-drive/tmall_material_new_624",
+      "user_text": "请帮我用森马云盘图片工具的「森马-天猫素材爬取新【6.24】」完成：批量粘贴 SKC，在森马视觉图片包目录检索 3 全身图与 SKC 同名静物图，并按新命名规则打包导出。目标动作：search、download、export；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "semir-cloud-drive",
+        "task_id": "tmall_material_new_624",
+        "capability_id": "script:semir-cloud-drive/tmall_material_new_624"
+      },
+      "intent": {
+        "goal": "批量粘贴 SKC，在森马视觉图片包目录检索 3 全身图与 SKC 同名静物图，并按新命名规则打包导出",
+        "platforms": [
+          "semir-cloud-drive",
+          "森马云盘图片工具",
+          "森马云盘",
+          "semir",
+          "yunpan",
+          "cloud-drive"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "asset_rule": "new_624",
+        "skc_codes": "__dry_run__skc_codes",
+        "cloud_path": "森马视觉//01-拍摄企划/01-服饰/00-季度所有图片/2026年/26Q3/模特/服饰/AI/",
+        "upload_time_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        },
+        "folder_scan_depth": 2,
+        "export_folder": "/tmp/crawshrimp-dry-run-export_folder",
+        "package_name": "天猫素材新624图片包"
+      },
+      "profile_summary": {
+        "profile_hash": "c27a5d66dbcd519c4098229bdd1b45e0709ec37e52d84f3f95d0f91325359916",
+        "purpose_summary": "批量粘贴 SKC，在森马视觉图片包目录检索 3 全身图与 SKC 同名静物图，并按新命名规则打包导出",
+        "supported_actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "skc_codes",
+          "cloud_path",
+          "upload_time_range"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "semir-cloud-drive/tmall_packaging_upload",
+      "user_text": "请帮我用森马云盘图片工具的「森马-天猫包装图片上传」完成：从森马云盘包装目录下载款号图包，按 1:1 / 3:4 / 商品竖图 / PC详情分组，并对天猫商品编辑页做上传前预检；可选择上传到页面草稿但不会提交发布。目标动作：search、download、export、upload；对象：item_code、image_folder、product。",
+      "expected": {
+        "adapter_id": "semir-cloud-drive",
+        "task_id": "tmall_packaging_upload",
+        "capability_id": "script:semir-cloud-drive/tmall_packaging_upload"
+      },
+      "intent": {
+        "goal": "从森马云盘包装目录下载款号图包，按 1:1 / 3:4 / 商品竖图 / PC详情分组，并对天猫商品编辑页做上传前预检；可选择上传到页面草稿但不会提交发布",
+        "platforms": [
+          "semir-cloud-drive",
+          "森马云盘图片工具",
+          "森马云盘",
+          "semir",
+          "yunpan",
+          "cloud-drive"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "upload"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "execute_mode": "plan",
+        "style_code": "208126140007",
+        "item_id": "693886015421",
+        "block_on_style_mismatch": [
+          "true"
+        ],
+        "cloud_path": "巴拉巴拉品牌事业部-市场系统//品牌视觉部/服饰包装组/巴拉服饰产品包装/01-产品包装/2026Q1/正春包装/鞋品/208126140007/",
+        "folder_scan_depth": 3,
+        "export_folder": "/tmp/crawshrimp-dry-run-export_folder",
+        "package_name": "天猫包装图片包"
+      },
+      "profile_summary": {
+        "profile_hash": "63c371c7ed68966ec39941211090ccf84006ec26442294153d4c6b54930a4d52",
+        "purpose_summary": "从森马云盘包装目录下载款号图包，按 1:1 / 3:4 / 商品竖图 / PC详情分组，并对天猫商品编辑页做上传前预检；可选择上传到页面草稿但不会提交发布",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "upload"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "product"
+        ],
+        "required_inputs": [
+          "style_code",
+          "item_id",
+          "cloud_path"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "semir-cloud-drive/batch_ai_generate",
+      "user_text": "请帮我用森马云盘图片工具的「下载素材并自动生图」完成：读取 Excel 按行下载森马云盘素材图，再自动跳转 Doubao / Gemini 上传参考图并执行生图。目标动作：search、download、export、upload、generate；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "semir-cloud-drive",
+        "task_id": "batch_ai_generate",
+        "capability_id": "script:semir-cloud-drive/batch_ai_generate"
+      },
+      "intent": {
+        "goal": "读取 Excel 按行下载森马云盘素材图，再自动跳转 Doubao / Gemini 上传参考图并执行生图",
+        "platforms": [
+          "semir-cloud-drive",
+          "森马云盘图片工具",
+          "森马云盘",
+          "semir",
+          "yunpan",
+          "cloud-drive"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "upload",
+          "generate"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "cloud_path": "__dry_run__cloud_path",
+        "input_file": "/tmp/crawshrimp-dry-run-input_file.xlsx",
+        "ai_provider": "doubao",
+        "duplicate_mode": "first_per_stem",
+        "material_package_mode": "discard",
+        "generate_timeout_seconds": 240,
+        "provider_ready_timeout_seconds": 300
+      },
+      "profile_summary": {
+        "profile_hash": "cac2dcbf090ab649027468da550858bb114c60224e9bc6ce3d4b86c78a3796a3",
+        "purpose_summary": "读取 Excel 按行下载森马云盘素材图，再自动跳转 Doubao / Gemini 上传参考图并执行生图",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "upload",
+          "generate"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "cloud_path",
+          "input_file"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "doudian-ops-assistant/mixed_fund_signup_monitor",
+      "user_text": "请帮我用抖店运营助手的「【数据】商城混资报名监控」完成：默认抓取当前 4 个商城混资入口，也可自定义入口清单，输出活动报名汇总和报名商品明细，供商城混资监控看板使用。。目标动作：search、export；对象：spreadsheet、product。",
+      "expected": {
+        "adapter_id": "doudian-ops-assistant",
+        "task_id": "mixed_fund_signup_monitor",
+        "capability_id": "script:doudian-ops-assistant/mixed_fund_signup_monitor"
+      },
+      "intent": {
+        "goal": "默认抓取当前 4 个商城混资入口，也可自定义入口清单，输出活动报名汇总和报名商品明细，供商城混资监控看板使用。",
+        "platforms": [
+          "doudian-ops-assistant",
+          "抖店运营助手"
+        ],
+        "actions": [
+          "search",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "custom_activities": "https://fxg.jinritemai.com/ffa/merchant/child-campaign-detail?id=7631472587859837230&from=operation_seller_link\nhttps://fxg.jinritemai.com/ffa/merchant/child-campaign-detail?id=7611436032944275738&from=operation_seller_link\nhttps://fxg.jinritemai.com/ffa/merchant/child-campaign-detail?id=7554013743270347034&from=operation_seller_link\nhttps://fxg.jinritemai.com/ffa/merchant/child-campaign-detail?applyTab=allow&id=7610636843016552714&from=campaign_square\n",
+        "include_details": [
+          "true"
+        ]
+      },
+      "profile_summary": {
+        "profile_hash": "143d377c2a7e8da68caade367027c7e390170e41b55589029e0524598c4c63f2",
+        "purpose_summary": "默认抓取当前 4 个商城混资入口，也可自定义入口清单，输出活动报名汇总和报名商品明细，供商城混资监控看板使用。",
+        "supported_actions": [
+          "search",
+          "export"
+        ],
+        "supported_entities": [
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "doudian-ops-assistant/mixed_fund_order_replay",
+      "user_text": "请帮我用抖店运营助手的「【数据】商城混资订单复盘」完成：一次串行抓取混资报名商品、订单列表和订单详情 API，自动完成平台优惠归因；也兼容已下载官方订单导出 Excel/CSV，流量体裁/流量渠道精确指标需官方导出或后续罗盘接口补齐。。目标动作：search、download、export；对象：item_code、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "doudian-ops-assistant",
+        "task_id": "mixed_fund_order_replay",
+        "capability_id": "script:doudian-ops-assistant/mixed_fund_order_replay"
+      },
+      "intent": {
+        "goal": "一次串行抓取混资报名商品、订单列表和订单详情 API，自动完成平台优惠归因；也兼容已下载官方订单导出 Excel/CSV，流量体裁/流量渠道精确指标需官方导出或后续罗盘接口补齐。",
+        "platforms": [
+          "doudian-ops-assistant",
+          "抖店运营助手"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "data_source": "detail_api",
+        "order_file": "/tmp/crawshrimp-dry-run-order_file.xlsx",
+        "signup_file": "/tmp/crawshrimp-dry-run-signup_file.xlsx",
+        "auto_signup_match": [
+          "true"
+        ],
+        "include_signup_snapshot": [
+          "true"
+        ],
+        "custom_activities": "https://fxg.jinritemai.com/ffa/merchant/child-campaign-detail?id=7631472587859837230&from=operation_seller_link\nhttps://fxg.jinritemai.com/ffa/merchant/child-campaign-detail?id=7611436032944275738&from=operation_seller_link\nhttps://fxg.jinritemai.com/ffa/merchant/child-campaign-detail?id=7554013743270347034&from=operation_seller_link\nhttps://fxg.jinritemai.com/ffa/merchant/child-campaign-detail?applyTab=allow&id=7610636843016552714&from=campaign_square\n",
+        "surprise_coupon_activity": "mall_long_term",
+        "date_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        },
+        "include_zero_promotion_details": false
+      },
+      "profile_summary": {
+        "profile_hash": "936a069a6139d2f43f14e5abac4774ba286932a45c3de98702781320e6effdd0",
+        "purpose_summary": "一次串行抓取混资报名商品、订单列表和订单详情 API，自动完成平台优惠归因；也兼容已下载官方订单导出 Excel/CSV，流量体裁/流量渠道精确指标需官方导出或后续罗盘接口补齐。",
+        "supported_actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "weimob-ops-assistant/goods_new_arrival_automation",
+      "user_text": "请帮我用微盟运营助手的「商品上新自动化」完成：粘贴一批微盟商品编码，自动查询商品编辑页规格旧国际码，到 MDM 按国际码查询 SKU 编码，并将销售渠道、可售/上架、配送方式和规格编码/条码生成预演表；更新模式会调用微盟保存接口回填。。目标动作：search、download、export、generate；对象：item_code、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "weimob-ops-assistant",
+        "task_id": "goods_new_arrival_automation",
+        "capability_id": "script:weimob-ops-assistant/goods_new_arrival_automation"
+      },
+      "intent": {
+        "goal": "粘贴一批微盟商品编码，自动查询商品编辑页规格旧国际码，到 MDM 按国际码查询 SKU 编码，并将销售渠道、可售/上架、配送方式和规格编码/条码生成预演表；更新模式会调用微盟保存接口回填。",
+        "platforms": [
+          "weimob-ops-assistant",
+          "微盟运营助手"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "generate"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "new",
+        "execute_mode": "plan",
+        "goods_record_preference": "warehouse",
+        "style_codes": "__dry_run__style_codes"
+      },
+      "profile_summary": {
+        "profile_hash": "2c9a28e7496e40a1f1a5ef96fa046daf02770812a87df765d2fcb5e08fc3f973",
+        "purpose_summary": "粘贴一批微盟商品编码，自动查询商品编辑页规格旧国际码，到 MDM 按国际码查询 SKU 编码，并将销售渠道、可售/上架、配送方式和规格编码/条码生成预演表；更新模式会调用微盟保存接口回填。",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "generate"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "style_codes"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "cross-border-research/renner_kids_category_research",
+      "user_text": "请帮我用跨境调研的「Renner 儿童鞋服类目调研」完成：抓取巴西 Renner 儿童站点鞋服子类目，汇总品类、SKC 数量和价格带并导出 Excel。目标动作：search、export；对象：item_code、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "cross-border-research",
+        "task_id": "renner_kids_category_research",
+        "capability_id": "script:cross-border-research/renner_kids_category_research"
+      },
+      "intent": {
+        "goal": "抓取巴西 Renner 儿童站点鞋服子类目，汇总品类、SKC 数量和价格带并导出 Excel",
+        "platforms": [
+          "cross-border-research",
+          "跨境调研"
+        ],
+        "actions": [
+          "search",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "category_url": "https://www.lojasrenner.com.br/c/infantil/-/N-10xdweq?s_icid=230228_MENU_INF_GERAL",
+        "category_config": "__dry_run__category_config",
+        "max_categories": 30,
+        "request_delay_ms": 250
+      },
+      "profile_summary": {
+        "profile_hash": "0f0cb39bf8c97d4f0576e5e1a3874da324c0d7117a6b789bba1a07bfaf47d12f",
+        "purpose_summary": "抓取巴西 Renner 儿童站点鞋服子类目，汇总品类、SKC 数量和价格带并导出 Excel",
+        "supported_actions": [
+          "search",
+          "export"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "category_url"
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "cross-border-research/zara_new_arrival_research",
+      "user_text": "请帮我用跨境调研的「Zara 美国/巴西上新与促销调研」完成：抓取 Zara 美国站、巴西站的 New Arrivals 上新宽度、品类价格带，并汇总首页/导航主推上新主题与 Special Prices 促销折扣。目标动作：search、download、export；对象：item_code、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "cross-border-research",
+        "task_id": "zara_new_arrival_research",
+        "capability_id": "script:cross-border-research/zara_new_arrival_research"
+      },
+      "intent": {
+        "goal": "抓取 Zara 美国站、巴西站的 New Arrivals 上新宽度、品类价格带，并汇总首页/导航主推上新主题与 Special Prices 促销折扣",
+        "platforms": [
+          "cross-border-research",
+          "跨境调研"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "site_scope": "all",
+        "section_scope": "all",
+        "include_homepage_banners": "true",
+        "include_promotion_discount": "true",
+        "max_new_categories": 12,
+        "max_promo_categories": 6,
+        "request_delay_ms": 200
+      },
+      "profile_summary": {
+        "profile_hash": "f607330671a3848f6fab2d43cd61b108fdad60022e01721b9b66bb45e7e2bebb",
+        "purpose_summary": "抓取 Zara 美国站、巴西站的 New Arrivals 上新宽度、品类价格带，并汇总首页/导航主推上新主题与 Special Prices 促销折扣",
+        "supported_actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "site_scope",
+          "section_scope"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "cross-border-research/macys_kids_shoes_research",
+      "user_text": "请帮我用跨境调研的「Macy's 儿童鞋品牌/品类调研」完成：抓取 Macy's Kids & Baby Shoes 类目页，按品牌和品类汇总产品宽度、年龄维度、价格带、折扣力度、折扣后价格和产品图片。目标动作：search、export；对象：item_code、image_folder、product。",
+      "expected": {
+        "adapter_id": "cross-border-research",
+        "task_id": "macys_kids_shoes_research",
+        "capability_id": "script:cross-border-research/macys_kids_shoes_research"
+      },
+      "intent": {
+        "goal": "抓取 Macy's Kids & Baby Shoes 类目页，按品牌和品类汇总产品宽度、年龄维度、价格带、折扣力度、折扣后价格和产品图片",
+        "platforms": [
+          "cross-border-research",
+          "跨境调研"
+        ],
+        "actions": [
+          "search",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "category_url": "https://www.macys.com/shop/kids-baby/shoes/Pageindex/2?id=48561",
+        "max_products": 120,
+        "include_sponsored_items": "false",
+        "skip_non_shoe_items": "true",
+        "max_scrolls": 6
+      },
+      "profile_summary": {
+        "profile_hash": "0f8a45afcee262ed37b4e857c7eb2ac42dd08516763d512d59086dfe24d8a707",
+        "purpose_summary": "抓取 Macy's Kids & Baby Shoes 类目页，按品牌和品类汇总产品宽度、年龄维度、价格带、折扣力度、折扣后价格和产品图片",
+        "supported_actions": [
+          "search",
+          "export"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "product"
+        ],
+        "required_inputs": [
+          "category_url"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "lazada-plus-v1/business_advisor",
+      "user_text": "请帮我用Lazada 运营助手的「【数据】生意参谋」完成：批量导出 Lazada Business Advisor「Dashboard / Key Metrics」官方 Excel，默认沿用页面时间筛选，可按国家区域批量下载并通过统一 DataWorks/ODPS 入口同步。。目标动作：search、download、export；对象：spreadsheet。",
+      "expected": {
+        "adapter_id": "lazada-plus-v1",
+        "task_id": "business_advisor",
+        "capability_id": "script:lazada-plus-v1/business_advisor"
+      },
+      "intent": {
+        "goal": "批量导出 Lazada Business Advisor「Dashboard / Key Metrics」官方 Excel，默认沿用页面时间筛选，可按国家区域批量下载并通过统一 DataWorks/ODPS 入口同步。",
+        "platforms": [
+          "lazada-plus-v1",
+          "Lazada 运营助手"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "countries": [],
+        "time_range": "page",
+        "date_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        }
+      },
+      "profile_summary": {
+        "profile_hash": "908928747ef3764c1aba583c7ff0c56fa1457c727ef0127c77f75458755edfa5",
+        "purpose_summary": "批量导出 Lazada Business Advisor「Dashboard / Key Metrics」官方 Excel，默认沿用页面时间筛选，可按国家区域批量下载并通过统一 DataWorks/ODPS 入口同步。",
+        "supported_actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "supported_entities": [
+          "spreadsheet"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "lazada-plus-v1/voucher_batch_create",
+      "user_text": "请帮我用Lazada 运营助手的「批量创建优惠券」完成：根据 Excel 模板批量创建 Lazada 优惠券/促销。模板支持 Regular Voucher、Flexi Combo、Store New Buyer Voucher、Store Follower Voucher；Flexi Combo 通过同一工作簿里的 FlexiTiers sheet 维护阶梯规则。。目标动作：search、export；对象：item_code、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "lazada-plus-v1",
+        "task_id": "voucher_batch_create",
+        "capability_id": "script:lazada-plus-v1/voucher_batch_create"
+      },
+      "intent": {
+        "goal": "根据 Excel 模板批量创建 Lazada 优惠券/促销。模板支持 Regular Voucher、Flexi Combo、Store New Buyer Voucher、Store Follower Voucher；Flexi Combo 通过同一工作簿里的 FlexiTiers sheet 维护阶梯规则。",
+        "platforms": [
+          "lazada-plus-v1",
+          "Lazada 运营助手"
+        ],
+        "actions": [
+          "search",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "execute_mode": "plan",
+        "input_file": "/tmp/crawshrimp-dry-run-input_file.xlsx"
+      },
+      "profile_summary": {
+        "profile_hash": "a3e9c8a95dcc729e884e0ad7918d2c2233dc9999f6bba5fd289d79e03eafd26d",
+        "purpose_summary": "根据 Excel 模板批量创建 Lazada 优惠券/促销。模板支持 Regular Voucher、Flexi Combo、Store New Buyer Voucher、Store Follower Voucher；Flexi Combo 通过同一工作簿里的 FlexiTiers sheet 维护阶梯规则。",
+        "supported_actions": [
+          "search",
+          "export"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "input_file"
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "dasen-ops-assistant/batch_create_showcase",
+      "user_text": "请帮我用大森运营助手的「批量新建案例」完成：读取 Excel 批量创建大森案例库案例。Excel 中图片、文档和视频请填写本地绝对路径；脚本会先上传文件，再调用案例创建接口。。目标动作：search、download、export、upload；对象：item_code、image_folder、spreadsheet。",
+      "expected": {
+        "adapter_id": "dasen-ops-assistant",
+        "task_id": "batch_create_showcase",
+        "capability_id": "script:dasen-ops-assistant/batch_create_showcase"
+      },
+      "intent": {
+        "goal": "读取 Excel 批量创建大森案例库案例。Excel 中图片、文档和视频请填写本地绝对路径；脚本会先上传文件，再调用案例创建接口。",
+        "platforms": [
+          "dasen-ops-assistant",
+          "大森运营助手"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "upload"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "input_file": "/tmp/crawshrimp-dry-run-input_file.xlsx",
+        "execute_mode": "plan",
+        "request_delay_ms": 600
+      },
+      "profile_summary": {
+        "profile_hash": "5d90cccddc9b3cb5f31abc0ced6ae2e477feb114eadfe312b65c55b2a104e430",
+        "purpose_summary": "读取 Excel 批量创建大森案例库案例。Excel 中图片、文档和视频请填写本地绝对路径；脚本会先上传文件，再调用案例创建接口。",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "upload"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet"
+        ],
+        "required_inputs": [
+          "input_file"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "dasen-ops-assistant/export_showcase_edit_template",
+      "user_text": "请帮我用大森运营助手的「导出案例编辑模板」完成：批量导出案例广场列表页的可编辑 Excel，表格自带案例ID。默认会分页读取目标列表页全部案例，也可按指定案例ID导出。。目标动作：search、download、export；对象：spreadsheet。",
+      "expected": {
+        "adapter_id": "dasen-ops-assistant",
+        "task_id": "export_showcase_edit_template",
+        "capability_id": "script:dasen-ops-assistant/export_showcase_edit_template"
+      },
+      "intent": {
+        "goal": "批量导出案例广场列表页的可编辑 Excel，表格自带案例ID。默认会分页读取目标列表页全部案例，也可按指定案例ID导出。",
+        "platforms": [
+          "dasen-ops-assistant",
+          "大森运营助手"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "export_scope": "all_published",
+        "keyword": "__dry_run__keyword",
+        "page_size": 100,
+        "case_ids": "__dry_run__case_ids"
+      },
+      "profile_summary": {
+        "profile_hash": "94fd555473fb252d38474e1e712b7dd16faed9b89711cb430299f03c932ed6e5",
+        "purpose_summary": "批量导出案例广场列表页的可编辑 Excel，表格自带案例ID。默认会分页读取目标列表页全部案例，也可按指定案例ID导出。",
+        "supported_actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "supported_entities": [
+          "spreadsheet"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "dasen-ops-assistant/batch_edit_showcase",
+      "user_text": "请帮我用大森运营助手的「批量编辑案例」完成：读取 Excel 批量修改已发布案例字段。脚本会先按案例ID读取线上详情，空白单元格保持原值，填写 __清空__ 才会清空选填字段。。目标动作：search、download、export、upload；对象：item_code、image_folder、spreadsheet。",
+      "expected": {
+        "adapter_id": "dasen-ops-assistant",
+        "task_id": "batch_edit_showcase",
+        "capability_id": "script:dasen-ops-assistant/batch_edit_showcase"
+      },
+      "intent": {
+        "goal": "读取 Excel 批量修改已发布案例字段。脚本会先按案例ID读取线上详情，空白单元格保持原值，填写 __清空__ 才会清空选填字段。",
+        "platforms": [
+          "dasen-ops-assistant",
+          "大森运营助手"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "upload"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "input_file": "/tmp/crawshrimp-dry-run-input_file.xlsx",
+        "execute_mode": "plan",
+        "request_delay_ms": 600
+      },
+      "profile_summary": {
+        "profile_hash": "0da18f7e4fb988a6ee2ec8508bf6c32c4f9f676f522491406f9789dc51c67c11",
+        "purpose_summary": "读取 Excel 批量修改已发布案例字段。脚本会先按案例ID读取线上详情，空白单元格保持原值，填写 __清空__ 才会清空选填字段。",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "upload"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet"
+        ],
+        "required_inputs": [
+          "input_file"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "aliexpress-ops-assistant/deal_analysis",
+      "user_text": "请帮我用速卖通运营助手的「【数据】成交分析」完成：抓取速卖通生意参谋「成交分析」截图范围内的核心指标与趋势明细，默认沿用页面日期、国家和业务模式筛选，并导出后通过统一 DataWorks/ODPS 入口同步。。目标动作：search、export、analyze；对象：spreadsheet、product。",
+      "expected": {
+        "adapter_id": "aliexpress-ops-assistant",
+        "task_id": "deal_analysis",
+        "capability_id": "script:aliexpress-ops-assistant/deal_analysis"
+      },
+      "intent": {
+        "goal": "抓取速卖通生意参谋「成交分析」截图范围内的核心指标与趋势明细，默认沿用页面日期、国家和业务模式筛选，并导出后通过统一 DataWorks/ODPS 入口同步。",
+        "platforms": [
+          "aliexpress-ops-assistant",
+          "速卖通运营助手"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "channel_id": "125417",
+        "time_range": "page",
+        "stat_date": "__dry_run__stat_date",
+        "country": "page",
+        "biz_type": "ALL",
+        "trend_metric": "payAmt"
+      },
+      "profile_summary": {
+        "profile_hash": "c2b94d2b5c88006584c515744469ac9801a555dd5e6376818f67445401f4b52f",
+        "purpose_summary": "抓取速卖通生意参谋「成交分析」截图范围内的核心指标与趋势明细，默认沿用页面日期、国家和业务模式筛选，并导出后通过统一 DataWorks/ODPS 入口同步。",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "aliexpress-ops-assistant/product_ranking",
+      "user_text": "请帮我用速卖通运营助手的「【数据】商品排行」完成：抓取速卖通生意参谋「商品排行」筛选条件下的全部分页商品数据，默认继承页面国家、平台、类目、日期、业务模式、商品筛选和商品 ID，并导出后通过统一 DataWorks/ODPS 入口同步。。目标动作：search、export；对象：image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "aliexpress-ops-assistant",
+        "task_id": "product_ranking",
+        "capability_id": "script:aliexpress-ops-assistant/product_ranking"
+      },
+      "intent": {
+        "goal": "抓取速卖通生意参谋「商品排行」筛选条件下的全部分页商品数据，默认继承页面国家、平台、类目、日期、业务模式、商品筛选和商品 ID，并导出后通过统一 DataWorks/ODPS 入口同步。",
+        "platforms": [
+          "aliexpress-ops-assistant",
+          "速卖通运营助手"
+        ],
+        "actions": [
+          "search",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "channel_id": "125417",
+        "rank_type": "pay_amt",
+        "time_range": "page",
+        "stat_date": "__dry_run__stat_date",
+        "country": "page",
+        "platform": "ALL",
+        "biz_type": "ALL",
+        "first_online_30d": false,
+        "category_id": "__dry_run__category_id",
+        "category_level": 1,
+        "item_id": "__dry_run__item_id",
+        "page_size": "50",
+        "max_pages": 500
+      },
+      "profile_summary": {
+        "profile_hash": "a933140e7623f140822c08c05598aff3a8e59c6a7321a22c886535f62aeb215f",
+        "purpose_summary": "抓取速卖通生意参谋「商品排行」筛选条件下的全部分页商品数据，默认继承页面国家、平台、类目、日期、业务模式、商品筛选和商品 ID，并导出后通过统一 DataWorks/ODPS 入口同步。",
+        "supported_actions": [
+          "search",
+          "export"
+        ],
+        "supported_entities": [
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "aliexpress-ops-assistant/product_cutout_download",
+      "user_text": "请帮我用速卖通运营助手的「商品抠图下载」完成：输入一批速卖通商品款号 / productId，逐个读取商品发布页第一张主图，调用速卖通抠图接口生成新图地址并导出表格；不会点击发布页提交。。目标动作：search、download、export、upload、generate；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "aliexpress-ops-assistant",
+        "task_id": "product_cutout_download",
+        "capability_id": "script:aliexpress-ops-assistant/product_cutout_download"
+      },
+      "intent": {
+        "goal": "输入一批速卖通商品款号 / productId，逐个读取商品发布页第一张主图，调用速卖通抠图接口生成新图地址并导出表格；不会点击发布页提交。",
+        "platforms": [
+          "aliexpress-ops-assistant",
+          "速卖通运营助手"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "upload",
+          "generate"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "product_file": "/tmp/crawshrimp-dry-run-product_file.xlsx",
+        "product_ids": "__dry_run__product_ids",
+        "channel_id": "125417",
+        "start_row": 1,
+        "end_row": 1,
+        "request_delay_ms": 1500,
+        "max_attempts": 5,
+        "page_reload_every": 120,
+        "cooldown_every": 100,
+        "cooldown_ms": 15000
+      },
+      "profile_summary": {
+        "profile_hash": "e8fafc4e78b9d7ca6cfdba83836653ba3eda4cd0bb3cb254e95f06dd32405150",
+        "purpose_summary": "输入一批速卖通商品款号 / productId，逐个读取商品发布页第一张主图，调用速卖通抠图接口生成新图地址并导出表格；不会点击发布页提交。",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "upload",
+          "generate"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "shopify-ops-assistant/traffic_data",
+      "user_text": "请帮我用Shopify 运营助手的「【数据】客流数据」完成：抓取 Shopify Admin「访问随时间变化」报表，默认沿用页面当前日期/对比/筛选条件，输出在线商店访客与访问数据并同步到数仓。目标动作：search、export、analyze；对象：spreadsheet。",
+      "expected": {
+        "adapter_id": "shopify-ops-assistant",
+        "task_id": "traffic_data",
+        "capability_id": "script:shopify-ops-assistant/traffic_data"
+      },
+      "intent": {
+        "goal": "抓取 Shopify Admin「访问随时间变化」报表，默认沿用页面当前日期/对比/筛选条件，输出在线商店访客与访问数据并同步到数仓",
+        "platforms": [
+          "shopify-ops-assistant",
+          "Shopify 运营助手"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "store_key": "balabala-global",
+        "time_range": "page",
+        "date_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        }
+      },
+      "profile_summary": {
+        "profile_hash": "5857bed2c5eeabcb6134b068460bce26387736c8befab3f87aa2353a35a9dd48",
+        "purpose_summary": "抓取 Shopify Admin「访问随时间变化」报表，默认沿用页面当前日期/对比/筛选条件，输出在线商店访客与访问数据并同步到数仓",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "spreadsheet"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "vipshop-ops-assistant/light_supply_goods_report",
+      "user_text": "请帮我用唯品会运营助手的「轻供款商品报表」完成：读取货品匹配表，在罗盘商品明细页按 API 分页抓取「商品明细」，并跨域调用供应商平台「商品信息」接口，提取区分为轻供的款号生成报表。。目标动作：search、export、generate；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "vipshop-ops-assistant",
+        "task_id": "light_supply_goods_report",
+        "capability_id": "script:vipshop-ops-assistant/light_supply_goods_report"
+      },
+      "intent": {
+        "goal": "读取货品匹配表，在罗盘商品明细页按 API 分页抓取「商品明细」，并跨域调用供应商平台「商品信息」接口，提取区分为轻供的款号生成报表。",
+        "platforms": [
+          "vipshop-ops-assistant",
+          "唯品会运营助手"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "generate"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "new",
+        "input_file": "/tmp/crawshrimp-dry-run-input_file.xlsx",
+        "report_scope": [
+          "merchandise_info",
+          "goods_detail"
+        ],
+        "target_category": "轻供",
+        "start_date": "__dry_run__start_date",
+        "end_date": "__dry_run__end_date",
+        "page_size": 500,
+        "max_pages": 200
+      },
+      "profile_summary": {
+        "profile_hash": "bc0afe8e42e59a10372073480ad70b05828dce870afa987a9a38e36db1476dae",
+        "purpose_summary": "读取货品匹配表，在罗盘商品明细页按 API 分页抓取「商品明细」，并跨域调用供应商平台「商品信息」接口，提取区分为轻供的款号生成报表。",
+        "supported_actions": [
+          "search",
+          "export",
+          "generate"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "input_file"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/single_product_reviews",
+      "user_text": "请帮我用Temu 运营助手的「商城-单款商品评价」完成：抓取 Temu 商城前台单个或多个商品详情页评论，优先使用页面评论接口，接口繁忙时使用页面结构化数据兜底。目标动作：search、export、analyze；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "single_product_reviews",
+        "capability_id": "script:temu/single_product_reviews"
+      },
+      "intent": {
+        "goal": "抓取 Temu 商城前台单个或多个商品详情页评论，优先使用页面评论接口，接口繁忙时使用页面结构化数据兜底",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "product_url": "__dry_run__product_url",
+        "page_size": 10,
+        "max_pages": 20
+      },
+      "profile_summary": {
+        "profile_hash": "f5867baf33be2a4f2822895b7af5b0131d02ca77d9366ee6d6438e4112536415",
+        "purpose_summary": "抓取 Temu 商城前台单个或多个商品详情页评论，优先使用页面评论接口，接口繁忙时使用页面结构化数据兜底",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/goods_data",
+      "user_text": "请帮我用Temu 运营助手的「商品数据」完成：抓取 Temu 商品数据（支付件数、趋势等），支持时间区间筛选。目标动作：search、export、analyze；对象：item_code、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "goods_data",
+        "capability_id": "script:temu/goods_data"
+      },
+      "intent": {
+        "goal": "抓取 Temu 商品数据（支付件数、趋势等），支持时间区间筛选",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "new",
+        "time_range": "昨日",
+        "custom_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        }
+      },
+      "profile_summary": {
+        "profile_hash": "60793f3987b48797575535ebace40d71a494d60b0bf2a4bf721f87abf5710c02",
+        "purpose_summary": "抓取 Temu 商品数据（支付件数、趋势等），支持时间区间筛选",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/reviews",
+      "user_text": "请帮我用Temu 运营助手的「店铺评价」完成：抓取 Temu 店铺评价列表（评分/文字/时间/图片），支持中英文双语页面。目标动作：search、export、analyze；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "reviews",
+        "capability_id": "script:temu/reviews"
+      },
+      "intent": {
+        "goal": "抓取 Temu 店铺评价列表（评分/文字/时间/图片），支持中英文双语页面",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "new",
+        "shop_url": "__dry_run__shop_url"
+      },
+      "profile_summary": {
+        "profile_hash": "0e70e2683bf0e84c236442cd0bcbaa385e33453052da8bb798de2a7a140bbf3e",
+        "purpose_summary": "抓取 Temu 店铺评价列表（评分/文字/时间/图片），支持中英文双语页面",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "shop_url"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/aftersales",
+      "user_text": "请帮我用Temu 运营助手的「售后数据」完成：抓取 Temu 商家后台售后管理数据，支持多地区切换。目标动作：export、analyze；对象：spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "aftersales",
+        "capability_id": "script:temu/aftersales"
+      },
+      "intent": {
+        "goal": "抓取 Temu 商家后台售后管理数据，支持多地区切换",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "new",
+        "regions": []
+      },
+      "profile_summary": {
+        "profile_hash": "72aa5aa2f30f5b56af5824a0b6345cef49af8e0e5f42da4ced68d5f640888d5b",
+        "purpose_summary": "抓取 Temu 商家后台售后管理数据，支持多地区切换",
+        "supported_actions": [
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/evaluate_list",
+      "user_text": "请帮我用Temu 运营助手的「后台-商品评价」完成：抓取 Temu 后台「商品评价」列表数据，支持地区切换、评价时间快捷切换与自定义时间范围，并自动全量翻页。目标动作：search、export、analyze；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "evaluate_list",
+        "capability_id": "script:temu/evaluate_list"
+      },
+      "intent": {
+        "goal": "抓取 Temu 后台「商品评价」列表数据，支持地区切换、评价时间快捷切换与自定义时间范围，并自动全量翻页",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "regions": [],
+        "review_time_range": "近30天",
+        "custom_review_time_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        }
+      },
+      "profile_summary": {
+        "profile_hash": "a7b331eecd959fcc292c2fe5860653d05201193e4a626dbc83db79f5eecb1e0b",
+        "purpose_summary": "抓取 Temu 后台「商品评价」列表数据，支持地区切换、评价时间快捷切换与自定义时间范围，并自动全量翻页",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/goods_traffic_list",
+      "user_text": "请帮我用Temu 运营助手的「后台-商品流量-列表」完成：抓取 Temu 后台「商品流量 > 商品明细」列表数据，支持外层站点与页面筛选，并自动全量翻页。目标动作：search、export、analyze；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "goods_traffic_list",
+        "capability_id": "script:temu/goods_traffic_list"
+      },
+      "intent": {
+        "goal": "抓取 Temu 后台「商品流量 > 商品明细」列表数据，支持外层站点与页面筛选，并自动全量翻页",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "outer_sites": [],
+        "list_time_range": "昨日",
+        "quick_filter": "全部",
+        "product_id_type": "SPU",
+        "product_id_query": "__dry_run__product_id_query",
+        "goods_no_type": "SKC货号",
+        "goods_no_query": "__dry_run__goods_no_query",
+        "category_path": "__dry_run__category_path",
+        "product_name": "__dry_run__product_name"
+      },
+      "profile_summary": {
+        "profile_hash": "5e9c0c9c63bca3d8059260bb11ea357f25c3f4d705af891a913236b253372d46",
+        "purpose_summary": "抓取 Temu 后台「商品流量 > 商品明细」列表数据，支持外层站点与页面筛选，并自动全量翻页",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/bill_center",
+      "user_text": "请帮我用Temu 运营助手的「后台-对账中心」完成：导出 Temu 卖家中心「对账中心」账务/财务明细文件，支持自定义日期并自动下载四个明细文件。目标动作：search、download、export、analyze、generate；对象：spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "bill_center",
+        "capability_id": "script:temu/bill_center"
+      },
+      "intent": {
+        "goal": "导出 Temu 卖家中心「对账中心」账务/财务明细文件，支持自定义日期并自动下载四个明细文件",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "analyze",
+          "generate"
+        ],
+        "entities": [
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "bill_date_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        }
+      },
+      "profile_summary": {
+        "profile_hash": "343a66c1b0e227dae1901d039e82e122877e58f3a2b0016ef3c61f04991a80b9",
+        "purpose_summary": "导出 Temu 卖家中心「对账中心」账务/财务明细文件，支持自定义日期并自动下载四个明细文件",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "analyze",
+          "generate"
+        ],
+        "supported_entities": [
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "bill_date_range"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/activity_data",
+      "user_text": "请帮我用Temu 运营助手的「后台-活动数据」完成：抓取 Temu 后台「活动数据」列表数据，支持外层站点切换、活动类型/主题、SPU ID 与统计日期筛选，并自动全量翻页。目标动作：search、export、analyze；对象：item_code、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "activity_data",
+        "capability_id": "script:temu/activity_data"
+      },
+      "intent": {
+        "goal": "抓取 Temu 后台「活动数据」列表数据，支持外层站点切换、活动类型/主题、SPU ID 与统计日期筛选，并自动全量翻页",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "outer_sites": [],
+        "activity_type": "__dry_run__activity_type",
+        "activity_theme": "__dry_run__activity_theme",
+        "spu_id_query": "__dry_run__spu_id_query",
+        "stat_date_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        }
+      },
+      "profile_summary": {
+        "profile_hash": "1be232ca63eb25faf3b55af91e837ea8bff1fc9365daa9a8dbd6d119c5237287",
+        "purpose_summary": "抓取 Temu 后台「活动数据」列表数据，支持外层站点切换、活动类型/主题、SPU ID 与统计日期筛选，并自动全量翻页",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/mall_flux",
+      "user_text": "请帮我用Temu 运营助手的「【数据】后台-店铺流量」完成：抓取 Temu 后台「店铺流量」按日/周/月数据，支持外层站点切换、统计日期与粒度筛选，并自动全量翻页。目标动作：search、export、analyze；对象：spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "mall_flux",
+        "capability_id": "script:temu/mall_flux"
+      },
+      "intent": {
+        "goal": "抓取 Temu 后台「店铺流量」按日/周/月数据，支持外层站点切换、统计日期与粒度筛选，并自动全量翻页",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "outer_sites": [],
+        "stat_grain": "按日",
+        "stat_date_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        },
+        "stat_week": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        },
+        "stat_month": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        }
+      },
+      "profile_summary": {
+        "profile_hash": "cf9ef12489fd2d6d01cbca42ad9626302ba4372379750927159dfb3e897264a4",
+        "purpose_summary": "抓取 Temu 后台「店铺流量」按日/周/月数据，支持外层站点切换、统计日期与粒度筛选，并自动全量翻页",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/goods_traffic_detail",
+      "user_text": "请帮我用Temu 运营助手的「后台-商品流量-详情」完成：基于已导出的商品流量列表结果或 SPU 款号导入表，逐商品打开「查看详情」抽屉，按站点与日/周/月维度抓取详情数据并自动翻页。目标动作：search、export、analyze；对象：item_code、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "goods_traffic_detail",
+        "capability_id": "script:temu/goods_traffic_detail"
+      },
+      "intent": {
+        "goal": "基于已导出的商品流量列表结果或 SPU 款号导入表，逐商品打开「查看详情」抽屉，按站点与日/周/月维度抓取详情数据并自动翻页",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "list_result_file": "/tmp/crawshrimp-dry-run-list_result_file.xlsx",
+        "outer_sites": [],
+        "detail_sites": [],
+        "detail_time_range": "近7日",
+        "detail_grains": [],
+        "detail_page_size": "40",
+        "detail_full_paging": "yes"
+      },
+      "profile_summary": {
+        "profile_hash": "804e6172aac7b1c4defc551308072485000b06d8fe6ebcda183be3ea6fcd68f6",
+        "purpose_summary": "基于已导出的商品流量列表结果或 SPU 款号导入表，逐商品打开「查看详情」抽屉，按站点与日/周/月维度抓取详情数据并自动翻页",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "list_result_file"
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/tax_free_return_confirm",
+      "user_text": "请帮我用Temu 运营助手的「后台-保税仓退货」完成：抓取 Temu 卖家后台「保税仓退货 > 退货确认单」待确认与已确认列表，支持时间筛选与全量翻页。目标动作：search、export、analyze；对象：item_code、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "tax_free_return_confirm",
+        "capability_id": "script:temu/tax_free_return_confirm"
+      },
+      "intent": {
+        "goal": "抓取 Temu 卖家后台「保税仓退货 > 退货确认单」待确认与已确认列表，支持时间筛选与全量翻页",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "return_time_field": "发起确认时间",
+        "custom_return_time_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        }
+      },
+      "profile_summary": {
+        "profile_hash": "a54b658095ae102ed41b30455c3f05419b7641afc86c7bc992cda762d2b2b44d",
+        "purpose_summary": "抓取 Temu 卖家后台「保税仓退货 > 退货确认单」待确认与已确认列表，支持时间筛选与全量翻页",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/fund_limited_list",
+      "user_text": "请帮我用Temu 运营助手的「后台-资金限制」完成：抓取 Temu 卖家后台「资金限制」列表与限制详情，支持区域切换与详情弹窗采集。目标动作：search、export、analyze；对象：spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "fund_limited_list",
+        "capability_id": "script:temu/fund_limited_list"
+      },
+      "intent": {
+        "goal": "抓取 Temu 卖家后台「资金限制」列表与限制详情，支持区域切换与详情弹窗采集",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "regions": []
+      },
+      "profile_summary": {
+        "profile_hash": "2462e05ec7784c842065b42072e893bfbe82e1a6a070725cec0e59759125244d",
+        "purpose_summary": "抓取 Temu 卖家后台「资金限制」列表与限制详情，支持区域切换与详情弹窗采集",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/recommended_retail_price",
+      "user_text": "请帮我用Temu 运营助手的「后台-建议零售价爬取」完成：抓取 Temu 后台「建议零售价合规中心」四个状态 tab 的全量列表数据，支持区域切换与全量翻页。目标动作：search、export、analyze、generate；对象：item_code、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "recommended_retail_price",
+        "capability_id": "script:temu/recommended_retail_price"
+      },
+      "intent": {
+        "goal": "抓取 Temu 后台「建议零售价合规中心」四个状态 tab 的全量列表数据，支持区域切换与全量翻页",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze",
+          "generate"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "regions": []
+      },
+      "profile_summary": {
+        "profile_hash": "1b8c708abf13e7d182b57e465ac03ce066ce8aadb47ca9290eeaa6f38bf18226",
+        "purpose_summary": "抓取 Temu 后台「建议零售价合规中心」四个状态 tab 的全量列表数据，支持区域切换与全量翻页",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze",
+          "generate"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/qc_detail",
+      "user_text": "请帮我用Temu 运营助手的「后台-抽检结果明细」完成：抓取 Temu 卖家后台「抽检结果明细」列表与抽检记录弹窗明细，支持时间筛选与全量翻页。目标动作：search、export、analyze；对象：spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "qc_detail",
+        "capability_id": "script:temu/qc_detail"
+      },
+      "intent": {
+        "goal": "抓取 Temu 卖家后台「抽检结果明细」列表与抽检记录弹窗明细，支持时间筛选与全量翻页",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "qc_statuses": [
+          "抽检不合格"
+        ],
+        "custom_qc_time_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        }
+      },
+      "profile_summary": {
+        "profile_hash": "5170e0eaba61f261af1a4818d8d49c0f8ff7730de8e3c17adb318f0a2bf55cae",
+        "purpose_summary": "抓取 Temu 卖家后台「抽检结果明细」列表与抽检记录弹窗明细，支持时间筛选与全量翻页",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/recommended_retail_price_fill",
+      "user_text": "请帮我用Temu 运营助手的「后台-建议零售价填写」完成：预研 Temu 后台「建议零售价合规中心」批量导入与建议零售价填写流程，读取模板后仅做页面能力探查与导入预检查，不实际提交价格。目标动作：download、export、analyze；对象：item_code、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "recommended_retail_price_fill",
+        "capability_id": "script:temu/recommended_retail_price_fill"
+      },
+      "intent": {
+        "goal": "预研 Temu 后台「建议零售价合规中心」批量导入与建议零售价填写流程，读取模板后仅做页面能力探查与导入预检查，不实际提交价格",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "download",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "import_file": "/tmp/crawshrimp-dry-run-import_file.xlsx"
+      },
+      "profile_summary": {
+        "profile_hash": "8eb38606233707bde6963b9e25184d3c1012bf44add75b813aca89ad2039fead",
+        "purpose_summary": "预研 Temu 后台「建议零售价合规中心」批量导入与建议零售价填写流程，读取模板后仅做页面能力探查与导入预检查，不实际提交价格",
+        "supported_actions": [
+          "download",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "import_file"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/quality_dashboard",
+      "user_text": "请帮我用Temu 运营助手的「后台-商品品质分析」完成：抓取 Temu 后台「商品品质分析」品质分析/品质优化两个 tab 及全部品质分子 tab 的全量列表数据，支持区域切换与筛选继承。目标动作：search、export、analyze；对象：item_code、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "quality_dashboard",
+        "capability_id": "script:temu/quality_dashboard"
+      },
+      "intent": {
+        "goal": "抓取 Temu 后台「商品品质分析」品质分析/品质优化两个 tab 及全部品质分子 tab 的全量列表数据，支持区域切换与筛选继承",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "regions": []
+      },
+      "profile_summary": {
+        "profile_hash": "6fef806bdb0472fd408a7d5170ffddfaf7e03511690f99aa69ee4195f77d8522",
+        "purpose_summary": "抓取 Temu 后台「商品品质分析」品质分析/品质优化两个 tab 及全部品质分子 tab 的全量列表数据，支持区域切换与筛选继承",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/compliant_live_photos_label",
+      "user_text": "请帮我用Temu 运营助手的「商品实拍图洗唛合规」完成：批量处理 Temu 合规中心「商品实拍图」页的标签图上传，优先处理“避免影响商品发货入库”的异常款，并自动提交深度识别。。目标动作：search、download、export、upload、analyze；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "compliant_live_photos_label",
+        "capability_id": "script:temu/compliant_live_photos_label"
+      },
+      "intent": {
+        "goal": "批量处理 Temu 合规中心「商品实拍图」页的标签图上传，优先处理“避免影响商品发货入库”的异常款，并自动提交深度识别。",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "upload",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "max_products": 1,
+        "compensation_mode": "normal",
+        "retry_result_file": "/tmp/crawshrimp-dry-run-retry_result_file.xlsx",
+        "target_spus": "__dry_run__target_spus",
+        "goods_statuses": [
+          "在售中"
+        ],
+        "clothing_subject_label_images": [
+          "/tmp/crawshrimp-dry-run-clothing_subject_label_images.png"
+        ],
+        "clothing_package_label_images": [
+          "/tmp/crawshrimp-dry-run-clothing_package_label_images.png"
+        ],
+        "shoe_subject_label_images": [
+          "/tmp/crawshrimp-dry-run-shoe_subject_label_images.png"
+        ],
+        "shoe_package_label_images": [
+          "/tmp/crawshrimp-dry-run-shoe_package_label_images.png"
+        ]
+      },
+      "profile_summary": {
+        "profile_hash": "108de72473b0754191daedef1dcc1844168ac14b9b8cc3632284c08cc081cb31",
+        "purpose_summary": "批量处理 Temu 合规中心「商品实拍图」页的标签图上传，优先处理“避免影响商品发货入库”的异常款，并自动提交深度识别。",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "upload",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "temu/store_items",
+      "user_text": "请帮我用Temu 运营助手的「站点商品」完成：抓取 Temu 店铺商品列表（商品名/图片/角标/价格/评分/评价数/链接），自动加载全量。目标动作：search、export、analyze；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "temu",
+        "task_id": "store_items",
+        "capability_id": "script:temu/store_items"
+      },
+      "intent": {
+        "goal": "抓取 Temu 店铺商品列表（商品名/图片/角标/价格/评分/评价数/链接），自动加载全量",
+        "platforms": [
+          "temu",
+          "Temu 运营助手",
+          "temu-seller"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "new",
+        "shop_url": "__dry_run__shop_url"
+      },
+      "profile_summary": {
+        "profile_hash": "8fd238e254984cbe06b97e1155e0509cf73c7dd1b270e8da77fc63c688284d91",
+        "purpose_summary": "抓取 Temu 店铺商品列表（商品名/图片/角标/价格/评分/评价数/链接），自动加载全量",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "shop_url"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "shenhui-new-arrival/pdf_batch_screenshot",
+      "user_text": "请帮我用深绘上新助手的「PDF 批量截图」完成：批量选择本地 PDF 吊牌/水洗文件，截图并裁切为深绘可用的 yq 图片包。目标动作：search、export；对象：item_code、image_folder。",
+      "expected": {
+        "adapter_id": "shenhui-new-arrival",
+        "task_id": "pdf_batch_screenshot",
+        "capability_id": "script:shenhui-new-arrival/pdf_batch_screenshot"
+      },
+      "intent": {
+        "goal": "批量选择本地 PDF 吊牌/水洗文件，截图并裁切为深绘可用的 yq 图片包",
+        "platforms": [
+          "shenhui-new-arrival",
+          "深绘上新助手",
+          "yunpan",
+          "cloud-drive"
+        ],
+        "actions": [
+          "search",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "wash_pdf_files": "__dry_run__wash_pdf_files",
+        "tag_pdf_files": "__dry_run__tag_pdf_files",
+        "wash_crop_boxes": "[{\"x\":0.0892,\"y\":0.2084,\"width\":0.4189,\"height\":0.7546}]",
+        "tag_crop_boxes": "[{\"x\":0.0113,\"y\":0.2352,\"width\":0.1535,\"height\":0.5058}]",
+        "output_mode": "create_package",
+        "package_name": "__dry_run__package_name",
+        "export_folder": "/tmp/crawshrimp-dry-run-export_folder"
+      },
+      "profile_summary": {
+        "profile_hash": "fd300a098296e11f8352b163a57902ad307dca473c92f0327ebf69b028d67376",
+        "purpose_summary": "批量选择本地 PDF 吊牌/水洗文件，截图并裁切为深绘可用的 yq 图片包",
+        "supported_actions": [
+          "search",
+          "export"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "shenhui-new-arrival/prepare_upload_package",
+      "user_text": "请帮我用深绘上新助手的「整理深绘上新图包」完成：按款号从森马云盘两条路径定位匹配文件夹，下载文件夹内模特图和静物图，过滤 SOP 中不可用素材并打包为深绘待上传图包。目标动作：search、download、export、upload、generate；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "shenhui-new-arrival",
+        "task_id": "prepare_upload_package",
+        "capability_id": "script:shenhui-new-arrival/prepare_upload_package"
+      },
+      "intent": {
+        "goal": "按款号从森马云盘两条路径定位匹配文件夹，下载文件夹内模特图和静物图，过滤 SOP 中不可用素材并打包为深绘待上传图包",
+        "platforms": [
+          "shenhui-new-arrival",
+          "深绘上新助手",
+          "yunpan",
+          "cloud-drive"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "upload",
+          "generate"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "image_source_type": "all",
+        "still_cloud_path": "__dry_run__still_cloud_path",
+        "model_cloud_path": "__dry_run__model_cloud_path",
+        "item_codes": "__dry_run__item_codes",
+        "retry_failed_file": "/tmp/crawshrimp-dry-run-retry_failed_file.xlsx",
+        "duplicate_mode": "first_per_path",
+        "folder_scan_depth": 3,
+        "download_concurrency": 8,
+        "auto_zip_package": [],
+        "wash_crop_boxes": "[{\"x\":0.0892,\"y\":0.2084,\"width\":0.4189,\"height\":0.7546}]",
+        "tag_crop_boxes": "[{\"x\":0.0113,\"y\":0.2352,\"width\":0.1535,\"height\":0.5058}]",
+        "package_name": "__dry_run__package_name",
+        "export_folder": "/tmp/crawshrimp-dry-run-export_folder"
+      },
+      "profile_summary": {
+        "profile_hash": "52f2270b6678fc68f7ba38a8659d418a56a8f5b49ab064c68e7f90e7d03ffdf6",
+        "purpose_summary": "按款号从森马云盘两条路径定位匹配文件夹，下载文件夹内模特图和静物图，过滤 SOP 中不可用素材并打包为深绘待上传图包",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "upload",
+          "generate"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "still_cloud_path",
+          "model_cloud_path"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "shenhui-new-arrival/upload_to_deepdraw",
+      "user_text": "请帮我用深绘上新助手的「上传深绘图片包」完成：在深绘“产品素材 / 图片包上传”页按款号搜索产品，选择匹配行并批量上传款号命名的 ZIP 图片包；执行模式为真实上传时会直接提交。目标动作：search、download、export、upload；对象：item_code、image_folder、product。",
+      "expected": {
+        "adapter_id": "shenhui-new-arrival",
+        "task_id": "upload_to_deepdraw",
+        "capability_id": "script:shenhui-new-arrival/upload_to_deepdraw"
+      },
+      "intent": {
+        "goal": "在深绘“产品素材 / 图片包上传”页按款号搜索产品，选择匹配行并批量上传款号命名的 ZIP 图片包；执行模式为真实上传时会直接提交",
+        "platforms": [
+          "shenhui-new-arrival",
+          "深绘上新助手",
+          "yunpan",
+          "cloud-drive"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "upload"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "package_zip_paths": [
+          "/tmp/crawshrimp-dry-run-package_zip_paths.zip"
+        ],
+        "upload_mode": "dry_run",
+        "upload_poll_timeout_minutes": 20
+      },
+      "profile_summary": {
+        "profile_hash": "b2b9e0e99dd9e87ebf2c6cc7ed48fc67d69ae62bbbef5b4b7a5e5c330a229966",
+        "purpose_summary": "在深绘“产品素材 / 图片包上传”页按款号搜索产品，选择匹配行并批量上传款号命名的 ZIP 图片包；执行模式为真实上传时会直接提交",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "upload"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "product"
+        ],
+        "required_inputs": [
+          "package_zip_paths"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "amazon-ops-assistant/amazon_label_batch_process",
+      "user_text": "请帮我用亚马逊运营助手的「亚马逊标签批量处理」完成：读取 FNSKU-SKU-标签映射表和多页商品标签 PDF，逐页识别 FNSKU 后拆分并按标签名称输出单页 PDF。目标动作：search、export；对象：image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "amazon-ops-assistant",
+        "task_id": "amazon_label_batch_process",
+        "capability_id": "script:amazon-ops-assistant/amazon_label_batch_process"
+      },
+      "intent": {
+        "goal": "读取 FNSKU-SKU-标签映射表和多页商品标签 PDF，逐页识别 FNSKU 后拆分并按标签名称输出单页 PDF",
+        "platforms": [
+          "amazon-ops-assistant",
+          "亚马逊运营助手"
+        ],
+        "actions": [
+          "search",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mapping_file": "/tmp/crawshrimp-dry-run-mapping_file.xlsx",
+        "label_pdf": "__dry_run__label_pdf",
+        "output_mode": "folder_and_zip",
+        "package_name": "__dry_run__package_name",
+        "export_folder": "/tmp/crawshrimp-dry-run-export_folder"
+      },
+      "profile_summary": {
+        "profile_hash": "16b2d51753c6bc9415d076a521e0af8254d7ec81ada4077d4f08e6e798f525ca",
+        "purpose_summary": "读取 FNSKU-SKU-标签映射表和多页商品标签 PDF，逐页识别 FNSKU 后拆分并按标签名称输出单页 PDF",
+        "supported_actions": [
+          "search",
+          "export"
+        ],
+        "supported_entities": [
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "mapping_file",
+          "label_pdf"
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "amazon-ops-assistant/amazon_reviews_full_export",
+      "user_text": "请帮我用亚马逊运营助手的「Reviews全量抓取」完成：输入 Amazon 商品链接或 product-reviews 评论页链接，自动翻页抓取全部可见评价并导出 Excel。目标动作：search、export、analyze；对象：image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "amazon-ops-assistant",
+        "task_id": "amazon_reviews_full_export",
+        "capability_id": "script:amazon-ops-assistant/amazon_reviews_full_export"
+      },
+      "intent": {
+        "goal": "输入 Amazon 商品链接或 product-reviews 评论页链接，自动翻页抓取全部可见评价并导出 Excel",
+        "platforms": [
+          "amazon-ops-assistant",
+          "亚马逊运营助手"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "review_urls": "__dry_run__review_urls",
+        "fetch_mode": "quick_100",
+        "resume_reviews_file": "/tmp/crawshrimp-dry-run-resume_reviews_file.xlsx",
+        "max_pages_per_product": 500,
+        "click_min_delay_ms": 4200,
+        "click_max_delay_ms": 8800,
+        "item_min_delay_ms": 18000,
+        "item_max_delay_ms": 42000,
+        "dimension_min_delay_ms": 9000,
+        "dimension_max_delay_ms": 22000
+      },
+      "profile_summary": {
+        "profile_hash": "ee278060951881a012205a3a6de927aa4536b774871ca7127b985e667387b812",
+        "purpose_summary": "输入 Amazon 商品链接或 product-reviews 评论页链接，自动翻页抓取全部可见评价并导出 Excel",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "review_urls"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "tmall-ops-assistant/buyer_reviews",
+      "user_text": "请帮我用天猫运营助手的「买家评价抓取」完成：输入一个或多个天猫商品链接，抓取买家评价、评价时间、规格、图片和追评信息。目标动作：search、export、analyze；对象：image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "tmall-ops-assistant",
+        "task_id": "buyer_reviews",
+        "capability_id": "script:tmall-ops-assistant/buyer_reviews"
+      },
+      "intent": {
+        "goal": "输入一个或多个天猫商品链接，抓取买家评价、评价时间、规格、图片和追评信息",
+        "platforms": [
+          "tmall-ops-assistant",
+          "天猫运营助手",
+          "tmall",
+          "天猫"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "item_links": "__dry_run__item_links",
+        "page_size": "20",
+        "max_pages": 30
+      },
+      "profile_summary": {
+        "profile_hash": "9ed05dd0bdc646bf5faf57589e9fc36d277f3566898a3751b9bb336b80eb73cd",
+        "purpose_summary": "输入一个或多个天猫商品链接，抓取买家评价、评价时间、规格、图片和追评信息",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "item_links"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "tmall-ops-assistant/tmall_packaging_upload",
+      "user_text": "请帮我用天猫运营助手的「天猫包装图片上传」完成：上传款号与天猫商品 ID 对照表，从森马云盘按款号下载包装图包，按款号整理为 1:1 主图 / 3:4 主图 / 商品竖图 / 商详页；可选择仅下载图包，或完整提交发布并同步手机端详情。目标动作：search、download、export、upload；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "tmall-ops-assistant",
+        "task_id": "tmall_packaging_upload",
+        "capability_id": "script:tmall-ops-assistant/tmall_packaging_upload"
+      },
+      "intent": {
+        "goal": "上传款号与天猫商品 ID 对照表，从森马云盘按款号下载包装图包，按款号整理为 1:1 主图 / 3:4 主图 / 商品竖图 / 商详页；可选择仅下载图包，或完整提交发布并同步手机端详情",
+        "platforms": [
+          "tmall-ops-assistant",
+          "天猫运营助手",
+          "yunpan",
+          "cloud-drive",
+          "tmall",
+          "天猫"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "upload"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "new",
+        "execute_mode": "plan",
+        "input_file": "/tmp/crawshrimp-dry-run-input_file.xlsx",
+        "block_on_style_mismatch": false,
+        "cloud_path": "巴拉巴拉品牌事业部-市场系统//品牌视觉部/服饰包装组/巴拉服饰产品包装/01-产品包装/2026Q1/正春包装/鞋品/208126140007/",
+        "candidate_cloud_paths": "__dry_run__candidate_cloud_paths",
+        "folder_scan_depth": 3,
+        "export_folder": "/tmp/crawshrimp-dry-run-export_folder",
+        "package_name": "天猫包装图片包"
+      },
+      "profile_summary": {
+        "profile_hash": "e2582db486cfaa0ffd81f71f40d9f3f753bacafcbcc336fc9c10d8fccb0c9005",
+        "purpose_summary": "上传款号与天猫商品 ID 对照表，从森马云盘按款号下载包装图包，按款号整理为 1:1 主图 / 3:4 主图 / 商品竖图 / 商详页；可选择仅下载图包，或完整提交发布并同步手机端详情",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "upload"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "input_file",
+          "cloud_path"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "tmall-ops-assistant/tmall_ai_image_test_chain",
+      "user_text": "请帮我用天猫运营助手的「巴拉-AI测图全链路」完成：读取测图工作流与 AI 测图提示词库，按款号在森马云盘找原图，调用 1XM GPT-Image-2 生图，再上传到天猫素材中心、创建测图任务并可直接上线。目标动作：search、upload、generate；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "tmall-ops-assistant",
+        "task_id": "tmall_ai_image_test_chain",
+        "capability_id": "script:tmall-ops-assistant/tmall_ai_image_test_chain"
+      },
+      "intent": {
+        "goal": "读取测图工作流与 AI 测图提示词库，按款号在森马云盘找原图，调用 1XM GPT-Image-2 生图，再上传到天猫素材中心、创建测图任务并可直接上线",
+        "platforms": [
+          "tmall-ops-assistant",
+          "天猫运营助手",
+          "yunpan",
+          "cloud-drive",
+          "tmall",
+          "天猫"
+        ],
+        "actions": [
+          "search",
+          "upload",
+          "generate"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "new",
+        "execute_mode": "approval_then_create",
+        "workflow_file": "/tmp/crawshrimp-dry-run-workflow_file.xlsx",
+        "prompt_source": "local_excel",
+        "prompt_file": "/tmp/crawshrimp-dry-run-prompt_file.xlsx",
+        "cloud_prompt_library_id": "__dry_run__cloud_prompt_library_id",
+        "cloud_path": "巴拉营运BU-商品//巴拉货控/02 产品上新模块/2-2 巴拉产品上新/",
+        "output_dir": "/tmp/crawshrimp-dry-run-output_dir",
+        "allow_global_semir_fallback": false,
+        "model_id": "gpt-image-4k",
+        "ratio": "3:4",
+        "image_size": "1536x2048",
+        "output_format": "jpeg",
+        "quality": "auto",
+        "ai_image_count": 4,
+        "reference_mode": "main_only",
+        "generation_concurrency": 100,
+        "one_xm_key_tier": "4k",
+        "retry_attempts": 3,
+        "compensate_attempts": 2,
+        "poll_timeout_minutes": 12,
+        "approval_notify_channel": "dingtalk",
+        "approval_message_template": "天猫AI测图生图批次 {{batch_id}} 已完成，共 {{total_styles}} 款、{{total_ai_images}} 张 AI 图。\n请打开审批看板确认后创建测图任务：{{board_url}}"
+      },
+      "profile_summary": {
+        "profile_hash": "416cc4fdfcb4f848503aabbb454c49250fd51c4cb6808e4556a6c8d5cb88423b",
+        "purpose_summary": "读取测图工作流与 AI 测图提示词库，按款号在森马云盘找原图，调用 1XM GPT-Image-2 生图，再上传到天猫素材中心、创建测图任务并可直接上线",
+        "supported_actions": [
+          "search",
+          "upload",
+          "generate"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "workflow_file",
+          "prompt_file",
+          "cloud_prompt_library_id"
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "tmall-ops-assistant/tmall_material_test_data_export",
+      "user_text": "请帮我用天猫运营助手的「巴拉-AI测图数据抓取导出」完成：在天猫素材测试页通过页面 MTop API 查询测图任务，并按商品 ID 抓取/导出搜索测图数据；只读，不创建或上线任务。目标动作：search、download、export；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "tmall-ops-assistant",
+        "task_id": "tmall_material_test_data_export",
+        "capability_id": "script:tmall-ops-assistant/tmall_material_test_data_export"
+      },
+      "intent": {
+        "goal": "在天猫素材测试页通过页面 MTop API 查询测图任务，并按商品 ID 抓取/导出搜索测图数据；只读，不创建或上线任务",
+        "platforms": [
+          "tmall-ops-assistant",
+          "天猫运营助手",
+          "tmall",
+          "天猫"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "capture_scope": "full",
+        "input_file": "/tmp/crawshrimp-dry-run-input_file.xlsx",
+        "item_ids": "__dry_run__item_ids",
+        "output_dir": "/tmp/crawshrimp-dry-run-output_dir",
+        "sync_to_cloud": [],
+        "test_status": "1",
+        "statistic_type": "ACCUMULATE_30_DAYS",
+        "start_date": "__dry_run__start_date",
+        "end_date": "__dry_run__end_date",
+        "page_size": 20
+      },
+      "profile_summary": {
+        "profile_hash": "4749ff678a1328d05e5a294ab699fc446dd6928d9dfd9bdc74c937b2afe7e428",
+        "purpose_summary": "在天猫素材测试页通过页面 MTop API 查询测图任务，并按商品 ID 抓取/导出搜索测图数据；只读，不创建或上线任务",
+        "supported_actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "tiktok-ops-assistant/product_analytics",
+      "user_text": "请帮我用Tiktok 运营助手的「【数据】商品数据分析」完成：抓取 TikTok Shop Seller Center「商品数据分析」关键指标，默认继承页面统计日期，并汇总订单数、商品曝光次数、商品点击量同步到数仓。目标动作：search、export、analyze；对象：spreadsheet、product。",
+      "expected": {
+        "adapter_id": "tiktok-ops-assistant",
+        "task_id": "product_analytics",
+        "capability_id": "script:tiktok-ops-assistant/product_analytics"
+      },
+      "intent": {
+        "goal": "抓取 TikTok Shop Seller Center「商品数据分析」关键指标，默认继承页面统计日期，并汇总订单数、商品曝光次数、商品点击量同步到数仓",
+        "platforms": [
+          "tiktok-ops-assistant",
+          "Tiktok 运营助手"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "shop_regions": [],
+        "time_range": "page",
+        "date_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        }
+      },
+      "profile_summary": {
+        "profile_hash": "391657d8095edcc991061edbc9d47f68552f2c01514371fb75af01e3cfa9d670",
+        "purpose_summary": "抓取 TikTok Shop Seller Center「商品数据分析」关键指标，默认继承页面统计日期，并汇总订单数、商品曝光次数、商品点击量同步到数仓",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "tiktok-ops-assistant/product_management_export",
+      "user_text": "请帮我用Tiktok 运营助手的「商品管理导出」完成：导出 TikTok Shop Seller Center 商品管理列表字段，按商品状态 Tab 抓取，去除操作列，并将商品、SKU、价格、库存、表现和其他店铺信息拆列展示。目标动作：search、download、export、analyze；对象：image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "tiktok-ops-assistant",
+        "task_id": "product_management_export",
+        "capability_id": "script:tiktok-ops-assistant/product_management_export"
+      },
+      "intent": {
+        "goal": "导出 TikTok Shop Seller Center 商品管理列表字段，按商品状态 Tab 抓取，去除操作列，并将商品、SKU、价格、库存、表现和其他店铺信息拆列展示",
+        "platforms": [
+          "tiktok-ops-assistant",
+          "Tiktok 运营助手"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "shop_regions": [],
+        "product_statuses": [
+          "active",
+          "reviewing",
+          "violation",
+          "deactivate"
+        ],
+        "search_content": "__dry_run__search_content",
+        "category_id": "__dry_run__category_id",
+        "stock_filter": "low",
+        "lower_price": 1,
+        "upper_price": 1,
+        "page_size": "50",
+        "max_pages_per_status": 200
+      },
+      "profile_summary": {
+        "profile_hash": "23065a07a1eb6409edfbec94aaaea3688f4c0e4b12d37d1609a59cc3ebf76486",
+        "purpose_summary": "导出 TikTok Shop Seller Center 商品管理列表字段，按商品状态 Tab 抓取，去除操作列，并将商品、SKU、价格、库存、表现和其他店铺信息拆列展示",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "tiktok-ops-assistant/product_rating",
+      "user_text": "请帮我用Tiktok 运营助手的「商品评分抓取」完成：抓取 TikTok Shop Seller Center 商品评分列表，支持多区域和星级筛选，并导出评价原文、商品、订单、用户、回复和图片字段。目标动作：search、export、analyze；对象：image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "tiktok-ops-assistant",
+        "task_id": "product_rating",
+        "capability_id": "script:tiktok-ops-assistant/product_rating"
+      },
+      "intent": {
+        "goal": "抓取 TikTok Shop Seller Center 商品评分列表，支持多区域和星级筛选，并导出评价原文、商品、订单、用户、回复和图片字段",
+        "platforms": [
+          "tiktok-ops-assistant",
+          "Tiktok 运营助手"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "shop_regions": [],
+        "star_levels": [],
+        "page_size": "20",
+        "max_pages_per_region": 200
+      },
+      "profile_summary": {
+        "profile_hash": "af20d555613adccffc2670810ccd995c340f8b25a2f88f02046c618af51cb520",
+        "purpose_summary": "抓取 TikTok Shop Seller Center 商品评分列表，支持多区域和星级筛选，并导出评价原文、商品、订单、用户、回复和图片字段",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "tiktok-ops-assistant/creator_video_download",
+      "user_text": "请帮我用Tiktok 运营助手的「达人视频下载」完成：抓取联盟中心表现-视频列表字段，按视频 ID 获取播放地址，下载视频并导出下载结果表格。目标动作：search、download、export、analyze；对象：image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "tiktok-ops-assistant",
+        "task_id": "creator_video_download",
+        "capability_id": "script:tiktok-ops-assistant/creator_video_download"
+      },
+      "intent": {
+        "goal": "抓取联盟中心表现-视频列表字段，按视频 ID 获取播放地址，下载视频并导出下载结果表格",
+        "platforms": [
+          "tiktok-ops-assistant",
+          "Tiktok 运营助手"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "shop_regions": [],
+        "time_range": "page",
+        "date_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        },
+        "publish_date_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        },
+        "page_size": "20",
+        "max_pages_per_region": 50,
+        "download_concurrency": 2,
+        "product_id": "__dry_run__product_id",
+        "output_dir": "/tmp/crawshrimp-dry-run-output_dir",
+        "package_name": "__dry_run__package_name"
+      },
+      "profile_summary": {
+        "profile_hash": "45fc6fc661e38e643db011725ddff277b9607a5235272ff4ed02cea651c23ddf",
+        "purpose_summary": "抓取联盟中心表现-视频列表字段，按视频 ID 获取播放地址，下载视频并导出下载结果表格",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "jd/price_export",
+      "user_text": "请帮我用京东价格监控的「导出全店价格」完成：抓取店铺全部 SKU 的页面价和吊牌价，导出 Excel，支持自动翻页。目标动作：search、export；对象：spreadsheet、product。",
+      "expected": {
+        "adapter_id": "jd",
+        "task_id": "price_export",
+        "capability_id": "script:jd/price_export"
+      },
+      "intent": {
+        "goal": "抓取店铺全部 SKU 的页面价和吊牌价，导出 Excel，支持自动翻页",
+        "platforms": [
+          "jd",
+          "京东价格监控"
+        ],
+        "actions": [
+          "search",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "new",
+        "shop_url": "__dry_run__shop_url",
+        "page_size": "60"
+      },
+      "profile_summary": {
+        "profile_hash": "1a4f9d470f06ca788c717a9e33b809c65dc8ba922e3f5f0bf62916a5d6ed855c",
+        "purpose_summary": "抓取店铺全部 SKU 的页面价和吊牌价，导出 Excel，支持自动翻页",
+        "supported_actions": [
+          "search",
+          "export"
+        ],
+        "supported_entities": [
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [
+          "shop_url"
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "jd/price_check",
+      "user_text": "请帮我用京东价格监控的「破价巡检」完成：将当前价格与吊牌价对比，按阈值检测破价 SKU，触发钉钉通知。目标动作：search；对象：product。",
+      "expected": {
+        "adapter_id": "jd",
+        "task_id": "price_check",
+        "capability_id": "script:jd/price_check"
+      },
+      "intent": {
+        "goal": "将当前价格与吊牌价对比，按阈值检测破价 SKU，触发钉钉通知",
+        "platforms": [
+          "jd",
+          "京东价格监控"
+        ],
+        "actions": [
+          "search"
+        ],
+        "entities": [
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "new",
+        "shop_url": "__dry_run__shop_url",
+        "threshold": 50
+      },
+      "profile_summary": {
+        "profile_hash": "2815d240b54fd9f582996e4a86f02a92474ef5a0d028adf8ec3bede7596af010",
+        "purpose_summary": "将当前价格与吊牌价对比，按阈值检测破价 SKU，触发钉钉通知",
+        "supported_actions": [
+          "search"
+        ],
+        "supported_entities": [
+          "product"
+        ],
+        "required_inputs": [
+          "shop_url"
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "bala-ai-video-assistant/semir_video_material_prepare",
+      "user_text": "请帮我用巴拉 AI 视频助手的「森马云盘视频素材图下载」完成：按款号在森马云盘搜索并下载 AI 自制视频所需模拍图和商品细节图，优先最新已选/已写文件夹，默认输出本地图包不打 ZIP。目标动作：search、download、export、generate；对象：item_code、image_folder、product。",
+      "expected": {
+        "adapter_id": "bala-ai-video-assistant",
+        "task_id": "semir_video_material_prepare",
+        "capability_id": "script:bala-ai-video-assistant/semir_video_material_prepare"
+      },
+      "intent": {
+        "goal": "按款号在森马云盘搜索并下载 AI 自制视频所需模拍图和商品细节图，优先最新已选/已写文件夹，默认输出本地图包不打 ZIP",
+        "platforms": [
+          "bala-ai-video-assistant",
+          "巴拉 AI 视频助手",
+          "yunpan",
+          "cloud-drive"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "generate"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "cloud_path": "巴拉营运BU-商品//巴拉货控/02 产品上新模块/2-2 巴拉产品上新/",
+        "item_codes": "__dry_run__item_codes",
+        "folder_scan_depth": 2,
+        "duplicate_mode": "first_per_hash",
+        "download_concurrency": 8,
+        "max_image_mb": 20,
+        "package_name": "__dry_run__package_name",
+        "export_folder": "/tmp/crawshrimp-dry-run-export_folder"
+      },
+      "profile_summary": {
+        "profile_hash": "ee4db1002df677884d837a9dd35cf314c1c49116e5a07a61a3646f81845a5a35",
+        "purpose_summary": "按款号在森马云盘搜索并下载 AI 自制视频所需模拍图和商品细节图，优先最新已选/已写文件夹，默认输出本地图包不打 ZIP",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "generate"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "product"
+        ],
+        "required_inputs": [
+          "cloud_path",
+          "item_codes"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "bala-ai-video-assistant/bala_ai_face_background_generate",
+      "user_text": "请帮我用巴拉 AI 视频助手的「AI 换脸/换背景」完成：选择已下载的模拍素材图，匹配内置巴拉 AI 模特库，批量创建并可异步提交换脸与换背景 AI 生图任务。目标动作：search、download、export、generate；对象：image_folder。",
+      "expected": {
+        "adapter_id": "bala-ai-video-assistant",
+        "task_id": "bala_ai_face_background_generate",
+        "capability_id": "script:bala-ai-video-assistant/bala_ai_face_background_generate"
+      },
+      "intent": {
+        "goal": "选择已下载的模拍素材图，匹配内置巴拉 AI 模特库，批量创建并可异步提交换脸与换背景 AI 生图任务",
+        "platforms": [
+          "bala-ai-video-assistant",
+          "巴拉 AI 视频助手",
+          "yunpan",
+          "cloud-drive"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export",
+          "generate"
+        ],
+        "entities": [
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "source_images": [
+          "/tmp/crawshrimp-dry-run-source_images.png"
+        ],
+        "material_root": "/tmp/crawshrimp-dry-run-material_root",
+        "source_limit": 3,
+        "model_groups": [
+          "100女"
+        ],
+        "model_ref_ids": "__dry_run__model_ref_ids",
+        "models_per_group": 1,
+        "max_combinations": 12,
+        "background_prompt": "换成马尔代夫的海边",
+        "prompt_extra": "__dry_run__prompt_extra",
+        "generation_mode": "submit_async",
+        "model": "gpt-image-2",
+        "model_key_tier": "4k",
+        "image_size": "1536x2048",
+        "quality": "high",
+        "output_format": "png",
+        "output_dir": "/tmp/crawshrimp-dry-run-output_dir"
+      },
+      "profile_summary": {
+        "profile_hash": "16e6ad20d154095a4477fb68e5a6997b64e9e4c05933d6bad2544f17792ba258",
+        "purpose_summary": "选择已下载的模拍素材图，匹配内置巴拉 AI 模特库，批量创建并可异步提交换脸与换背景 AI 生图任务",
+        "supported_actions": [
+          "search",
+          "download",
+          "export",
+          "generate"
+        ],
+        "supported_entities": [
+          "image_folder"
+        ],
+        "required_inputs": [
+          "background_prompt"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "plm-ops-assistant/size_chart_downloader",
+      "user_text": "请帮我用PLM 运营助手的「尺码表下载器」完成：按款号批量定位尺寸表单，默认下载大货阶段尺码表，输出宽表和长表字段，支持多款号区分。。目标动作：search、download、export；对象：item_code、image_folder、product。",
+      "expected": {
+        "adapter_id": "plm-ops-assistant",
+        "task_id": "size_chart_downloader",
+        "capability_id": "script:plm-ops-assistant/size_chart_downloader"
+      },
+      "intent": {
+        "goal": "按款号批量定位尺寸表单，默认下载大货阶段尺码表，输出宽表和长表字段，支持多款号区分。",
+        "platforms": [
+          "plm-ops-assistant",
+          "PLM 运营助手"
+        ],
+        "actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "style_codes": "201326105103",
+        "stage": "大货",
+        "output_shape": "both",
+        "output_dir": "/tmp/crawshrimp-dry-run-output_dir"
+      },
+      "profile_summary": {
+        "profile_hash": "3030c8bad0033d1cb8434df789a5a4a82ecc1d6b272590379de8f33f61175c34",
+        "purpose_summary": "按款号批量定位尺寸表单，默认下载大货阶段尺码表，输出宽表和长表字段，支持多款号区分。",
+        "supported_actions": [
+          "search",
+          "download",
+          "export"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "product"
+        ],
+        "required_inputs": [
+          "style_codes"
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "shopee-webchat-bulk-reply/bulk_reply",
+      "user_text": "请帮我用Shopee 聊聊批量发信的「批量发信」完成：按 Excel 逐行搜索买家会话，并在 Shopee 聊聊中预演或发送消息。。目标动作：search、export；对象：item_code、spreadsheet。",
+      "expected": {
+        "adapter_id": "shopee-webchat-bulk-reply",
+        "task_id": "bulk_reply",
+        "capability_id": "script:shopee-webchat-bulk-reply/bulk_reply"
+      },
+      "intent": {
+        "goal": "按 Excel 逐行搜索买家会话，并在 Shopee 聊聊中预演或发送消息。",
+        "platforms": [
+          "shopee-webchat-bulk-reply",
+          "Shopee 聊聊批量发信"
+        ],
+        "actions": [
+          "search",
+          "export"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "run_mode": "preview",
+        "start_row": 1,
+        "end_row": 1,
+        "batch_size": 200,
+        "input_file": "/tmp/crawshrimp-dry-run-input_file.xlsx"
+      },
+      "profile_summary": {
+        "profile_hash": "d05ab97ad6c6f63aaa29aeab06fea3ae96ac107e757ab38706cb17775a58bbf9",
+        "purpose_summary": "按 Excel 逐行搜索买家会话，并在 Shopee 聊聊中预演或发送消息。",
+        "supported_actions": [
+          "search",
+          "export"
+        ],
+        "supported_entities": [
+          "item_code",
+          "spreadsheet"
+        ],
+        "required_inputs": [
+          "input_file"
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "shein-helper/product_feedback",
+      "user_text": "请帮我用Shein 运营助手的「商品评价」完成：抓取 SHEIN 全球商家中心商品评价列表，继承当前页面筛选并自动全量翻页导出。目标动作：search、export、analyze；对象：item_code、image_folder、spreadsheet、product。",
+      "expected": {
+        "adapter_id": "shein-helper",
+        "task_id": "product_feedback",
+        "capability_id": "script:shein-helper/product_feedback"
+      },
+      "intent": {
+        "goal": "抓取 SHEIN 全球商家中心商品评价列表，继承当前页面筛选并自动全量翻页导出",
+        "platforms": [
+          "shein-helper",
+          "Shein 运营助手"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "spreadsheet",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "review_date_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        },
+        "filter_skc": "__dry_run__filter_skc",
+        "filter_comment_id": "__dry_run__filter_comment_id",
+        "filter_star": "1"
+      },
+      "profile_summary": {
+        "profile_hash": "4adc378d78a4e1765de23531c8bf61b86bc10014bd6a009bf01f262fb45e6d82",
+        "purpose_summary": "抓取 SHEIN 全球商家中心商品评价列表，继承当前页面筛选并自动全量翻页导出",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "spreadsheet",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "shein-helper/merchandise_details",
+      "user_text": "请帮我用Shein 运营助手的「商品分析-商品明细」完成：抓取 SHEIN 全球商家中心商品分析-商品明细列表，继承当前页面筛选并自动全量翻页导出。目标动作：search、export、analyze；对象：item_code、product。",
+      "expected": {
+        "adapter_id": "shein-helper",
+        "task_id": "merchandise_details",
+        "capability_id": "script:shein-helper/merchandise_details"
+      },
+      "intent": {
+        "goal": "抓取 SHEIN 全球商家中心商品分析-商品明细列表，继承当前页面筛选并自动全量翻页导出",
+        "platforms": [
+          "shein-helper",
+          "Shein 运营助手"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "dimension_scope": "current",
+        "time_mode": "current",
+        "custom_date_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        },
+        "country_site": "__dry_run__country_site",
+        "filter_skc": "__dry_run__filter_skc",
+        "filter_spu": "__dry_run__filter_spu",
+        "onsale_flag": "1",
+        "sale_flag": "1",
+        "listing_date_range": {
+          "start": "2026-01-01",
+          "end": "2026-01-07"
+        },
+        "new_goods_tag": [],
+        "layer_nm": [],
+        "total_quality_level": []
+      },
+      "profile_summary": {
+        "profile_hash": "266e1cb90fd070a4048a548c346a2fa0eb306b16d1edc6d6ff38d9991a33b185",
+        "purpose_summary": "抓取 SHEIN 全球商家中心商品分析-商品明细列表，继承当前页面筛选并自动全量翻页导出",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "shein-helper/commodity_quality",
+      "user_text": "请帮我用Shein 运营助手的「商品质量」完成：抓取 SHEIN 全球商家中心商品质量列表及客退详情明细，继承当前页面筛选并自动全量翻页导出。目标动作：search、export、analyze；对象：item_code、image_folder、product。",
+      "expected": {
+        "adapter_id": "shein-helper",
+        "task_id": "commodity_quality",
+        "capability_id": "script:shein-helper/commodity_quality"
+      },
+      "intent": {
+        "goal": "抓取 SHEIN 全球商家中心商品质量列表及客退详情明细，继承当前页面筛选并自动全量翻页导出",
+        "platforms": [
+          "shein-helper",
+          "Shein 运营助手"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "filter_skc": "__dry_run__filter_skc",
+        "filter_spu": "__dry_run__filter_spu"
+      },
+      "profile_summary": {
+        "profile_hash": "571760b8a86424b98ff08675156ca596c39be87fb2c1df8e375a4259b2701c05",
+        "purpose_summary": "抓取 SHEIN 全球商家中心商品质量列表及客退详情明细，继承当前页面筛选并自动全量翻页导出",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "shein-helper/store_search_products",
+      "user_text": "请帮我用Shein 运营助手的「公网搜索结果商品导出」完成：抓取 SHEIN 公网站点搜索/店铺结果页商品，并逐个进入商详页获取 SKC 真实价格后导出。目标动作：search、export、analyze；对象：item_code、image_folder、product。",
+      "expected": {
+        "adapter_id": "shein-helper",
+        "task_id": "store_search_products",
+        "capability_id": "script:shein-helper/store_search_products"
+      },
+      "intent": {
+        "goal": "抓取 SHEIN 公网站点搜索/店铺结果页商品，并逐个进入商详页获取 SKC 真实价格后导出",
+        "platforms": [
+          "shein-helper",
+          "Shein 运营助手"
+        ],
+        "actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "entities": [
+          {
+            "type": "item_code",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "image_folder",
+            "values": [],
+            "confidence": 0.8
+          },
+          {
+            "type": "product",
+            "values": [],
+            "confidence": 0.8
+          }
+        ],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ],
+        "missing_inputs": []
+      },
+      "dry_run_params": {
+        "mode": "current",
+        "search_url": "https://us.shein.com/Store/dian-pu-xuan-pin-7859875567-sc-102146671.html?adp=&child_cat_id=2057&force_send_adp=1&fromPageType=store&recommend_context_params=%7B%22select_id%22%3A%22102146671%22%2C%22sc_url_id%22%3A%22102146671%22%2C%22service_type%22%3A6%7D&recommend_page_type=storeSelectListPageRec&src_identifier=si%3D7859875567%60fc%3DKids%60sc%3DKids%20Shoes%60tc%3DAll%20Items%60ps%3D1_4_1%60jc%3DitemPicking_2057&src_module=storeCat&src_tab_page_id=page_store1777019784211&st=7859875567&store_code=7859875567",
+        "max_products": 0,
+        "max_list_pages": 4,
+        "max_scroll_rounds": 8,
+        "detail_delay_ms": 2600,
+        "retry_cooldown_ms": 12000,
+        "max_detail_retries": 2,
+        "captcha_wait_ms": 5000,
+        "max_verification_wait_rounds": 12
+      },
+      "profile_summary": {
+        "profile_hash": "89d28ff5dc073988357bb2026546a14b2a28dc96fae744e1c136fe1c99dd0692",
+        "purpose_summary": "抓取 SHEIN 公网站点搜索/店铺结果页商品，并逐个进入商详页获取 SKC 真实价格后导出",
+        "supported_actions": [
+          "search",
+          "export",
+          "analyze"
+        ],
+        "supported_entities": [
+          "item_code",
+          "image_folder",
+          "product"
+        ],
+        "required_inputs": [],
+        "outputs": [
+          {
+            "type": "file_folder",
+            "delivery": [
+              "chat_attachment",
+              "local_path"
+            ]
+          },
+          {
+            "type": "spreadsheet",
+            "delivery": [
+              "chat_attachment",
+              "data_tool"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -2,6 +2,7 @@ export const BROWSER_WORKSPACE_PREFS_KEY = 'crawshrimp.browserWorkspace.v1'
 export const DEFAULT_LEFT_PANE_PERCENT = 39
 export const MIN_LEFT_PANE_PERCENT = 32
 export const MAX_LEFT_PANE_PERCENT = 55
+const TAKEOVER_REASONS = new Set(['file_chooser', 'os_permission', 'captcha', 'complex_ime', 'site_blocked'])
 
 export function stateWithRuns(...bindingIds) {
   const runs = bindingIds.map((bindingId, index) => ({
@@ -110,10 +111,48 @@ export function normalizeBrowserBindings(bindings = []) {
     copyPublicBindingField(publicBinding, binding, 'viewport')
     copyPublicBindingField(publicBinding, binding, 'thumbnailUrl')
     copyPublicBindingField(publicBinding, binding, 'devFixture')
+    const sessionId = firstNonEmptyString(binding.session_id, binding.sessionId)
+    if (sessionId) publicBinding.session_id = sessionId.slice(0, 200)
+    const takeoverReason = firstNonEmptyString(binding.takeover_reason, binding.takeoverReason)
+    if (TAKEOVER_REASONS.has(takeoverReason)) publicBinding.takeover_reason = takeoverReason
     normalized.push(publicBinding)
     if (normalized.length >= 2) break
   }
   return normalized
+}
+
+export function extractBrowserBindingsFromSessions(sessions = {}) {
+  const bindings = []
+  for (const [sessionKey, sessionValue] of Object.entries(sessions || {})) {
+    const session = sessionValue && typeof sessionValue === 'object' ? sessionValue : {}
+    const sessionId = firstNonEmptyString(session.sessionId, session.session_id, sessionKey)
+    const failureBindingId = publicBindingId(session.runFailure || {})
+    const takeoverReason = firstNonEmptyString(session.runFailure?.takeover_reason, session.runFailure?.takeoverReason)
+    const candidates = [
+      session.browser_binding_id,
+      session.browserBindingId,
+      session.pendingApproval?.browser_binding_id,
+      session.pendingApproval?.browserBindingId,
+    ]
+    for (const id of candidates) {
+      const safeId = String(id || '').trim()
+      if (!safeId || bindings.some(binding => binding.browser_binding_id === safeId)) continue
+      const binding = {
+        browser_binding_id: safeId,
+        session_id: sessionId,
+        title: session.title || '智能体浏览器任务',
+        status: session.runStatus || 'running',
+        state: 'bound',
+        watchable: true,
+      }
+      if ((!failureBindingId || failureBindingId === safeId) && TAKEOVER_REASONS.has(takeoverReason)) {
+        binding.takeover_reason = takeoverReason
+      }
+      bindings.push(binding)
+      if (bindings.length >= 2) return bindings
+    }
+  }
+  return bindings
 }
 
 function copyPublicBindingField(target, source, field) {

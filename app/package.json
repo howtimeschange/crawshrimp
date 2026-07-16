@@ -13,7 +13,7 @@
     "build:win": "vite build && node scripts/build-agent-worker.mjs && node scripts/run-electron-builder.js --win --publish=never",
     "vite:build": "vite build",
     "screencast:spike": "node scripts/screencast-spike.js --cdp http://127.0.0.1:9222 --duration 600000 --slow-consumer 120",
-    "test": "node --test src/*.test.js src/renderer/utils/*.test.js scripts/*.test.js agent-worker/test/*.test.mjs",
+    "test": "node --test src/*.test.js src/renderer/utils/*.test.js src/renderer/components/*.test.js scripts/*.test.js agent-worker/test/*.test.mjs agent-worker/src/*.test.mjs",
     "test:update-artifacts": "node --test scripts/validate-update-artifacts.test.js",
     "agent-worker:build": "node scripts/build-agent-worker.mjs"
   },
@@ -27,7 +27,8 @@
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
     "tldraw": "^5.2.3",
-    "undici": "7.28.0"
+    "undici": "7.28.0",
+    "ws": "^8.21.0"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^6.0.7",

@@ -110,6 +110,40 @@ class AgentScriptCatalogTests(unittest.TestCase):
             found = {(item["adapter_id"], item["task_id"]) for item in result["results"]}
             self.assertTrue(found)
 
+    def test_search_top_hits_include_compact_capability_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AgentStore(Path(tmp) / "agent.db")
+            session = store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+            scripts = ScriptCapabilities(
+                store,
+                catalog_provider=adapter_loader.scan_all,
+                execution_snapshot_provider=lambda adapter, task: scripts_module.capture_installed_task_execution_snapshot(adapter, task),
+            )
+            result = scripts.search(session["session_id"], "森马云盘 下载 款号")
+            semir = next(
+                item
+                for item in result["top_hits"]
+                if item["adapter_id"] == "semir-cloud-drive" and item["task_id"] == "batch_image_download"
+            )
+
+            self.assertIn("capability_profile", semir)
+            self.assertIn("purpose_summary", semir["capability_profile"])
+            self.assertIn("download", semir["capability_profile"]["supported_actions"])
+            self.assertNotIn("raw_source", semir["capability_profile"])
+
+    def test_inspect_returns_full_safe_capability_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AgentStore(Path(tmp) / "agent.db")
+            session = store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+            scripts = ScriptCapabilities(store, catalog_provider=adapter_loader.scan_all)
+            search = scripts.search(session["session_id"], "semir-cloud-drive batch_image_download")
+            inspected = scripts.inspect(session["session_id"], search["search_token"], "semir-cloud-drive", "batch_image_download")
+
+            self.assertIn("capability_profile", inspected)
+            self.assertIn("profile_hash", inspected)
+            self.assertIn("download_urls", inspected["capability_profile"]["runtime_actions"])
+            self.assertNotIn("/Users/", str(inspected["capability_profile"]))
+
     def test_natural_language_search_ranks_temu_goods_data(self):
         haystack = (
             "temu Temu 运营助手 goods_data goods data 商品数据 "
@@ -131,6 +165,24 @@ class AgentScriptCatalogTests(unittest.TestCase):
             # goods_data should rank at or near the top for this query
             top = keys[:5]
             self.assertIn(("temu", "goods_data"), top)
+
+    def test_explicit_platform_and_action_queries_keep_expected_capability_in_top_hits(self):
+        scenarios = [
+            ("MOP 云盘下载文件夹", ("mop-ops-assistant", "cloud_folder_download")),
+            ("唯品会导出商品数据", ("vipshop-ops-assistant", "light_supply_goods_report")),
+            ("抖音下载商品数据", ("tiktok-ops-assistant", "product_management_export")),
+            ("用森马云盘批量下载商品图", ("semir-cloud-drive", "batch_image_download")),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AgentStore(Path(tmp) / "agent.db")
+            session = store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+            scripts = ScriptCapabilities(store, catalog_provider=adapter_loader.scan_all)
+
+            for query, expected in scenarios:
+                with self.subTest(query=query):
+                    result = scripts.search(session["session_id"], query, limit=12)
+                    keys = [(item["adapter_id"], item["task_id"]) for item in result["top_hits"]]
+                    self.assertIn(expected, keys)
 
     def test_l0_every_catalog_task_is_inspectable(self):
         """L0: full empty-search coverage + inspect each task via precise query.
@@ -167,6 +219,8 @@ class AgentScriptCatalogTests(unittest.TestCase):
                     continue
                 if not inspected.get("capability_ref"):
                     failures.append(f"{row['adapter_id']}:{row['task_id']}: missing capability_ref")
+                if not inspected.get("capability_profile"):
+                    failures.append(f"{row['adapter_id']}:{row['task_id']}: missing capability_profile")
             self.assertEqual(failures, [], "L0 inspect failures:\n" + "\n".join(failures[:20]))
 
 

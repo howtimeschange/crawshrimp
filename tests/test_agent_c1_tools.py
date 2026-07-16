@@ -821,6 +821,34 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("ws://", persisted["error"])
         self.assertNotIn("/Users/", persisted["error"])
 
+    async def test_scripts_run_captcha_emits_allowlisted_takeover_reason(self):
+        ref = await self._capability_ref("captcha")
+        self.bridge.terminal_by_run["temu::goods_data"] = {
+            "status": "error",
+            "terminal": True,
+            "success": False,
+            "error": "captcha at ws://127.0.0.1:9222/private /Users/example/secret",
+            "phase": "captcha",
+            "browser_binding_id": "binding-captcha",
+            "takeover_reason": "arbitrary-private-value",
+        }
+
+        with self.assertRaisesRegex(RuntimeError, "人工验证"):
+            await self._approved_script_run(
+                "call-run-captcha",
+                "idem-run-captcha",
+                ref,
+                {"time_range": "近7日"},
+            )
+
+        event = next(
+            item for item in self.service.list_events(self.turn["turn_id"])
+            if item["type"] == "run_failed"
+        )
+        self.assertEqual(event["payload"]["takeover_reason"], "captcha")
+        self.assertEqual(event["payload"]["can_request_control"], True)
+        self.assertNotIn("arbitrary-private-value", json.dumps(event, ensure_ascii=False))
+
     async def test_runtime_bridge_terminal_error_maps_known_phase_without_raw_details(self):
         bridge = api_server.AgentRuntimeBridge()
         raw_error = "页面未加载或未登录，请先打开 Temu 商品数据页面 ws://127.0.0.1:9222/private /Users/example/secret"

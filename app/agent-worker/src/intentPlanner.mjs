@@ -67,9 +67,13 @@ function extractParams(text) {
 }
 
 function classifyPlatform(text) {
-  if (/(森马云盘|semir|fmp\.semirapp|云盘)/i.test(text)) return ['semir-cloud-drive']
-  if (/(temu|特穆|商品数据|商品流量)/i.test(text)) return ['temu']
-  return []
+  const platforms = []
+  if (/\bmop\b/i.test(text)) platforms.push('mop-ops-assistant')
+  if (/(唯品会|vipshop)/i.test(text)) platforms.push('vipshop-ops-assistant')
+  if (/(抖音|tiktok|tik\s*tok)/i.test(text)) platforms.push('tiktok-ops-assistant')
+  if (/(森马云盘|森马|semir|fmp\.semirapp)/i.test(text)) platforms.push('semir-cloud-drive')
+  if (/(temu|特穆)/i.test(text)) platforms.push('temu')
+  return unique(platforms)
 }
 
 function classifyActions(text) {
@@ -77,6 +81,8 @@ function classifyActions(text) {
   if (/(搜索|检索|查找|找款号|找款|查询|search)/i.test(text)) actions.push('search')
   if (/(下载|打包|保存|download)/i.test(text)) actions.push('download')
   if (/(导出|export|报表|excel|xlsx)/i.test(text)) actions.push('export')
+  if (/(上传|发布|upload|publish)/i.test(text)) actions.push('upload')
+  if (/(生图|生成图片|生成图像|ai\s*generate)/i.test(text)) actions.push('generate')
   if (/(分析|汇总|报告|诊断)/i.test(text)) actions.push('analyze')
   return unique(actions)
 }
@@ -86,6 +92,10 @@ function buildGoal(platforms, actions) {
   if (platforms.includes('temu') && actions.includes('export')) return '导出 Temu 商品数据'
   if (actions.includes('analyze')) return '分析脚本结果文件'
   return actions.length ? '执行用户描述的运营自动化任务' : '澄清款号的目标操作'
+}
+
+function negatesExecution(text) {
+  return /(?:不要|别|不必|不用|无需|不再|不)\s*(?:继续|执行|开始|运行)/.test(String(text || ''))
 }
 
 export function parseTaskIntent(messages, options = {}) {
@@ -129,6 +139,9 @@ export function parseTaskIntent(messages, options = {}) {
   const entities = []
   if (itemCodes.length) entities.push({ type: 'item_code', values: itemCodes, confidence: 0.9 })
   if (folderTargets.length) entities.push({ type: 'folder_name', values: folderTargets, confidence: 0.8 })
+  if (/(商品图|图片|图像|文件夹|目录|云盘)/i.test(text)) entities.push({ type: 'image_folder', values: [], confidence: 0.7 })
+  if (/(商品|产品|\bsku\b)/i.test(text)) entities.push({ type: 'product', values: [], confidence: 0.7 })
+  if (/(excel|xlsx|csv|表格|报表)/i.test(text)) entities.push({ type: 'spreadsheet', values: [], confidence: 0.7 })
 
   return {
     intent_id: turnId ? `intent-${turnId}` : '',
@@ -157,6 +170,7 @@ export function parseContinuationDecision(text, pendingIntent = {}) {
   const source = String(text || '')
   const state = String(pendingIntent?.state || '')
   if (!state) return { action: 'new_intent', reason: 'no pending intent' }
+  if (negatesExecution(source)) return { action: 'decide_approval', decision: 'reject', reason: 'user negated pending execution' }
   if (/(取消|拒绝|不要了|停止)/.test(source)) return { action: 'decide_approval', decision: 'reject', reason: 'user rejected pending intent' }
   const params = extractParams(source)
   const itemCodes = extractItemCodes(source)

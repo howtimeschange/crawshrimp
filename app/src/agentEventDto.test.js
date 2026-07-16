@@ -87,6 +87,40 @@ test('known renderer events preserve public text status progress and tool fields
   assertNoForbiddenPublicFields(result)
 })
 
+test('run_failed keeps only the fixed public takeover contract', () => {
+  const result = normalizeAgentEventForRenderer({
+    event_id: 'evt-run-failed',
+    type: 'run_failed',
+    payload: {
+      run_ref: 'runref-public',
+      browser_binding_id: 'bb-public',
+      code: 'user_verification_required',
+      message: '页面需要人工验证。',
+      can_request_control: true,
+      takeover_reason: 'captcha',
+      phase: 'captcha-private',
+      internal: { url: 'ws://127.0.0.1:9222/private' },
+      target_id: 'target-private',
+      profile_path: '/Users/example/private',
+    },
+  })
+
+  assert.deepEqual(result.payload, {
+    run_ref: 'runref-public',
+    browser_binding_id: 'bb-public',
+    code: 'user_verification_required',
+    message: '页面需要人工验证。',
+    can_request_control: true,
+    takeover_reason: 'captcha',
+  })
+
+  const invalid = normalizeAgentEventForRenderer({
+    type: 'run_failed',
+    payload: { message: 'failed', takeover_reason: 'arbitrary-private-value' },
+  })
+  assert.equal(invalid.payload.takeover_reason, undefined)
+})
+
 test('unknown renderer events recursively remove forbidden and non cloneable fields without throwing', () => {
   const cyclic = { label: 'cyclic-public' }
   cyclic.self = cyclic

@@ -11,32 +11,35 @@ function read(relativePath) {
   return fs.readFileSync(path.join(root, relativePath), 'utf8')
 }
 
-test('main exposes watch IPC only through secure trusted handlers', () => {
+function secureHandlerSource(source, channel) {
+  const marker = `secureHandle('${channel}'`
+  const start = source.indexOf(marker)
+  assert.notEqual(start, -1, `${channel} handler should exist`)
+  const end = source.indexOf('\nsecureHandle(', start + marker.length)
+  return source.slice(start, end === -1 ? source.length : end)
+}
+
+test('main exposes the native embedded browser only through a binding-scoped secure handler', () => {
   const source = read('app/src/main.js')
-  assert.match(source, /secureHandle\('browser:start-watch'/)
-  assert.match(source, /secureHandle\('browser:stop-watch'/)
-  assert.match(source, /secureHandle\('browser:open-real-window'/)
-  assert.match(source, /MessageChannelMain/)
-  assert.match(source, /senderFrame\.postMessage\('browser:watch-port'/)
-  assert.match(source, /render-process-gone/)
-  assert.match(source, /did-navigate/)
-  assert.match(source, /browserMediaManager\.stopAll\(\)[\s\S]*stopManagedChromeFromState/)
-  assert.match(source, /secureHandle\('browser:open-real-window', async \(event, bindingId\) => \{[\s\S]{0,120}browserMediaManager\.assertTrusted\(event\.senderFrame\)/)
-  assert.doesNotMatch(source, /browserMediaManager\.beginHandoff\(/)
-  assert.doesNotMatch(source, /browserMediaManager\.consumeHandoffLease\(/)
-  assert.doesNotMatch(source, /browserMediaManager\.clearHandoffLease\(/)
-  assert.match(source, /real-window-handoff/)
-  assert.match(source, /Target\.activateTarget/)
-  assert.match(source, /Page\.bringToFront/)
-  assert.match(source, /activateExactBrowserBindingTarget\(bootstrap\)[\s\S]{0,240}browserMediaManager\.stopMatchingActiveWatch\(safeBindingId, event\.senderFrame\)/)
-  assert.doesNotMatch(source, /browser:open-real-window'[\s\S]{0,900}launchChrome\(''\)/)
+  const handler = secureHandlerSource(source, 'browser:set-embedded-view')
+  assert.match(source, /WebContentsView/)
+  assert.match(source, /EmbeddedBrowserRuntime/)
+  assert.match(handler, /media-bootstrap/)
+  assert.match(handler, /bootstrap\.target_id/)
+  assert.match(handler, /embeddedBrowserRuntime\.showBinding/)
+  assert.match(handler, /event\.senderFrame/)
+  assert.doesNotMatch(handler, /payload\.target|bounds\.target|rendererTarget/)
+  assert.match(source, /startBrowserRuntime:\s*startEmbeddedBrowserRuntime/)
+  assert.match(source, /registerBrowserRuntime:\s*registerEmbeddedBrowserRuntime/)
+  assert.doesNotMatch(source, /startChrome:\s*startChromeOnLaunch/)
 })
 
-test('preload exposes safe watch controls and port subscription without arbitrary CDP', () => {
+test('preload exposes native view bounds without arbitrary CDP or Screencast transport', () => {
   const source = read('app/src/preload.js')
-  assert.match(source, /startBrowserWatch:/)
-  assert.match(source, /stopBrowserWatch:/)
-  assert.match(source, /onBrowserWatchPort:/)
+  assert.match(source, /setEmbeddedBrowserView:/)
+  assert.doesNotMatch(source, /startBrowserWatch:/)
+  assert.doesNotMatch(source, /stopBrowserWatch:/)
+  assert.doesNotMatch(source, /onBrowserWatchPort:/)
   assert.doesNotMatch(source, /webSocketDebuggerUrl|browser_ws_url|cdp_base_url|target_id|Page\.|Runtime\./)
 })
 

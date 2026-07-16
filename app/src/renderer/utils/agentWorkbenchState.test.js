@@ -115,6 +115,7 @@ test('run_failed stores only public retry state and keeps the browser binding fo
         code: 'target_not_ready',
         message: '页面未加载或未登录，请在抓虾内完成登录后重试。',
         can_request_control: true,
+        takeover_reason: 'captcha',
         phase: 'ensure_target',
         error: 'ws://127.0.0.1:9222/private /Users/example/secret',
       },
@@ -128,6 +129,7 @@ test('run_failed stores only public retry state and keeps the browser binding fo
     message: '页面未加载或未登录，请在抓虾内完成登录后重试。',
     can_request_control: true,
     browser_binding_id: 'bb-public',
+    takeover_reason: 'captcha',
   })
   assert.doesNotMatch(JSON.stringify(state.sessions[state.selectedSessionId].runFailure), /ws:|\/Users\//)
 })

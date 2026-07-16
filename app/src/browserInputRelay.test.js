@@ -5,8 +5,12 @@ const test = require('node:test')
 
 const { BrowserInputRelay, mapCssPointToCdp } = require('./browserInputRelay')
 
+const senderRoutingIds = new Map()
+
 function sender(id) {
-  return { id, isDestroyed: () => false }
+  if (!senderRoutingIds.has(id)) senderRoutingIds.set(id, senderRoutingIds.size + 1)
+  const routingId = senderRoutingIds.get(id)
+  return { id, processId: 1, routingId, frameTreeNodeId: routingId + 1000, isDestroyed: () => false }
 }
 
 function makeMediaManager() {
@@ -121,6 +125,31 @@ test('relays only authorized leased mouse input without exposing target connecti
   ]])
 })
 
+test('relays wheel input through CDP dispatchMouseEvent mouseWheel', async () => {
+  const { relay, authorizations } = makeRelay()
+  const owner = sender('window-owner')
+  const lease = await relay.requestControl({ bindingId: 'bb-owned', sessionId: 'session-owner', windowId: 'window-owner' }, owner)
+
+  await relay.sendInput(lease.lease_id, {
+    type: 'wheel',
+    x: 300,
+    y: 250,
+    canvas: { width: 600, height: 500 },
+    deltaX: 4,
+    deltaY: 120,
+    viewportRevision: 7,
+  }, owner)
+
+  assert.equal(authorizations[0][1].method, 'Input.dispatchMouseEvent')
+  assert.deepEqual(authorizations[0][1].params, {
+    type: 'mouseWheel', x: 300, y: 200, deltaX: 4, deltaY: 120,
+  })
+  assert.deepEqual(relay.mediaManager.sessions[0].calls[0], [
+    'Input.dispatchMouseEvent',
+    { type: 'mouseWheel', x: 300, y: 200, deltaX: 4, deltaY: 120 },
+  ])
+})
+
 test('rejects arbitrary CDP method payloads, stale frames, and another window before Gateway or CDP use', async () => {
   const { relay, authorizations } = makeRelay()
   const owner = sender('window-owner')
@@ -161,4 +190,89 @@ test('release and sender teardown revoke the authoritative lease and close priva
   }]])
   assert.deepEqual(relay.mediaManager.sessions[0].calls.at(-1), ['close'])
   await assert.rejects(() => relay.sendInput(lease.lease_id, { type: 'key' }, owner), /lease/i)
+})
+
+test('real-window binding cleanup releases the matching owner lease and closes its CDP session', async () => {
+  const { relay, releases } = makeRelay()
+  const owner = sender('window-owner')
+  const lease = await relay.requestControl({ bindingId: 'bb-owned', sessionId: 'session-owner', windowId: 'window-owner' }, owner)
+  await relay.sendInput(lease.lease_id, {
+    type: 'key', typeCode: 'keyDown', key: 'Tab', code: 'Tab', viewportRevision: 7,
+  }, owner)
+
+  const result = await relay.releaseForBinding('bb-owned', owner)
+
+  assert.deepEqual(result, { ok: true, released: true })
+  assert.deepEqual(releases, [[lease.lease_id, {
+    binding_id: 'bb-owned', session_id: 'session-owner', window_id: 'window-owner',
+  }]])
+  assert.deepEqual(relay.mediaManager.sessions[0].calls.at(-1), ['close'])
+  await assert.rejects(() => relay.sendInput(lease.lease_id, { type: 'key' }, owner), /lease/i)
+})
+
+test('real-window binding cleanup leaves mismatched bindings and sender frames untouched', async () => {
+  const { relay, releases } = makeRelay()
+  const owner = sender('window-owner')
+  const lease = await relay.requestControl({ bindingId: 'bb-owned', sessionId: 'session-owner', windowId: 'window-owner' }, owner)
+
+  assert.deepEqual(await relay.releaseForBinding('bb-other', owner), { ok: true, released: false })
+  assert.deepEqual(await relay.releaseForBinding('bb-owned', sender('window-other')), { ok: true, released: false })
+  assert.equal(relay.leases.has(lease.lease_id), true)
+  assert.deepEqual(releases, [])
+})
+
+test('native embedded surface can acquire and release a Gateway lease without a Screencast frame or CDP input session', async () => {
+  const owner = sender('window-owner')
+  const calls = []
+  const surfaceRuntime = {
+    assertBindingOwner(bindingId, senderFrame) {
+      calls.push(['assert-owner', bindingId, senderFrame.id])
+    },
+    getBindingContext(bindingId, senderFrame) {
+      calls.push(['context', bindingId, senderFrame.id])
+      return {
+        viewportRevision: 3,
+        metadata: { deviceWidth: 700, deviceHeight: 600, deviceScaleFactor: 1 },
+      }
+    },
+    grantControl(payload) {
+      calls.push(['grant', payload.bindingId, payload.leaseId, payload.expiresAt])
+    },
+    revokeControl(leaseId, senderFrame) {
+      calls.push(['revoke', leaseId, senderFrame.id])
+    },
+  }
+  const relay = new BrowserInputRelay({
+    mediaManager: {
+      assertBindingOwner() { throw new Error('legacy media manager must not be used') },
+      getFrameContext() { throw new Error('legacy media manager must not be used') },
+    },
+    getSurfaceRuntime: () => surfaceRuntime,
+    requestLease: async payload => ({
+      lease_id: 'embedded-lease',
+      browser_binding_id: payload.binding_id,
+      viewport_revision: payload.viewport_revision,
+      expires_at: '2099-01-01T00:00:00Z',
+      state: 'active',
+    }),
+    authorizeInput: async () => { throw new Error('native input is not relayed through renderer CDP') },
+    releaseLease: async () => ({ state: 'released', resume_required: true }),
+  })
+
+  const lease = await relay.requestControl({
+    bindingId: 'bb-owned', sessionId: 'session-owner', windowId: 'window-owner',
+  }, owner)
+  assert.equal(lease.viewport_revision, 3)
+  await assert.rejects(
+    () => relay.sendInput(lease.lease_id, { type: 'mouse' }, owner),
+    /native embedded surface/i,
+  )
+  await relay.releaseControl(lease.lease_id, owner)
+
+  assert.deepEqual(calls, [
+    ['assert-owner', 'bb-owned', 'window-owner'],
+    ['context', 'bb-owned', 'window-owner'],
+    ['grant', 'bb-owned', 'embedded-lease', '2099-01-01T00:00:00Z'],
+    ['revoke', 'embedded-lease', 'window-owner'],
+  ])
 })

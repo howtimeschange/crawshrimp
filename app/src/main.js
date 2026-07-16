@@ -3,7 +3,7 @@
 // Prevent child processes from accidentally inheriting ELECTRON_RUN_AS_NODE
 delete process.env.ELECTRON_RUN_AS_NODE
 
-const { app, BrowserWindow, Menu, ipcMain, shell, dialog, session, MessageChannelMain, powerMonitor } = require('electron')
+const { app, BrowserWindow, WebContentsView, Menu, ipcMain, shell, dialog, session, powerMonitor } = require('electron')
 const { Notification } = require('electron')
 const { autoUpdater } = require('electron-updater')
 const path   = require('path')
@@ -17,6 +17,7 @@ const { createBackendController } = require('./backendController')
 const { createLifecycleController } = require('./lifecycleController')
 const {
   buildManagedRuntimeIdentity,
+  commandLineMatchesManagedChrome,
   readManagedChromeState,
   stopManagedChrome: stopManagedChromeFromState,
 } = require('./managedChrome')
@@ -39,6 +40,7 @@ const { buildPublicDesktopStatus, buildPublicLaunchChromeResult } = require('./d
 const { BrowserMediaManager, resolveTargetWebSocket } = require('./browserMediaManager')
 const { createCdpSession } = require('./screencastPump')
 const { BrowserInputRelay } = require('./browserInputRelay')
+const { EmbeddedBrowserRuntime } = require('./embeddedBrowserRuntime')
 const { createOpaqueTabRefStore } = require('./opaqueTabRefs')
 const {
   protectAgentAttachmentSelectionForRenderer,
@@ -72,6 +74,8 @@ let preferredCrawshrimpDataDir = ''
 let desktopServicesStartupPromise = null
 let dataDirRecoveryInfo = { recovered: false, from: '', to: '', errors: [] }
 let mainToken = ''
+let embeddedBrowserRuntime = null
+let lastEmbeddedBrowserDiagnostic = { ok: false, kind: 'stopped', message: '内嵌浏览器尚未启动' }
 const currentTabRefs = createOpaqueTabRefStore({ oneShot: true })
 const currentTabRefCleanupOwners = new WeakSet()
 
@@ -819,7 +823,7 @@ function hideNativeAppMenu() {
 }
 
 function createWindow() {
-  mainWindow = new BrowserWindow({
+  const createdWindow = new BrowserWindow({
     width: 1280,
     height: 800,
     minWidth: 960,
@@ -833,22 +837,26 @@ function createWindow() {
       nodeIntegration: false,
     },
   })
-  guardRendererNavigation(mainWindow)
+  mainWindow = createdWindow
+  guardRendererNavigation(createdWindow)
   if (process.platform !== 'darwin') {
-    mainWindow.setMenuBarVisibility(false)
+    createdWindow.setMenuBarVisibility(false)
   }
 
   if (IS_DEV) {
     // Vite dev server
-    mainWindow.loadURL(DEV_RENDERER_URL)
-    mainWindow.webContents.openDevTools({ mode: 'detach' })
+    createdWindow.loadURL(DEV_RENDERER_URL)
+    createdWindow.webContents.openDevTools({ mode: 'detach' })
   } else {
-    mainWindow.loadFile(getRendererIndexPath())
+    createdWindow.loadFile(getRendererIndexPath())
   }
 
-  mainWindow.on('closed', () => {
-    currentTabRefs.purgeOwner(mainWindow?.webContents)
-    mainWindow = null
+  createdWindow.on('closed', () => {
+    currentTabRefs.purgeOwner(createdWindow.webContents)
+    if (mainWindow === createdWindow) mainWindow = null
+    desktopServicesStartupPromise = null
+    void browserInputRelay.releaseAll()
+    void stopEmbeddedBrowserRuntime()
   })
 }
 
@@ -962,6 +970,109 @@ function stopProcessTreeByPid(pid, proc = null) {
 
 // ── Chrome / CDP ──────────────────────────────────────────────────────────────
 
+function getEmbeddedBrowserProfileDir() {
+  return path.join(getCrawshrimpDataDir(), 'embedded-browser-profile')
+}
+
+function getEmbeddedBrowserDownloadDir() {
+  return path.join(getCrawshrimpDataDir(), 'embedded-browser-downloads')
+}
+
+function ensurePrivateEmbeddedBrowserProfileDir() {
+  const profileDir = getEmbeddedBrowserProfileDir()
+  fs.mkdirSync(profileDir, { recursive: true })
+  const stat = fs.lstatSync(profileDir)
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error('Embedded browser profile path must be a private directory')
+  }
+  if (process.platform !== 'win32') {
+    fs.chmodSync(profileDir, 0o700)
+    if ((fs.statSync(profileDir).mode & 0o077) !== 0) {
+      throw new Error('Embedded browser profile path is not private')
+    }
+  }
+  return fs.realpathSync.native(profileDir)
+}
+
+function injectEmbeddedBrowserEnvironment(info) {
+  process.env.CRAWSHRIMP_EMBEDDED_BROWSER_CDP_URL = String(info.baseUrl || '')
+  process.env.CRAWSHRIMP_EMBEDDED_BROWSER_TOKEN = String(info.token || '')
+  process.env.CRAWSHRIMP_EMBEDDED_BROWSER_PID = String(info.pid || process.pid)
+  process.env.CRAWSHRIMP_EMBEDDED_BROWSER_PORT = String(info.port || '')
+  process.env.CRAWSHRIMP_EMBEDDED_BROWSER_PROFILE = String(info.profilePath || '')
+}
+
+function clearEmbeddedBrowserEnvironment() {
+  for (const key of [
+    'CRAWSHRIMP_EMBEDDED_BROWSER_CDP_URL',
+    'CRAWSHRIMP_EMBEDDED_BROWSER_TOKEN',
+    'CRAWSHRIMP_EMBEDDED_BROWSER_PID',
+    'CRAWSHRIMP_EMBEDDED_BROWSER_PORT',
+    'CRAWSHRIMP_EMBEDDED_BROWSER_PROFILE',
+  ]) {
+    delete process.env[key]
+  }
+}
+
+async function startEmbeddedBrowserRuntime() {
+  if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Main window is unavailable for embedded browser startup')
+  if (embeddedBrowserRuntime) {
+    try {
+      const info = embeddedBrowserRuntime.getConnectionInfo()
+      injectEmbeddedBrowserEnvironment(info)
+      return { ok: true, runtime_kind: 'embedded_electron' }
+    } catch {
+      await embeddedBrowserRuntime.stop().catch(() => {})
+      embeddedBrowserRuntime = null
+    }
+  }
+  const profilePath = ensurePrivateEmbeddedBrowserProfileDir()
+  const browserSession = session.fromPath(profilePath, { cache: true })
+  const runtime = new EmbeddedBrowserRuntime({
+    WebContentsView,
+    browserSession,
+    profilePath,
+    pid: process.pid,
+    downloadPath: getEmbeddedBrowserDownloadDir(),
+  })
+  const info = await runtime.start({ window: mainWindow })
+  embeddedBrowserRuntime = runtime
+  injectEmbeddedBrowserEnvironment(info)
+  lastEmbeddedBrowserDiagnostic = { ok: true, kind: 'ready', message: '内嵌浏览器已就绪' }
+  sendStatus('chrome', true)
+  return { ok: true, runtime_kind: 'embedded_electron' }
+}
+
+async function registerEmbeddedBrowserRuntime() {
+  if (!embeddedBrowserRuntime) throw new Error('Embedded browser runtime is not started')
+  const identity = embeddedBrowserRuntime.buildRuntimeIdentity()
+  const result = await mainApiCall('POST', '/browser/runtime/ensure', identity, {
+    ensureReady: false,
+    timeoutMs: 5000,
+  })
+  lastEmbeddedBrowserDiagnostic = { ok: true, kind: 'ready', message: '内嵌浏览器已连接核心服务' }
+  return { ok: true, ...result }
+}
+
+async function stopEmbeddedBrowserRuntime() {
+  const runtime = embeddedBrowserRuntime
+  embeddedBrowserRuntime = null
+  if (runtime) await runtime.stop().catch(error => log(`[browser] embedded runtime stop failed: ${error.message}`))
+  clearEmbeddedBrowserEnvironment()
+  lastEmbeddedBrowserDiagnostic = { ok: false, kind: 'stopped', message: '内嵌浏览器已停止' }
+  sendStatus('chrome', false)
+  return { stopped: Boolean(runtime) }
+}
+
+function embeddedBrowserAvailable() {
+  if (!embeddedBrowserRuntime) return false
+  try {
+    return Boolean(embeddedBrowserRuntime.getConnectionInfo().port)
+  } catch {
+    return false
+  }
+}
+
 const CHROME_PATHS_WIN = [
   'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
   'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
@@ -1062,13 +1173,43 @@ function readPidCommandLine(pid) {
   }
 }
 
-function isManagedChromePid(pid) {
+function getManagedChromeProfileOverrideDir() {
+  const raw = String(process.env.CRAWSHRIMP_MANAGED_CHROME_PROFILE_PATH || '').trim()
+  if (!raw) return ''
+  if (!path.isAbsolute(raw)) throw new Error('managed Chrome profile override must be an absolute path')
+  return path.resolve(raw)
+}
+
+function getManagedChromeIdentityProfileDir() {
+  return getManagedChromeProfileOverrideDir() || getManagedChromeProfileDir()
+}
+
+function isManagedChromePid(pid, expectedProfileDir = getManagedChromeProfileDir()) {
   const commandLine = readPidCommandLine(pid)
-  if (!commandLine) return false
-  const normalizedCommand = commandLine.replace(/\\/g, '/').toLowerCase()
-  const normalizedProfile = normalizePathForIdentity(getManagedChromeProfileDir()).toLowerCase()
-  return normalizedCommand.includes(`--remote-debugging-port=${CDP_PORT}`) &&
-    normalizedCommand.includes(normalizedProfile)
+  return commandLineMatchesManagedChrome(commandLine, expectedProfileDir, CDP_PORT)
+}
+
+function findManagedChromePidByProfile(profileDir) {
+  if (!profileDir) return 0
+  let output = ''
+  try {
+    if (process.platform === 'win32') return 0
+    output = execFileSync('lsof', ['-nP', `-iTCP:${CDP_PORT}`, '-sTCP:LISTEN', '-t'], {
+      encoding: 'utf8',
+      timeout: 2500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+  } catch {
+    return 0
+  }
+  const pids = String(output || '')
+    .split(/\s+/)
+    .map(item => Number(item || 0))
+    .filter(pid => Number.isInteger(pid) && pid > 0)
+  for (const pid of pids) {
+    if (isPidAlive(pid) && isManagedChromePid(pid, profileDir)) return pid
+  }
+  return 0
 }
 
 function probeChromeCdp(timeoutMs = 800) {
@@ -1096,7 +1237,7 @@ function rememberManagedChromeProcess(proc, chromePath, profileDir) {
 }
 
 function managedRuntimeIdentityFromDiagnostic(diagnostic = {}) {
-  const profileDir = getManagedChromeProfileDir()
+  const profileDir = getManagedChromeIdentityProfileDir()
   let pid = managedChromeProcess?.pid && isPidAlive(managedChromeProcess.pid)
     ? managedChromeProcess.pid
     : 0
@@ -1108,10 +1249,13 @@ function managedRuntimeIdentityFromDiagnostic(diagnostic = {}) {
       Number(state?.cdpPort || 0) === CDP_PORT &&
       sameRuntimePath(String(state?.profileDir || ''), profileDir) &&
       isPidAlive(statePid) &&
-      isManagedChromePid(statePid)
+      isManagedChromePid(statePid, profileDir)
     ) {
       pid = statePid
     }
+  }
+  if (!pid && getManagedChromeProfileOverrideDir()) {
+    pid = findManagedChromePidByProfile(profileDir)
   }
   if (!pid) {
     throw new Error('9222 CDP is ready but no managed Chrome process identity matched')
@@ -1362,6 +1506,7 @@ const browserMediaManager = new BrowserMediaManager({
 
 const browserInputRelay = new BrowserInputRelay({
   mediaManager: browserMediaManager,
+  getSurfaceRuntime: () => embeddedBrowserRuntime,
   requestLease: payload => mainApiCall(
     'POST',
     `/browser/bindings/${encodeURIComponent(String(payload.binding_id || ''))}/control-lease`,
@@ -1970,8 +2115,10 @@ const restartBackend = createSingleFlightRecovery(async () => {
   desktopServicesStartupPromise = null
   backendController.stop()
   resolvedCrawshrimpDataDir = ''
+  await startEmbeddedBrowserRuntime()
   await prepareBackendEndpoint()
   await backendController.ensureReady()
+  await registerEmbeddedBrowserRuntime()
   const health = await getBackendHealth(1500)
   if (!health.ok || !isCompatibleBackendRuntime(health.data?.runtime)) {
     throw new Error('核心服务已重启，但健康检查未通过。')
@@ -1982,8 +2129,9 @@ const restartBackend = createSingleFlightRecovery(async () => {
       backendAvailability: { compatible: true, reachable: true },
       apiState: backendController.getState(),
       apiDiagnostic: backendController.getDiagnostics(),
-      chromeAvailable: (await probeChromeCdp()).ok,
-      chromeDiagnostic: lastChromeDiagnostic,
+      browserAvailable: embeddedBrowserAvailable(),
+      browserSurface: 'embedded',
+      browserDiagnostic: lastEmbeddedBrowserDiagnostic,
       apiPort,
       apiBase: `http://127.0.0.1:${apiPort}`,
       dataDirRecovery: { ...dataDirRecoveryInfo },
@@ -2139,8 +2287,14 @@ async function stopManagedChromeForQuit() {
   return result
 }
 
-function attachBrowserWatchLifetimeCleanup(subscriptionId, webContents) {
-  if (!subscriptionId || !webContents) return
+async function stopBrowserRuntimesForQuit() {
+  await browserInputRelay.releaseAll()
+  await stopEmbeddedBrowserRuntime()
+  return stopManagedChromeForQuit()
+}
+
+function attachBrowserWatchLifetimeCleanup(subscriptionId, senderFrame, webContents) {
+  if (!subscriptionId || !senderFrame || !webContents) return
   let cleaned = false
   const cleanup = () => {
     if (cleaned) return
@@ -2150,7 +2304,7 @@ function attachBrowserWatchLifetimeCleanup(subscriptionId, webContents) {
     webContents.off?.('did-navigate', cleanup)
     webContents.off?.('did-frame-navigate', cleanup)
     void browserMediaManager.forceStopWatch(subscriptionId)
-    void browserInputRelay.releaseForSenderFrame({ id: webContents.id })
+    void browserInputRelay.releaseForSenderFrame(senderFrame)
   }
   webContents.once?.('render-process-gone', cleanup)
   webContents.once?.('destroyed', cleanup)
@@ -2173,8 +2327,9 @@ async function restoreWindowAfterQuitCanceled() {
 async function ensureDesktopServicesStarted() {
   if (!desktopServicesStartupPromise) {
     desktopServicesStartupPromise = startDesktopServices({
+      startBrowserRuntime: startEmbeddedBrowserRuntime,
       startBackend,
-      startChrome: startChromeOnLaunch,
+      registerBrowserRuntime: registerEmbeddedBrowserRuntime,
       log,
     })
   }
@@ -2191,7 +2346,7 @@ const lifecycleController = createLifecycleController({
   requestStopActiveTasks,
   waitForNoActiveTasks,
   stopBackend,
-  stopManagedChrome: stopManagedChromeForQuit,
+  stopManagedChrome: stopBrowserRuntimesForQuit,
   quitApp: () => app.quit(),
   onQuitCanceled: restoreWindowAfterQuitCanceled,
   log,
@@ -2325,6 +2480,7 @@ configureSingleInstance({
     app.on('will-quit', () => {
       void browserMediaManager.stopAll()
       void browserInputRelay.releaseAll()
+      void stopEmbeddedBrowserRuntime()
       updateCheckScheduler.dispose()
       updateCoordinator.dispose()
       updateService.dispose()
@@ -2337,13 +2493,13 @@ configureSingleInstance({
 async function getDesktopStatus() {
   const backendHealth = await getBackendHealth()
   const backendAvailability = classifyBackendHealth(backendHealth, isCompatibleBackendRuntime)
-  const chromeAvailable = (await probeChromeCdp()).ok
   return buildPublicDesktopStatus({
     backendAvailability,
     apiState: backendController.getState(),
     apiDiagnostic: backendController.getDiagnostics(),
-    chromeAvailable,
-    chromeDiagnostic: lastChromeDiagnostic,
+    browserAvailable: embeddedBrowserAvailable(),
+    browserSurface: 'embedded',
+    browserDiagnostic: lastEmbeddedBrowserDiagnostic,
     apiPort,
     cdpPort: CDP_PORT,
     pythonBin: getPythonBin(),
@@ -2379,27 +2535,51 @@ secureHandle('update:download', async () => {
 secureHandle('update:install', async () => updateCoordinator.requestInstall())
 
 secureHandle('get-api-token', async () => getApiToken())
-secureHandle('launch-chrome', async (_, customPath) => buildPublicLaunchChromeResult(await launchChrome(customPath || '')))
-secureHandle('check-chrome', async () => ({ ok: (await probeChromeCdp()).ok }))
-
-secureHandle('browser:start-watch', async (event, bindingId) => {
-  const { port1, port2 } = new MessageChannelMain()
-  const subscription = await browserMediaManager.startWatch(bindingId, port1, event.senderFrame)
+secureHandle('launch-chrome', async () => {
   try {
-    attachBrowserWatchLifetimeCleanup(subscription.id, event.sender)
-    event.senderFrame.postMessage('browser:watch-port', { subscriptionId: subscription.id }, [port2])
+    await startEmbeddedBrowserRuntime()
+    if (backendController.getState() === 'ready') await registerEmbeddedBrowserRuntime()
+    return buildPublicLaunchChromeResult({ ok: true, code: 'EMBEDDED_READY' })
   } catch (error) {
-    await browserMediaManager.forceStopWatch(subscription.id)
-    throw error
-  }
-  return {
-    subscriptionId: subscription.id,
-    browser_binding_id: subscription.bindingId,
+    lastEmbeddedBrowserDiagnostic = { ok: false, kind: 'startup_failed', message: '内嵌浏览器启动失败' }
+    log(`[browser] embedded recovery failed: ${error.message}`)
+    return buildPublicLaunchChromeResult({ ok: false, code: 'EMBEDDED_START_FAILED' })
   }
 })
+secureHandle('check-chrome', async () => ({ ok: embeddedBrowserAvailable(), surface: 'embedded' }))
 
-secureHandle('browser:stop-watch', async (event, subscriptionId) => {
-  return browserMediaManager.stopWatch(subscriptionId, event.senderFrame)
+secureHandle('browser:set-embedded-view', async (event, bindingId, bounds = {}, visible = true) => {
+  const safeBindingId = assertShortText(bindingId, 'bindingId', 160)
+  if (!embeddedBrowserRuntime) throw new Error('内嵌浏览器尚未启动')
+  if (visible === false) {
+    await browserInputRelay.releaseForBinding(safeBindingId, event.senderFrame)
+    if (!embeddedBrowserRuntime.hasBinding(safeBindingId)) {
+      return { ok: true, browser_binding_id: safeBindingId, visible: false }
+    }
+    return embeddedBrowserRuntime.hideBinding(safeBindingId, event.senderFrame)
+  }
+  if (!bounds || typeof bounds !== 'object' || Array.isArray(bounds)) {
+    throw new Error('embedded browser bounds must be an object')
+  }
+  const bootstrap = await mainApiCall(
+    'POST',
+    `/browser/bindings/${encodeURIComponent(safeBindingId)}/media-bootstrap`,
+    {},
+    { ensureReady: false, timeoutMs: 5000 },
+  )
+  const identity = embeddedBrowserRuntime.buildRuntimeIdentity()
+  if (
+    String(bootstrap?.runtime_id || '') !== identity.runtime_id
+    || String(bootstrap?.runtime_generation || '') !== identity.runtime_generation
+  ) {
+    throw new Error('browser binding does not belong to the active embedded runtime')
+  }
+  return embeddedBrowserRuntime.showBinding({
+    bindingId: safeBindingId,
+    targetId: String(bootstrap?.target_id || ''),
+    senderFrame: event.senderFrame,
+    bounds,
+  })
 })
 
 secureHandle('browser:request-control', async (event, bindingId, sessionId) => {
@@ -2410,12 +2590,6 @@ secureHandle('browser:request-control', async (event, bindingId, sessionId) => {
     sessionId: safeSessionId,
     windowId: String(event.sender.id),
   }, event.senderFrame)
-})
-
-secureHandle('browser:send-input', async (event, leaseId, input) => {
-  const safeLeaseId = assertShortText(leaseId, 'leaseId', 160)
-  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('browser input must be an object')
-  return browserInputRelay.sendInput(safeLeaseId, input, event.senderFrame)
 })
 
 secureHandle('browser:release-control', async (event, leaseId) => {
@@ -2434,7 +2608,16 @@ secureHandle('browser:open-real-window', async (event, bindingId, reason) => {
     ensureReady: false,
     timeoutMs: 5000,
   })
-  await activateExactBrowserBindingTarget(bootstrap)
+  const targetId = String(bootstrap?.target_id || '')
+  if (embeddedBrowserRuntime?.hasTarget(targetId)) {
+    embeddedBrowserRuntime.activateTarget(targetId)
+    mainWindow?.show?.()
+    mainWindow?.focus?.()
+  } else {
+    await activateExactBrowserBindingTarget(bootstrap)
+    await browserMediaManager.stopMatchingActiveWatch(safeBindingId, event.senderFrame)
+  }
+  await browserInputRelay.releaseForBinding(safeBindingId, event.senderFrame)
   return {
     ok: true,
     browser_binding_id: safeBindingId,

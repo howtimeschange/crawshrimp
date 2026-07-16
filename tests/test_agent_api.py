@@ -678,6 +678,42 @@ class AgentWorkerApiTests(unittest.TestCase):
         )
         self.assertNotIn("files", non_array_event["payload"])
 
+    def test_public_run_failed_event_keeps_only_allowlisted_takeover_fields(self):
+        public_event = public_agent_event({
+            "event_id": "evt-run-failed",
+            "type": "run_failed",
+            "payload": {
+                "run_ref": "runref-public",
+                "browser_binding_id": "bb-public",
+                "code": "user_verification_required",
+                "message": "页面需要人工验证。",
+                "can_request_control": True,
+                "takeover_reason": "captcha",
+                "phase": "captcha-private",
+                "internal": {"url": "ws://127.0.0.1:9222/private"},
+                "target_id": "target-private",
+                "profile_path": "/Users/example/private",
+            },
+        })
+
+        self.assertEqual(public_event["payload"], {
+            "run_ref": "runref-public",
+            "browser_binding_id": "bb-public",
+            "code": "user_verification_required",
+            "message": "页面需要人工验证。",
+            "can_request_control": True,
+            "takeover_reason": "captcha",
+        })
+
+        invalid = public_agent_event({
+            "type": "run_failed",
+            "payload": {
+                "message": "failed",
+                "takeover_reason": "arbitrary-private-value",
+            },
+        })
+        self.assertNotIn("takeover_reason", invalid["payload"])
+
     def test_worker_token_cannot_call_public_agent_api_and_api_token_cannot_call_worker_api(self):
         token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]
 

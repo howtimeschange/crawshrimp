@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from core import data_sink, runtime_paths
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
@@ -134,12 +134,69 @@ class ProcessIdentityVerifier:
         command_line = self._read_command_line(pid)
         if not command_line:
             raise InvalidRuntimeIdentity("managed browser command line cannot be verified")
-        normalized_command = command_line.replace("\\", "/")
-        normalized_profile = str(Path(identity.profile_path).resolve(strict=True)).replace("\\", "/")
-        if "--remote-debugging-port=9222" not in normalized_command:
+        args = self._parse_command_line(command_line)
+        port_value = self._single_flag_value(args, "--remote-debugging-port")
+        profile_value = self._single_flag_value(args, "--user-data-dir")
+        if not port_value.isdigit() or int(port_value) != 9222:
             raise InvalidRuntimeIdentity("managed browser command line does not match CDP port 9222")
-        if f"--user-data-dir={normalized_profile}" not in normalized_command:
+        if not self._same_profile_path(profile_value, identity.profile_path):
             raise InvalidRuntimeIdentity("managed browser command line does not match profile path")
+
+    @staticmethod
+    def _parse_command_line(command_line: str) -> list[str]:
+        args: list[str] = []
+        current: list[str] = []
+        quote = ""
+        for char in str(command_line or ""):
+            if quote:
+                if char == quote:
+                    quote = ""
+                else:
+                    current.append(char)
+                continue
+            if char in {'"', "'"}:
+                quote = char
+            elif char.isspace():
+                if current:
+                    args.append("".join(current))
+                    current = []
+            else:
+                current.append(char)
+        if quote:
+            return []
+        if current:
+            args.append("".join(current))
+        return args
+
+    @staticmethod
+    def _single_flag_value(args: list[str], flag: str) -> str:
+        values: list[str] = []
+        prefix = f"{flag}="
+        index = 0
+        while index < len(args):
+            arg = str(args[index] or "")
+            if arg == flag:
+                value = str(args[index + 1] or "") if index + 1 < len(args) else ""
+                if not value or value.startswith("--"):
+                    return ""
+                values.append(value)
+                index += 2
+                continue
+            if arg.startswith(prefix):
+                values.append(arg[len(prefix):])
+            index += 1
+        return values[0] if len(values) == 1 else ""
+
+    @staticmethod
+    def _same_profile_path(supplied: str, expected: str) -> bool:
+        if not supplied or not expected:
+            return False
+        try:
+            supplied_path = Path(supplied).expanduser().resolve(strict=False)
+            expected_path = Path(expected).expanduser().resolve(strict=True)
+        except Exception:
+            return False
+        return os.path.normcase(str(supplied_path)) == os.path.normcase(str(expected_path))
 
     @staticmethod
     def _read_command_line(pid: int) -> str:
@@ -171,7 +228,6 @@ class BrowserRuntimeService:
     CONTROL_METHODS = {
         "Input.dispatchMouseEvent",
         "Input.dispatchKeyEvent",
-        "Input.dispatchWheelEvent",
         "Input.insertText",
     }
 
@@ -534,7 +590,7 @@ class BrowserRuntimeService:
 
     @classmethod
     def _validate_control_coordinates(cls, method: str, params: dict, viewport: dict) -> None:
-        if method not in {"Input.dispatchMouseEvent", "Input.dispatchWheelEvent"}:
+        if method != "Input.dispatchMouseEvent":
             return
         if not isinstance(viewport, dict):
             raise BrowserControlInputRejected("browser viewport is invalid")
@@ -623,6 +679,7 @@ class BrowserRuntimeService:
             identity.runtime_id,
             identity.profile_id,
             identity.runtime_generation,
+            identity.runtime_kind,
             str(identity.pid),
             identity.profile_path,
             str(identity.port),
@@ -647,6 +704,12 @@ class BrowserRuntimeService:
 
     @classmethod
     def _validate_identity(cls, identity: ManagedRuntimeIdentity, process_verifier) -> None:
+        runtime_kind = str(identity.runtime_kind or "managed_chrome").strip()
+        if runtime_kind == "embedded_electron":
+            cls._validate_embedded_identity(identity)
+            return
+        if runtime_kind != "managed_chrome":
+            raise InvalidRuntimeIdentity("browser runtime kind is not supported")
         cdp = urlparse(identity.cdp_base_url)
         browser_ws = urlparse(identity.browser_ws_url)
         if not identity.managed:
@@ -662,12 +725,91 @@ class BrowserRuntimeService:
         cls._validate_profile_path(identity.profile_path)
         process_verifier(identity)
 
+    @classmethod
+    def _validate_embedded_identity(cls, identity: ManagedRuntimeIdentity) -> None:
+        expected_pid_text = str(os.environ.get("CRAWSHRIMP_EMBEDDED_BROWSER_PID") or "").strip()
+        expected_port_text = str(os.environ.get("CRAWSHRIMP_EMBEDDED_BROWSER_PORT") or "").strip()
+        expected_profile_text = str(os.environ.get("CRAWSHRIMP_EMBEDDED_BROWSER_PROFILE") or "").strip()
+        expected_cdp_url = str(os.environ.get("CRAWSHRIMP_EMBEDDED_BROWSER_CDP_URL") or "").strip().rstrip("/")
+        expected_token = str(os.environ.get("CRAWSHRIMP_EMBEDDED_BROWSER_TOKEN") or "").strip()
+        if not all((expected_pid_text, expected_port_text, expected_profile_text, expected_cdp_url, expected_token)):
+            raise InvalidRuntimeIdentity("embedded browser runtime was not injected by Electron Main")
+        try:
+            expected_pid = int(expected_pid_text)
+            expected_port = int(expected_port_text)
+        except ValueError as exc:
+            raise InvalidRuntimeIdentity("embedded browser environment identity is invalid") from exc
+        if int(identity.pid or 0) != expected_pid or expected_pid <= 0:
+            raise InvalidRuntimeIdentity("embedded browser PID does not match Electron Main")
+        try:
+            os.kill(expected_pid, 0)
+        except OSError as exc:
+            raise InvalidRuntimeIdentity("embedded browser Electron PID is not alive") from exc
+        if int(identity.port or 0) != expected_port or not 1024 <= expected_port <= 65535:
+            raise InvalidRuntimeIdentity("embedded browser port does not match Electron Main")
+
+        cdp = urlparse(str(identity.cdp_base_url or ""))
+        if (
+            cdp.scheme != "http"
+            or cdp.hostname != "127.0.0.1"
+            or cdp.port != expected_port
+            or cdp.username
+            or cdp.password
+            or cdp.query
+            or cdp.fragment
+            or str(identity.cdp_base_url or "").rstrip("/") != expected_cdp_url
+        ):
+            raise InvalidRuntimeIdentity("embedded browser CDP URL does not match Electron Main")
+
+        browser_ws = urlparse(str(identity.browser_ws_url or ""))
+        ws_tokens = parse_qs(browser_ws.query, keep_blank_values=True).get("token") or []
+        if (
+            browser_ws.scheme != "ws"
+            or browser_ws.hostname != "127.0.0.1"
+            or browser_ws.port != expected_port
+            or not browser_ws.path.startswith("/devtools/browser/")
+            or browser_ws.username
+            or browser_ws.password
+            or browser_ws.fragment
+            or len(ws_tokens) != 1
+            or ws_tokens[0] != expected_token
+        ):
+            raise InvalidRuntimeIdentity("embedded browser WebSocket identity does not match Electron Main")
+
+        supplied = Path(str(identity.profile_path or "")).expanduser()
+        expected = Path(expected_profile_text).expanduser()
+        try:
+            if supplied.is_symlink() or expected.is_symlink():
+                raise InvalidRuntimeIdentity("embedded browser profile path must not be a symlink")
+            supplied_real = supplied.resolve(strict=True)
+            expected_real = expected.resolve(strict=True)
+        except InvalidRuntimeIdentity:
+            raise
+        except Exception as exc:
+            raise InvalidRuntimeIdentity("embedded browser profile path must exist") from exc
+        if supplied_real != expected_real or not supplied_real.is_dir():
+            raise InvalidRuntimeIdentity("embedded browser profile path does not match Electron Main")
+        if os.name == "posix":
+            stat_result = supplied_real.stat()
+            if stat_result.st_uid != os.getuid() or stat_result.st_mode & 0o077:
+                raise InvalidRuntimeIdentity("embedded browser profile path is not private")
+
     @staticmethod
-    def _validate_profile_path(profile_path: str) -> None:
+    def _expected_profile_path() -> Path:
+        override = str(os.environ.get("CRAWSHRIMP_MANAGED_CHROME_PROFILE_PATH") or "").strip()
+        if override:
+            expected = Path(override).expanduser()
+            if not expected.is_absolute():
+                raise InvalidRuntimeIdentity("managed browser profile override must be an absolute path")
+            return expected
+        return runtime_paths.data_root() / "chrome-profile"
+
+    @classmethod
+    def _validate_profile_path(cls, profile_path: str) -> None:
         if not str(profile_path or "").strip():
             raise InvalidRuntimeIdentity("managed browser profile path is required")
         supplied = Path(profile_path).expanduser()
-        expected = runtime_paths.data_root() / "chrome-profile"
+        expected = cls._expected_profile_path()
         try:
             if supplied.is_symlink():
                 raise InvalidRuntimeIdentity("managed browser profile path must not be a symlink")

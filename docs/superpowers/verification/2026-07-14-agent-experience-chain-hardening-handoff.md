@@ -83,11 +83,11 @@ no-match/探查结果会形成持久化 review，而不是靠 assistant 自由�
 
 ### 当前状态
 
-**未运行。** 请保持这个结论，直到生成符合 agent-l2-experience-report.schema.json 的真实报告。L2 不会调用 scripts.run，也不会发送浏览器输入；它只做健康/Chrome 预检、allowlist 内 search → inspect、只读首帧、租约申请与释放。
+**未运行。** 请保持这个结论，直到生成符合 agent-l2-experience-report.schema.json 的真实报告。2026-07-15 remediation 已收紧此契约：环境 opt-in 只允许预检，只有额外显式 `--execute` 才会调用 allowlist 内的 scripts.run；`passed` 还必须具备终态成功、非空 result_files 与必需事件证据。runner 仍不会发送浏览器输入。最新命令与安全边界以 `2026-07-14-agent-full-catalog-experiment.md` 为准。
 
 ### 运行前必须取得的授权与上下文
 
-1. 操作者明确确认一个已认证、可安全测试的账号以及不产生业务副作用的 adapter/task。
+1. 操作者明确确认一个已认证、可安全测试的账号，以及允许产生已声明业务效果的 adapter/task、完整参数和 `--execute` 授权。
 2. 活跃的同一 Agent session、browser binding 和 Electron window identity。
 3. 本地可信 Main 路径可用；不要把主令牌写入命令历史、报告或聊天。
 4. 明确 allowlist，例如 temu/goods_data；不可把宽泛 adapter 或任意页面当成默认目标。
@@ -95,9 +95,13 @@ no-match/探查结果会形成持久化 review，而不是靠 assistant 自由�
 在上述条件被用户确认后，参照实验文档运行（替换尖括号内容，且不要回显令牌）：
 
     CRAWSHRIMP_AGENT_L2=1 ./venv/bin/python scripts/agent-l2-experience-smoke.py \
-      --allow temu/goods_data \
+      --allow '<adapter/task>' \
       --profile-ready \
+      --execute \
+      --task-params-json '{"<adapter/task>": {"<required-param>": "<approved-value>"}}' \
+      --terminal-timeout-seconds 300 \
       --session-id '<active-agent-session>' \
+      --events-turn-id '<existing-ui-turn>' \
       --binding-id '<active-browser-binding>' \
       --window-id '<electron-window-id>'
 

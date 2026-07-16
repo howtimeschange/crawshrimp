@@ -113,6 +113,18 @@ class BrowserInputRelayLeaseTests(unittest.TestCase):
         with self.assertRaises(BrowserControlLeaseExpired):
             self.validate_mouse(lease)
 
+        self.assertEqual(self.service.get(self.binding.binding_id).state, "paused")
+
+    def test_expired_lease_is_reaped_before_a_new_lease_is_issued(self):
+        first = self.request_lease()
+        self.now += timedelta(seconds=31)
+
+        second = self.request_lease()
+
+        self.assertEqual(self.store.get_control_lease(first["lease_id"])["state"], "expired")
+        self.assertNotEqual(second["lease_id"], first["lease_id"])
+        self.assertEqual(self.service.get(self.binding.binding_id).state, "human_controlled")
+
     def test_rejects_stale_viewport_revision_and_wrong_binding(self):
         lease = self.request_lease()
 
@@ -137,6 +149,22 @@ class BrowserInputRelayLeaseTests(unittest.TestCase):
                 lease,
                 method="Runtime.evaluate",
                 params={"expression": "location.href = 'https://evil.example'"},
+            )
+
+    def test_wheel_uses_dispatch_mouse_event_and_rejects_nonexistent_wheel_method(self):
+        lease = self.request_lease()
+        authorized = self.validate_mouse(
+            lease,
+            method="Input.dispatchMouseEvent",
+            params={"type": "mouseWheel", "x": 32, "y": 24, "deltaX": 0, "deltaY": 120},
+        )
+        self.assertEqual(authorized["state"], "active")
+
+        with self.assertRaises(BrowserControlInputRejected):
+            self.validate_mouse(
+                lease,
+                method="Input.dispatchWheelEvent",
+                params={"type": "mouseWheel", "x": 32, "y": 24, "deltaX": 0, "deltaY": 120},
             )
 
     def test_terminal_binding_release_revokes_the_control_lease(self):
@@ -262,6 +290,71 @@ class BrowserInputRelayLeaseTests(unittest.TestCase):
                 ),
             )
             self.assertTrue(released["resume_required"])
+        finally:
+            api_server.browser_workspace = original_workspace
+            api_server.agent_service = original_agent_service
+
+    def test_awaiting_approval_binding_control_lease_does_not_pause_missing_run(self):
+        from core import api_server
+
+        agent_store = AgentStore(self.root / "agent-runtime.db")
+        session = agent_store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        turn = agent_store.create_turn(session["session_id"], "control", "auto", session["model_ref"])
+        run_ref = agent_store.reserve_run_ref(session["session_id"], turn["turn_id"], "call-control", "cap-control")
+        expiry = (self.now + timedelta(minutes=5)).isoformat()
+        approval = agent_store.create_approval({
+            "session_id": session["session_id"],
+            "turn_id": turn["turn_id"],
+            "tool_call_id": "call-control",
+            "tool_name": "scripts.run",
+            "canonical_tool": "scripts.run",
+            "schema_version": 1,
+            "args_hash": "sha256:control",
+            "artifact_hash": "sha256:control",
+            "risk_effect_level": "remote_mutate",
+            "risk_egress_level": "business_detail",
+            "scope": "tool_call",
+            "state": "pending",
+            "expires_at": expiry,
+            "nonce": "nonce-control",
+            "created_at": self.now.isoformat(),
+            "updated_at": self.now.isoformat(),
+        })
+        agent_store.create_prepared_intent({
+            "process_generation": "gateway-control",
+            "session_id": session["session_id"],
+            "turn_id": turn["turn_id"],
+            "tool_call_id": "call-control",
+            "run_ref": run_ref["run_ref"],
+            "capability_ref": "cap-control",
+            "adapter_id": "temu",
+            "task_id": "goods_data",
+            "canonical_args": {},
+            "args_hash": "sha256:control",
+            "prepared_id": "prepared-control",
+            "run_uid": "run-owner",
+            "task_run_id": "task-control",
+            "browser_binding_id": self.binding.binding_id,
+            "runtime_generation": "g1",
+            "target_generation": 1,
+            "approval_id": approval["approval_id"],
+            "state": "awaiting_approval",
+            "expires_at": expiry,
+        })
+        original_workspace = api_server.browser_workspace
+        original_agent_service = api_server.agent_service
+        api_server.browser_workspace = BrowserRuntimeService(self.store, process_verifier=lambda _identity: None, now=lambda: self.now)
+        api_server.agent_service = AgentService(agent_store)
+        try:
+            with patch("core.api_server._pause_run_jid", side_effect=AssertionError("awaiting approval has no run to pause")):
+                lease = api_server.request_browser_control_lease(
+                    self.binding.binding_id,
+                    api_server.BrowserControlLeaseRequest(
+                        session_id=session["session_id"], window_id="window-owner", viewport_revision=7,
+                    ),
+                )
+            self.assertEqual(lease["browser_binding_id"], self.binding.binding_id)
+            self.assertEqual(lease["state"], "active")
         finally:
             api_server.browser_workspace = original_workspace
             api_server.agent_service = original_agent_service

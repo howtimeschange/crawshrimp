@@ -34,6 +34,11 @@ CLAIMABLE_PREPARED_STATES = {"awaiting_input", "awaiting_approval", "dispatching
 NONTERMINAL_PREPARED_STATES = CLAIMABLE_PREPARED_STATES | {PREPARED_CLEANUP_STATE}
 FILE_INPUT_TYPES = {"file", "file_excel", "file_csv"}
 
+
+def _is_missing_prepared_cleanup_error(exc: Exception) -> bool:
+    text = str(exc or "").lower()
+    return "prepared run is unknown" in text or "no longer cancellable" in text
+
 _PUBLIC_TERMINAL_FAILURES = {
     "target_not_ready": {
         "message": "页面未加载或未登录，请在抓虾内完成登录后重试。",
@@ -46,6 +51,7 @@ _PUBLIC_TERMINAL_FAILURES = {
     "user_verification_required": {
         "message": "页面需要人工验证，请在真实 Chrome 中完成后重试。",
         "can_request_control": True,
+        "takeover_reason": "captcha",
     },
     "script_failed": {
         "message": "脚本未能完成，请检查页面状态后重试。",
@@ -1140,7 +1146,7 @@ class AgentService:
                     browser_binding_id=prepared_binding_id,
                     message=(
                         f"已绑定内置浏览器预览（{claimed.get('adapter_id')}/{claimed.get('task_id')}）。"
-                        "右侧只读画面会同步 managed Chrome 页面；需要登录时点「在真实 Chrome 中打开」。"
+                        "右侧只读画面会同步内置浏览器页面；需要人工验证时可申请接管。"
                     ),
                 )
             evidence = dict(await self._maybe_await(self.runtime_bridge.capture_approval_evidence(prepared_id)) or {})
@@ -1907,6 +1913,9 @@ class AgentService:
             "message": failure["message"],
             "can_request_control": bool(failure["can_request_control"]),
         }
+        takeover_reason = str(failure.get("takeover_reason") or "").strip()
+        if takeover_reason:
+            payload["takeover_reason"] = takeover_reason
         self.store.append_worker_event(
             turn_id=turn_id,
             event_id=f"run-failed-{tool_call_id}-{secrets.token_hex(6)}",
@@ -2232,7 +2241,8 @@ class AgentService:
                         error=reason,
                     ))
                 except Exception as exc:
-                    errors.append(exc)
+                    if not _is_missing_prepared_cleanup_error(exc):
+                        errors.append(exc)
         try:
             self.store.mark_run_ref_failed(intent["run_ref"], "failed")
         except Exception as exc:

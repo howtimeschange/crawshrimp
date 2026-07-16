@@ -20,6 +20,7 @@ KNOWN_EVENT_TYPES = {
     "approval_resolved",
     "run_status",
     "turn_status",
+    "run_failed",
     "error",
     "browser_binding_status",
     "binding_status",
@@ -119,6 +120,15 @@ PUBLIC_PAYLOAD_KEYS = {
     "valid",
     "analysis_context",
 }
+PUBLIC_RUN_FAILURE_PAYLOAD_KEYS = {
+    "run_ref",
+    "browser_binding_id",
+    "code",
+    "message",
+    "can_request_control",
+    "takeover_reason",
+}
+PUBLIC_TAKEOVER_REASONS = {"file_chooser", "os_permission", "captcha", "complex_ime", "site_blocked"}
 PUBLIC_APPROVAL_PAYLOAD_KEYS = {
     "approval_id",
     "id",
@@ -395,6 +405,11 @@ def _sanitize_top_hits(value: Any) -> list[dict] | None:
                 hit["score"] = int(item.get("score"))
             except (TypeError, ValueError):
                 pass
+        profile = item.get("capability_profile") if isinstance(item.get("capability_profile"), dict) else None
+        if profile:
+            safe_profile = _clone_safe(profile)
+            if isinstance(safe_profile, dict):
+                hit["capability_profile"] = safe_profile
         hits.append(hit)
     return hits or None
 
@@ -450,6 +465,16 @@ def public_agent_event(event: dict) -> dict:
     elif event_type == "analysis_source":
         source_file = _sanitize_analysis_context([payload])
         result["payload"] = source_file[0] if source_file else {}
+    elif event_type == "run_failed":
+        picked = _pick_public(payload, PUBLIC_RUN_FAILURE_PAYLOAD_KEYS)
+        if "can_request_control" in payload:
+            picked["can_request_control"] = bool(payload.get("can_request_control"))
+        takeover_reason = str(payload.get("takeover_reason") or "").strip()
+        if takeover_reason in PUBLIC_TAKEOVER_REASONS:
+            picked["takeover_reason"] = takeover_reason
+        else:
+            picked.pop("takeover_reason", None)
+        result["payload"] = picked
     elif event_type in {"tool_result", "tool_finished"}:
         picked = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)
         # Never pass raw result (may contain paths); only allowlisted summaries.

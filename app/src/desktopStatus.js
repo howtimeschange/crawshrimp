@@ -37,13 +37,24 @@ function buildPublicDesktopStatus(input = {}) {
   const apiState = input.backendState ?? input.apiState
   const apiDiagnostic = input.backendDiagnostic || input.apiDiagnostic || {}
   const apiBase = input.apiBase || `http://127.0.0.1:${input.apiPort}`
+  const browserAvailable = input.browserAvailable !== undefined
+    ? Boolean(input.browserAvailable)
+    : Boolean(input.chromeAvailable)
+  const browserSurface = String(input.browserSurface || 'embedded') === 'legacy_screencast'
+    ? 'legacy_screencast'
+    : 'embedded'
+  const browserDiagnostic = input.browserDiagnostic || input.chromeDiagnostic || {}
   return {
     api: Boolean(input.backendAvailability?.compatible),
     apiReachable: Boolean(input.backendAvailability?.reachable),
     apiState,
     apiDiagnostic: buildPublicDiagnostic(apiDiagnostic),
-    chrome: Boolean(input.chromeAvailable),
-    chromeDiagnostic: buildPublicDiagnostic(input.chromeDiagnostic || {}),
+    browser: browserAvailable,
+    browserSurface,
+    browserDiagnostic: buildPublicDiagnostic(browserDiagnostic),
+    // Keep the public aliases while existing settings/status UI migrates its copy.
+    chrome: browserAvailable,
+    chromeDiagnostic: buildPublicDiagnostic(browserDiagnostic),
     apiPort: input.apiPort,
     apiBase,
     dataDirRecovery: buildPublicRecovery(input.dataDirRecovery || {}),

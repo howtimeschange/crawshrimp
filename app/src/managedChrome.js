@@ -18,6 +18,57 @@ function sameRuntimePath(left = '', right = '') {
   return normalizePathForIdentity(left) === normalizePathForIdentity(right)
 }
 
+function parseCommandLineArgs(commandLine = '') {
+  const args = []
+  let current = ''
+  let quote = ''
+  for (const char of String(commandLine || '')) {
+    if (quote) {
+      if (char === quote) quote = ''
+      else current += char
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+    } else if (/\s/.test(char)) {
+      if (current) args.push(current)
+      current = ''
+    } else {
+      current += char
+    }
+  }
+  if (quote) return []
+  if (current) args.push(current)
+  return args
+}
+
+function readSingleFlagValue(args, flag) {
+  const values = []
+  const prefix = `${flag}=`
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = String(args[index] || '')
+    if (arg === flag) {
+      const value = String(args[index + 1] || '')
+      if (!value || value.startsWith('--')) return ''
+      values.push(value)
+      index += 1
+    } else if (arg.startsWith(prefix)) {
+      values.push(arg.slice(prefix.length))
+    }
+  }
+  return values.length === 1 ? values[0] : ''
+}
+
+function commandLineMatchesManagedChrome(commandLine = '', profileDir = '', cdpPort = 9222) {
+  if (!commandLine || !profileDir) return false
+  const args = parseCommandLineArgs(commandLine)
+  const portValue = readSingleFlagValue(args, '--remote-debugging-port')
+  const profileValue = readSingleFlagValue(args, '--user-data-dir')
+  const expectedPort = Number(cdpPort || 0)
+  if (!/^\d+$/.test(portValue) || Number(portValue) !== expectedPort) return false
+  return sameRuntimePath(profileValue, profileDir)
+}
+
 function readManagedChromeState(stateFile) {
   try {
     return JSON.parse(fs.readFileSync(stateFile, 'utf8') || '{}')
@@ -115,6 +166,7 @@ async function stopManagedChrome(options = {}) {
 
 module.exports = {
   buildManagedRuntimeIdentity,
+  commandLineMatchesManagedChrome,
   readManagedChromeState,
   sameRuntimePath,
   stopManagedChrome,

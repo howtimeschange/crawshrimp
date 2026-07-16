@@ -78,6 +78,7 @@ test('buildPublicDesktopStatus returns only renderer-safe status fields', () => 
 
   assert.equal(status.api, true)
   assert.equal(status.chrome, true)
+  assert.equal(status.browserSurface, 'embedded')
   assert.deepEqual(status.chromeDiagnostic, {
     ok: false,
     kind: 'stale',
@@ -99,6 +100,25 @@ test('buildPublicDesktopStatus returns only renderer-safe status fields', () => 
   ]) {
     assert.doesNotMatch(serialized, new RegExp(forbidden.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   }
+})
+
+test('buildPublicDesktopStatus reports embedded availability without exposing its port or identity', () => {
+  const status = buildPublicDesktopStatus({
+    backendAvailability: { compatible: true, reachable: true },
+    backendState: 'ready',
+    browserAvailable: true,
+    browserSurface: 'embedded',
+    browserDiagnostic: { ok: true, kind: 'ready', message: '内嵌浏览器已就绪' },
+    embeddedBrowserPort: 43127,
+    embeddedBrowserToken: 'private-token',
+    embeddedBrowserProfile: '/private/profile',
+    apiPort: 18765,
+  })
+
+  assert.equal(status.chrome, true)
+  assert.equal(status.browserSurface, 'embedded')
+  assert.equal(status.chromeDiagnostic.message, '内嵌浏览器已就绪')
+  assert.doesNotMatch(JSON.stringify(status), /43127|private-token|private\/profile/)
 })
 
 test('buildPublicLaunchChromeResult sanitizes renderer-facing launch messages', () => {

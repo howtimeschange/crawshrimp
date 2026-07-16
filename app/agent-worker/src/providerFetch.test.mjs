@@ -243,7 +243,7 @@ test('GatewayClient constructed during provider context keeps gateway fetch unro
         target_origin: secondOrigin,
         addresses: ['93.184.216.35'],
       }, async () => {
-        assert.deepEqual(await gateway.emit({ type: 'message_delta' }), { ok: true })
+        assert.deepEqual(await gateway.emit({ type: 'message_delta', turnId: 'turn-provider' }), { ok: true })
         assert.deepEqual(await gateway.callTool({ id: 'tool-1', name: 'scripts_search', arguments: {} }), { ok: true })
         await assert.rejects(() => fetch('http://127.0.0.1:18765/agent-worker/events'), /provider egress target origin mismatch/)
         const providerResponse = await fetch(`${secondOrigin}/v1/models`)
@@ -253,7 +253,7 @@ test('GatewayClient constructed during provider context keeps gateway fetch unro
 
     assert.equal(globalThis.fetch, fetchBeforeContexts)
     assert.deepEqual(calls.map(call => `${call.origin}${call.path}`), [
-      'http://127.0.0.1:18765/agent-worker/events',
+      'http://127.0.0.1:18765/agent/worker/turns/turn-provider/events',
       'http://127.0.0.1:18765/agent-worker/tools/call',
       `${secondOrigin}/v1/models`,
     ])

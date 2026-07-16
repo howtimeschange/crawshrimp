@@ -1,0 +1,81 @@
+{
+  "generated_at": "2026-07-14T15:53:43.567210+00:00",
+  "execution_kind": "agent_gateway_fake_runtime_dry_run",
+  "scope": [
+    "existing script routes through scripts.search -> inspect -> scripts.run",
+    "script execution emits built-in Browser Workspace binding and result-file attachment",
+    "no-match flow enters observe/author review with packaged Crawshrimp skills",
+    "data tools consume the result output_ref for analysis context"
+  ],
+  "status": "passed",
+  "scenarios": [
+    {
+      "scenario": "existing_script_execution",
+      "status": "passed",
+      "checks": {
+        "search_found_semir_download": true,
+        "inspect_returned_capability_ref": true,
+        "runtime_prepare_called": true,
+        "approval_required_before_dispatch": true,
+        "browser_workspace_request_emitted": true,
+        "browser_binding_id_visible": true,
+        "dispatch_after_approval": true,
+        "run_terminal_success": true,
+        "result_files_event_emitted": true,
+        "chat_attachment_has_output_ref": true,
+        "analysis_context_emitted": true,
+        "public_payload_has_no_path_or_external_browser": true
+      },
+      "public_artifact": {
+        "filename": "semir-download-result.csv",
+        "output_ref": "outref-51e42ce02e554b6aad83389dfd681f08",
+        "browser_binding_ids": [
+          "ux-browser-binding-1"
+        ]
+      }
+    },
+    {
+      "scenario": "no_match_observe_author",
+      "status": "passed",
+      "checks": {
+        "no_match_search_result": true,
+        "explore_review_created": true,
+        "review_events_visible": true,
+        "one_off_choice_completes_without_install": true,
+        "solidify_routes_to_author_draft": true,
+        "author_tools_available": true,
+        "packaged_crawshrimp_skills_available": true,
+        "explore_public_payload_redacted": true
+      },
+      "choices": {
+        "one_off_state": "one_off_completed",
+        "solidify_next_tool": "author.draft_adapter"
+      }
+    },
+    {
+      "scenario": "data_analysis_from_result",
+      "status": "passed",
+      "checks": {
+        "summary_tool_reads_output_ref": true,
+        "summary_has_fields": true,
+        "analysis_report_text_generated": true,
+        "preview_gate_is_explicit": true,
+        "raw_path_rejected_from_report": true
+      },
+      "summary": {
+        "field_count": 3,
+        "row_count": 2,
+        "fields": [
+          "asset_type",
+          "item_code",
+          "status"
+        ]
+      },
+      "preview_policy": {
+        "requires_approval": true,
+        "reason": "business detail requires approval"
+      },
+      "analysis_text_sample": "Result outref-51e42ce02e554b6aad83389dfd681f08 has 2 rows and fields: asset_type, item_code, status."
+    }
+  ]
+}

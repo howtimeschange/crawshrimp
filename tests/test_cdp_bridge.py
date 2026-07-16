@@ -3,7 +3,7 @@ from unittest.mock import patch
 import base64
 import json
 
-from core.cdp_bridge import CDPBridge
+from core.cdp_bridge import CDPBridge, get_bridge, reset_bridge
 
 
 class DummyResponse:
@@ -15,6 +15,44 @@ class DummyResponse:
 
 
 class CDPBridgeTests(unittest.TestCase):
+    def tearDown(self):
+        reset_bridge()
+
+    def test_embedded_bridge_authenticates_http_management_requests(self):
+        bridge = CDPBridge(
+            "http://127.0.0.1:43127",
+            token="private-embedded-token",
+        )
+
+        with patch("core.cdp_bridge.cdp_urlopen", return_value=DummyResponse(b"[]")) as mocked_open:
+            self.assertEqual(bridge.get_tabs(), [])
+
+        request = mocked_open.call_args.args[0]
+        self.assertEqual(request.full_url, "http://127.0.0.1:43127/json")
+        self.assertEqual(request.get_header("X-crawshrimp-browser-token"), "private-embedded-token")
+
+    def test_get_bridge_prefers_main_injected_embedded_runtime_over_legacy_config(self):
+        env = {
+            "CRAWSHRIMP_EMBEDDED_BROWSER_CDP_URL": "http://127.0.0.1:43127",
+            "CRAWSHRIMP_EMBEDDED_BROWSER_TOKEN": "private-embedded-token",
+        }
+        with patch.dict("os.environ", env, clear=False):
+            bridge = get_bridge()
+
+        self.assertEqual(bridge.cdp_url, "http://127.0.0.1:43127")
+        self.assertEqual(bridge.token, "private-embedded-token")
+
+    def test_new_and_close_target_send_the_embedded_bridge_token(self):
+        bridge = CDPBridge("http://127.0.0.1:43127", token="private-embedded-token")
+        with patch("core.cdp_bridge.cdp_urlopen", return_value=DummyResponse()) as mocked_open:
+            bridge.new_tab("https://example.test/")
+            bridge.close_tab("target-one")
+
+        new_request = mocked_open.call_args_list[0].args[0]
+        close_request = mocked_open.call_args_list[1].args[0]
+        self.assertEqual(new_request.get_header("X-crawshrimp-browser-token"), "private-embedded-token")
+        self.assertEqual(close_request.get_header("X-crawshrimp-browser-token"), "private-embedded-token")
+
     def test_capture_screenshot_and_target_url_use_exact_target_websocket(self):
         tabs = [
             {

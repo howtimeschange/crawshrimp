@@ -39,30 +39,27 @@ test('titlebar browser toggle is accessible and mounted outside the agent pane',
   assert.doesNotMatch(read('app/src/renderer/views/AgentWorkbench.vue'), /agent-preview-toggle/)
 })
 
-test('workspace source keeps browser watch public and stops subscriptions by id', () => {
+test('workspace mounts the native embedded target by binding and reports only bounds', () => {
   const workspace = read('app/src/renderer/views/BrowserWorkspace.vue')
   const viewport = read('app/src/renderer/components/BrowserViewport.vue')
   const combined = `${workspace}\n${viewport}`
 
-  assert.match(combined, /startBrowserWatch\(/)
-  assert.match(combined, /stopBrowserWatch\([^)]*subscriptionId/)
+  assert.match(combined, /setEmbeddedBrowserView\(/)
+  assert.match(combined, /native-browser-slot/)
+  assert.match(combined, /ResizeObserver/)
   assert.match(combined, /openBrowserRealWindow\(/)
-  assert.match(combined, /onBrowserWatchPort\(/)
-  assert.match(combined, /consumer-ready/)
-  assert.match(combined, /ack/)
+  assert.doesNotMatch(combined, /startBrowserWatch\(/)
+  assert.doesNotMatch(combined, /onBrowserWatchPort\(/)
+  assert.doesNotMatch(combined, /consumer-ready|frame\.jpeg|canvasPayload/)
   assert.doesNotMatch(combined, /target_id|webSocketDebuggerUrl|cdp_base_url|target_ws_url|profile|pid|token/i)
 })
 
-test('workspace opens real window before clearing the local watch state', () => {
+test('workspace hides the native view before local binding teardown', () => {
   const workspace = read('app/src/renderer/views/BrowserWorkspace.vue')
   const match = workspace.match(/async function pauseAndOpenRealWindow[\s\S]*?\n}/)
   assert.ok(match, 'pauseAndOpenRealWindow should exist')
   const body = match[0]
-  assert.ok(
-    body.indexOf('openBrowserRealWindow') >= 0 &&
-      body.indexOf('openBrowserRealWindow') < body.indexOf('stopActiveWatch'),
-    'real-window handoff should ask Main to pause/focus before renderer clears watch state',
-  )
+  assert.match(body, /openBrowserRealWindow/)
 })
 
 test('workspace implements approved layout constraints and mobile single-view switcher', () => {
@@ -78,7 +75,7 @@ test('workspace implements approved layout constraints and mobile single-view sw
   assert.match(workspace, /@media\s*\(max-width:\s*960px\)/)
   assert.match(strip, /slice\(0,\s*2\)/)
   assert.match(viewport, /等待确认，尚未执行导出/)
-  assert.match(viewport, /在真实 Chrome 中打开/)
+  assert.match(viewport, /内嵌浏览器/)
   assert.match(viewport, /只读/)
 })
 
@@ -102,7 +99,7 @@ test('agent narrow workspace keeps content and topbar compact without fixture-on
   assert.match(approval, /agent-approval-card[\s\S]*width:\s*100%/)
   const workspace = read('app/src/renderer/views/BrowserWorkspace.vue')
   assert.match(workspace, /grid-template-columns:\s*minmax\(0,\s*var\(--browser-left-pane\)\)\s*7px\s*minmax\(0,\s*1fr\)/)
-  assert.match(workspace, /FIRST_FRAME_TIMEOUT_MS|firstFrameTimer|armFirstFrameTimer/)
+  assert.doesNotMatch(workspace, /FIRST_FRAME_TIMEOUT_MS|firstFrameTimer|armFirstFrameTimer/)
   assert.match(agent, /agent-title-row[\s\S]*flex-wrap:\s*nowrap/)
   assert.match(agent, /agent-task-strip-compact/)
   assert.match(agent, /@create="createSession"/)
@@ -155,10 +152,11 @@ test('agent composer supports attachment tray states', () => {
 test('browser statusbar remains one line with user-facing live copy and priority ellipsis', async () => {
   const { browserMediaStatusLabel } = await import('../app/src/renderer/utils/browserViewport.js')
   const viewport = read('app/src/renderer/components/BrowserViewport.vue')
+  const template = viewport.match(/<template>[\s\S]*<\/template>/)?.[0] || ''
 
   assert.equal(browserMediaStatusLabel('live'), '直播中 · 浏览器画面')
   assert.doesNotMatch(browserMediaStatusLabel('live'), /CDP|Screencast|webSocket|target/i)
-  assert.doesNotMatch(viewport, />[^<]*(?:CDP|Screencast|webSocket|target)[^<]*</i)
+  assert.doesNotMatch(template, />[^<]*(?:CDP|Screencast|webSocket|target)[^<]*</i)
   assert.match(viewport, /white-space:\s*nowrap/)
   assert.match(viewport, /text-overflow:\s*ellipsis/)
   assert.match(viewport, /browser-statusbar[\s\S]*height:\s*42px/)

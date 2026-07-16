@@ -225,10 +225,21 @@ function assertBudgets(appRoot = process.cwd()) {
   }
 
   assertBrowserWorkspaceRuntimeBudgets(appRoot)
+  assertGatewayRunConcurrencyBudget(appRoot)
+  return true
+}
 
-  const taskStrip = readText(path.join(appRoot, 'src', 'renderer', 'components', 'AgentTaskStrip.vue'))
-  if (!/sessions\.slice\(0,\s*2\)/.test(taskStrip)) {
-    throw new Error(`maxParallelRuns budget drifted from ${BUDGETS.maxParallelRuns}`)
+function assertGatewayRunConcurrencyBudget(appRoot = process.cwd()) {
+  const candidates = [
+    path.join(appRoot, 'core', 'api_server.py'),
+    path.join(appRoot, '..', 'core', 'api_server.py'),
+  ]
+  const sourcePath = candidates.find(candidate => fs.existsSync(candidate))
+  if (!sourcePath) throw new Error('Gateway RunConcurrency source is missing')
+  const source = readText(sourcePath)
+  const match = /^\s*run_concurrency\s*=\s*RunConcurrency\s*\(\s*global_limit\s*=\s*(\d+)\s*\)\s*$/m.exec(source)
+  if (!match || Number(match[1]) !== BUDGETS.maxParallelRuns) {
+    throw new Error(`Gateway RunConcurrency maxParallelRuns budget drifted from ${BUDGETS.maxParallelRuns}`)
   }
   return true
 }
@@ -331,6 +342,7 @@ module.exports = {
   BUDGETS,
   assertAsarConfig,
   assertBudgets,
+  assertGatewayRunConcurrencyBudget,
   assertCjsSelfTest,
   assertForbiddenToolSurface,
   assertLicenseNotices,

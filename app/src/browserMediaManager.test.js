@@ -24,12 +24,30 @@ class FakePort extends EventEmitter {
   }
 }
 
+const senderRoutingIds = new Map()
+
 function sender(id, url = 'http://127.0.0.1:5173/') {
+  if (!senderRoutingIds.has(id)) senderRoutingIds.set(id, senderRoutingIds.size + 1)
+  const routingId = senderRoutingIds.get(id)
   return {
     id,
+    processId: 1,
+    routingId,
+    frameTreeNodeId: routingId + 1000,
     url,
     isDestroyed: () => false,
-    top: { id: `top-${id}` },
+    top: { processId: 1, routingId, frameTreeNodeId: routingId + 1000 },
+  }
+}
+
+function electronFrame(processId, routingId, legacyId = '') {
+  return {
+    ...(legacyId ? { id: legacyId } : {}),
+    processId,
+    routingId,
+    frameTreeNodeId: routingId + 1000,
+    url: 'http://127.0.0.1:5173/',
+    isDestroyed: () => false,
   }
 }
 
@@ -209,6 +227,19 @@ test('stop validates subscription owner sender and remains idempotent', async ()
     ['start', 'bb-a', 'ws://private.test/devtools/page/a'],
     ['stop', 'bb-a'],
   ])
+})
+
+test('sender ownership follows Electron process and routing identity, not object or legacy id', async () => {
+  const manager = makeManager()
+  const port = new FakePort('identity')
+  const owner = electronFrame(41, 7, 'legacy-shared')
+  const sameFrame = electronFrame(41, 7)
+  const legacyCollision = electronFrame(41, 8, 'legacy-shared')
+  const sub = await manager.startWatch('bb-a', port, owner)
+
+  await assert.rejects(() => manager.stopWatch(sub.subscriptionId, legacyCollision), /owner/)
+  await manager.stopWatch(sub.subscriptionId, sameFrame)
+  assert.equal(port.closed, true)
 })
 
 test('untrusted senders and port destruction stop the active subscription', async () => {
