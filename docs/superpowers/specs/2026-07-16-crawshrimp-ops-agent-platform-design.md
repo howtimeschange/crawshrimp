@@ -398,7 +398,136 @@ P0 交互规则：
 - 任务完成、阻塞或失败后，智能体在对话中给出复盘摘要；浏览器窗口可保持收起状态。
 - “目标 -> 计划 -> 证据 -> 复盘”的主线必须可见，但承载方式是对话流中的结构化消息，而不是独立工作台布局。
 
-## 8. 后端落点
+## 8. 对话内公开思路摘要与工具链轨迹
+
+用户说的“展示思维链和工具链”，产品上落成两类公开对象：
+
+1. **公开思路摘要 / 决策摘要**：解释智能体为什么把用户话术识别成某个目标、为什么选择某个 skill、为什么匹配或放弃某些现有能力、为什么需要审批或人工选择。
+2. **工具链轨迹**：展示真实调用了哪些工具、每个工具的目的、状态、安全参数摘要、证据引用、产物引用和审批状态。
+
+这里展示的是可审计的运营决策摘要，不展示模型隐藏的逐 token 推理、系统提示词、内部 prompt、凭证、绝对路径、CDP target、WebSocket、runtime token 或未脱敏业务明细。
+
+对话中允许展示：
+
+| 类型 | 内容 | 来源 |
+|---|---|---|
+| Goal 识别 | “我把这句话识别为新后台接入 / 自动导出目标” | `OpsGoal` + Planner |
+| Skill 选择 | “使用 `web-onboarding-skill`，因为当前是未知页面接入” | `agent_skill_runs` |
+| 能力匹配 | 命中的 adapter/task、匹配原因、不足项、是否建议复用 | Capability Graph + `scripts.search` |
+| 工具链轨迹 | tool name、purpose、status、safe args summary、started/completed、approval state | Gateway event + `agent_tool_calls` |
+| 证据链 | event id、review id、output_ref、截图证据摘要、页面观察摘要 | Gateway DTO allowlist |
+| 风险与审批 | 哪一步会读取数据、操作网页、写 artifact、安装 adapter | Risk policy + approval |
+| 下一步建议 | `one_off`、`solidify`、补充参数、人工接管、稍后重试 | Review / Planner |
+
+建议 DTO：
+
+```text
+AgentPublicTrace {
+  trace_id
+  session_id
+  turn_id
+  goal_id
+  kind              // reasoning_summary | toolchain_trace | evidence_chain | approval_point
+  title
+  summary
+  items[]
+  created_at
+}
+
+AgentPublicTraceItem {
+  item_id
+  label
+  purpose
+  source            // planner | skill | capability_graph | gateway_event | tool_call | review
+  status            // planned | running | completed | blocked | failed | skipped | awaiting_approval
+  canonical_tool
+  safe_args_summary
+  evidence_refs[]
+  output_refs[]
+  review_refs[]
+  approval_id
+  risk_summary
+}
+```
+
+实现规则：
+
+- 思路摘要可以由模型生成，但必须只基于已持久化的 goal、plan、skill、capability、event、tool_call、review 和 output_ref。
+- 工具链轨迹必须由 Gateway 事件、`agent_tool_calls`、approval 和 review 记录投影生成，不能由模型自由编造。
+- 每个工具链 item 必须能回查到 `turn_id + event_id` 或 `tool_call_id`；没有持久记录的步骤只能显示为“计划中”，不能显示为“已完成”。
+- 对话中默认展示紧凑摘要，允许展开详情；不新增常驻“工具链面板”或“思维链面板”。
+- Renderer 只消费 `AgentPublicTrace` 或等价 public event DTO，不读取私有 checkpoint、worker 内存或原始 provider payload。
+- 公开思路摘要不得成为权限依据；真实权限仍由 Gateway tool policy、Browser Binding、egress、approval 和 install policy 决定。
+
+P0 最少需要支持四种结构化消息：
+
+| 消息 | 触发时机 | 最低内容 |
+|---|---|---|
+| `reasoning_summary` | goal/plan 生成后 | 目标识别、skill 选择、能力搜索策略、需要审批点 |
+| `toolchain_trace` | tool call 开始/完成/失败 | 工具名、目的、状态、安全参数摘要、证据/产物引用 |
+| `capability_match_summary` | 搜索现有能力后 | 命中项、匹配依据、未满足项、是否复用 |
+| `evidence_chain` | review 或任务结束时 | review_id、output_ref、截图/页面摘要、事件引用 |
+
+## 9. 基于现有智能体架构的改造清单
+
+结论：不需要把抓虾后端整体改写成 Grok Build 式 TypeScript 壳；但现有“工具循环 + 脚本优先提示词”的智能体骨架需要上移一层，变成“目标规划 + skill + 能力图谱 + 公开 trace + 复盘记忆”的产品级智能体。
+
+### 9.1 可以直接复用
+
+| 资产 | 复用方式 |
+|---|---|
+| Gateway / SQLite 权威 | 继续作为 session、turn、event、tool_call、approval、prepared intent、explore review 的唯一事务权威 |
+| `AgentService` | 复用 turn 生命周期、worker token、审批、恢复、prepared approval、Browser Binding、egress 和 terminal cleanup |
+| `AgentStore` | 复用现有 `agent_sessions`、`agent_turns`、`agent_events`、`agent_tool_calls`、`agent_approvals`、`agent_prepared_intents`、`agent_explore_reviews` |
+| `event_dto.py` | 继续做 public DTO allowlist；新增 trace 字段也必须经过同一清洗边界 |
+| Tool Registry / Tool Harness | 复用 15 个以内 Gateway tool surface：`scripts.*`、`browser.observe`、`knowledge.search`、`data.*`、`author.*` |
+| Adapter/task 体系 | 复用 `adapters/*/manifest.yaml`、任务引擎、输出文件、现有 capability profile 和风险策略 |
+| Author tools | 复用 draft/validate/install 的 development zone、静态校验、copy/no-overwrite、hash/approval 边界 |
+| Browser Workspace / Binding | 复用内置浏览器、binding、lease、screenshot/evidence、按需展开机制 |
+| Agent Worker | 复用 provider 配置、模型路由、GatewayClient、tool call loop、abort/settle 协议 |
+| Renderer 对话页 | 复用 `AgentWorkbench.vue`、`AgentThread`、`AgentComposer`、approval UI、result file 操作 |
+
+### 9.2 需要重构
+
+| 模块 | 当前问题 | 重构方向 |
+|---|---|---|
+| Worker orchestration | 现在偏“模型看到工具描述后自行调用” | 拆成确定性管线：goal classify -> skill select -> plan -> capability match -> execute -> review |
+| `tool_harness.py` 中的 product skills | 目前更像 prompt 注入，不是可版本化 product skill | 迁到 `core/agent/skills.py` + `agent_skills/agent_skill_runs`，保留 tool 描述只做执行约束 |
+| Capability 发现 | `scripts.search` 可用，但缺少跨 adapter/data/browser/author 的统一图谱视角 | 建 `CapabilityGraph` facade，把现有脚本 profile、knowledge、review/install 记录统一索引 |
+| `AgentService` | 已承担 session、审批、工具执行、恢复等多职责 | 增加 goal/plan/review/memory 的 service 边界；必要时拆分审批、trace、review 子服务 |
+| `AgentStore` | 现有表够支撑运行，但缺少目标、计划、记忆、skill trace 的正式模型 | 增加稳定 schema；P0 可先在 events/checkpoint 兼容，但迁移路径必须明确 |
+| `event_dto.py` | allowlist 已有，但还没有公开思路摘要/工具链轨迹事件类型 | 新增 public trace DTO，统一清洗 safe args、evidence refs、output refs、risk summary |
+| `AgentWorkbench.vue` / `AgentThread` | 目前是对话 + step/result/approval/explore 的基础形态 | 重构为 conversation-first structured message renderer，Goal/Plan/Skill/Trace/Review 都是对话消息 |
+| `agentWorkbenchState.js` | 事件投影已覆盖 message/step/tool/result/explore | 扩展为可重放 goal、plan、skill_run、capability_match、public_trace、memory_note、ops_review |
+| `core/api_server.py` / `app/src/main.js` | agent IPC/API 已经可用，但文件职责过大 | 新增路由和 IPC 时优先抽小模块，避免继续把智能体平台逻辑塞进大文件 |
+
+### 9.3 需要重写或新增
+
+| 新模块 | 责任 |
+|---|---|
+| `core/agent/goals.py` | 目标识别、goal 状态、success criteria、domain/object/outcome 模型 |
+| `core/agent/planner.py` | 从 goal + memory + capability graph 生成可见 plan 和 approval points |
+| `core/agent/skills.py` | Skill registry、版本、触发规则、procedure、evidence requirements、skill run 记录 |
+| `core/agent/capability_graph.py` | 能力图谱构建、检索、匹配解释、reliability score、capability evidence |
+| `core/agent/persona.py` | 人格偏好和表达策略；只影响协作方式，不改变权限 |
+| `core/agent/soul_policy.py` | 证据优先、审批尊重、不伪装成功、能力沉淀等硬原则检查 |
+| `core/agent/memory.py` | 运营记忆写入、读取、置信度、过期、脱敏、用户查看/禁用/删除 |
+| `core/agent/review.py` | `OpsReview` 生成、证据聚合、next actions、memory candidates |
+| `core/agent/public_trace.py` | 对话内公开思路摘要、工具链轨迹、证据链 DTO 和投影规则 |
+| `app/agent-worker/src/goalPlanner.mjs` | Worker 侧 goal/plan 协调客户端；调用 Gateway 权威接口，不私存状态 |
+| `app/agent-worker/src/skillSelector.mjs` | Worker 侧 skill 选择和版本回传 |
+| `app/agent-worker/src/opsReview.mjs` | Worker 侧复盘文本生成，但 evidence/trace 权威仍来自 Gateway |
+| Renderer inline components | `AgentInlineTraceCard`、`AgentInlineSkillCard`、`AgentInlineCapabilityCard`、`AgentInlineOpsReview` 等 |
+
+### 9.4 明确不重写
+
+- 不把现有 Python/FastAPI 后端整体迁到 TypeScript。
+- 不重写 adapter/task 运行体系。
+- 不重写 Browser Workspace 为 Playwright-only。
+- 不把 `scripts.search/inspect/run` 拆成每个 adapter 一个 tool。
+- 不用模型文本替代 Gateway 事件、审批、任务状态和输出引用。
+
+## 10. 后端落点
 
 建议新增模块：
 
@@ -408,8 +537,10 @@ core/agent/capability_graph.py
 core/agent/planner.py
 core/agent/memory.py
 core/agent/persona.py
+core/agent/soul_policy.py
 core/agent/skills.py
 core/agent/review.py
+core/agent/public_trace.py
 ```
 
 建议扩展：
@@ -444,11 +575,12 @@ app/src/renderer/components/AgentInlineCapabilityCard.vue   // 对话内能力�
 app/src/renderer/components/AgentInlineExploreReview.vue    // 对话内探查 review
 app/src/renderer/components/AgentInlineOpsReview.vue        // 对话内任务复盘
 app/src/renderer/components/AgentInlineMemoryNote.vue       // 对话内记忆引用/写入说明
+app/src/renderer/components/AgentInlineTraceCard.vue        // 对话内公开思路摘要/工具链轨迹
 ```
 
 不建议新增 `AgentGoalHeader`、`Persona Strip`、`Memory Panel` 这类常驻工作台模块；这些信息应进入对话消息或可展开详情。
 
-## 9. 数据表建议
+## 11. 数据表建议
 
 SQLite 仍是权威存储。
 
@@ -478,11 +610,15 @@ agent_skill_runs
 
 agent_ops_reviews
   review_id, goal_id, plan_id, outcome, payload_json, created_at
+
+agent_public_traces
+  trace_id, session_id, turn_id, goal_id, kind, title, summary,
+  payload_json, created_at
 ```
 
-P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review，再在迁移中落正式表；但 schema 设计必须从一开始稳定，避免后续难以迁移。
+P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public trace，再在迁移中落正式表；但 schema 设计必须从一开始稳定，避免后续难以迁移。
 
-## 10. 安全边界
+## 12. 安全边界
 
 - Gateway/SQLite 是唯一权威。
 - Worker 只负责模型循环、规划和工具编排，不直连 CDP、磁盘、shell 或 adapter 目录。
@@ -493,20 +629,23 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review，再�
 - 复盘和记忆只保存公开、脱敏、可复用的信息。
 - Persona 只能影响表达方式和默认协作习惯，不能降低审批、egress、安装、浏览器控制等安全边界。
 - Skill 只能影响规划和证据要求，不能绕过 Gateway tool allowlist。
+- 对话内“思路摘要”只能展示公开决策依据，不展示模型隐藏逐步推理、系统提示词、provider 原始 payload、凭证、绝对路径、CDP/WebSocket/token。
+- 工具链轨迹只能由 Gateway 事件和 tool_call/approval/output/review 记录生成，不能由模型自由补写“已执行”状态。
 - 后端重启、Worker 崩溃、取消、interrupt 后必须清理 approval、token、attachment、prepared intent。
 
-## 11. 实施分期
+## 13. 实施分期
 
 ### P0：新后台接入标杆
 
 - 增加 `OpsGoal`、`OpsPlan`、`OpsReview` 最小模型。
+- 增加 `AgentPublicTrace` 最小 DTO，用于展示公开思路摘要和工具链轨迹。
 - 生成基础 Capability Graph。
 - 增加默认运营人格和灵魂策略。
 - 增加 P0 skill registry，并默认启用 `web-onboarding-skill`、`crawshrimp-adapter-skill`、`web-automation-skill`。
 - 将“这个页面以后要能自动导出”识别为 onboarding goal。
 - 串起 skill selection -> observe -> knowledge/search -> capability match -> explore review -> one_off/solidify。
 - 固化路径复用现有 author tools 和审批。
-- UI 保持智能体对话为主；Goal、Plan、Skill、Capability Match、Explore Review、Memory、Ops Review 以对话内结构化消息呈现；只有浏览器任务发生时才展开内置浏览器窗口。
+- UI 保持智能体对话为主；Goal、Plan、Skill、Capability Match、公开思路摘要、工具链轨迹、Explore Review、Memory、Ops Review 以对话内结构化消息呈现；只有浏览器任务发生时才展开内置浏览器窗口。
 
 ### P1：运营记忆
 
@@ -528,7 +667,7 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review，再�
 - 评价/售后复盘。
 - 定时监控和自动报告。
 
-## 12. 验收计划
+## 14. 验收计划
 
 ### 单元/契约
 
@@ -539,6 +678,8 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review，再�
 - `one_off` 不写 artifact。
 - `solidify` 在非 development zone fail closed。
 - Review DTO 剥离路径、CDP、WebSocket、token、凭证。
+- Public Trace DTO 剥离隐藏推理、系统提示词、provider payload、路径、CDP、WebSocket、token、凭证。
+- Toolchain trace 的 completed/failed 状态必须来自 `agent_tool_calls` 或 Gateway event，不能来自模型文本。
 - Memory 写入拒绝敏感字段。
 - Memory 读取低置信内容时不能触发副作用。
 
@@ -546,25 +687,27 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review，再�
 
 - FakeRuntimeBridge 跑通 observe -> review -> one_off。
 - FakeRuntimeBridge 跑通 observe -> review -> solidify -> draft -> validate -> install approval pending。
-- 事件流能还原 skill trace、persona notes、memory writes。
+- 事件流能还原 skill trace、persona notes、memory writes、public reasoning summary、toolchain trace。
 - cancel/interrupt/recovery 后无 dangling 状态。
 - Renderer 能从事件重放出 Goal/Plan/Review 卡片。
+- Renderer 能从事件重放出对话内 Trace 卡片；收起/展开不影响任务状态。
 
 ### L2 边界
 
 真实浏览器 L2 不作为 P0 自动测试默认项。若运行，必须使用独立端口、独立 data_root、独立 Electron user-data，且不复用正在运行的开发前后端。必须由用户明确提供安全页面、账号、allowlist 和执行授权。
 
-## 13. 决策
+## 15. 决策
 
 1. 抓虾主产品继续使用自己的桌面壳和 Gateway，不使用 Grok Build 作为主壳。
 2. 现有脚本体系升级为 Capability Graph，而不是继续扩脚本菜单。
 3. 首个标杆场景从“SKU 经营诊断”改为“新后台接入”。
 4. 智能体必须有记忆、人格、灵魂和 skills，但这些能力不能绕过安全边界。
-5. P0 重点验证真正智能体链路：目标、人格/灵魂策略、skill、计划、观察、知识、能力匹配、review、固化、审批、记忆、复盘。
+5. P0 重点验证真正智能体链路：目标、人格/灵魂策略、skill、计划、公开思路摘要、工具链轨迹、观察、知识、能力匹配、review、固化、审批、记忆、复盘。
 6. UI 以智能体对话为主，不做独立运营工作台；内置浏览器只在执行浏览器任务时按需展开。
 7. 所有真实副作用继续走现有 Gateway 权限和审批。
+8. 允许重构现有智能体架构，但重构目标是产品级 goal/skill/memory/review 平台；不是把后端整体改写成另一个壳。
 
-## 14. 给实施计划的边界
+## 16. 给实施计划的边界
 
 实施计划必须先做 P0 新后台接入，不得同时展开 SKU 诊断、AI 生产、定时监控等 P1/P2/P3 能力。
 
@@ -575,6 +718,8 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review，再�
 - 灵魂原则可审计。
 - Skill 使用可追踪。
 - 计划可见。
+- 公开思路摘要可审计。
+- 工具链轨迹来自 Gateway 记录。
 - 证据可追溯。
 - 复盘可保存。
 - 记忆可查看和删除。
