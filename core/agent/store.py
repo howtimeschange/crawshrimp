@@ -287,6 +287,32 @@ class AgentStore:
                 CREATE INDEX IF NOT EXISTS idx_agent_permissions_lookup
                     ON agent_permissions(session_id, tool_name, input_hash, decision, scope);
 
+                CREATE TABLE IF NOT EXISTS agent_workspace_checkpoints (
+                    checkpoint_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    goal_id TEXT NOT NULL DEFAULT '',
+                    root TEXT NOT NULL,
+                    git_head TEXT NOT NULL DEFAULT '',
+                    diff_stat_json TEXT NOT NULL DEFAULT '{}',
+                    files_json TEXT NOT NULL DEFAULT '[]',
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS agent_workspace_changes (
+                    change_id TEXT PRIMARY KEY,
+                    checkpoint_id TEXT NOT NULL REFERENCES agent_workspace_checkpoints(checkpoint_id) ON DELETE CASCADE,
+                    tool_call_id TEXT NOT NULL DEFAULT '',
+                    path TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    old_hash TEXT NOT NULL DEFAULT '',
+                    new_hash TEXT NOT NULL DEFAULT '',
+                    lines_added INTEGER NOT NULL DEFAULT 0,
+                    lines_removed INTEGER NOT NULL DEFAULT 0,
+                    diff_ref TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS agent_approval_grants (
                     grant_id TEXT PRIMARY KEY,
                     approval_id TEXT NOT NULL REFERENCES agent_approvals(approval_id) ON DELETE CASCADE,
@@ -1297,6 +1323,83 @@ class AgentStore:
                 (str(session_id or ""), str(tool_name or ""), str(input_hash or "")),
             ).fetchone()
         return None if row is None else self._permission_from_row(row)
+
+    def create_workspace_checkpoint(
+        self,
+        session_id: str,
+        root: str,
+        files: list[dict],
+        diff_stat: dict,
+        reason: str = "",
+        tool_call_id: str = "",
+    ) -> dict:
+        checkpoint_id = f"wcp-{uuid4().hex}"
+        now = _now_iso()
+        safe_files = files if isinstance(files, list) else []
+        safe_diff_stat = diff_stat if isinstance(diff_stat, dict) else {}
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO agent_workspace_checkpoints(
+                    checkpoint_id, session_id, goal_id, root, git_head, diff_stat_json,
+                    files_json, reason, created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    checkpoint_id,
+                    str(session_id or ""),
+                    "",
+                    str(root or ""),
+                    "",
+                    json.dumps(safe_diff_stat, ensure_ascii=False, sort_keys=True),
+                    json.dumps(safe_files, ensure_ascii=False, sort_keys=True),
+                    str(reason or ""),
+                    now,
+                ),
+            )
+            for item in safe_files:
+                if not isinstance(item, dict):
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO agent_workspace_changes(
+                        change_id, checkpoint_id, tool_call_id, path, operation,
+                        old_hash, new_hash, lines_added, lines_removed, diff_ref, created_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        f"wchg-{uuid4().hex}",
+                        checkpoint_id,
+                        str(tool_call_id or ""),
+                        str(item.get("path") or ""),
+                        str(item.get("operation") or ""),
+                        str(item.get("old_hash") or ""),
+                        str(item.get("new_hash") or ""),
+                        int(item.get("lines_added") or 0),
+                        int(item.get("lines_removed") or 0),
+                        str(item.get("diff_ref") or ""),
+                        now,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM agent_workspace_checkpoints WHERE checkpoint_id=?",
+                (checkpoint_id,),
+            ).fetchone()
+        return self._workspace_checkpoint_from_row(row)
+
+    def list_workspace_checkpoints(self, session_id: str) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM agent_workspace_checkpoints
+                WHERE session_id=?
+                ORDER BY created_at ASC
+                """,
+                (str(session_id or ""),),
+            ).fetchall()
+        return [self._workspace_checkpoint_from_row(row) for row in rows]
 
     def recover_interrupted_turns(self) -> list[dict]:
         recovered = []
@@ -2847,6 +2950,19 @@ class AgentStore:
             "expires_at": row["expires_at"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+        }
+
+    def _workspace_checkpoint_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "checkpoint_id": row["checkpoint_id"],
+            "session_id": row["session_id"],
+            "goal_id": row["goal_id"],
+            "root": row["root"],
+            "git_head": row["git_head"],
+            "diff_stat": _json_loads(row["diff_stat_json"]),
+            "files": _json_list(row["files_json"]),
+            "reason": row["reason"],
+            "created_at": row["created_at"],
         }
 
     def _session_from_row(self, row: sqlite3.Row) -> dict:
