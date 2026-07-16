@@ -2,7 +2,7 @@
   <div
     class="layout"
     :class="{
-      'layout-ai-image': currentView === 'ai_image',
+      'layout-ai-image': currentView === 'ai_image' || currentView === 'ai_video' || currentView === 'ai_video_generation',
       'sidebar-collapsed': navVisuallyCollapsed,
       'layout-browser-narrow': narrowBrowserWorkspace,
       'titlebar-macos': isMacTitlebar,
@@ -145,10 +145,13 @@
       >
         <template #control>
           <TaskRunner
+            :key="`${activeScript?.adapter_id || ''}:${activeTaskId || ''}:${taskRunnerHandoffKey}`"
             :adapter-id="activeScript.adapter_id"
             :task="activeScript.tasks.find(t => t.task_id === activeTaskId)"
+            :initial-params="taskRunnerHandoffParams"
             @status-change="onTaskStatusChange"
             @browser-bindings-change="onTaskRunnerBrowserBindingsChange"
+            @open-task="openTaskFromRunner"
           />
         </template>
       </BrowserWorkspace>
@@ -167,6 +170,20 @@
         <AiImageWorkbench
           v-if="currentView === 'ai_image'"
           @open-settings="openSettingsPanel('ai-1xm')"
+        />
+      </KeepAlive>
+      <!-- AI 生视频 -->
+      <KeepAlive>
+        <AiVideoGenerationWorkbench
+          v-if="currentView === 'ai_video_generation'"
+          @open-settings="openSettingsPanel('ai-video')"
+        />
+      </KeepAlive>
+      <!-- AI 视频工作流 -->
+      <KeepAlive>
+        <AiVideoWorkflow
+          v-if="currentView === 'ai_video'"
+          @open-settings="openSettingsPanel"
         />
       </KeepAlive>
       <!-- 提示词库 -->
@@ -201,6 +218,8 @@ import TaskRunner  from './views/TaskRunner.vue'
 import TaskCenter  from './views/TaskCenter.vue'
 import TaskInstanceRunner from './views/TaskInstanceRunner.vue'
 import AiImageWorkbench from './views/AiImageWorkbench.vue'
+import AiVideoGenerationWorkbench from './views/AiVideoGenerationWorkbench.vue'
+import AiVideoWorkflow from './views/AiVideoWorkflow.vue'
 import LocalPromptLibrary from './views/LocalPromptLibrary.vue'
 import DataFiles   from './views/DataFiles.vue'
 import SettingsPage from './views/SettingsPage.vue'
@@ -226,6 +245,8 @@ const status = ref({
 const activeScript = ref(null)   // { adapter_id, adapter_name, tasks[] }
 const activeTaskId = ref(null)
 const activeInstanceUid = ref('')
+const taskRunnerHandoffParams = ref({})
+const taskRunnerHandoffKey = ref(0)
 const scriptGroups = ref([])
 const cloudApprovalStatus = ref(null)
 const focusSettingsPanelId = ref('')
@@ -275,6 +296,8 @@ const navItems = [
   { id: 'scripts',  icon: '📄', label: '我的脚本' },
   { id: 'task_center', icon: '📋', label: '任务中心' },
   { id: 'ai_image', icon: '🎨', label: 'AI 生图' },
+  { id: 'ai_video_generation', icon: '🎬', label: 'AI 生视频' },
+  { id: 'ai_video', icon: '🎞️', label: 'AI 视频工作流' },
   { id: 'local_prompt_library', icon: '💬', label: '提示词库' },
   { id: 'files',    icon: '📁', label: '数据文件' },
   { id: 'cloud_approval', icon: '☁️', label: '云端审批' },
@@ -478,6 +501,8 @@ async function loadScriptGroups(options = {}) {
 function openScript(group) {
   activeScript.value = group
   activeTaskId.value = group.tasks[0]?.task_id || null
+  taskRunnerHandoffParams.value = {}
+  taskRunnerHandoffKey.value += 1
   currentView.value = 'scripts'
   activeInstanceUid.value = ''
   taskRunnerBrowserBindings.value = []
@@ -490,6 +515,20 @@ function exitScript() {
 
 function openTaskInstance(instanceUid) {
   activeInstanceUid.value = instanceUid || ''
+}
+
+function openTaskFromRunner(request = {}) {
+  const adapterId = String(request.adapterId || request.adapter_id || '').trim()
+  const taskId = String(request.taskId || request.task_id || '').trim()
+  if (!adapterId || !taskId) return
+  const group = scriptGroups.value.find(item => item.adapter_id === adapterId)
+  if (!group || !group.tasks?.some(task => task.task_id === taskId)) return
+  activeScript.value = group
+  activeTaskId.value = taskId
+  taskRunnerHandoffParams.value = request.params && typeof request.params === 'object' ? request.params : {}
+  taskRunnerHandoffKey.value += 1
+  currentView.value = 'scripts'
+  activeInstanceUid.value = ''
 }
 
 function onTaskStatusChange(status) {
@@ -615,13 +654,14 @@ provide('repairCoreService', repairCoreService)
   --orange: #FF6B2B;
   --orange-dim: #cc5522;
   --orange-bg: rgba(255, 107, 43, 0.12);
+  --on-orange: #17131A;
   --bg: #141418;
   --bg2: #1c1c22;
   --bg3: #242430;
   --border: #2e2e3a;
   --text: #e2e0f0;
-  --text2: #8b8aa0;
-  --text3: #555468;
+  --text2: #aaa8bd;
+  --text3: #8e8ca4;
   --green: #4ade80;
   --red: #f87171;
   --radius: 10px;

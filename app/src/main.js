@@ -3,7 +3,7 @@
 // Prevent child processes from accidentally inheriting ELECTRON_RUN_AS_NODE
 delete process.env.ELECTRON_RUN_AS_NODE
 
-const { app, BrowserWindow, WebContentsView, Menu, ipcMain, shell, dialog, session, powerMonitor } = require('electron')
+const { app, BrowserWindow, WebContentsView, Menu, ipcMain, shell, dialog, session, powerMonitor, protocol, nativeImage } = require('electron')
 const { Notification } = require('electron')
 const { autoUpdater } = require('electron-updater')
 const path   = require('path')
@@ -11,7 +11,9 @@ const fs     = require('fs')
 const http   = require('http')
 const https  = require('https')
 const crypto = require('crypto')
+const os     = require('os')
 const { fileURLToPath } = require('url')
+const { Readable } = require('stream')
 const { spawn, execSync, execFileSync } = require('child_process')
 const { createBackendController } = require('./backendController')
 const { createLifecycleController } = require('./lifecycleController')
@@ -45,7 +47,43 @@ const { createOpaqueTabRefStore } = require('./opaqueTabRefs')
 const {
   protectAgentAttachmentSelectionForRenderer,
 } = require('./agentAttachmentsMain')
+const {
+  deleteAuthorizedWorkspaceImage,
+  getAuthorizedBalaWorkspaceVideo,
+  loadAuthorizedBalaWorkspaceRoots,
+  readAuthorizedBalaWorkspaceManifest,
+  rememberAuthorizedBalaWorkspaceRoot,
+  writeAuthorizedBalaWorkspaceManifest,
+} = require('./balaWorkspaceFiles')
 const APP_METADATA = require('../package.json')
+
+const BALA_WORKSPACE_MEDIA_PROTOCOL = 'bala-workspace-media'
+const LOCAL_MEDIA_PROTOCOL = 'crawshrimp-media'
+const LOCAL_MEDIA_VIDEO_EXTS = new Set(['.mp4', '.m4v', '.mov', '.webm'])
+const LOCAL_MEDIA_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif'])
+const authorizedLocalMediaRoots = new Set()
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: BALA_WORKSPACE_MEDIA_PROTOCOL,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      corsEnabled: true,
+    },
+  },
+  {
+    scheme: LOCAL_MEDIA_PROTOCOL,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      corsEnabled: true,
+    },
+  },
+])
 
 const DEFAULT_API_PORT = parseInt(process.env.CRAWSHRIMP_PORT || '18765')
 let apiPort = DEFAULT_API_PORT
@@ -78,6 +116,217 @@ let embeddedBrowserRuntime = null
 let lastEmbeddedBrowserDiagnostic = { ok: false, kind: 'stopped', message: '内嵌浏览器尚未启动' }
 const currentTabRefs = createOpaqueTabRefStore({ oneShot: true })
 const currentTabRefCleanupOwners = new WeakSet()
+const authorizedBalaWorkspaceRoots = new Set()
+let loadedBalaWorkspaceAuthorizationStore = ''
+
+function balaWorkspaceMediaUrl(workspaceRoot = '', filePath = '') {
+  const payload = Buffer.from(JSON.stringify({ workspaceRoot, filePath }), 'utf8').toString('base64url')
+  return `${BALA_WORKSPACE_MEDIA_PROTOCOL}://workspace/${payload}`
+}
+
+function parseBalaWorkspaceMediaPayload(rawUrl = '') {
+  const url = new URL(String(rawUrl || ''))
+  if (url.protocol !== `${BALA_WORKSPACE_MEDIA_PROTOCOL}:` || url.hostname !== 'workspace') {
+    throw new Error('无效的工作区媒体地址')
+  }
+  const encoded = url.pathname.replace(/^\//, '')
+  if (!encoded) throw new Error('缺少工作区媒体地址')
+  const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
+  if (!payload || typeof payload !== 'object') throw new Error('工作区媒体地址格式无效')
+  return payload
+}
+
+function parseByteRange(rangeHeader, size) {
+  const total = Number(size || 0)
+  if (!Number.isSafeInteger(total) || total < 1) throw new Error('视频文件为空')
+  const header = String(rangeHeader || '').trim()
+  if (!header) return { start: 0, end: total - 1, partial: false }
+  const match = header.match(/^bytes=(\d*)-(\d*)$/i)
+  if (!match) throw new RangeError('不支持的视频范围请求')
+  const [, rawStart, rawEnd] = match
+  if (!rawStart && !rawEnd) throw new RangeError('不支持的视频范围请求')
+  if (!rawStart) {
+    const suffixLength = Number(rawEnd)
+    if (!Number.isSafeInteger(suffixLength) || suffixLength < 1) throw new RangeError('无效的视频范围请求')
+    return { start: Math.max(0, total - suffixLength), end: total - 1, partial: true }
+  }
+  const start = Number(rawStart)
+  const end = rawEnd ? Number(rawEnd) : total - 1
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= total) {
+    throw new RangeError('视频范围不在文件内')
+  }
+  return { start, end: Math.min(end, total - 1), partial: true }
+}
+
+async function handleBalaWorkspaceMediaRequest(request) {
+  try {
+    ensureBalaWorkspaceAuthorizationsLoaded()
+    const payload = parseBalaWorkspaceMediaPayload(request.url)
+    const media = getAuthorizedBalaWorkspaceVideo({
+      workspaceRoot: payload.workspaceRoot,
+      filePath: payload.filePath,
+      roots: authorizedBalaWorkspaceRoots,
+    })
+    const range = parseByteRange(request.headers.get('range'), media.size)
+    const length = range.end - range.start + 1
+    const headers = {
+      'Content-Type': media.mime,
+      'Content-Length': String(length),
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-store',
+    }
+    if (range.partial) headers['Content-Range'] = `bytes ${range.start}-${range.end}/${media.size}`
+    return new Response(Readable.toWeb(fs.createReadStream(media.path, { start: range.start, end: range.end })), {
+      status: range.partial ? 206 : 200,
+      headers,
+    })
+  } catch (error) {
+    const status = error instanceof RangeError ? 416 : 403
+    return new Response('本地工作区视频不可用', { status, headers: { 'Cache-Control': 'no-store' } })
+  }
+}
+
+function localMediaRootIdentity(rootPath = '') {
+  const resolved = path.resolve(String(rootPath || '').trim())
+  try {
+    const real = fs.realpathSync.native(resolved)
+    return process.platform === 'win32' ? real.toLowerCase() : real
+  } catch {
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  }
+}
+
+function ensureDefaultLocalMediaRoots() {
+  const defaults = [
+    path.join(os.homedir(), 'Downloads', '抓虾AI生视频'),
+    path.join(os.homedir(), 'Downloads', '巴拉AI视频成片'),
+    path.join(os.homedir(), 'Downloads'),
+  ]
+  for (const root of defaults) {
+    try {
+      if (fs.existsSync(root) && fs.statSync(root).isDirectory()) {
+        authorizedLocalMediaRoots.add(localMediaRootIdentity(root))
+      } else {
+        // Still authorize the intended root path so files can land there later.
+        authorizedLocalMediaRoots.add(localMediaRootIdentity(root))
+      }
+    } catch {
+      authorizedLocalMediaRoots.add(localMediaRootIdentity(root))
+    }
+  }
+}
+
+function authorizeLocalMediaRoot(rootPath = '') {
+  const raw = String(rootPath || '').trim()
+  if (!raw) throw new Error('媒体授权目录不能为空')
+  const resolved = path.resolve(raw)
+  let stat
+  try {
+    stat = fs.lstatSync(resolved)
+  } catch {
+    // Directory may not exist yet; still remember intended root.
+    authorizedLocalMediaRoots.add(localMediaRootIdentity(resolved))
+    return resolved
+  }
+  if (stat.isSymbolicLink()) throw new Error('媒体授权目录不能是符号链接')
+  if (!stat.isDirectory()) throw new Error('媒体授权路径必须是文件夹')
+  const identity = localMediaRootIdentity(resolved)
+  authorizedLocalMediaRoots.add(identity)
+  return identity
+}
+
+function localMediaMime(filePath = '') {
+  const ext = path.extname(String(filePath || '')).toLowerCase()
+  if (ext === '.mp4' || ext === '.m4v') return 'video/mp4'
+  if (ext === '.webm') return 'video/webm'
+  if (ext === '.mov') return 'video/quicktime'
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg'
+  if (ext === '.png') return 'image/png'
+  if (ext === '.webp') return 'image/webp'
+  if (ext === '.gif') return 'image/gif'
+  return ''
+}
+
+function getAuthorizedLocalMediaFile(filePath = '') {
+  ensureDefaultLocalMediaRoots()
+  const raw = String(filePath || '').trim()
+  if (!raw) throw new Error('缺少本地媒体路径')
+  const resolved = path.resolve(raw)
+  const stat = fs.lstatSync(resolved)
+  if (stat.isSymbolicLink()) throw new Error('禁止预览符号链接媒体')
+  if (!stat.isFile()) throw new Error('本地媒体不是文件')
+  const real = fs.realpathSync.native(resolved)
+  const realIdentity = process.platform === 'win32' ? real.toLowerCase() : real
+  const allowed = [...authorizedLocalMediaRoots].some((root) => (
+    realIdentity === root || realIdentity.startsWith(`${root}${path.sep}`) || realIdentity.startsWith(`${root}/`)
+  ))
+  if (!allowed) throw new Error('该本地媒体未授权预览，请确认输出目录已通过选择器授权')
+  const mime = localMediaMime(real)
+  if (!mime) throw new Error('不支持的媒体类型')
+  const ext = path.extname(real).toLowerCase()
+  if (!LOCAL_MEDIA_VIDEO_EXTS.has(ext) && !LOCAL_MEDIA_IMAGE_EXTS.has(ext)) {
+    throw new Error('仅支持图片与常见视频格式')
+  }
+  return {
+    path: real,
+    mime,
+    size: stat.size,
+  }
+}
+
+function localMediaUrl(filePath = '') {
+  const payload = Buffer.from(JSON.stringify({ filePath: String(filePath || '') }), 'utf8').toString('base64url')
+  return `${LOCAL_MEDIA_PROTOCOL}://local/${payload}`
+}
+
+function parseLocalMediaPayload(rawUrl = '') {
+  const url = new URL(String(rawUrl || ''))
+  if (url.protocol !== `${LOCAL_MEDIA_PROTOCOL}:` || url.hostname !== 'local') {
+    throw new Error('无效的本地媒体地址')
+  }
+  const encoded = url.pathname.replace(/^\//, '')
+  if (!encoded) throw new Error('缺少本地媒体地址')
+  const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
+  if (!payload || typeof payload !== 'object') throw new Error('本地媒体地址格式无效')
+  return payload
+}
+
+async function handleLocalMediaRequest(request) {
+  try {
+    const payload = parseLocalMediaPayload(request.url)
+    const media = getAuthorizedLocalMediaFile(payload.filePath)
+    const isVideo = String(media.mime || '').startsWith('video/')
+    if (!isVideo) {
+      return new Response(Readable.toWeb(fs.createReadStream(media.path)), {
+        status: 200,
+        headers: {
+          'Content-Type': media.mime,
+          'Content-Length': String(media.size),
+          'Cache-Control': 'no-store',
+        },
+      })
+    }
+    const range = parseByteRange(request.headers.get('range'), media.size)
+    const length = range.end - range.start + 1
+    const headers = {
+      'Content-Type': media.mime,
+      'Content-Length': String(length),
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-store',
+    }
+    if (range.partial) headers['Content-Range'] = `bytes ${range.start}-${range.end}/${media.size}`
+    return new Response(Readable.toWeb(fs.createReadStream(media.path, { start: range.start, end: range.end })), {
+      status: range.partial ? 206 : 200,
+      headers,
+    })
+  } catch (error) {
+    const status = error instanceof RangeError ? 416 : 403
+    return new Response(String(error?.message || '本地媒体不可用'), {
+      status,
+      headers: { 'Cache-Control': 'no-store' },
+    })
+  }
+}
 
 function normalizePathForIdentity(rawPath = '') {
   const resolved = path.resolve(String(rawPath || ''))
@@ -397,6 +646,19 @@ function getCrawshrimpDataDir() {
   return resolvedCrawshrimpDataDir
 }
 
+function getBalaWorkspaceAuthorizationStorePath() {
+  return path.join(getCrawshrimpDataDir(), 'authorized-bala-workspaces.json')
+}
+
+function ensureBalaWorkspaceAuthorizationsLoaded() {
+  const storePath = getBalaWorkspaceAuthorizationStorePath()
+  if (sameRuntimePath(storePath, loadedBalaWorkspaceAuthorizationStore)) return storePath
+  authorizedBalaWorkspaceRoots.clear()
+  loadAuthorizedBalaWorkspaceRoots(storePath, { roots: authorizedBalaWorkspaceRoots })
+  loadedBalaWorkspaceAuthorizationStore = storePath
+  return storePath
+}
+
 function getApiTokenPath() {
   return path.join(getCrawshrimpDataDir(), 'api-token')
 }
@@ -636,6 +898,95 @@ function readLocalImageDataUrl(rawPath = '') {
     path: imagePath,
     data_url: `data:${mime};base64,${raw.toString('base64')}`,
   }
+}
+
+/**
+ * Resize local images for grid thumbnails. Avoids loading multi‑MB originals as data URLs.
+ * Prefer Electron nativeImage; fall back to macOS sips.
+ */
+function readLocalImageThumbnail(rawPath = '', opts = {}) {
+  const imagePath = resolveLocalImagePath(rawPath)
+  const mime = imageMimeForPath(imagePath)
+  if (!imagePath || !mime) throw new Error('请选择 PNG、JPG、WEBP 或 GIF 图片')
+  const stat = fs.statSync(imagePath)
+  if (!stat.isFile()) throw new Error('图片文件不存在')
+  // Thumbnails can still be generated for larger sources than full preview.
+  if (stat.size > 80 * 1024 * 1024) throw new Error('图片超过 80MB，无法生成缩略图')
+
+  const maxEdge = Math.max(64, Math.min(Number(opts.maxEdge || opts.max_edge || 320) || 320, 1280))
+  const qualityPct = Math.round(Math.max(0.4, Math.min(Number(opts.quality || 0.72) || 0.72, 0.95)) * 100)
+
+  // Fast path: already tiny enough — return original bytes when small.
+  if (stat.size <= 120 * 1024) {
+    try {
+      return readLocalImageDataUrl(imagePath)
+    } catch {
+      // continue to resize path
+    }
+  }
+
+  try {
+    let image = nativeImage.createFromPath(imagePath)
+    if (!image.isEmpty()) {
+      const size = image.getSize()
+      const longEdge = Math.max(size.width || 0, size.height || 0)
+      if (longEdge > maxEdge && longEdge > 0) {
+        const scale = maxEdge / longEdge
+        image = image.resize({
+          width: Math.max(1, Math.round((size.width || maxEdge) * scale)),
+          height: Math.max(1, Math.round((size.height || maxEdge) * scale)),
+          quality: 'good',
+        })
+      }
+      const jpeg = image.toJPEG(qualityPct)
+      if (jpeg && jpeg.length) {
+        const outSize = image.getSize()
+        return {
+          ok: true,
+          path: imagePath,
+          data_url: `data:image/jpeg;base64,${jpeg.toString('base64')}`,
+          width: outSize.width,
+          height: outSize.height,
+          bytes: jpeg.length,
+          thumbnail: true,
+        }
+      }
+    }
+  } catch {
+    // fall through to sips
+  }
+
+  // macOS sips fallback for formats/sizes nativeImage struggles with
+  if (process.platform === 'darwin') {
+    const sipsBin = '/usr/bin/sips'
+    if (fs.existsSync(sipsBin)) {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-thumb-'))
+      const tmpOut = path.join(tmpDir, 'thumb.jpg')
+      try {
+        execFileSync(sipsBin, ['-s', 'format', 'jpeg', '-Z', String(maxEdge), imagePath, '--out', tmpOut], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 20000,
+        })
+        if (fs.existsSync(tmpOut)) {
+          const raw = fs.readFileSync(tmpOut)
+          return {
+            ok: true,
+            path: imagePath,
+            data_url: `data:image/jpeg;base64,${raw.toString('base64')}`,
+            bytes: raw.length,
+            thumbnail: true,
+          }
+        }
+      } catch {
+        // fall through
+      } finally {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
+      }
+    }
+  }
+
+  // Last resort: full file if under the preview size cap
+  return readLocalImageDataUrl(imagePath)
 }
 
 function renderPdfPreviewWithPyMuPDF(pdfPath, outputDir) {
@@ -920,6 +1271,7 @@ function spawnBackendProcess() {
       CRAWSHRIMP_BACKEND_INSTANCE_ID: BACKEND_INSTANCE_ID,
       CRAWSHRIMP_APP_ENV: CLOUD_APPROVAL_APP_ENV,
       CRAWSHRIMP_PYTHON_SCRIPTS_ROOT: IS_DEV ? '' : scriptsDir,
+      CRAWSHRIMP_NODE_EXECUTABLE: process.execPath,
       ELECTRON_RUN_AS_NODE: '',
       PYTHONPATH: scriptsDir,
     },
@@ -2449,6 +2801,9 @@ configureSingleInstance({
   onPrimary: () => {
     app.whenReady().then(async () => {
       hideNativeAppMenu()
+      protocol.handle(BALA_WORKSPACE_MEDIA_PROTOCOL, handleBalaWorkspaceMediaRequest)
+      protocol.handle(LOCAL_MEDIA_PROTOCOL, handleLocalMediaRequest)
+      ensureDefaultLocalMediaRoots()
       createWindow()
       app.on('activate', () => {
         if (BrowserWindow.getAllWindows().length === 0) createWindow()
@@ -2915,6 +3270,34 @@ secureHandle('create-ai-image-asset', async (_, payload) =>
   apiCall('POST', '/ai-image/assets', payload || {}))
 secureHandle('create-ai-image-canvas', async (_, payload) =>
   apiCall('POST', '/ai-image/canvases', payload || {}))
+secureHandle('ai-video:get-config', async () =>
+  apiCall('GET', '/ai-video/config'))
+secureHandle('ai-video:validate', async (_, payload) =>
+  apiCall('POST', '/ai-video/validate', payload || {}))
+secureHandle('ai-video:create-job', async (_, payload) =>
+  apiCall('POST', '/ai-video/jobs', payload || {}))
+secureHandle('ai-video:list-jobs', async (_, query = {}) => {
+  const params = new URLSearchParams()
+  if (query?.status) params.set('status', String(query.status))
+  if (query?.provider) params.set('provider', String(query.provider))
+  if (query?.limit) params.set('limit', String(query.limit))
+  const suffix = params.toString()
+  return apiCall('GET', `/ai-video/jobs${suffix ? `?${suffix}` : ''}`)
+})
+secureHandle('ai-video:get-job', async (_, jobId) =>
+  apiCall('GET', `/ai-video/jobs/${encodeURIComponent(String(jobId || ''))}`))
+secureHandle('ai-video:update-job', async (_, jobId, payload) =>
+  apiCall('PATCH', `/ai-video/jobs/${encodeURIComponent(String(jobId || ''))}`, payload || {}))
+secureHandle('ai-video:duplicate-job', async (_, jobId) =>
+  apiCall('POST', `/ai-video/jobs/${encodeURIComponent(String(jobId || ''))}/duplicate`, {}))
+secureHandle('ai-video:retry-job', async (_, jobId, payload) =>
+  apiCall('POST', `/ai-video/jobs/${encodeURIComponent(String(jobId || ''))}/retry`, payload || {}))
+secureHandle('ai-video:delete-job-record', async (_, jobId) =>
+  apiCall('DELETE', `/ai-video/jobs/${encodeURIComponent(String(jobId || ''))}`))
+secureHandle('ai-video:get-run', async (_, runId) =>
+  apiCall('GET', `/ai-video/runs/${encodeURIComponent(String(runId || ''))}`))
+secureHandle('ai-video:retry-archive', async (_, runId) =>
+  apiCall('POST', `/ai-video/runs/${encodeURIComponent(String(runId || ''))}/archive`, {}))
 secureHandle('probe-task-params', async (event, aid, tid, params, options) =>
   apiCall('POST', `/tasks/${aid}/${tid}/params/probe`, {
     params: params || {},
@@ -3056,6 +3439,144 @@ secureHandle('submit-tmall-approval-batch', async (_, batchId, token) => {
     `/tmall-ai-image-approval/api/${encodeURIComponent(String(batchId || ''))}/submit?${approvalTokenQuery(token)}`,
     null,
     { timeoutMs: 20 * 60 * 1000 },
+  )
+})
+
+secureHandle('create-bala-material-batch', async (_, rows, sourceTask) => {
+  return apiCall('POST', '/bala-ai-video-materials/api/from-rows', {
+    rows: rows || [],
+    source_task: sourceTask || {},
+  })
+})
+
+secureHandle('get-bala-material-batch', async (_, batchId, token) => {
+  return apiCall('GET', `/bala-ai-video-materials/api/${encodeURIComponent(String(batchId || ''))}?${approvalTokenQuery(token)}`)
+})
+
+secureHandle('save-bala-material-selection', async (_, batchId, token, selectedAssetIds) => {
+  return apiCall(
+    'POST',
+    `/bala-ai-video-materials/api/${encodeURIComponent(String(batchId || ''))}/selection?${approvalTokenQuery(token)}`,
+    { selected_asset_ids: selectedAssetIds || [] },
+  )
+})
+
+secureHandle('export-bala-ai-input', async (_, batchId, token, payload) => {
+  return apiCall(
+    'POST',
+    `/bala-ai-video-materials/api/${encodeURIComponent(String(batchId || ''))}/export-ai-input?${approvalTokenQuery(token)}`,
+    payload || {},
+  )
+})
+
+secureHandle('list-bala-model-library', async (_, filters = {}) => {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(filters || {})) {
+    if (value !== undefined && value !== null && String(value) !== '') {
+      query.set(key, String(value))
+    }
+  }
+  const suffix = query.toString() ? `?${query.toString()}` : ''
+  return apiCall('GET', `/bala-ai-video-model-library/api${suffix}`)
+})
+
+secureHandle('list-bala-video-templates', async (_, filters = {}) => {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(filters || {})) {
+    if (value !== undefined && value !== null && String(value) !== '') {
+      query.set(key, String(value))
+    }
+  }
+  const suffix = query.toString() ? `?${query.toString()}` : ''
+  return apiCall('GET', `/bala-ai-video-templates/api${suffix}`)
+})
+
+secureHandle('run-bala-seedance-video', async (_, payload = {}) => {
+  return apiCall(
+    'POST',
+    '/bala-ai-video-seedance/api/run',
+    payload || {},
+    { timeoutMs: 2 * 60 * 60 * 1000 },
+  )
+})
+
+secureHandle('get-bala-video-provider-status', async () => {
+  return apiCall('GET', '/bala-ai-video-providers/api/status')
+})
+
+secureHandle('preflight-bala-video-provider', async (_, payload = {}) => {
+  return apiCall('POST', '/bala-ai-video-providers/api/preflight', payload || {})
+})
+
+secureHandle('refresh-bala-video-provider-task', async (_, payload = {}) => {
+  return apiCall(
+    'POST',
+    '/bala-ai-video-providers/api/task',
+    payload || {},
+    { timeoutMs: 2 * 60 * 60 * 1000 },
+  )
+})
+
+secureHandle('run-bala-happyhorse-video', async (_, payload = {}) => {
+  return apiCall(
+    'POST',
+    '/bala-ai-video-happyhorse/api/run',
+    payload || {},
+    { timeoutMs: 2 * 60 * 60 * 1000 },
+  )
+})
+
+secureHandle('get-bala-review-batch', async (_, batchId, token) => {
+  return apiCall('GET', `/bala-ai-video-review/api/${encodeURIComponent(String(batchId || ''))}?${approvalTokenQuery(token)}`)
+})
+
+secureHandle('list-bala-review-workspace-batches', async (_, filters = {}) => {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(filters || {})) {
+    if (value !== undefined && value !== null && String(value).trim()) query.set(key, String(value))
+  }
+  const suffix = query.toString() ? `?${query.toString()}` : ''
+  return apiCall('GET', `/bala-ai-video-review-workspace/api/batches${suffix}`)
+})
+
+secureHandle('save-bala-review-decisions', async (_, batchId, token, decisions) => {
+  return apiCall(
+    'POST',
+    `/bala-ai-video-review/api/${encodeURIComponent(String(batchId || ''))}/decisions?${approvalTokenQuery(token)}`,
+    { decisions: decisions || {} },
+  )
+})
+
+secureHandle('delete-bala-review-asset', async (_, batchId, token, assetId) => {
+  return apiCall(
+    'DELETE',
+    `/bala-ai-video-review/api/${encodeURIComponent(String(batchId || ''))}/asset/${encodeURIComponent(String(assetId || ''))}?${approvalTokenQuery(token)}`,
+  )
+})
+
+secureHandle('refresh-bala-review-batch', async (_, batchId, token) => {
+  return apiCall(
+    'POST',
+    `/bala-ai-video-review/api/${encodeURIComponent(String(batchId || ''))}/refresh?${approvalTokenQuery(token)}`,
+    {},
+  )
+})
+
+secureHandle('regenerate-bala-review-asset', async (_, batchId, token, payload) => {
+  return apiCall(
+    'POST',
+    `/bala-ai-video-review/api/${encodeURIComponent(String(batchId || ''))}/regenerate?${approvalTokenQuery(token)}`,
+    payload || {},
+    { timeoutMs: 20 * 60 * 1000 },
+  )
+})
+
+secureHandle('export-bala-video-input', async (_, batchId, token, payload) => {
+  return apiCall(
+    'POST',
+    `/bala-ai-video-review/api/${encodeURIComponent(String(batchId || ''))}/export-video-input?${approvalTokenQuery(token)}`,
+    payload || {},
+    { timeoutMs: 5 * 60 * 1000 },
   )
 })
 
@@ -3213,11 +3734,104 @@ secureHandle('browse-file', async (_, opts = {}) => {
     filters,
   })
   if (res.canceled) return opts.multi ? [] : ''
-  return opts.multi ? (res.filePaths || []) : (res.filePaths[0] || '')
+  const selected = opts.multi ? (res.filePaths || []) : (res.filePaths[0] || '')
+  // Authorize selected directories (and parent of selected files) for local media playback.
+  const paths = opts.multi ? selected : (selected ? [selected] : [])
+  for (const item of paths) {
+    try {
+      const target = String(item || '').trim()
+      if (!target) continue
+      const st = fs.statSync(target)
+      authorizeLocalMediaRoot(st.isDirectory() ? target : path.dirname(target))
+    } catch { /* ignore authorization failures */ }
+  }
+  return selected
+})
+
+secureHandle('select-bala-workspace', async (_, opts = {}) => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: opts.title || '选择 AI 视频工作区目录',
+    defaultPath: opts.defaultPath || undefined,
+    properties: ['openDirectory', 'createDirectory'],
+  })
+  if (res.canceled || !res.filePaths?.length) return ''
+  const storePath = ensureBalaWorkspaceAuthorizationsLoaded()
+  return rememberAuthorizedBalaWorkspaceRoot(res.filePaths[0], {
+    roots: authorizedBalaWorkspaceRoots,
+    storePath,
+  })
+})
+
+secureHandle('delete-bala-workspace-image', async (_, workspaceRoot, filePath) => {
+  ensureBalaWorkspaceAuthorizationsLoaded()
+  return deleteAuthorizedWorkspaceImage({
+    workspaceRoot,
+    filePath,
+    roots: authorizedBalaWorkspaceRoots,
+  })
+})
+
+secureHandle('get-bala-workspace-video-media', async (_, workspaceRoot, filePath) => {
+  ensureBalaWorkspaceAuthorizationsLoaded()
+  const media = getAuthorizedBalaWorkspaceVideo({
+    workspaceRoot,
+    filePath,
+    roots: authorizedBalaWorkspaceRoots,
+  })
+  return {
+    ok: true,
+    ...media,
+    media_url: balaWorkspaceMediaUrl(workspaceRoot, media.path),
+  }
+})
+
+secureHandle('authorize-local-media-root', async (_, rootPath) => {
+  const root = authorizeLocalMediaRoot(rootPath)
+  return { ok: true, root }
+})
+
+secureHandle('get-local-media-url', async (_, filePath) => {
+  const media = getAuthorizedLocalMediaFile(filePath)
+  // Also authorize the parent tree so sibling posters stay playable.
+  try {
+    authorizeLocalMediaRoot(path.dirname(media.path))
+  } catch { /* ignore */ }
+  return {
+    ok: true,
+    path: media.path,
+    mime: media.mime,
+    size: media.size,
+    media_url: localMediaUrl(media.path),
+  }
+})
+
+secureHandle('read-bala-workspace-manifest', async (_, workspaceRoot) => {
+  ensureBalaWorkspaceAuthorizationsLoaded()
+  return readAuthorizedBalaWorkspaceManifest({
+    workspaceRoot,
+    roots: authorizedBalaWorkspaceRoots,
+  })
+})
+
+secureHandle('write-bala-workspace-manifest', async (_, workspaceRoot, payload) => {
+  ensureBalaWorkspaceAuthorizationsLoaded()
+  return writeAuthorizedBalaWorkspaceManifest({
+    workspaceRoot,
+    payload,
+    roots: authorizedBalaWorkspaceRoots,
+  })
 })
 
 secureHandle('read-local-image-preview', async (_, filePath) => {
   return readLocalImageDataUrl(filePath)
+})
+
+secureHandle('read-local-image-thumbnail', async (_, filePath, opts = {}) => {
+  try {
+    return readLocalImageThumbnail(filePath, opts || {})
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) }
+  }
 })
 
 secureHandle('list-directory-files', async (_, rootPath, opts = {}) => {

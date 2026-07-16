@@ -366,16 +366,23 @@ export function createDevCsBridge() {
     createAiImageAsset: (payload) => apiCall('POST', '/ai-image/assets', payload || {}),
     createAiImageCanvas: (payload) => apiCall('POST', '/ai-image/canvases', payload || {}),
 
-    probeTaskParams: async (aid, tid, params) => {
+    listBalaReviewWorkspaceBatches: (filters = {}) => {
+      const suffix = queryString(filters || {})
+      return apiCall('GET', `/bala-ai-video-review-workspace/api/batches${suffix ? `?${suffix}` : ''}`)
+    },
+
+    probeTaskParams: async (aid, tid, params, options = {}) => {
       assertCurrentTabModeSupported(params || {})
       return apiCall('POST', `/tasks/${encodePathPart(aid)}/${encodePathPart(tid)}/params/probe`, {
         params: params || {},
+        current_tab_id: options.current_tab_id || '',
       })
     },
-    runTask: async (aid, tid, params) => {
+    runTask: async (aid, tid, params, options = {}) => {
       assertCurrentTabModeSupported(params || {})
       return apiCall('POST', `/tasks/${encodePathPart(aid)}/${encodePathPart(tid)}/run`, {
         params: params || {},
+        current_tab_id: options.current_tab_id || '',
       })
     },
     pauseTask: (aid, tid, instanceUid = '') => {
@@ -437,6 +444,29 @@ export function createDevCsBridge() {
     generateTmallApprovalAsset: (batchId, token, payload) => apiCall('POST', `/tmall-ai-image-approval/api/${encodePathPart(batchId)}/generate?token=${encodeURIComponent(String(token || ''))}`, payload || {}),
     submitTmallApprovalGeneration: (batchId, token, payload) => apiCall('POST', `/tmall-ai-image-approval/api/${encodePathPart(batchId)}/submit-generation?token=${encodeURIComponent(String(token || ''))}`, payload || {}),
     submitTmallApprovalBatch: (batchId, token) => apiCall('POST', `/tmall-ai-image-approval/api/${encodePathPart(batchId)}/submit?token=${encodeURIComponent(String(token || ''))}`, {}),
+    createBalaMaterialBatch: (rows, sourceTask) => apiCall('POST', '/bala-ai-video-materials/api/from-rows', { rows: rows || [], source_task: sourceTask || {} }),
+    getBalaMaterialBatch: (batchId, token) => apiCall('GET', `/bala-ai-video-materials/api/${encodePathPart(batchId)}?token=${encodeURIComponent(String(token || ''))}`),
+    saveBalaMaterialSelection: (batchId, token, selectedAssetIds) => apiCall('POST', `/bala-ai-video-materials/api/${encodePathPart(batchId)}/selection?token=${encodeURIComponent(String(token || ''))}`, { selected_asset_ids: selectedAssetIds || [] }),
+    exportBalaAiInput: (batchId, token, payload) => apiCall('POST', `/bala-ai-video-materials/api/${encodePathPart(batchId)}/export-ai-input?token=${encodeURIComponent(String(token || ''))}`, payload || {}),
+    listBalaModelLibrary: (filters = {}) => {
+      const suffix = queryString(filters || {})
+      return apiCall('GET', `/bala-ai-video-model-library/api${suffix ? `?${suffix}` : ''}`)
+    },
+    listBalaVideoTemplates: (filters = {}) => {
+      const suffix = queryString(filters || {})
+      return apiCall('GET', `/bala-ai-video-templates/api${suffix ? `?${suffix}` : ''}`)
+    },
+    runBalaSeedanceVideo: (payload = {}) => apiCall('POST', '/bala-ai-video-seedance/api/run', payload || {}),
+    getBalaVideoProviderStatus: () => apiCall('GET', '/bala-ai-video-providers/api/status'),
+    preflightBalaVideoProvider: (payload = {}) => apiCall('POST', '/bala-ai-video-providers/api/preflight', payload || {}),
+    refreshBalaVideoProviderTask: (payload = {}) => apiCall('POST', '/bala-ai-video-providers/api/task', payload || {}),
+    runBalaHappyHorseVideo: (payload = {}) => apiCall('POST', '/bala-ai-video-happyhorse/api/run', payload || {}),
+    getBalaReviewBatch: (batchId, token) => apiCall('GET', `/bala-ai-video-review/api/${encodePathPart(batchId)}?token=${encodeURIComponent(String(token || ''))}`),
+    saveBalaReviewDecisions: (batchId, token, decisions) => apiCall('POST', `/bala-ai-video-review/api/${encodePathPart(batchId)}/decisions?token=${encodeURIComponent(String(token || ''))}`, { decisions: decisions || {} }),
+    deleteBalaReviewAsset: (batchId, token, assetId) => apiCall('DELETE', `/bala-ai-video-review/api/${encodePathPart(batchId)}/asset/${encodePathPart(assetId)}?token=${encodeURIComponent(String(token || ''))}`),
+    refreshBalaReviewBatch: (batchId, token) => apiCall('POST', `/bala-ai-video-review/api/${encodePathPart(batchId)}/refresh?token=${encodeURIComponent(String(token || ''))}`, {}),
+    regenerateBalaReviewAsset: (batchId, token, payload) => apiCall('POST', `/bala-ai-video-review/api/${encodePathPart(batchId)}/regenerate?token=${encodeURIComponent(String(token || ''))}`, payload || {}),
+    exportBalaVideoInput: (batchId, token, payload) => apiCall('POST', `/bala-ai-video-review/api/${encodePathPart(batchId)}/export-video-input?token=${encodeURIComponent(String(token || ''))}`, payload || {}),
     getCloudApprovalStatus: (options = {}) => apiCall(
       'GET',
       options?.refresh ? '/cloud-approval/status?refresh=true' : '/cloud-approval/status',
@@ -473,7 +503,26 @@ export function createDevCsBridge() {
     saveSettings: (cfg) => apiCall('PUT', '/settings', cfg || {}),
     patchSettings: (cfg) => apiCall('PATCH', '/settings', cfg || {}),
     browseFile: promptPath,
+    selectBalaWorkspace: promptPath,
+    deleteBalaWorkspaceImage: async () => {
+      throw devModeError('浏览器开发模式不能安全删除本地图片，请在 Electron 开发壳中操作')
+    },
+    getBalaWorkspaceVideoMedia: async () => {
+      throw devModeError('浏览器开发模式不能安全流式预览本地视频，请在 Electron 开发壳中查看')
+    },
+    readBalaWorkspaceManifest: async () => null,
+    writeBalaWorkspaceManifest: async () => {
+      throw devModeError('浏览器开发模式不能安全写入工作区恢复清单，请在 Electron 开发壳中操作')
+    },
     readLocalImagePreview: (path) => apiCall('POST', '/files/local-image-preview', { path }),
+    readLocalImageThumbnail: async (path) => {
+      // Browser dev: no local resize; fall back to full preview if API available.
+      try {
+        return await apiCall('POST', '/files/local-image-preview', { path })
+      } catch (error) {
+        return { ok: false, error: error?.message || '浏览器开发模式不支持本地缩略图' }
+      }
+    },
     listDirectoryFiles: async () => ({ ok: false, paths: [], error: '浏览器开发模式不支持直接扫描本地目录' }),
     renderPdfPreview: async () => ({ ok: false, error: '浏览器开发模式不支持本地 PDF 预览' }),
 

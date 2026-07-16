@@ -1,6 +1,6 @@
 id: tmall-ops-assistant
 name: 天猫运营助手
-version: 0.1.1
+version: 0.1.3
 author: codex
 description: "天猫商品评价抓取、商品编辑页素材预检与运营批量处理"
 entry_url: https://detail.tmall.com/item.htm
@@ -669,3 +669,258 @@ tasks:
               - 数据下载链接
               - 执行结果
               - 备注
+  - id: tmall_compete_paid_monitor
+    name: 天猫-竞品付费投放数据监控
+    description: 在达摩盘竞争态势分析页通过页面 DMP API 读取监控店铺的基础分析、流量分析、客群分析表格数据；按竞店 3 家一批循环采集，只读不修改竞店名单
+    script: tmall-compete-paid-monitor.js
+    entry_url: https://dmp.taobao.com/index_new.html?spm=a2e3k.13920195.cf7687754.d46d8d2e4.4f7525ebKkzmUN#!/compete/compete-situation
+    tab_match_prefixes:
+      - https://dmp.taobao.com/index_new.html
+      - https://dmp.taobao.com/
+    skip_auth: true
+    params:
+      - id: mode
+        type: radio
+        label: 打开方式
+        default: new
+        options:
+          - value: new
+            label: 全新页面（推荐）
+          - value: current
+            label: 当前页面
+        hint: 请在已登录的达摩盘「竞争态势分析」页面运行；脚本通过页面自己的 DMP 接口只读采集。
+      - id: analysis_start_date
+        type: date
+        label: 分析开始日期
+        placeholder: "2026-07-13"
+        ui_span: third
+        hint: 可选，格式 YYYY-MM-DD；留空使用当前页面分析周期开始日期。
+      - id: analysis_end_date
+        type: date
+        label: 分析结束日期
+        placeholder: "2026-07-15"
+        ui_span: third
+        hint: 可选，格式 YYYY-MM-DD；留空使用当前页面分析周期结束日期。
+      - id: compare_start_date
+        type: date
+        label: 对比开始日期
+        placeholder: "2026-07-16"
+        ui_span: third
+        hint: 可选，格式 YYYY-MM-DD；留空使用当前页面对比周期开始日期。
+      - id: compare_end_date
+        type: date
+        label: 对比结束日期
+        placeholder: "2026-07-19"
+        ui_span: third
+        hint: 可选，格式 YYYY-MM-DD；留空使用当前页面对比周期结束日期。
+      - id: shop_list
+        type: textarea
+        label: 监控名单
+        rows: 10
+        default: "巴拉巴拉官方旗舰\ndavebella旗舰店\n左西旗舰店\nmoodytiger旗舰店\nanta安踏童装旗舰店\nFILA童装旗舰店\n泰兰尼斯童鞋旗舰店\n贝肽斯官方旗舰店\n班喜迪旗舰店\n子瑞巴巴旗舰店"
+        hint: 每行一个店铺名称；脚本会自动识别默认名单的店铺定位，并用 DMP 店铺搜索接口解析 token。
+      - id: output_dir
+        type: directory
+        label: 本地导出目录
+        placeholder: "点击选择本地导出目录"
+        hint: 可选。留空默认导出到系统下载目录下的“抓虾导出/天猫运营助手/竞品付费投放数据监控”。
+        ui_span: third
+      - id: max_competitors_per_batch
+        type: number
+        label: 每批竞店数
+        default: 3
+        hidden: true
+        min: 1
+        max: 3
+        step: 1
+        ui_span: third
+    trigger:
+      type: manual
+    output:
+      - type: excel
+        filename: "天猫竞品付费投放数据监控_{timestamp}.xlsx"
+        sheet_key: __sheet_name
+        sheets:
+          - name: 汇总
+            columns:
+              - 统计周
+              - 分析周期
+              - 对比周期
+              - 店铺名称
+              - 店铺定位
+              - 付费点击量
+              - 整体PPC
+              - 当天引导ROI
+              - 整体成交笔数
+              - 整体笔单价
+              - 投放费用
+              - 估算成交GMV
+              - 投放费比
+              - 付费成交GMV
+              - 付费渗透率
+              - 执行结果
+              - 备注
+          - name: 工具汇总
+            columns:
+              - 统计周
+              - 分析周期
+              - 店铺名称
+              - 店铺定位
+              - 工具名称
+              - 工具结构占比
+              - 分工具点击量
+              - 总投放费用
+              - 分工具费用
+              - 分工具PPC
+              - 执行结果
+              - 备注
+          - name: 明细
+            columns:
+              - 统计周
+              - 分析周期
+              - 对比周期
+              - 店铺名称
+              - 店铺定位
+              - 数据模块
+              - 表格名称
+              - 父级维度
+              - 维度名称
+              - 指标编码
+              - 指标名称
+              - 指标类型
+              - 本周期值
+              - 对比周期值
+              - 变化率
+              - 本周期数值
+              - 对比周期数值
+              - 数据来源
+              - 执行结果
+              - 备注
+          - name: 店铺解析
+            columns:
+              - 统计周
+              - 店铺名称
+              - 店铺定位
+              - 页面匹配名称
+              - 店铺ID
+              - 解析来源
+              - 执行结果
+              - 备注
+          - name: 采集日志
+            columns:
+              - 统计周
+              - 阶段
+              - 执行结果
+              - 备注
+  - id: tmall_compete_member_monitor
+    name: 天猫-竞品会员页面监控
+    description: 读取竞品会员中心链接表或当前会员页，通过已登录的 9222 浏览器逐个打开会员中心页面并保存整页 PNG 截图；本阶段只读取页面和本地落图，不修改页面状态
+    script: tmall-compete-member-monitor.js
+    entry_url: https://market.m.taobao.com/app/sj/member-center-rax/pages/pages_index_index?wh_weex=true&source=ShopSelfUse&sellerId=1745656365
+    tab_match_prefixes:
+      - https://market.m.taobao.com/app/sj/member-center-rax/pages/pages_index_index
+      - https://market.m.taobao.com/
+    skip_auth: false
+    params:
+      - id: mode
+        type: radio
+        label: 打开方式
+        default: new
+        options:
+          - value: new
+            label: 全新页面（默认）
+          - value: current
+            label: 当前页面
+        hint: 默认新开会员中心页面并复用 9222 浏览器会话；如已停在目标会员页，也可改选当前页面。
+      - id: input_file
+        type: file_excel
+        label: 竞品会员中心链接表
+        hint: 可选。支持“竞品店铺、seller ID、会员中心-完整链接”等列；留空时会截图当前已打开的会员中心页面。
+      - id: member_urls
+        type: textarea
+        label: 会员中心链接
+        rows: 5
+        placeholder: "安踏童装旗舰店 https://market.m.taobao.com/app/sj/member-center-rax/pages/pages_index_index?wh_weex=true&source=ShopSelfUse&sellerId=1745656365"
+        hint: 可选。没有 Excel 时可一行一个“店铺名 + URL”；也可只填 sellerId，脚本会拼会员中心固定链接。
+      - id: output_dir
+        type: directory
+        label: 本地截图目录
+        placeholder: "点击选择本地截图目录"
+        hint: 可选。脚本会在该目录下建立一个批次子文件夹；留空则保存到本次任务运行产物目录，并在任务详情里作为 PNG 输出文件展示。
+        ui_span: third
+      - id: screenshot_folder_name
+        type: text
+        label: 截图文件夹名称
+        placeholder: "例如：2026-07-16_竞品会员页面监控"
+        hint: 可选。留空自动使用“当前抓取日期_竞品会员页面监控”；所有 PNG 截图会统一保存到该子文件夹。
+        ui_span: third
+      - id: pacing_min_seconds
+        type: number
+        label: 单条最小间隔（秒）
+        default: 8
+        min: 0
+        max: 300
+        step: 1
+        ui_span: third
+        hint: 每张截图完成后随机等待一段时间再打开下一条，降低连续跳转频率。
+      - id: pacing_max_seconds
+        type: number
+        label: 单条最大间隔（秒）
+        default: 15
+        min: 0
+        max: 300
+        step: 1
+        ui_span: third
+        hint: 小于最小间隔时会自动按最小间隔处理；建议批量 30 条时保持 8 秒以上。
+      - id: cooldown_every
+        type: number
+        label: 每 N 条休息
+        default: 8
+        min: 0
+        max: 100
+        step: 1
+        ui_span: third
+        hint: 0 表示不做批次冷却；默认每 8 张截图后额外休息一次。
+      - id: cooldown_seconds
+        type: number
+        label: 批次休息秒数
+        default: 120
+        min: 0
+        max: 1800
+        step: 5
+        ui_span: third
+        hint: 遇到安全验证、访问频繁、滑块等风险提示时，脚本会停止剩余队列并写入跳过原因。
+      - id: capture_settle_seconds
+        type: number
+        label: 截图前稳定等待（秒）
+        default: 3
+        min: 0
+        max: 30
+        step: 1
+        ui_span: third
+        hint: 页面滚动预热回到顶部后再等待，减少图片懒加载、悬浮层回弹造成的错位。
+      - id: scroll_rounds
+        type: number
+        label: 滚动预热轮数
+        default: 2
+        hidden: true
+        min: 0
+        max: 5
+        step: 1
+    trigger:
+      type: manual
+    output:
+      - type: excel
+        filename: "天猫竞品会员页面监控_{timestamp}.xlsx"
+        columns:
+          - 表格行号
+          - 店铺名称
+          - seller ID
+          - 会员中心链接
+          - 页面标题
+          - 页面URL
+          - 截图文件
+          - 截图宽度
+          - 截图高度
+          - 执行结果
+          - 备注

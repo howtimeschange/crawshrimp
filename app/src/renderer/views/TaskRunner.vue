@@ -1000,11 +1000,23 @@
       @submit-started="handleApprovalSubmitStarted"
       @committed="handleApprovalCommitted"
     />
+    <BalaAiMaterialSelectionDrawer
+      v-model="balaMaterialDrawerOpen"
+      :board-url="balaMaterialBoardUrl"
+      @start-ai-stage="handleBalaStartAiStage"
+    />
+    <BalaAiImageReviewDrawer
+      v-model="balaReviewDrawerOpen"
+      :board-url="balaReviewBoardUrl"
+      @start-video-stage="handleBalaStartVideoStage"
+    />
   </div>
 </template>
 
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
+import BalaAiImageReviewDrawer from './BalaAiImageReviewDrawer.vue'
+import BalaAiMaterialSelectionDrawer from './BalaAiMaterialSelectionDrawer.vue'
 import TmallAiApprovalDrawer from './TmallAiApprovalDrawer.vue'
 import TaskOutputDrawer from './TaskOutputDrawer.vue'
 import { summarizePrecheckRows } from '../utils/precheckSummary'
@@ -1012,6 +1024,7 @@ import { buildTaskRunnerProgressSummary, resolveTaskProgressConfig } from '../ut
 import { buildOdpsSyncFile, isOdpsSyncableFile, isOdpsSyncableTask } from '../utils/odpsSyncTasks'
 import { shouldResetTaskValues, taskIdentityKey } from '../utils/taskRunnerState'
 import { buildEmbeddedCloudApprovalUrl, isTrustedCloudApprovalBoardUrl } from '../utils/cloudApprovalUrl'
+import { collectDownloadedMaterialRows } from '../utils/balaAiVideoWorkflow'
 import {
   buildPromptLibraryPickerLibraries,
   buildPromptLibraryTaskSelection,
@@ -1034,7 +1047,7 @@ const props = defineProps({
   initialParams: { type: Object, default: () => ({}) },
   initialStep: { type: String, default: '' },
 })
-const emit = defineEmits(['status-change', 'instance-updated', 'browser-bindings-change'])
+const emit = defineEmits(['status-change', 'instance-updated', 'browser-bindings-change', 'open-task'])
 
 const AI_CHAIN_STEP_IDS = new Set(['config', 'confirm', 'approval', 'create'])
 
@@ -1063,6 +1076,10 @@ const localApprovalBoardUrl = ref('')
 const cloudApprovalBaseUrl = ref('')
 const approvalBatch = ref(null)
 const approvalDrawerOpen = ref(false)
+const balaMaterialBoardUrl = ref('')
+const balaMaterialDrawerOpen = ref(false)
+const balaReviewBoardUrl = ref('')
+const balaReviewDrawerOpen = ref(false)
 const aiChainActiveStep = ref('config')
 const syncingOdps = ref(false)
 const excelLoading = ref({})
@@ -1431,6 +1448,10 @@ watch(() => [props.adapterId, props.task], ([adapterId, task]) => {
   stopAiChainApprovalBatchPolling()
   aiChainTerminalInstanceUpdateEmitted = false
   approvalDrawerOpen.value = false
+  balaMaterialBoardUrl.value = ''
+  balaMaterialDrawerOpen.value = false
+  balaReviewBoardUrl.value = ''
+  balaReviewDrawerOpen.value = false
   aiChainActiveStep.value = initialAiChainActiveStep(adapterId, task)
   syncingOdps.value = false
   isRunning.value = false
@@ -2326,7 +2347,7 @@ function isRangeParamType(type) {
 }
 
 function isSingleTemporalParamType(type) {
-  return ['week', 'month', 'week_range', 'month_range'].includes(String(type || ''))
+  return ['date', 'week', 'month', 'week_range', 'month_range'].includes(String(type || ''))
 }
 
 function normalizeRuleValues(value) {
@@ -2590,6 +2611,10 @@ function resetRunUi() {
   stopAiChainApprovalBatchPolling()
   aiChainTerminalInstanceUpdateEmitted = false
   approvalDrawerOpen.value = false
+  balaMaterialBoardUrl.value = ''
+  balaMaterialDrawerOpen.value = false
+  balaReviewBoardUrl.value = ''
+  balaReviewDrawerOpen.value = false
   localLiveSnapshot.value = null
   if (isTmallAiImageChainTask.value) aiChainActiveStep.value = 'config'
   syncingOdps.value = false
@@ -2779,6 +2804,88 @@ async function refreshOutputFiles() {
   }
 }
 
+function isBalaMaterialPrepareTask() {
+  return props.adapterId === 'bala-ai-video-assistant'
+    && props.task?.task_id === 'semir_video_material_prepare'
+}
+
+function isBalaAiGenerationTask() {
+  return props.adapterId === 'bala-ai-video-assistant'
+    && props.task?.task_id === 'bala_ai_face_background_generate'
+}
+
+async function readBalaMaterialRowsFromOutputFiles(files = []) {
+  const rows = []
+  for (const file of (files || []).filter(isExcelFile).slice(0, 3)) {
+    try {
+      const payload = await window.cs.readExcel(file)
+      if (Array.isArray(payload?.rows)) rows.push(...payload.rows)
+    } catch (error) {
+      logs.value.push(`[${now()}] 读取素材结果表失败：${error?.message || String(error)}`)
+    }
+  }
+  return collectDownloadedMaterialRows({ rows })
+}
+
+async function maybeOpenBalaMaterialSelection(files = []) {
+  if (!isBalaMaterialPrepareTask()) return
+  if (typeof window.cs?.createBalaMaterialBatch !== 'function') return
+  try {
+    const rows = await readBalaMaterialRowsFromOutputFiles(files)
+    if (!rows.length) return
+    const materialBatch = await window.cs.createBalaMaterialBatch(rows, {
+      adapter_id: props.adapterId,
+      task_id: props.task?.task_id,
+    })
+    const boardUrl = String(materialBatch?.board_url || '').trim()
+    if (!boardUrl) return
+    balaMaterialBoardUrl.value = boardUrl
+    balaMaterialDrawerOpen.value = true
+    logs.value.push(`[${now()}] 已生成巴拉 AI 视频素材选择批次：${rows.length} 张候选图`)
+    scrollToBottom()
+  } catch (error) {
+    logs.value.push(`[${now()}] 打开巴拉 AI 视频素材选择失败：${error?.message || String(error)}`)
+    scrollToBottom()
+  }
+}
+
+async function findBalaReviewBoardUrlFromExcel(files = []) {
+  for (const file of (files || []).filter(isExcelFile).slice(0, 3)) {
+    try {
+      const payload = await window.cs.readExcel(file)
+      const rows = Array.isArray(payload?.rows) ? payload.rows : []
+      const row = rows.find(item => String(item?.审批看板 || '').includes('/bala-ai-video-review/'))
+      const boardUrl = String(row?.审批看板 || '').trim()
+      if (boardUrl) return boardUrl
+    } catch (error) {
+      logs.value.push(`[${now()}] 读取 AI 审核结果表失败：${error?.message || String(error)}`)
+    }
+  }
+  return ''
+}
+
+function findBalaReviewBoardUrl(files = [], result = null) {
+  const direct = String(result?.bala_review_board_url || '').trim()
+  if (direct) return direct
+  return (files || []).map(file => String(file || '').trim()).find(isBalaReviewBoardUrl) || ''
+}
+
+async function maybeOpenBalaImageReview(files = [], result = null) {
+  if (!isBalaAiGenerationTask()) return
+  if (typeof window.cs?.getBalaReviewBatch !== 'function') return
+  try {
+    const boardUrl = findBalaReviewBoardUrl(files, result) || await findBalaReviewBoardUrlFromExcel(files)
+    if (!boardUrl) return
+    balaReviewBoardUrl.value = boardUrl
+    balaReviewDrawerOpen.value = true
+    logs.value.push(`[${now()}] 已打开巴拉 AI 图片审核池`)
+    scrollToBottom()
+  } catch (error) {
+    logs.value.push(`[${now()}] 打开巴拉 AI 图片审核失败：${error?.message || String(error)}`)
+    scrollToBottom()
+  }
+}
+
 async function finishRun(result, options = {}) {
   clearInterval(pollTimer)
   pollTimer = null
@@ -2803,6 +2910,8 @@ async function finishRun(result, options = {}) {
     } else {
       lastResult.value = { ok: true, msg: `✓ 完成，共 ${result.records ?? result.records_count ?? 0} 条记录` }
     }
+    await maybeOpenBalaMaterialSelection(files)
+    await maybeOpenBalaImageReview(files, result)
   } else if (result.status === 'stopped') {
     await refreshOutputFiles()
     if (isInstanceMode.value) emit('instance-updated')
@@ -3029,6 +3138,14 @@ function handleApprovalCommitted(payload) {
   if (isInstanceMode.value) emit('instance-updated')
 }
 
+function handleBalaStartAiStage(request) {
+  emit('open-task', request)
+}
+
+function handleBalaStartVideoStage(request) {
+  emit('open-task', request)
+}
+
 function shouldPreferCreateStepForInstance(detail) {
   if (!isTmallAiImageChainTask.value) return false
   if (normalizeAiChainStep(detail?.current_step) === 'create') return true
@@ -3107,6 +3224,10 @@ function isLocalTmallApprovalBoardUrl(path) {
   return isHttpUrl(path) && String(path || '').includes('/tmall-ai-image-approval/')
 }
 
+function isBalaReviewBoardUrl(path) {
+  return isHttpUrl(path) && String(path || '').includes('/bala-ai-video-review/')
+}
+
 function isCloudApprovalBoardUrl(path) {
   return isTrustedCloudApprovalBoardUrl(path, cloudApprovalBaseUrl.value)
 }
@@ -3116,7 +3237,7 @@ function isApprovalBoardUrl(path) {
 }
 
 function visibleOutputFiles(files = []) {
-  return (files || []).map(file => String(file || '').trim()).filter(file => file && !isApprovalBoardUrl(file))
+  return (files || []).map(file => String(file || '').trim()).filter(file => file && !isApprovalBoardUrl(file) && !isBalaReviewBoardUrl(file))
 }
 
 function findApprovalBoardUrl(files = [], result = null) {

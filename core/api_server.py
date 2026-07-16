@@ -10,7 +10,9 @@ Bundling notes (for electron-builder / python-build-standalone):
 """
 import asyncio
 import base64
+import csv
 import hashlib
+import html
 import hmac
 import json
 import logging
@@ -28,15 +30,19 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 from urllib.parse import urlencode, parse_qs, urlparse, unquote
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from core import runtime_paths
+from core import bala_ai_model_library
+from core import bala_ai_video_materials
+from core import bala_ai_video_review
 from core.agent.approvals import (
     ApprovalService,
     ApprovalAlreadyConsumed,
@@ -67,6 +73,7 @@ from core.cloud_batch_sync import sync_local_approval_batch
 from core.cloud_machine_agent import CloudMachineAgent
 from core import adapter_loader
 from core import ai_image_service
+from core import ai_video_generation_service
 from core import data_sink
 from core import notifier
 from core import odps_sync
@@ -110,7 +117,14 @@ API_VERSION = "1.4.16"
 API_TOKEN_HEADER = "x-crawshrimp-token"
 MAIN_TOKEN_HEADER = "x-crawshrimp-main-token"
 PUBLIC_API_PATHS = {"/health", "/docs", "/openapi.json", "/redoc", "/docs/oauth2-redirect"}
-PUBLIC_API_PREFIXES = ("/adapter-assets/", "/tmall-ai-image-approval/")
+PRIVATE_API_PATHS = {"/bala-ai-video-materials/api/from-rows"}
+PUBLIC_API_PREFIXES = (
+    "/adapter-assets/",
+    "/tmall-ai-image-approval/",
+    "/bala-ai-video-materials/",
+    "/bala-ai-video-model-library/",
+    "/bala-ai-video-review/",
+)
 
 # In-memory task run state for live status / logs
 _run_logs: dict = {}   # job_id -> list[str]
@@ -467,6 +481,8 @@ RUNTIME_CLEANUP_TASKS = {
     ("semir-cloud-drive", "batch_image_download"),
     ("semir-cloud-drive", "tmall_material_match_buy"),
     ("semir-cloud-drive", "tmall_material_new_624"),
+    ("bala-ai-video-assistant", "semir_video_material_prepare"),
+    ("bala-ai-video-assistant", "bala_ai_face_background_generate"),
     ("shenhui-new-arrival", "prepare_upload_package"),
     ("tiktok-ops-assistant", "creator_video_download"),
     ("tmall-ops-assistant", "tmall_packaging_upload"),
@@ -2262,6 +2278,52 @@ def _cleanup_semir_runtime_artifacts(runtime_files: list, package_root: Optional
         logger.debug("Failed to clean semir package root %s", package_root, exc_info=True)
 
 
+def _rewrite_bala_material_summary_excels(exported_files: list, data_rows: list, log) -> None:
+    rows = [row for row in (data_rows or []) if isinstance(row, dict)]
+    if not rows:
+        return
+    try:
+        from openpyxl import load_workbook
+    except Exception as exc:
+        raise RuntimeError("openpyxl 不可用，无法刷新巴拉素材结果表最终路径") from exc
+
+    for raw_path in exported_files or []:
+        path = Path(str(raw_path or "")).expanduser()
+        if path.suffix.lower() != ".xlsx":
+            continue
+        if not path.is_file():
+            raise RuntimeError(f"巴拉素材结果表不存在，无法刷新本地文件路径: {path}")
+        workbook = None
+        try:
+            workbook = load_workbook(path)
+            changed = False
+            for sheet in workbook.worksheets:
+                header_row = 0
+                path_column = 0
+                for row_index in range(1, min(sheet.max_row, 3) + 1):
+                    for column_index in range(1, sheet.max_column + 1):
+                        if str(sheet.cell(row=row_index, column=column_index).value or "").strip() == "本地文件":
+                            header_row = row_index
+                            path_column = column_index
+                            break
+                    if path_column:
+                        break
+                if not path_column:
+                    continue
+                for offset, row in enumerate(rows, start=1):
+                    sheet.cell(row=header_row + offset, column=path_column).value = str(row.get("本地文件") or "")
+                changed = True
+            if not changed:
+                raise RuntimeError(f"巴拉素材结果表缺少本地文件列: {path}")
+            workbook.save(path)
+            log(f"Bala video material Excel paths refreshed: {path}")
+        except Exception as exc:
+            raise RuntimeError(f"巴拉素材结果表最终路径刷新失败: {path}: {exc}") from exc
+        finally:
+            if workbook is not None:
+                workbook.close()
+
+
 def _cleanup_shenhui_runtime_artifacts(runtime_files: list, package_root: Optional[Path], work_dir: Optional[Path]) -> None:
     _cleanup_semir_runtime_artifacts(runtime_files, package_root)
     try:
@@ -2374,6 +2436,133 @@ def _shenhui_auto_zip_enabled(run_params: Optional[dict]) -> bool:
     return _truthy_param((run_params or {}).get("auto_zip_package"))
 
 
+def _bala_video_source_folder(source_type: object) -> str:
+    normalized = str(source_type or "").strip().lower()
+    if normalized == "model":
+        return "01_模拍原图"
+    if normalized == "detail":
+        return "02_商品细节图"
+    return "03_其他素材"
+
+
+def _bala_video_image_threshold_bytes(run_params: Optional[dict], row: Optional[dict] = None) -> int:
+    raw = (row or {}).get("__compress_threshold_bytes")
+    if raw in (None, ""):
+        raw = (run_params or {}).get("max_image_mb")
+        try:
+            mb = float(raw)
+        except Exception:
+            mb = 20
+        return max(1, min(80, int(mb))) * 1024 * 1024
+    try:
+        threshold = int(float(raw))
+    except Exception:
+        threshold = 20 * 1024 * 1024
+    return max(1, threshold)
+
+
+def _format_mb(size: int) -> str:
+    try:
+        return f"{size / 1024 / 1024:.2f}MB"
+    except Exception:
+        return "0.00MB"
+
+
+def _bala_video_rgb_image(image):
+    from PIL import Image
+
+    if image.mode in {"RGBA", "LA"} or "transparency" in getattr(image, "info", {}):
+        rgba = image.convert("RGBA")
+        canvas = Image.new("RGB", rgba.size, "white")
+        canvas.paste(rgba, mask=rgba.split()[-1])
+        return canvas
+    return image.convert("RGB")
+
+
+def _compress_bala_video_image_if_needed(path: Path, threshold_bytes: int, log) -> tuple[Path, str]:
+    if not path.is_file():
+        return path, "压缩跳过：文件不存在"
+    before = path.stat().st_size
+    if before <= threshold_bytes:
+        return path, "无需压缩"
+
+    try:
+        from PIL import Image, ImageOps
+    except Exception:
+        return path, "压缩失败：Pillow 不可用"
+
+    suffix = path.suffix.lower()
+    if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}:
+        return path, "压缩跳过：非支持图片格式"
+
+    temp_dir = _ensure_unique_local_dir(path.parent / ".__bala_compress_tmp")
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    best_temp = None
+    best_size = before
+    target_suffix = suffix if suffix in {".jpg", ".jpeg"} else ".jpg"
+    try:
+        with Image.open(path) as source:
+            image = _bala_video_rgb_image(ImageOps.exif_transpose(source))
+            original_width, original_height = image.size
+            quality_steps = [92, 88, 84, 80, 76, 72, 68, 64, 60, 56, 52, 48]
+            scale_steps = [1.0, 0.92, 0.84, 0.76, 0.68, 0.60, 0.52]
+
+            for scale in scale_steps:
+                if scale == 1.0:
+                    candidate_image = image
+                else:
+                    width = max(1, int(original_width * scale))
+                    height = max(1, int(original_height * scale))
+                    candidate_image = image.resize((width, height))
+
+                for quality in quality_steps:
+                    temp_path = temp_dir / f"{path.stem}-{int(scale * 100)}-{quality}{target_suffix}"
+                    candidate_image.save(
+                        temp_path,
+                        "JPEG",
+                        quality=quality,
+                        optimize=True,
+                        progressive=True,
+                    )
+                    size = temp_path.stat().st_size
+                    if size < best_size:
+                        if best_temp and best_temp.exists():
+                            best_temp.unlink(missing_ok=True)
+                        best_temp = temp_path
+                        best_size = size
+                    else:
+                        temp_path.unlink(missing_ok=True)
+                    if size <= threshold_bytes:
+                        raise StopIteration
+    except StopIteration:
+        pass
+    except Exception as exc:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return path, f"压缩失败：{exc}"
+
+    if not best_temp or not best_temp.is_file() or best_size >= before:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return path, f"压缩失败：未生成更小文件（原始 {_format_mb(before)}）"
+
+    final_path = path if target_suffix == suffix else _ensure_unique_local_path(path.with_suffix(target_suffix))
+    try:
+        if final_path == path:
+            best_temp.replace(path)
+        else:
+            shutil.move(str(best_temp), str(final_path))
+            path.unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+    after = final_path.stat().st_size if final_path.is_file() else best_size
+    status = f"已压缩：{_format_mb(before)} -> {_format_mb(after)}"
+    if after > threshold_bytes:
+        status = f"{status}，仍超过阈值 {_format_mb(threshold_bytes)}"
+    if log:
+        log(f"Bala video image compressed: {final_path} ({status})")
+    return final_path, status
+
+
 def _verify_tiktok_creator_video_download_rows(data_rows: list, log=None) -> list:
     success_total = 0
     missing_rows = []
@@ -2421,6 +2610,691 @@ def _semir_output_roots(runtime_dir: Path, exported_files: list, run_params: dic
     if export_root:
         export_root.mkdir(parents=True, exist_ok=True)
     return default_root, export_root, exported_refs
+
+
+BALA_AI_VIDEO_ADAPTER_ID = "bala-ai-video-assistant"
+BALA_AI_FACE_BACKGROUND_TASK_ID = "bala_ai_face_background_generate"
+BALA_MODEL_LIBRARY_MANIFEST = "assets/model-library/manifest.json"
+BALA_VIDEO_TEMPLATE_DIR = Path.home() / "Downloads" / "巴拉AI视频模板库"
+BALA_VIDEO_TEMPLATE_CATALOG_JSON = BALA_VIDEO_TEMPLATE_DIR / "template-catalog.json"
+BALA_VIDEO_TEMPLATE_CATALOG_CSV = BALA_VIDEO_TEMPLATE_DIR / "template-catalog.csv"
+BALA_SEEDANCE_CLI_DIR = Path(__file__).resolve().parents[1] / "integrations" / "seedanceCLI"
+BALA_SEEDANCE_DEFAULT_MODEL = "doubao-seedance-2-0-260128"
+BALA_HAPPYHORSE_CLI_DIR = Path(__file__).resolve().parents[1] / "integrations" / "bailianCLI"
+BALA_HAPPYHORSE_MODELS = {
+    "t2v": "happyhorse-1.1-t2v",
+    "i2v": "happyhorse-1.1-i2v",
+    "r2v": "happyhorse-1.1-r2v",
+}
+BALA_AI_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+
+
+def _bala_operation_type(run_params: dict) -> str:
+    return bala_ai_video_review.normalize_operation_type((run_params or {}).get("operation_type"))
+
+
+def _bala_operation_label(operation_type: str) -> str:
+    return {
+        "face_swap": "AI换脸",
+        "background_swap": "AI换背景",
+        "outfit_swap": "AI换装",
+        "pose_swap": "AI换姿势",
+    }.get(operation_type, "AI换脸")
+
+
+def _bala_string_list(value: object) -> list[str]:
+    if isinstance(value, list):
+        source = value
+    else:
+        source = re.split(r"[\n,，、;；]+", str(value or ""))
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in source:
+        text = str(item or "").strip()
+        if not text or text in seen:
+            continue
+        result.append(text)
+        seen.add(text)
+    return result
+
+
+def _bala_image_path_allowed(path: Path) -> bool:
+    return path.suffix.lower() in BALA_AI_IMAGE_EXTS and path.is_file()
+
+
+def _bala_material_listing_paths(run_params: dict) -> list[Path]:
+    listing = (run_params or {}).get("material_root_files")
+    items = listing.get("paths") if isinstance(listing, dict) else listing
+    paths: list[Path] = []
+    for item in items or []:
+        raw_path = item.get("path") if isinstance(item, dict) else item
+        value = str(raw_path or "").strip()
+        if value:
+            paths.append(Path(value).expanduser())
+    return paths
+
+
+def _bala_selected_source_paths(run_params: dict) -> list[Path]:
+    source_images = (run_params or {}).get("source_images")
+    raw_paths = source_images.get("paths") if isinstance(source_images, dict) else source_images
+    return [Path(path).expanduser() for path in _bala_string_list(raw_paths)]
+
+
+def _bala_scan_material_root(run_params: dict) -> list[Path]:
+    root_value = str((run_params or {}).get("material_root") or "").strip()
+    if not root_value:
+        return []
+    root = Path(root_value).expanduser()
+    if not root.is_dir():
+        return []
+    paths: list[Path] = []
+    for path in root.rglob("*"):
+        if path.is_file() and path.suffix.lower() in BALA_AI_IMAGE_EXTS:
+            paths.append(path)
+    return paths
+
+
+def _bala_prefer_model_source(path: Path) -> int:
+    text = str(path).replace("\\", "/")
+    name = path.name
+    if re.search(r"(?i)(?:^|[-_\s])AI(?:$|[-_\s.])|AI换", name):
+        return -1
+    if "01_模拍原图" in text:
+        return 0
+    if "模拍" in text:
+        return 1
+    if "02_商品细节图" in text or "商品细节" in text or "平拍" in text:
+        return 9
+    return 3
+
+
+def _bala_extract_style_code(path: Path) -> str:
+    for part in reversed(path.parts):
+        match = re.search(r"\b(\d{12})\b", part)
+        if match:
+            return match.group(1)
+    match = re.search(r"\b(\d{12})\b", str(path))
+    return match.group(1) if match else ""
+
+
+def _bala_source_images_for_generation(run_params: dict) -> tuple[list[Path], list[str]]:
+    errors: list[str] = []
+    selected = _bala_selected_source_paths(run_params)
+    if selected:
+        candidates = selected
+    else:
+        candidates = _bala_material_listing_paths(run_params) or _bala_scan_material_root(run_params)
+    if not candidates:
+        return [], ["请先选择待处理图片，或选择包含 01_模拍原图 的素材根目录"]
+
+    valid: list[Path] = []
+    seen: set[str] = set()
+    for path in candidates:
+        resolved = path.expanduser().resolve(strict=False)
+        identity = str(resolved)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if not _bala_image_path_allowed(resolved):
+            continue
+        valid.append(resolved)
+    if not valid:
+        return [], ["没有找到可用的 JPG/PNG/WEBP 素材图"]
+
+    if not selected:
+        preferred = [path for path in valid if _bala_prefer_model_source(path) <= 1]
+        if preferred:
+            valid = preferred
+    valid.sort(key=lambda path: (_bala_prefer_model_source(path), str(path).lower()))
+    source_limit = _task_int_param(run_params, "source_limit", 3, min_value=1, max_value=100)
+    return valid[:source_limit], errors
+
+
+def _load_bala_model_library() -> tuple[list[dict], list[str]]:
+    try:
+        manifest_path = adapter_loader.resolve_adapter_file(
+            BALA_AI_VIDEO_ADAPTER_ID,
+            BALA_MODEL_LIBRARY_MANIFEST,
+            allowed_suffixes=None,
+        )
+    except Exception as exc:
+        return [], [f"无法读取巴拉模特库 manifest: {exc}"]
+
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [], [f"巴拉模特库 manifest 解析失败: {exc}"]
+
+    items = payload.get("items") if isinstance(payload, dict) else []
+    root = manifest_path.parent
+    result: list[dict] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        relative_path = str(item.get("relative_path") or "").strip()
+        if not relative_path:
+            continue
+        path = (root / relative_path).resolve(strict=False)
+        if not _bala_image_path_allowed(path):
+            continue
+        result.append({**item, "path": str(path)})
+    if not result:
+        return [], ["巴拉模特库为空或图片文件缺失"]
+    return result, []
+
+
+def _bala_model_rank(item: dict) -> tuple[int, str]:
+    expression = str(item.get("expression") or "")
+    if re.search(r"标准|原始|正脸", expression):
+        rank = 0
+    elif re.search(r"微笑|大笑|可爱", expression):
+        rank = 1
+    elif re.search(r"侧脸|低头|抬头", expression):
+        rank = 2
+    else:
+        rank = 3
+    return rank, str(item.get("id") or "")
+
+
+def _bala_models_for_generation(run_params: dict) -> tuple[list[dict], list[str]]:
+    library, errors = _load_bala_model_library()
+    if errors:
+        return [], errors
+    by_id = {str(item.get("id") or ""): item for item in library}
+    explicit_ids = _bala_string_list((run_params or {}).get("model_ref_ids"))
+    if explicit_ids:
+        selected: list[dict] = []
+        missing: list[str] = []
+        for model_id in explicit_ids:
+            item = by_id.get(model_id)
+            if item:
+                selected.append(item)
+            else:
+                missing.append(model_id)
+        if selected:
+            return selected, ([f"未找到指定模特图: {'、'.join(missing)}"] if missing else [])
+        return [], [f"指定模特图均不存在: {'、'.join(missing)}"]
+
+    groups = _bala_string_list((run_params or {}).get("model_groups")) or ["100女"]
+    per_group = _task_int_param(run_params, "models_per_group", 1, min_value=1, max_value=12)
+    selected = []
+    missing_groups = []
+    for group in groups:
+        candidates = [item for item in library if str(item.get("group") or "") == group]
+        candidates.sort(key=_bala_model_rank)
+        if not candidates:
+            missing_groups.append(group)
+            continue
+        selected.extend(candidates[:per_group])
+    warnings = [f"未找到模特分组: {'、'.join(missing_groups)}"] if missing_groups else []
+    if not selected:
+        return [], warnings or ["请至少选择一个可用的模特分组或具体模特图 ID"]
+    return selected, warnings
+
+
+def _bala_param_image_paths(run_params: dict, key: str) -> list[Path]:
+    value = (run_params or {}).get(key)
+    raw = value.get("paths") if isinstance(value, dict) else value
+    result: list[Path] = []
+    for item in _bala_string_list(raw):
+        path = Path(item).expanduser()
+        if _bala_image_path_allowed(path):
+            result.append(path)
+    return result
+
+
+def _bala_ai_prompt(source_path: Path, model_item: dict, background_prompt: str, extra: str = "") -> str:
+    model_label = (
+        f"{model_item.get('group_label') or model_item.get('group') or ''}"
+        f" {model_item.get('expression') or ''}"
+    ).strip()
+    lines = [
+        "请基于输入的第一张童装商品模拍图进行真实电商照片级图像编辑。",
+        "必须保留第一张图中的童装商品、版型、颜色、图案、材质、穿搭关系、身体姿态和主体构图，不要改款、不要换衣服、不要增加无关商品。",
+        f"参考第二张巴拉 AI 模特头像素材（{model_label}），只对人物脸部五官、年龄气质和表情进行自然替换；脸部需要贴合原图角度、光线、肤色和清晰度。",
+        f"将背景替换为：{background_prompt}。背景要真实自然、干净高级、符合儿童服装商业图，不要出现文字、水印、Logo、吊牌、合格证或多余人物。",
+        "输出完整儿童模特穿着原商品的照片，真实摄影质感，画面边缘完整，不要拼贴感。",
+    ]
+    extra_text = str(extra or "").strip()
+    if extra_text:
+        lines.append(f"补充要求：{extra_text}")
+    return "\n".join(lines)
+
+
+def _bala_ai_operation_prompt(source_path: Path, model_item: dict, run_params: dict, operation_type: str) -> str:
+    extra = str((run_params or {}).get("prompt_extra") or "").strip()
+    if operation_type == "face_swap":
+        background_prompt = str((run_params or {}).get("background_prompt") or "保持原图自然背景").strip()
+        return _bala_ai_prompt(source_path, model_item or {}, background_prompt, extra)
+    if operation_type == "background_swap":
+        lines = [
+            "请基于输入的童装商品模拍图进行真实电商照片级图像编辑。",
+            "必须保留童装商品、版型、颜色、图案、材质、穿搭关系、人物姿态和主体构图，不要改款、不要换衣服。",
+            f"将背景替换为：{str((run_params or {}).get('background_prompt') or '').strip()}。背景真实自然，符合儿童服装商业图，不要出现文字、水印、Logo、吊牌、合格证或多余人物。",
+        ]
+    elif operation_type == "outfit_swap":
+        lines = [
+            "请基于输入的童装模特图进行真实电商照片级换装编辑。",
+            "将服装图中的商品自然替换到模特身上，保留童装版型、颜色、图案、材质和穿搭比例。",
+            "参考搭配图和同款不同色图理解衣服结构，输出自然、清晰、无拼贴感的完整儿童模特图。",
+        ]
+    elif operation_type == "pose_swap":
+        lines = [
+            "请基于输入的童装商品模拍图进行真实电商照片级姿势调整。",
+            f"姿势要求：{str((run_params or {}).get('pose_prompt') or '').strip()}。",
+            "必须保留童装商品、版型、颜色、图案、材质和人物年龄气质，不要出现文字、水印、Logo 或多余人物。",
+        ]
+    else:
+        lines = ["请基于输入图片生成真实自然的儿童服装电商图。"]
+    if extra:
+        lines.append(f"补充要求：{extra}")
+    return "\n".join(lines)
+
+
+def _bala_ai_error_row(message: str, note: str = "") -> dict:
+    return {
+        "源图序号": "",
+        "源图文件": "",
+        "款号": "",
+        "操作类型": "",
+        "模特ID": "",
+        "模特分组": "",
+        "模特年龄段": "",
+        "模特性别": "",
+        "模特表情": "",
+        "背景Prompt": "",
+        "服装图文件": "",
+        "搭配参考图文件": "",
+        "同款不同色参考图文件": "",
+        "姿势Prompt": "",
+        "完整Prompt": "",
+        "AI任务UID": "",
+        "AI任务标题": "",
+        "提交状态": "未创建",
+        "批次UID": "",
+        "运行UID": "",
+        "1XM任务ID": "",
+        "轮询URL": "",
+        "审批批次UID": "",
+        "审批看板": "",
+        "下一步Provider": "",
+        "AI生图工作台": "AI 生图",
+        "执行结果": "失败",
+        "备注": _append_note(message, note),
+    }
+
+
+def _bala_create_ai_image_job_row(
+    *,
+    source_index: int,
+    source_path: Path,
+    model_item: dict,
+    run_params: dict,
+    operation_type: str,
+    prompt: str,
+    submit_async: bool,
+) -> dict:
+    style_code = _bala_extract_style_code(source_path)
+    model_id = str(model_item.get("id") or "")
+    operation_label = _bala_operation_label(operation_type)
+    background_prompt = str(run_params.get("background_prompt") or "").strip()
+    garment_paths = _bala_param_image_paths(run_params, "garment_images")
+    outfit_reference_paths = _bala_param_image_paths(run_params, "outfit_reference_images")
+    variant_reference_paths = _bala_param_image_paths(run_params, "variant_reference_images")
+    pose_prompt = str(run_params.get("pose_prompt") or "").strip()
+    reference_paths: list[str] = []
+    reference_roles: list[str] = []
+    if operation_type == "face_swap" and str(model_item.get("path") or "").strip():
+        reference_paths.append(str(model_item.get("path") or ""))
+        reference_roles.append("bala_ai_model_face")
+    elif operation_type == "outfit_swap":
+        for role, paths in [
+            ("garment", garment_paths),
+            ("outfit_reference", outfit_reference_paths),
+            ("variant_reference", variant_reference_paths),
+        ]:
+            for path in paths:
+                reference_paths.append(str(path))
+                reference_roles.append(role)
+    title_parts = [
+        f"巴拉{operation_label}",
+        style_code or source_path.stem,
+        str(model_item.get("group") or ""),
+        str(model_item.get("expression") or ""),
+    ]
+    title = _safe_local_name(" ".join(part for part in title_parts if part), f"巴拉{operation_label}")
+    output_dir = str(run_params.get("output_dir") or "").strip()
+    workspace_dir = str(run_params.get("workspace_dir") or output_dir).strip()
+    params = {
+        "prompt": prompt,
+        "size": str(run_params.get("image_size") or "1536x2048").strip() or "1536x2048",
+        "quality": str(run_params.get("quality") or "high").strip() or "high",
+        "output_format": str(run_params.get("output_format") or "png").strip() or "png",
+        "n": 1,
+        "model_key_tier": str(run_params.get("model_key_tier") or "4k").strip() or "4k",
+        "main_image_path": str(source_path),
+        "reference_image_paths": reference_paths,
+        "workflow": BALA_AI_FACE_BACKGROUND_TASK_ID,
+        "surface": "ai-video-workflow",
+        "workspace_dir": workspace_dir,
+        "operation_type": operation_type,
+        "background_prompt": background_prompt,
+        "garment_image_paths": [str(path) for path in garment_paths],
+        "outfit_reference_image_paths": [str(path) for path in outfit_reference_paths],
+        "variant_reference_image_paths": [str(path) for path in variant_reference_paths],
+        "pose_prompt": pose_prompt,
+        "style_code": style_code,
+        "bala_model": {
+            "id": model_id,
+            "group": model_item.get("group"),
+            "age_label": model_item.get("age_label"),
+            "gender": model_item.get("gender"),
+            "expression": model_item.get("expression"),
+        },
+    }
+    job = data_sink.create_ai_image_job({
+        "title": title,
+        "prompt": prompt,
+        "model_key": str(run_params.get("model") or "gpt-image-2").strip() or "gpt-image-2",
+        "status": "draft",
+        "output_dir": output_dir,
+        "params": params,
+        "summary": {
+            "workflow": BALA_AI_FACE_BACKGROUND_TASK_ID,
+            "surface": "ai-video-workflow",
+            "workspace_dir": workspace_dir,
+            "operation_type": operation_type,
+            "source_path": str(source_path),
+            "model_id": model_id,
+            "background_prompt": background_prompt,
+        },
+    })
+    job_uid = str(job.get("job_uid") or "")
+    data_sink.create_ai_image_asset({
+        "job_uid": job_uid,
+        "kind": "main",
+        "source_type": "local",
+        "path": str(source_path),
+        "sort_order": 0,
+        "meta": {"role": "source_product_model", "style_code": style_code},
+    })
+    for index, path in enumerate(reference_paths, start=1):
+        role = reference_roles[index - 1] if index - 1 < len(reference_roles) else "reference"
+        data_sink.create_ai_image_asset({
+            "job_uid": job_uid,
+            "kind": "reference",
+            "source_type": "local",
+            "path": path,
+            "sort_order": index,
+            "meta": {"role": role, "model_id": model_id if role == "bala_ai_model_face" else ""},
+        })
+
+    submit_status = "已创建，未提交"
+    batch_uid = ""
+    run_uid = ""
+    task_id = ""
+    poll_url = ""
+    result = "已创建"
+    note = ""
+    if submit_async:
+        try:
+            batch = ai_image_service.submit_workbench_batch(
+                job_uid,
+                [{"title": operation_label, "prompt": prompt, "count": 1}],
+                request_uid=f"bala-ai-face-bg-{uuid4().hex}",
+            )
+            submit_status = "已异步提交" if batch.get("accepted") else "提交未接受"
+            batch_uid = str(batch.get("batch_uid") or "")
+            first_run = next(iter(batch.get("runs") or []), {})
+            run_uid = str(first_run.get("run_uid") or "")
+            task_id = str(first_run.get("task_id") or "")
+            poll_url = str(first_run.get("poll_url") or "")
+            if first_run.get("error"):
+                note = str(first_run.get("error") or "")
+                result = "提交失败"
+            else:
+                result = "已提交"
+        except ai_image_service.MissingModelKeyError as exc:
+            submit_status = "提交失败"
+            result = "已创建，提交失败"
+            note = str(exc)
+        except Exception as exc:
+            submit_status = "提交失败"
+            result = "已创建，提交失败"
+            note = str(exc)
+
+    return {
+        "源图序号": source_index,
+        "源图文件": str(source_path),
+        "款号": style_code,
+        "操作类型": operation_label,
+        "模特ID": model_id,
+        "模特分组": str(model_item.get("group_label") or model_item.get("group") or ""),
+        "模特年龄段": str(model_item.get("age_label") or ""),
+        "模特性别": str(model_item.get("gender") or ""),
+        "模特表情": str(model_item.get("expression") or ""),
+        "背景Prompt": background_prompt,
+        "服装图文件": "\n".join(str(path) for path in garment_paths),
+        "搭配参考图文件": "\n".join(str(path) for path in outfit_reference_paths),
+        "同款不同色参考图文件": "\n".join(str(path) for path in variant_reference_paths),
+        "姿势Prompt": pose_prompt,
+        "完整Prompt": prompt,
+        "AI任务UID": job_uid,
+        "AI任务标题": title,
+        "提交状态": submit_status,
+        "批次UID": batch_uid,
+        "运行UID": run_uid,
+        "1XM任务ID": task_id,
+        "轮询URL": poll_url,
+        "审批批次UID": "",
+        "审批看板": "",
+        "下一步Provider": "",
+        "AI生图工作台": "AI 生图",
+        "执行结果": result,
+        "备注": note,
+    }
+
+
+async def _apply_bala_ai_face_background_generate(run_params: dict, wait_for_control, log) -> list[dict]:
+    operation_type = _bala_operation_type(run_params)
+    operation_label = _bala_operation_label(operation_type)
+    background_prompt = str((run_params or {}).get("background_prompt") or "").strip()
+    if operation_type == "background_swap" and not background_prompt:
+        return [{**_bala_ai_error_row("请填写换背景 Prompt"), "操作类型": operation_label}]
+    if operation_type == "outfit_swap" and not _bala_param_image_paths(run_params, "garment_images"):
+        return [{**_bala_ai_error_row("请至少选择一张服装图"), "操作类型": operation_label}]
+    if operation_type == "pose_swap" and not str((run_params or {}).get("pose_prompt") or "").strip():
+        return [{**_bala_ai_error_row("请填写换姿势 Prompt"), "操作类型": operation_label}]
+
+    sources, source_errors = _bala_source_images_for_generation(run_params)
+    models: list[dict] = [{}]
+    model_warnings: list[str] = []
+    if operation_type == "face_swap":
+        models, model_warnings = _bala_models_for_generation(run_params)
+    if source_errors and not sources:
+        return [{**_bala_ai_error_row("；".join(source_errors)), "操作类型": operation_label}]
+    if operation_type == "face_swap" and not models:
+        return [{**_bala_ai_error_row("；".join(model_warnings or ["没有可用的巴拉 AI 模特素材"])), "操作类型": operation_label}]
+
+    max_combinations = _task_int_param(run_params, "max_combinations", 12, min_value=1, max_value=100)
+    submit_async = str((run_params or {}).get("generation_mode") or "submit_async").strip() != "create_only"
+    rows: list[dict] = []
+    combinations: list[tuple[int, Path, dict]] = []
+    for source_index, source_path in enumerate(sources, start=1):
+        for model_item in models:
+            combinations.append((source_index, source_path, model_item))
+            if len(combinations) >= max_combinations:
+                break
+        if len(combinations) >= max_combinations:
+            break
+
+    if log:
+        mode = "异步提交" if submit_async else "仅创建"
+        log(f"Bala AI image generation: operation={operation_type}, {len(combinations)} job(s), mode={mode}")
+    for index, (source_index, source_path, model_item) in enumerate(combinations, start=1):
+        await wait_for_control({"records": len(rows), "current_row": index, "phase": "create-ai-image-jobs"})
+        prompt = _bala_ai_operation_prompt(source_path, model_item, run_params, operation_type)
+        try:
+            row = await asyncio.to_thread(
+                _bala_create_ai_image_job_row,
+                source_index=source_index,
+                source_path=source_path,
+                model_item=model_item,
+                run_params=run_params,
+                operation_type=operation_type,
+                prompt=prompt,
+                submit_async=submit_async,
+            )
+        except Exception as exc:
+            row = {
+                **_bala_ai_error_row(str(exc)),
+                "源图序号": source_index,
+                "源图文件": str(source_path),
+                "款号": _bala_extract_style_code(source_path),
+                "操作类型": operation_label,
+                "模特ID": str(model_item.get("id") or ""),
+                "模特分组": str(model_item.get("group_label") or model_item.get("group") or ""),
+                "模特年龄段": str(model_item.get("age_label") or ""),
+                "模特性别": str(model_item.get("gender") or ""),
+                "模特表情": str(model_item.get("expression") or ""),
+                "背景Prompt": background_prompt,
+                "完整Prompt": prompt,
+            }
+        if model_warnings:
+            row["备注"] = _append_note(row.get("备注"), "；".join(model_warnings))
+        rows.append(row)
+
+    await wait_for_control({"records": len(rows), "current_row": len(rows), "phase": "create-ai-image-jobs"})
+    if not rows:
+        return [{**_bala_ai_error_row("没有生成任何任务组合"), "操作类型": operation_label}]
+
+    review_mode = str((run_params or {}).get("review_mode") or "").strip()
+    if review_mode == "create_review_batch":
+        review_rows = [row for row in rows if str(row.get("AI任务UID") or "").strip()]
+        if review_rows:
+            api_base_url = str((run_params or {}).get("approval_base_url") or _bala_ai_video_base_url()).strip()
+            batch = bala_ai_video_review.build_review_batch(
+                review_rows,
+                run_params or {},
+                str(runtime_paths.child_dir("bala-ai-video-review")),
+                api_base_url,
+            )
+            bala_ai_video_review.save_review_batch(batch)
+            for row in rows:
+                if str(row.get("AI任务UID") or "").strip():
+                    row["审批批次UID"] = batch.get("batch_id", "")
+                    row["审批看板"] = batch.get("board_url", "")
+                    row["下一步Provider"] = batch.get("video_provider", "qn_img2video")
+    return rows
+
+
+def _finalize_bala_ai_video_assistant_outputs(
+    task_id: str,
+    data_rows: list,
+    runtime_files: list,
+    exported_files: list,
+    run_params: dict,
+    runtime_artifact_dir: str,
+    log,
+) -> list[str]:
+    if task_id != "semir_video_material_prepare":
+        return [str(path) for path in (runtime_files or []) + (exported_files or []) if str(path or "").strip()]
+
+    def rewrite_row_paths(source_root: Path, target_root: Path) -> None:
+        for row in data_rows or []:
+            if not isinstance(row, dict):
+                continue
+            raw_path = str(row.get("本地文件") or "").strip()
+            if not raw_path:
+                continue
+            path = Path(raw_path).expanduser()
+            try:
+                relative = path.resolve(strict=False).relative_to(source_root.resolve(strict=False))
+            except Exception:
+                continue
+            row["本地文件"] = str(target_root / relative)
+
+    runtime_dir = Path(runtime_artifact_dir)
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    package_base = _safe_local_name(
+        run_params.get("package_name") or f"巴拉AI视频素材_{timestamp}",
+        f"巴拉AI视频素材_{timestamp}",
+    )
+    package_root = _ensure_unique_local_dir(runtime_dir / package_base)
+
+    successful_rows = []
+    for row in data_rows or []:
+        if not isinstance(row, dict):
+            continue
+        local_path = Path(str(row.get("本地文件") or "")).expanduser()
+        if str(row.get("下载结果") or "").strip() != "已下载" or not local_path.is_file():
+            continue
+        successful_rows.append((row, local_path))
+
+    if successful_rows:
+        started_at = time.monotonic()
+        log(f"Bala video material finalize started: {len(successful_rows)} downloaded files")
+        for row, local_path in successful_rows:
+            group_code = _safe_local_name(
+                row.get("__bala_group_code") or row.get("输入款号") or row.get("输入编码") or "未分类",
+                "未分类",
+            )
+            source_folder = _bala_video_source_folder(row.get("__bala_source_type") or row.get("素材来源"))
+            clean_filename = _safe_local_name(
+                row.get("__package_filename") or row.get("文件名") or local_path.name,
+                local_path.name,
+            )
+            target = package_root / group_code / source_folder / clean_filename
+            relocated = _relocate_runtime_file_to_unique_target(local_path, target, runtime_dir)
+            threshold_bytes = _bala_video_image_threshold_bytes(run_params, row)
+            final_path, compress_status = _compress_bala_video_image_if_needed(relocated, threshold_bytes, log)
+            row["本地文件"] = str(final_path)
+            row["压缩结果"] = compress_status
+            if final_path.name != clean_filename:
+                row["文件名"] = final_path.name
+                row["__package_filename"] = final_path.name
+        log(
+            "Bala video material folder prepared without ZIP compression: "
+            f"{package_root} ({time.monotonic() - started_at:.1f}s)"
+        )
+
+    exported_refs = [str(path) for path in exported_files or [] if str(path or "").strip()]
+    final_refs = [*exported_refs]
+    export_folder = str(run_params.get("export_folder") or "").strip()
+
+    if successful_rows and package_root.exists():
+        if export_folder:
+            target_root = Path(export_folder).expanduser()
+            target_root.mkdir(parents=True, exist_ok=True)
+            external_dir = _move_dir_to_unique_target(package_root, target_root / package_root.name)
+            rewrite_row_paths(package_root, external_dir)
+            _rewrite_bala_material_summary_excels(exported_files, data_rows, log)
+            external_refs = [str(external_dir)]
+            log(f"Bala video material folder moved to export folder: {external_dir}")
+            for file_path in exported_files or []:
+                source = Path(str(file_path or "")).expanduser()
+                if not source.is_file():
+                    continue
+                copied = _copy_file_to_unique_target(source, target_root / source.name)
+                external_refs.append(str(copied))
+            final_refs = external_refs
+        else:
+            target_root = _default_output_root_for_runtime(runtime_dir, exported_files)
+            target_root.mkdir(parents=True, exist_ok=True)
+            external_dir = _move_dir_to_unique_target(package_root, target_root / package_root.name)
+            rewrite_row_paths(package_root, external_dir)
+            _rewrite_bala_material_summary_excels(exported_files, data_rows, log)
+            log(f"Bala video material folder moved to default output folder: {external_dir}")
+            final_refs = [str(external_dir), *exported_refs]
+    elif package_root.exists():
+        shutil.rmtree(package_root, ignore_errors=True)
+
+    _cleanup_semir_runtime_artifacts(runtime_files, None)
+    _cleanup_runtime_artifact_dir(str(runtime_dir), preserve_paths=final_refs)
+
+    return final_refs
 
 
 def _finalize_shenhui_new_arrival_outputs(
@@ -3112,32 +3986,32 @@ def _resolve_one_xm_settings() -> dict:
     return {
         "base_url": base_url,
         "2k": (
-            os.environ.get("ONE_XM_GPT_IMAGE_2K_KEY", "").strip()
-            or _nested_config_value(cfg, "ai.1xm.gpt_image_2k_key")
+            _nested_config_value(cfg, "ai.1xm.gpt_image_2k_key")
+            or os.environ.get("ONE_XM_GPT_IMAGE_2K_KEY", "").strip()
             or os.environ.get("ONE_XM_API_KEY", "").strip()
         ),
         "4k": (
-            os.environ.get("ONE_XM_GPT_IMAGE_4K_KEY", "").strip()
-            or _nested_config_value(cfg, "ai.1xm.gpt_image_4k_key")
+            _nested_config_value(cfg, "ai.1xm.gpt_image_4k_key")
+            or os.environ.get("ONE_XM_GPT_IMAGE_4K_KEY", "").strip()
             or os.environ.get("ONE_XM_API_KEY", "").strip()
         ),
         "ai.1xm.gpt_image_2k_key": (
-            os.environ.get("ONE_XM_GPT_IMAGE_2K_KEY", "").strip()
-            or _nested_config_value(cfg, "ai.1xm.gpt_image_2k_key")
+            _nested_config_value(cfg, "ai.1xm.gpt_image_2k_key")
+            or os.environ.get("ONE_XM_GPT_IMAGE_2K_KEY", "").strip()
             or os.environ.get("ONE_XM_API_KEY", "").strip()
         ),
         "ai.1xm.gpt_image_4k_key": (
-            os.environ.get("ONE_XM_GPT_IMAGE_4K_KEY", "").strip()
-            or _nested_config_value(cfg, "ai.1xm.gpt_image_4k_key")
+            _nested_config_value(cfg, "ai.1xm.gpt_image_4k_key")
+            or os.environ.get("ONE_XM_GPT_IMAGE_4K_KEY", "").strip()
             or os.environ.get("ONE_XM_API_KEY", "").strip()
         ),
         "ai.1xm.gemini_3_1_flash_image_preview_key": (
-            os.environ.get("ONE_XM_GEMINI_3_1_FLASH_IMAGE_PREVIEW_KEY", "").strip()
-            or _nested_config_value(cfg, "ai.1xm.gemini_3_1_flash_image_preview_key")
+            _nested_config_value(cfg, "ai.1xm.gemini_3_1_flash_image_preview_key")
+            or os.environ.get("ONE_XM_GEMINI_3_1_FLASH_IMAGE_PREVIEW_KEY", "").strip()
         ),
         "ai.1xm.gemini_3_pro_image_preview_key": (
-            os.environ.get("ONE_XM_GEMINI_3_PRO_IMAGE_PREVIEW_KEY", "").strip()
-            or _nested_config_value(cfg, "ai.1xm.gemini_3_pro_image_preview_key")
+            _nested_config_value(cfg, "ai.1xm.gemini_3_pro_image_preview_key")
+            or os.environ.get("ONE_XM_GEMINI_3_PRO_IMAGE_PREVIEW_KEY", "").strip()
         ),
     }
 
@@ -3440,6 +4314,16 @@ def _extract_tmall_approval_board_urls(data_rows: list) -> dict:
                 urls["approval_board_url"] = board_url
     urls["approval_board_url"] = urls["cloud_board_url"] or urls["approval_board_url"] or urls["local_board_url"]
     return urls
+
+
+def _extract_bala_review_board_url(data_rows: list) -> str:
+    for row in data_rows or []:
+        if not isinstance(row, dict):
+            continue
+        board_url = str(row.get("审批看板") or row.get("bala_review_board_url") or "").strip()
+        if board_url.startswith(("http://", "https://")) and "/bala-ai-video-review/" in board_url:
+            return board_url
+    return ""
 
 
 def _is_tmall_ai_generation_confirmation_result(adapter_id: str, task_id: str, data_rows: list) -> bool:
@@ -3853,6 +4737,21 @@ def _finalize_tmall_material_test_data_export_outputs(
     return final_refs
 
 
+def _finalize_tmall_compete_paid_monitor_outputs(
+    runtime_files: list,
+    exported_files: list,
+    run_params: dict,
+    log,
+) -> list[str]:
+    target_root = _tmall_local_export_root(run_params, "竞品付费投放数据监控")
+    fallback_refs = [str(path) for path in [*(runtime_files or []), *(exported_files or [])] if str(path or "").strip()]
+
+    table_refs = _copy_tmall_data_tables_to_local_export(exported_files, target_root)
+    if log:
+        log(f"竞品付费投放数据监控本地导出：表格 {len(table_refs)} 个，目录 {target_root}")
+    return table_refs or fallback_refs
+
+
 def _first_excel_output_path(paths: list) -> Path | None:
     for item in paths or []:
         path = Path(str(item or "")).expanduser()
@@ -4069,6 +4968,13 @@ def _finalize_tmall_ops_assistant_outputs(
         )
     if task_id == "tmall_material_test_data_export":
         return _finalize_tmall_material_test_data_export_outputs(
+            runtime_files=runtime_files,
+            exported_files=exported_files,
+            run_params=run_params,
+            log=log,
+        )
+    if task_id == "tmall_compete_paid_monitor":
+        return _finalize_tmall_compete_paid_monitor_outputs(
             runtime_files=runtime_files,
             exported_files=exported_files,
             run_params=run_params,
@@ -4706,6 +5612,10 @@ async def _execute_task(
             binding_tab = await _bridge_get_tab(binding_context.target_id)
             if not binding_tab:
                 raise RuntimeError(f"browser binding target not found: {binding_context.target_id}")
+        tmall_new_mode_entry_guard_tasks = {
+            'tmall_material_test_data_export',
+            'tmall_compete_paid_monitor',
+        }
 
         def matches_task_entry_url(url: str) -> bool:
             prefixes = configured_match_prefixes or [target_entry_url]
@@ -4720,7 +5630,8 @@ async def _execute_task(
             if (
                 mode == 'current'
                 or not initial_tab
-                or (adapter_id, task_id) != ('tmall-ops-assistant', 'tmall_material_test_data_export')
+                or adapter_id != 'tmall-ops-assistant'
+                or task_id not in tmall_new_mode_entry_guard_tasks
             ):
                 return initial_tab
             initial_tab_id = str(initial_tab.get('id') or '')
@@ -5005,7 +5916,7 @@ async def _execute_task(
                     merged.append(path)
             return merged
 
-        if mode == 'new' and adapter_id == 'tmall-ops-assistant' and task_id == 'tmall_material_test_data_export':
+        if mode == 'new' and adapter_id == 'tmall-ops-assistant' and task_id in tmall_new_mode_entry_guard_tasks:
             page_href = await get_runner_page_href()
             if not is_task_entry_url(page_href):
                 log(f"新建页运行上下文尚未进入业务入口，导航到：{target_entry_url}（当前：{page_href[:120] or 'unknown'}）")
@@ -5119,6 +6030,23 @@ async def _execute_task(
                     log(f"[warn] MOP 云盘下载后处理失败，回退到原始输出: {package_error}")
                     return merge_output_file_refs(runtime_files, exported_files)
 
+            if adapter_id == 'bala-ai-video-assistant':
+                try:
+                    packaged_refs = await asyncio.to_thread(
+                        _finalize_bala_ai_video_assistant_outputs,
+                        task_id=task_id,
+                        data_rows=data_rows,
+                        runtime_files=runtime_files,
+                        exported_files=exported_files,
+                        run_params=run_params,
+                        runtime_artifact_dir=runtime_artifact_dir,
+                        log=log,
+                    )
+                    return merge_output_file_refs(packaged_refs)
+                except Exception as package_error:
+                    log(f"[warn] 巴拉AI视频素材后处理失败，回退到原始输出: {package_error}")
+                    return merge_output_file_refs(runtime_files, exported_files)
+
             if adapter_id == 'plm-ops-assistant' and task_id == 'size_chart_downloader':
                 try:
                     packaged_refs = await asyncio.to_thread(
@@ -5137,6 +6065,7 @@ async def _execute_task(
                 'tmall_packaging_upload',
                 'tmall_ai_image_test_chain',
                 'tmall_material_test_data_export',
+                'tmall_compete_paid_monitor',
             }:
                 try:
                     packaged_refs = await asyncio.to_thread(
@@ -5343,6 +6272,9 @@ async def _execute_task(
         if (adapter_id, task_id) == ('tmall-ops-assistant', 'tmall_ai_image_test_chain'):
             data = await _apply_tmall_ai_image_test_chain(run_params, runtime_artifact_dir, wait_for_control, log)
             raw_count = len(data)
+        if (adapter_id, task_id) == (BALA_AI_VIDEO_ADAPTER_ID, BALA_AI_FACE_BACKGROUND_TASK_ID):
+            data = await _apply_bala_ai_face_background_generate(run_params, wait_for_control, log)
+            raw_count = len(data)
         deduped_count = len(data)
         log(f"Script complete. Records: {raw_count}")
         if deduped_count != raw_count:
@@ -5362,8 +6294,11 @@ async def _execute_task(
             output_files = await finalize_output_files(data, runtime_files, exported_files)
         approval_board_urls = _extract_tmall_approval_board_urls(data) if (adapter_id, task_id) == ('tmall-ops-assistant', 'tmall_ai_image_test_chain') else {}
         approval_board_url = approval_board_urls.get("approval_board_url", "") if approval_board_urls else ""
+        bala_review_board_url = _extract_bala_review_board_url(data) if (adapter_id, task_id) == (BALA_AI_VIDEO_ADAPTER_ID, BALA_AI_FACE_BACKGROUND_TASK_ID) else ""
         if approval_board_url:
             output_files = merge_output_file_refs([approval_board_url], output_files)
+        if bala_review_board_url:
+            output_files = merge_output_file_refs([bala_review_board_url], output_files)
         data_sink.finish_run(run_id, len(data), output_files)
         if instance_uid:
             _sync_task_instance_artifacts(instance_uid, output_files, run_id)
@@ -5380,6 +6315,8 @@ async def _execute_task(
         }
         if approval_board_url:
             done_status['approval_board_url'] = approval_board_url
+        if bala_review_board_url:
+            done_status['bala_review_board_url'] = bala_review_board_url
         _set_live_status(live_jids, done_status)
         if instance_uid:
             approval_summary = _parse_tmall_approval_board_url(
@@ -5660,6 +6597,11 @@ async def lifespan(app: FastAPI):
             _start_cloud_machine_if_enabled()
         except Exception:
             logger.exception("cloud approval machine auto-start failed; continuing without cloud machine loop")
+        try:
+            ai_video_generation_service.ensure_worker_started()
+            ai_video_generation_service.recover_active_runs(once=True)
+        except Exception:
+            logger.exception("ai video generation recovery failed; continuing without active video recovery")
     logger.info("crawshrimp core started")
     try:
         yield
@@ -5674,6 +6616,10 @@ async def lifespan(app: FastAPI):
                 sched_module.shutdown()
         except Exception:
             logger.exception("scheduler shutdown failed")
+        try:
+            ai_video_generation_service.stop_worker()
+        except Exception:
+            logger.exception("ai video worker shutdown failed")
         app.state.owns_backend_instance = False
         instance_lock.close()
 
@@ -6170,6 +7116,10 @@ async def track_runtime_operation(request: Request, call_next):
 
 def _is_public_api_path(path: str) -> bool:
     normalized = str(path or "")
+    if normalized in PRIVATE_API_PATHS:
+        return False
+    if re.fullmatch(r"/bala-ai-video-review/api/[^/]+/export-video-input", normalized):
+        return False
     return normalized in PUBLIC_API_PATHS or any(normalized.startswith(prefix) for prefix in PUBLIC_API_PREFIXES)
 
 
@@ -6219,6 +7169,1219 @@ def get_adapter_asset(adapter_id: str, asset_path: str):
         raise HTTPException(400, str(exc))
 
     return FileResponse(path, headers=_adapter_asset_headers())
+
+
+class BalaMaterialBatchFromRowsRequest(BaseModel):
+    rows: list = []
+    source_task: dict = {}
+
+
+class BalaMaterialSelectionRequest(BaseModel):
+    selected_asset_ids: List[str] = []
+
+
+class BalaMaterialExportAiInputRequest(BaseModel):
+    operation_type: str = "face_swap"
+    selected_asset_ids: List[str] = []
+    model_ref_ids: List[str] = []
+    background_prompt: str = ""
+    garment_images: dict = {}
+    outfit_reference_images: dict = {}
+    variant_reference_images: dict = {}
+    pose_prompt: str = ""
+    prompt_cards: list = []
+    prompt_extra: str = ""
+
+
+class BalaReviewDecisionsRequest(BaseModel):
+    decisions: dict = {}
+
+
+class BalaReviewRegenerateRequest(BaseModel):
+    asset_id: str = ""
+    prompt: str = ""
+    reference_paths: Optional[List[str]] = None
+    submit_async: bool = False
+
+
+class BalaReviewExportVideoInputRequest(BaseModel):
+    provider: str = "qn_img2video"
+    output_dir: str = ""
+    template_id: str = ""
+    template_match: str = ""
+    prompt: str = ""
+    download_videos: bool = True
+
+
+class BalaSeedanceVideoRequest(BaseModel):
+    style_code: str = ""
+    prompt: str = ""
+    image_paths: List[str] = []
+    output_dir: str = ""
+    output_path: str = ""
+    model: str = BALA_SEEDANCE_DEFAULT_MODEL
+    ratio: str = "9:16"
+    resolution: str = "720p"
+    duration: int = 5
+    generate_audio: bool = True
+    watermark: bool = False
+    wait: bool = True
+    interval_seconds: int = 5
+    timeout_seconds: int = 1800
+
+
+class BalaHappyHorseVideoRequest(BaseModel):
+    style_code: str = ""
+    mode: str = "i2v"
+    prompt: str = ""
+    image_paths: List[str] = []
+    image_urls: List[str] = []
+    output_dir: str = ""
+    output_path: str = ""
+    resolution: str = "720P"
+    ratio: str = "3:4"
+    duration: int = 5
+    watermark: bool = False
+    wait: bool = True
+    interval_seconds: int = 5
+    timeout_seconds: int = 1800
+
+
+class BalaVideoProviderTaskRequest(BaseModel):
+    provider: str = ""
+    task_id: str = ""
+    style_code: str = ""
+    output_dir: str = ""
+    output_path: str = ""
+    download: bool = False
+    interval_seconds: int = 5
+    timeout_seconds: int = 1800
+
+
+class BalaVideoProviderPreflightRequest(BaseModel):
+    provider: str = ""
+    style_code: str = ""
+    mode: str = "i2v"
+    prompt: str = ""
+    image_paths: List[str] = []
+    output_dir: str = ""
+    resolution: str = "720P"
+    ratio: str = "9:16"
+    duration: int = 5
+    generate_audio: bool = True
+    watermark: bool = False
+
+
+def _bala_ai_video_base_url() -> str:
+    return str(os.environ.get("CRAWSHRIMP_PUBLIC_BASE_URL") or f"http://127.0.0.1:{os.environ.get('CRAWSHRIMP_PORT', '18765')}").rstrip("/")
+
+
+def _safe_bala_template_text(value: object) -> str:
+    return str(value or "").replace("\ufeff", "").strip()
+
+
+def _normalize_bala_template(item: dict, index: int) -> dict:
+    template_id = _safe_bala_template_text(item.get("templateId") or item.get("template_id") or item.get("模板ID") or item.get("id"))
+    slot_description = _safe_bala_template_text(item.get("slotDescription") or item.get("slot_description") or item.get("槽位说明"))
+    return {
+        "index": int(item.get("index") or item.get("序号") or index),
+        "templateId": template_id,
+        "id": template_id,
+        "title": _safe_bala_template_text(item.get("title") or item.get("模板标题") or template_id),
+        "description": _safe_bala_template_text(item.get("description") or item.get("描述") or slot_description),
+        "slotDescription": slot_description,
+        "type": _safe_bala_template_text(item.get("type") or item.get("类型") or "action"),
+        "ratio": _safe_bala_template_text(item.get("ratio") or item.get("比例") or "3:4"),
+        "duration": int(float(str(item.get("duration") or item.get("时长秒") or 0) or 0)),
+        "provider": _safe_bala_template_text(item.get("provider") or "content"),
+        "videoUrl": _safe_bala_template_text(item.get("videoUrl") or item.get("远程预览视频")),
+        "coverUrl": _safe_bala_template_text(item.get("coverUrl") or item.get("远程封面")),
+        "localPreviewVideo": _safe_bala_template_text(item.get("localPreviewVideo") or item.get("本地预览视频")),
+        "localCoverImage": _safe_bala_template_text(item.get("localCoverImage") or item.get("本地封面")),
+        "slots": item.get("slots") if isinstance(item.get("slots"), list) else [],
+    }
+
+
+def _load_bala_video_template_catalog() -> dict:
+    if BALA_VIDEO_TEMPLATE_CATALOG_JSON.is_file():
+        payload = json.loads(BALA_VIDEO_TEMPLATE_CATALOG_JSON.read_text(encoding="utf-8-sig"))
+        source_templates = payload.get("templates") if isinstance(payload, dict) else []
+        templates = [
+            _normalize_bala_template(item, index)
+            for index, item in enumerate(source_templates or [], start=1)
+            if isinstance(item, dict)
+        ]
+        return {
+            "ok": True,
+            "source": str(BALA_VIDEO_TEMPLATE_CATALOG_JSON),
+            "mainCategory": _safe_bala_template_text(payload.get("mainCategory") if isinstance(payload, dict) else ""),
+            "templates": [item for item in templates if item.get("templateId")],
+            "count": len([item for item in templates if item.get("templateId")]),
+        }
+    if BALA_VIDEO_TEMPLATE_CATALOG_CSV.is_file():
+        with BALA_VIDEO_TEMPLATE_CATALOG_CSV.open("r", encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        templates = [
+            _normalize_bala_template(row, index)
+            for index, row in enumerate(rows, start=1)
+        ]
+        return {
+            "ok": True,
+            "source": str(BALA_VIDEO_TEMPLATE_CATALOG_CSV),
+            "mainCategory": "童装/婴儿装/亲子装",
+            "templates": [item for item in templates if item.get("templateId")],
+            "count": len([item for item in templates if item.get("templateId")]),
+        }
+    return {
+        "ok": False,
+        "source": str(BALA_VIDEO_TEMPLATE_DIR),
+        "mainCategory": "",
+        "templates": [],
+        "count": 0,
+        "error": "未找到本地生意管家模板目录",
+    }
+
+
+def _parse_seedance_cli_json_objects(text: str) -> list[dict]:
+    decoder = json.JSONDecoder()
+    index = 0
+    objects: list[dict] = []
+    source = str(text or "")
+    while index < len(source):
+        brace = source.find("{", index)
+        if brace < 0:
+            break
+        try:
+            value, end = decoder.raw_decode(source[brace:])
+        except json.JSONDecodeError:
+            index = brace + 1
+            continue
+        if isinstance(value, dict):
+            objects.append(value)
+        index = brace + end
+    return objects
+
+
+def _bala_video_provider_secrets() -> dict[str, str]:
+    cfg = load_config()
+    return {
+        "seedance": str(_nested_config_value(cfg, "ai.video.seedance_api_key") or "").strip(),
+        "happyhorse": str(_nested_config_value(cfg, "ai.video.bailian_api_key") or "").strip(),
+    }
+
+
+def _bala_video_provider_status() -> dict:
+    cfg = load_config()
+    secrets = _bala_video_provider_secrets()
+
+    def source_for(config_key: str) -> str:
+        if str(_nested_config_value(cfg, config_key) or "").strip():
+            return "AI 能力"
+        return "未配置"
+
+    return {
+        "seedance": {
+            "configured": bool(secrets["seedance"]),
+            "source": source_for("ai.video.seedance_api_key"),
+        },
+        "happyhorse": {
+            "configured": bool(secrets["happyhorse"]),
+            "source": source_for("ai.video.bailian_api_key"),
+        },
+    }
+
+
+def _bala_video_provider_env(provider: str) -> tuple[dict, list[str]]:
+    cfg = load_config()
+    secrets = _bala_video_provider_secrets()
+    env = dict(os.environ)
+    env.pop("ELECTRON_RUN_AS_NODE", None)
+    for environment_name in (
+        "ARK_API_KEY",
+        "VOLCENGINE_ARK_API_KEY",
+        "DASHSCOPE_API_KEY",
+        "BAILIAN_API_KEY",
+    ):
+        env.pop(environment_name, None)
+    secret_values = [value for value in secrets.values() if value]
+    if provider == "seedance":
+        if secrets["seedance"]:
+            env["ARK_API_KEY"] = secrets["seedance"]
+        base_url = str(_nested_config_value(cfg, "ai.video.seedance_base_url") or "").strip()
+        if base_url:
+            env["ARK_BASE_URL"] = base_url
+    elif provider == "happyhorse":
+        if secrets["happyhorse"]:
+            env["DASHSCOPE_API_KEY"] = secrets["happyhorse"]
+        mappings = {
+            "BAILIAN_WORKSPACE_ID": "ai.video.bailian_workspace_id",
+            "BAILIAN_REGION": "ai.video.bailian_region",
+            "BAILIAN_BASE_URL": "ai.video.bailian_base_url",
+        }
+        for environment_name, config_key in mappings.items():
+            value = str(_nested_config_value(cfg, config_key) or "").strip()
+            if value:
+                env[environment_name] = value
+    return env, secret_values
+
+
+def _bala_video_node_runtime() -> tuple[str, dict[str, str]]:
+    bundled = str(os.environ.get("CRAWSHRIMP_NODE_EXECUTABLE") or "").strip()
+    if bundled:
+        return bundled, {"ELECTRON_RUN_AS_NODE": "1"}
+    return shutil.which("node") or "node", {}
+
+
+async def _communicate_video_provider_process(
+    process: object,
+    *,
+    timeout_seconds: float,
+    provider_label: str,
+) -> tuple[bytes, bytes]:
+    try:
+        return await asyncio.wait_for(
+            process.communicate(),
+            timeout=max(float(timeout_seconds), 0.001),
+        )
+    except asyncio.TimeoutError as exc:
+        try:
+            process.kill()
+        except (ProcessLookupError, OSError):
+            pass
+        try:
+            await process.wait()
+        except Exception:
+            pass
+        raise HTTPException(504, f"{provider_label} CLI 执行超时，进程已终止，可从当前视频任务重试") from exc
+
+
+def _validate_bala_video_provider_image_path(raw_path: object, provider_label: str) -> Path:
+    value = str(raw_path or "").strip()
+    path = Path(value).expanduser()
+    if not path.is_file():
+        raise HTTPException(400, f"{provider_label} 参考图片不存在：{value}")
+    if path.suffix.lower() not in BALA_AI_IMAGE_EXTS:
+        raise HTTPException(400, f"{provider_label} 参考文件不是支持的图片：{value}")
+    if path.stat().st_size > 20 * 1024 * 1024:
+        raise HTTPException(400, f"{provider_label} 参考图片超过 20MB：{value}")
+    try:
+        from PIL import Image
+
+        with Image.open(path) as image:
+            image.verify()
+    except Exception as exc:
+        raise HTTPException(400, f"{provider_label} 参考文件不是有效图片：{value}") from exc
+    return path
+
+
+def _sanitize_video_provider_output(text: object, secret_values: Optional[List[str]] = None) -> str:
+    sanitized = str(text or "")
+    for secret in secret_values or []:
+        if secret:
+            sanitized = sanitized.replace(secret, "[redacted]")
+    sanitized = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[redacted]", sanitized)
+    sanitized = re.sub(
+        r"(?i)((?:api[_ -]?key|authorization)\s*[:=]\s*)[^\s,;]+",
+        r"\1[redacted]",
+        sanitized,
+    )
+    return sanitized
+
+
+def _seedance_output_path(req: BalaSeedanceVideoRequest) -> Path:
+    explicit = str(req.output_path or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    output_dir = Path(str(req.output_dir or Path.home() / "Downloads" / "巴拉AI视频成片")).expanduser()
+    style = re.sub(r"[^A-Za-z0-9._~-]+", "-", str(req.style_code or "seedance").strip()).strip("-") or "seedance"
+    return output_dir / f"{style}_seedance_{datetime.now().strftime('%Y%m%d-%H%M%S')}.mp4"
+
+
+def _build_seedance_payload(req: BalaSeedanceVideoRequest) -> dict:
+    prompt = str(req.prompt or "").strip()
+    if not prompt:
+        raise HTTPException(400, "Seedance 任务需要填写 Prompt")
+    content: list[dict] = [{"type": "text", "text": prompt}]
+    for raw_path in req.image_paths or []:
+        value = str(raw_path or "").strip()
+        if not value:
+            continue
+        path = _validate_bala_video_provider_image_path(value, "Seedance")
+        content.append({
+            "type": "image_url",
+            "image_url": {"url": file_to_data_url(str(path))},
+            "role": "reference_image",
+        })
+    resolution = str(req.resolution or "720p").strip().lower() or "720p"
+    if resolution not in {"480p", "720p", "1080p"}:
+        raise HTTPException(400, "Seedance 清晰度仅支持 480p / 720p / 1080p")
+    return {
+        "model": str(req.model or BALA_SEEDANCE_DEFAULT_MODEL).strip() or BALA_SEEDANCE_DEFAULT_MODEL,
+        "content": content,
+        "generate_audio": bool(req.generate_audio),
+        "ratio": str(req.ratio or "9:16").strip() or "9:16",
+        "resolution": resolution,
+        "duration": max(4, min(int(req.duration or 5), 15)),
+        "watermark": bool(req.watermark),
+    }
+
+
+async def _run_seedance_cli(req: BalaSeedanceVideoRequest) -> dict:
+    if not BALA_SEEDANCE_CLI_DIR.is_dir():
+        raise HTTPException(500, "Seedance CLI 未安装到项目 integrations 目录")
+    payload = _build_seedance_payload(req)
+    output_path = _seedance_output_path(req)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    run_dir = runtime_paths.child_dir("bala-ai-video-seedance")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    payload_path = run_dir / f"seedance-payload-{uuid4().hex}.json"
+    payload_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    node_executable, node_env = _bala_video_node_runtime()
+    command = [
+        node_executable,
+        "bin/seedance.js",
+        "submit",
+        str(payload_path),
+    ]
+    if req.wait:
+        command.append("--wait")
+    command.extend([
+        "--download",
+        str(output_path),
+        "--interval",
+        str(max(1, min(int(req.interval_seconds or 5), 60))),
+        "--timeout",
+        str(max(30, min(int(req.timeout_seconds or 1800), 7200))),
+    ])
+    env, secret_values = _bala_video_provider_env("seedance")
+    env.update(node_env)
+    if not str(env.get("ARK_API_KEY") or "").strip():
+        return {
+            "ok": False,
+            "provider": "seedance",
+            "status": "needs_config",
+            "error": "请先在 AI 能力配置 Seedance 凭据",
+        }
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        cwd=str(BALA_SEEDANCE_CLI_DIR),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout_bytes, stderr_bytes = await _communicate_video_provider_process(
+        process,
+        timeout_seconds=max(60, min(int(req.timeout_seconds or 1800), 7200) + 120),
+        provider_label="Seedance",
+    )
+    stdout = stdout_bytes.decode("utf-8", errors="replace")
+    stderr = stderr_bytes.decode("utf-8", errors="replace")
+    objects = _parse_seedance_cli_json_objects(stdout)
+    created = objects[0] if objects else {}
+    final = objects[-1] if objects else {}
+    if process.returncode != 0:
+        sanitized = _sanitize_video_provider_output(stderr or stdout, secret_values)
+        raise HTTPException(500, sanitized.strip() or "Seedance CLI 执行失败")
+    return {
+        "ok": True,
+        "provider": "seedance",
+        "task_id": str(final.get("id") or created.get("id") or ""),
+        "status": str(final.get("status") or created.get("status") or ""),
+        "video_url": str(((final.get("content") or {}).get("video_url")) or ""),
+        "local_video_path": str(output_path) if output_path.is_file() else "",
+        "payload_path": str(payload_path),
+        "stderr_tail": "\n".join(_sanitize_video_provider_output(stderr, secret_values).splitlines()[-20:]),
+        "raw": final or created,
+    }
+
+
+def _happyhorse_media_urls(req: object) -> list[str]:
+    urls = [str(value or "").strip() for value in getattr(req, "image_urls", []) or []]
+    urls = [value for value in urls if value]
+    for raw_path in getattr(req, "image_paths", []) or []:
+        value = str(raw_path or "").strip()
+        if not value:
+            continue
+        path = _validate_bala_video_provider_image_path(value, "HappyHorse")
+        urls.append(file_to_data_url(str(path)))
+    return urls
+
+
+def _build_happyhorse_payload(req: object) -> dict:
+    mode = str(getattr(req, "mode", "i2v") or "i2v").strip().lower()
+    if mode not in BALA_HAPPYHORSE_MODELS:
+        raise HTTPException(400, "HappyHorse 生成方式必须是文生、图生或参考生视频")
+    prompt = str(getattr(req, "prompt", "") or "").strip()
+    if not prompt:
+        raise HTTPException(400, "HappyHorse 任务需要填写 Prompt")
+
+    urls = _happyhorse_media_urls(req)
+    input_payload: dict = {"prompt": prompt}
+    if mode == "i2v":
+        if len(urls) != 1:
+            raise HTTPException(400, "HappyHorse 图生视频只允许选择 1 张首帧图")
+        input_payload["media"] = [{"type": "first_frame", "url": urls[0]}]
+    elif mode == "r2v":
+        if not 1 <= len(urls) <= 9:
+            raise HTTPException(400, "HappyHorse 参考生视频需要选择 1-9 张参考图")
+        input_payload["media"] = [
+            {"type": "reference_image", "url": url}
+            for url in urls
+        ]
+
+    resolution = str(getattr(req, "resolution", "720P") or "720P").strip().upper()
+    if resolution not in {"720P", "1080P"}:
+        raise HTTPException(400, "HappyHorse 清晰度只支持 720P 或 1080P")
+    parameters: dict = {
+        "resolution": resolution,
+        "duration": max(3, min(int(getattr(req, "duration", 5) or 5), 15)),
+        "watermark": bool(getattr(req, "watermark", False)),
+    }
+    if mode != "i2v":
+        parameters["ratio"] = str(getattr(req, "ratio", "3:4") or "3:4").strip() or "3:4"
+    return {
+        "model": BALA_HAPPYHORSE_MODELS[mode],
+        "input": input_payload,
+        "parameters": parameters,
+    }
+
+
+def _preflight_bala_video_provider(req: BalaVideoProviderPreflightRequest) -> dict:
+    provider = str(req.provider or "").strip().lower()
+    if provider not in {"seedance", "happyhorse"}:
+        raise HTTPException(400, "视频供应商必须是 Seedance 或 HappyHorse")
+    status = _bala_video_provider_status()[provider]
+    if not status["configured"]:
+        return {
+            "ok": False,
+            "provider": provider,
+            "status": "needs_config",
+            "configured": False,
+            "source": status["source"],
+            "error": f"请先在 AI 能力配置 {'Seedance' if provider == 'seedance' else 'HappyHorse'} 凭据",
+        }
+
+    cli_dir = BALA_SEEDANCE_CLI_DIR if provider == "seedance" else BALA_HAPPYHORSE_CLI_DIR
+    cli_file = cli_dir / "bin" / ("seedance.js" if provider == "seedance" else "bailian.js")
+    if not cli_file.is_file():
+        raise HTTPException(500, "视频供应商共享能力未完整安装")
+
+    output_dir = Path(str(req.output_dir or "").strip()).expanduser()
+    if not str(req.output_dir or "").strip():
+        raise HTTPException(400, "请先选择视频输出目录")
+    if output_dir.exists() and not output_dir.is_dir():
+        raise HTTPException(400, "视频输出路径不是文件夹")
+    writable_parent = output_dir
+    while not writable_parent.exists() and writable_parent != writable_parent.parent:
+        writable_parent = writable_parent.parent
+    if not writable_parent.is_dir() or not os.access(writable_parent, os.W_OK):
+        raise HTTPException(400, "视频输出目录不可写")
+
+    if provider == "seedance":
+        payload = _build_seedance_payload(BalaSeedanceVideoRequest(
+            style_code=req.style_code,
+            prompt=req.prompt,
+            image_paths=list(req.image_paths or []),
+            output_dir=str(output_dir),
+            ratio=req.ratio,
+            resolution=getattr(req, "resolution", None) or "720p",
+            duration=req.duration,
+            generate_audio=req.generate_audio,
+            watermark=bool(getattr(req, "watermark", False)),
+            wait=False,
+        ))
+        mode = "reference"
+    else:
+        payload = _build_happyhorse_payload(BalaHappyHorseVideoRequest(
+            style_code=req.style_code,
+            mode=req.mode,
+            prompt=req.prompt,
+            image_paths=list(req.image_paths or []),
+            output_dir=str(output_dir),
+            resolution=req.resolution,
+            ratio=req.ratio,
+            duration=req.duration,
+            watermark=req.watermark,
+            wait=False,
+        ))
+        mode = str(req.mode or "i2v").strip().lower()
+    return {
+        "ok": True,
+        "provider": provider,
+        "status": "ready",
+        "configured": True,
+        "source": status["source"],
+        "mode": mode,
+        "model": str(payload.get("model") or ""),
+        "image_count": len(req.image_paths or []),
+        "output_dir": str(output_dir),
+    }
+
+
+def _happyhorse_output_path(req: BalaHappyHorseVideoRequest) -> Path:
+    explicit = str(req.output_path or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    output_dir = Path(str(req.output_dir or Path.home() / "Downloads" / "巴拉AI视频成片")).expanduser()
+    style = re.sub(r"[^A-Za-z0-9._~-]+", "-", str(req.style_code or "happyhorse").strip()).strip("-") or "happyhorse"
+    mode = str(req.mode or "i2v").strip().lower() or "i2v"
+    return output_dir / f"{style}_happyhorse_{mode}_{datetime.now().strftime('%Y%m%d-%H%M%S')}.mp4"
+
+
+async def _run_happyhorse_cli(req: BalaHappyHorseVideoRequest) -> dict:
+    if not BALA_HAPPYHORSE_CLI_DIR.is_dir():
+        raise HTTPException(500, "HappyHorse 视频能力未安装到项目共享目录")
+    payload = _build_happyhorse_payload(req)
+    output_path = _happyhorse_output_path(req)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    run_dir = runtime_paths.child_dir("bala-ai-video-happyhorse")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    payload_path = run_dir / f"happyhorse-payload-{uuid4().hex}.json"
+    payload_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    node_executable, node_env = _bala_video_node_runtime()
+    command = [node_executable, "bin/bailian.js", "submit", str(payload_path)]
+    if req.wait:
+        command.append("--wait")
+    command.extend([
+        "--download",
+        str(output_path),
+        "--interval",
+        str(max(1, min(int(req.interval_seconds or 5), 60))),
+        "--timeout",
+        str(max(30, min(int(req.timeout_seconds or 1800), 7200))),
+    ])
+    env, secret_values = _bala_video_provider_env("happyhorse")
+    env.update(node_env)
+    if not str(env.get("DASHSCOPE_API_KEY") or "").strip():
+        return {
+            "ok": False,
+            "provider": "happyhorse",
+            "status": "needs_config",
+            "error": "请先在 AI 能力配置 HappyHorse 凭据",
+        }
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        cwd=str(BALA_HAPPYHORSE_CLI_DIR),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout_bytes, stderr_bytes = await _communicate_video_provider_process(
+        process,
+        timeout_seconds=max(60, min(int(req.timeout_seconds or 1800), 7200) + 120),
+        provider_label="HappyHorse",
+    )
+    stdout = stdout_bytes.decode("utf-8", errors="replace")
+    stderr = stderr_bytes.decode("utf-8", errors="replace")
+    objects = _parse_seedance_cli_json_objects(stdout)
+    created = objects[0] if objects else {}
+    final = objects[-1] if objects else {}
+    if process.returncode != 0:
+        sanitized = _sanitize_video_provider_output(stderr or stdout, secret_values)
+        raise HTTPException(500, sanitized.strip() or "HappyHorse CLI 执行失败")
+    created_output = created.get("output") if isinstance(created.get("output"), dict) else {}
+    final_output = final.get("output") if isinstance(final.get("output"), dict) else {}
+    return {
+        "ok": True,
+        "provider": "happyhorse",
+        "mode": str(req.mode or "i2v").strip().lower(),
+        "task_id": str(final_output.get("task_id") or created_output.get("task_id") or ""),
+        "status": str(final_output.get("task_status") or created_output.get("task_status") or ""),
+        "video_url": str(final_output.get("video_url") or ""),
+        "local_video_path": str(output_path) if output_path.is_file() else "",
+        "payload_path": str(payload_path),
+        "stderr_tail": "\n".join(_sanitize_video_provider_output(stderr, secret_values).splitlines()[-20:]),
+        "raw": final or created,
+    }
+
+
+def _video_provider_task_output_path(req: BalaVideoProviderTaskRequest) -> Path:
+    explicit = str(req.output_path or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    root = Path(str(req.output_dir or Path.home() / "Downloads" / "巴拉AI视频成片")).expanduser()
+    style = re.sub(r"[^A-Za-z0-9._~-]+", "-", str(req.style_code or "video").strip()).strip("-") or "video"
+    provider = re.sub(r"[^a-z0-9]+", "-", str(req.provider or "provider").strip().lower()).strip("-") or "provider"
+    task_id = re.sub(r"[^A-Za-z0-9._~-]+", "-", str(req.task_id or "task").strip()).strip("-") or "task"
+    return root / f"{style}_{provider}_{task_id}.mp4"
+
+
+async def _run_video_provider_task_cli(req: BalaVideoProviderTaskRequest) -> dict:
+    provider = str(req.provider or "").strip().lower()
+    task_id = str(req.task_id or "").strip()
+    if provider not in {"seedance", "happyhorse"}:
+        raise HTTPException(400, "视频供应商必须是 Seedance 或 HappyHorse")
+    if not task_id:
+        raise HTTPException(400, "刷新视频状态需要 provider task ID")
+
+    cli_dir = BALA_SEEDANCE_CLI_DIR if provider == "seedance" else BALA_HAPPYHORSE_CLI_DIR
+    cli_file = "bin/seedance.js" if provider == "seedance" else "bin/bailian.js"
+    if not cli_dir.is_dir():
+        raise HTTPException(500, "视频供应商共享 CLI 未安装")
+
+    node_executable, node_env = _bala_video_node_runtime()
+    output_path = _video_provider_task_output_path(req)
+    command = [node_executable, cli_file, "wait" if req.download else "get", task_id]
+    if req.download:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        command.extend([
+            "--download",
+            str(output_path),
+            "--interval",
+            str(max(1, min(int(req.interval_seconds or 5), 60))),
+            "--timeout",
+            str(max(30, min(int(req.timeout_seconds or 1800), 7200))),
+        ])
+
+    env, secret_values = _bala_video_provider_env(provider)
+    env.update(node_env)
+    required_key = "ARK_API_KEY" if provider == "seedance" else "DASHSCOPE_API_KEY"
+    if not str(env.get(required_key) or "").strip():
+        return {
+            "ok": False,
+            "provider": provider,
+            "task_id": task_id,
+            "status": "needs_config",
+            "error": f"请先在 AI 能力配置 {'Seedance' if provider == 'seedance' else 'HappyHorse'} 凭据",
+        }
+
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        cwd=str(cli_dir),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    timeout = max(60, min(int(req.timeout_seconds or 1800), 7200) + 120) if req.download else 120
+    stdout_bytes, stderr_bytes = await _communicate_video_provider_process(
+        process,
+        timeout_seconds=timeout,
+        provider_label="Seedance" if provider == "seedance" else "HappyHorse",
+    )
+    stdout = stdout_bytes.decode("utf-8", errors="replace")
+    stderr = stderr_bytes.decode("utf-8", errors="replace")
+    objects = _parse_seedance_cli_json_objects(stdout)
+    final = objects[-1] if objects else {}
+    if process.returncode != 0:
+        sanitized = _sanitize_video_provider_output(stderr or stdout, secret_values)
+        raise HTTPException(500, sanitized.strip() or "视频供应商任务刷新失败")
+
+    if provider == "seedance":
+        final_task_id = str(final.get("id") or task_id)
+        status = str(final.get("status") or "")
+        content = final.get("content") if isinstance(final.get("content"), dict) else {}
+        video_url = str(content.get("video_url") or "")
+    else:
+        output = final.get("output") if isinstance(final.get("output"), dict) else {}
+        final_task_id = str(output.get("task_id") or task_id)
+        status = str(output.get("task_status") or "")
+        video_url = str(output.get("video_url") or "")
+
+    return {
+        "ok": True,
+        "provider": provider,
+        "task_id": final_task_id,
+        "status": status,
+        "video_url": video_url,
+        "local_video_path": str(output_path) if req.download and output_path.is_file() else "",
+        "stderr_tail": "\n".join(_sanitize_video_provider_output(stderr, secret_values).splitlines()[-20:]),
+        "raw": final,
+    }
+
+
+def _bala_material_asset_path(batch: dict, asset_id: str) -> Path:
+    target = str(asset_id or "").strip()
+    for item in batch.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        for asset in item.get("assets") or []:
+            if not isinstance(asset, dict):
+                continue
+            if str(asset.get("id") or "").strip() == target:
+                path = Path(str(asset.get("path") or "")).expanduser()
+                if not path.is_file():
+                    raise HTTPException(404, "Bala material image not found")
+                return path
+    raise HTTPException(404, "Bala material asset not found")
+
+
+def _bala_review_asset_path(batch: dict, asset_id: str) -> Path:
+    target = str(asset_id or "").strip()
+    for item in batch.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        for asset in item.get("assets") or []:
+            if not isinstance(asset, dict):
+                continue
+            if str(asset.get("id") or "").strip() == target:
+                path = Path(str(asset.get("path") or asset.get("source_path") or "")).expanduser()
+                if not path.is_file():
+                    raise HTTPException(404, "Bala review image not found")
+                return path
+    raise HTTPException(404, "Bala review asset not found")
+
+
+def _load_bala_review_batch_checked(batch_id: str, token: str) -> dict:
+    try:
+        batch = bala_ai_video_review.load_review_batch(batch_id)
+        bala_ai_video_review.validate_token(batch, token)
+        return batch
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+def _mutate_bala_review_batch_checked(batch_id: str, token: str, mutation: Callable[[dict], dict | None]) -> dict:
+    try:
+        return bala_ai_video_review.mutate_review_batch(batch_id, token, mutation)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+def _bala_review_find_asset(batch: dict, asset_id: str) -> tuple[dict, dict]:
+    target = str(asset_id or "").strip()
+    for item in batch.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        for asset in item.get("assets") or []:
+            if isinstance(asset, dict) and str(asset.get("id") or "").strip() == target:
+                return item, asset
+    raise HTTPException(404, "Bala review asset not found")
+
+
+def _bala_review_reference_paths(asset: dict, requested: Optional[List[str]]) -> list[str]:
+    if requested is not None:
+        source = requested
+    else:
+        source = [
+            asset.get("model_image_path"),
+            *(asset.get("garment_paths") or []),
+            *(asset.get("outfit_reference_paths") or []),
+            *(asset.get("variant_reference_paths") or []),
+        ]
+    paths: list[str] = []
+    for raw in source or []:
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        path = Path(value).expanduser()
+        if path.is_file() and path.suffix.lower() in BALA_AI_IMAGE_EXTS:
+            paths.append(str(path))
+    return paths
+
+
+def _append_bala_review_regenerate_asset(batch: dict, req: BalaReviewRegenerateRequest) -> dict:
+    item, source_asset = _bala_review_find_asset(batch, req.asset_id)
+    source_path = str(source_asset.get("source_path") or source_asset.get("path") or "").strip()
+    if not source_path or not Path(source_path).expanduser().is_file():
+        raise HTTPException(400, "重跑缺少可用源图")
+    operation_type = bala_ai_video_review.normalize_operation_type(source_asset.get("operation_type"))
+    prompt = str(req.prompt or source_asset.get("prompt") or source_asset.get("background_prompt") or source_asset.get("pose_prompt") or "").strip()
+    if not prompt:
+        prompt = _bala_ai_operation_prompt(Path(source_path).expanduser(), {}, {
+            "background_prompt": source_asset.get("background_prompt") or "",
+            "pose_prompt": source_asset.get("pose_prompt") or "",
+            "prompt_extra": source_asset.get("review_note") or "",
+        }, operation_type)
+    reference_paths = _bala_review_reference_paths(source_asset, req.reference_paths)
+    title = _safe_local_name(
+        f"巴拉审核重跑 {item.get('style_code') or ''} {operation_type}",
+        "巴拉审核重跑",
+    )
+    job = data_sink.create_ai_image_job({
+        "title": title,
+        "prompt": prompt,
+        "model_key": "gpt-image-2",
+        "status": "draft",
+        "output_dir": str(Path(str(batch.get("artifact_dir") or runtime_paths.child_dir("bala-ai-video-review"))).expanduser() / "regenerated"),
+        "params": {
+            "prompt": prompt,
+            "main_image_path": source_path,
+            "reference_image_paths": reference_paths,
+            "workflow": BALA_AI_FACE_BACKGROUND_TASK_ID,
+            "surface": "ai-video-workflow",
+            "workspace_dir": str(batch.get("workspace_dir") or ""),
+            "operation_type": operation_type,
+            "style_code": item.get("style_code") or "",
+        },
+        "summary": {
+            "workflow": BALA_AI_FACE_BACKGROUND_TASK_ID,
+            "surface": "ai-video-workflow",
+            "workspace_dir": str(batch.get("workspace_dir") or ""),
+            "operation_type": operation_type,
+            "source_path": source_path,
+            "regenerate_from_asset_id": source_asset.get("id"),
+        },
+    })
+    job_uid = str(job.get("job_uid") or "")
+    data_sink.create_ai_image_asset({
+        "job_uid": job_uid,
+        "kind": "main",
+        "source_type": "local",
+        "path": source_path,
+        "sort_order": 0,
+        "meta": {"role": "source_product_model", "style_code": item.get("style_code") or ""},
+    })
+    for index, path in enumerate(reference_paths, start=1):
+        data_sink.create_ai_image_asset({
+            "job_uid": job_uid,
+            "kind": "reference",
+            "source_type": "local",
+            "path": path,
+            "sort_order": index,
+            "meta": {"role": "reference"},
+        })
+
+    submit_note = "已创建重跑任务，未提交"
+    run_uid = ""
+    if req.submit_async:
+        try:
+            run_result = ai_image_service.submit_workbench_batch(
+                job_uid,
+                [{"title": title, "prompt": prompt, "count": 1}],
+                request_uid=f"bala-review-regenerate-{uuid4().hex}",
+            )
+            first_run = next(iter(run_result.get("runs") or []), {})
+            run_uid = str(first_run.get("run_uid") or "")
+            submit_note = "已异步提交重跑任务" if run_result.get("accepted") else "重跑提交未接受"
+        except ai_image_service.MissingModelKeyError as exc:
+            submit_note = str(exc)
+        except Exception as exc:
+            submit_note = str(exc)
+
+    new_asset_id = f"{source_asset.get('id') or 'asset'}-retry-{secrets.token_hex(3)}"
+    token = str(batch.get("token") or "")
+    item.setdefault("assets", []).append({
+        "id": new_asset_id,
+        "kind": "ai",
+        "style_code": item.get("style_code") or "",
+        "source_asset_id": source_asset.get("source_asset_id") or source_asset.get("id") or "",
+        "source_path": source_path,
+        "path": "",
+        "filename": "",
+        "status": "generating",
+        "operation_type": operation_type,
+        "job_uid": job_uid,
+        "run_uid": run_uid,
+        "prompt": prompt,
+        "image_url": f"{_bala_ai_video_base_url()}/bala-ai-video-review/api/{batch.get('batch_id')}/image/{new_asset_id}?token={token}",
+        "review_note": submit_note,
+        "regenerated_from_asset_id": source_asset.get("id") or "",
+    })
+    return bala_ai_video_review.refresh_generated_assets(batch)
+
+
+@app.post("/bala-ai-video-materials/api/from-rows")
+def create_bala_ai_video_material_batch(req: BalaMaterialBatchFromRowsRequest):
+    batch = bala_ai_video_materials.build_material_batch(
+        list(req.rows or []),
+        str(runtime_paths.child_dir("bala-ai-video-materials")),
+        _bala_ai_video_base_url(),
+    )
+    batch["source_task"] = dict(req.source_task or {})
+    bala_ai_video_materials.save_material_batch(batch)
+    return batch
+
+
+@app.get("/bala-ai-video-materials/api/{batch_id}")
+def get_bala_ai_video_material_batch(batch_id: str, token: str = ""):
+    try:
+        batch = bala_ai_video_materials.load_material_batch(batch_id)
+        bala_ai_video_materials.validate_token(batch, token)
+        return bala_ai_video_materials.attach_material_preview_urls(batch, _bala_ai_video_base_url())
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.get("/bala-ai-video-materials/api/{batch_id}/image/{asset_id}")
+def get_bala_ai_video_material_image(batch_id: str, asset_id: str, token: str = ""):
+    try:
+        batch = bala_ai_video_materials.load_material_batch(batch_id)
+        bala_ai_video_materials.validate_token(batch, token)
+        path = _bala_material_asset_path(batch, asset_id)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+    media_type = mimetypes.guess_type(str(path))[0] or "image/jpeg"
+    return FileResponse(path, media_type=media_type, filename=path.name)
+
+
+@app.get("/bala-ai-video-materials/api/{batch_id}/thumbnail/{asset_id}")
+def get_bala_ai_video_material_thumbnail(batch_id: str, asset_id: str, token: str = ""):
+    try:
+        batch = bala_ai_video_materials.load_material_batch(batch_id)
+        bala_ai_video_materials.validate_token(batch, token)
+        source_path = _bala_material_asset_path(batch, asset_id)
+        thumbnail = bala_ai_video_materials.ensure_material_thumbnail(batch, asset_id, source_path)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+    except OSError as exc:
+        raise HTTPException(422, "素材缩略图生成失败") from exc
+    return FileResponse(
+        thumbnail,
+        media_type="image/webp",
+        filename=thumbnail.name,
+        headers={"Cache-Control": "private, max-age=31536000, immutable"},
+    )
+
+
+@app.post("/bala-ai-video-materials/api/{batch_id}/selection")
+def save_bala_ai_video_material_selection(batch_id: str, req: BalaMaterialSelectionRequest, token: str = ""):
+    try:
+        batch = bala_ai_video_materials.load_material_batch(batch_id)
+        bala_ai_video_materials.validate_token(batch, token)
+        updated = bala_ai_video_materials.update_material_selection(batch, list(req.selected_asset_ids or []))
+        bala_ai_video_materials.save_material_batch(updated)
+        return updated
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.post("/bala-ai-video-materials/api/{batch_id}/export-ai-input")
+def export_bala_ai_video_material_ai_input(batch_id: str, req: BalaMaterialExportAiInputRequest, token: str = ""):
+    try:
+        batch = bala_ai_video_materials.load_material_batch(batch_id)
+        bala_ai_video_materials.validate_token(batch, token)
+        return bala_ai_video_materials.export_ai_input(
+            batch,
+            req.operation_type,
+            _model_payload(req),
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.get("/bala-ai-video-model-library/api")
+def list_bala_ai_model_library(age_label: str = "", gender: str = "", group: str = "", search: str = ""):
+    data = bala_ai_model_library.load_model_library()
+    return bala_ai_model_library.filter_model_library(
+        data,
+        age_label=age_label,
+        gender=gender,
+        group=group,
+        search=search,
+    )
+
+
+@app.get("/bala-ai-video-templates/api")
+def list_bala_ai_video_templates(search: str = "", template_type: str = ""):
+    payload = _load_bala_video_template_catalog()
+    keyword = str(search or "").strip().lower()
+    desired_type = str(template_type or "").strip()
+    templates = []
+    for item in payload.get("templates") or []:
+        haystack = " ".join([
+            str(item.get("templateId") or ""),
+            str(item.get("title") or ""),
+            str(item.get("description") or ""),
+            str(item.get("slotDescription") or ""),
+            str(item.get("type") or ""),
+        ]).lower()
+        if desired_type and str(item.get("type") or "") != desired_type:
+            continue
+        if keyword and keyword not in haystack:
+            continue
+        templates.append(item)
+    return {
+        **payload,
+        "templates": templates,
+        "count": len(templates),
+    }
+
+
+@app.post("/bala-ai-video-seedance/api/run")
+async def run_bala_ai_video_seedance(req: BalaSeedanceVideoRequest):
+    return await _run_seedance_cli(req)
+
+
+@app.get("/bala-ai-video-providers/api/status")
+def get_bala_ai_video_provider_status():
+    return _bala_video_provider_status()
+
+
+@app.post("/bala-ai-video-providers/api/preflight")
+def preflight_bala_ai_video_provider(req: BalaVideoProviderPreflightRequest):
+    return _preflight_bala_video_provider(req)
+
+
+@app.post("/bala-ai-video-providers/api/task")
+async def refresh_bala_ai_video_provider_task(req: BalaVideoProviderTaskRequest):
+    return await _run_video_provider_task_cli(req)
+
+
+@app.post("/bala-ai-video-happyhorse/api/run")
+async def run_bala_ai_video_happyhorse(req: BalaHappyHorseVideoRequest):
+    return await _run_happyhorse_cli(req)
+
+
+@app.get("/bala-ai-video-model-library/api/image/{model_id:path}")
+def get_bala_ai_model_library_image(model_id: str):
+    try:
+        path = bala_ai_model_library.resolve_model_image_path(unquote(str(model_id or "")))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+    media_type = mimetypes.guess_type(str(path))[0] or "image/jpeg"
+    return FileResponse(path, media_type=media_type, filename=path.name)
+
+
+@app.get("/bala-ai-video-review/api/{batch_id}")
+def get_bala_ai_video_review_batch(batch_id: str, token: str = ""):
+    return _load_bala_review_batch_checked(batch_id, token)
+
+
+@app.get("/bala-ai-video-review-workspace/api/batches")
+def list_bala_ai_video_review_workspace_batches(style_codes: str = "", workspace_dir: str = "", limit: int = 100):
+    requested_styles = [
+        value.strip()
+        for value in re.split(r"[,，\s]+", str(style_codes or ""))
+        if value.strip()
+    ]
+    return {
+        "items": bala_ai_video_review.list_review_batches(
+            style_codes=requested_styles,
+            workspace_dir=workspace_dir,
+            limit=limit,
+        ),
+    }
+
+
+@app.get("/bala-ai-video-review/api/{batch_id}/image/{asset_id}")
+def get_bala_ai_video_review_image(batch_id: str, asset_id: str, token: str = ""):
+    batch = _load_bala_review_batch_checked(batch_id, token)
+    path = _bala_review_asset_path(batch, asset_id)
+    media_type = mimetypes.guess_type(str(path))[0] or "image/jpeg"
+    return FileResponse(path, media_type=media_type, filename=path.name)
+
+
+@app.post("/bala-ai-video-review/api/{batch_id}/decisions")
+def save_bala_ai_video_review_decisions(batch_id: str, req: BalaReviewDecisionsRequest, token: str = ""):
+    decisions = dict(req.decisions or {})
+    return _mutate_bala_review_batch_checked(
+        batch_id,
+        token,
+        lambda batch: bala_ai_video_review.update_review_decisions(batch, decisions),
+    )
+
+
+@app.delete("/bala-ai-video-review/api/{batch_id}/asset/{asset_id}")
+def delete_bala_ai_video_review_asset(batch_id: str, asset_id: str, token: str = ""):
+    try:
+        return _mutate_bala_review_batch_checked(
+            batch_id,
+            token,
+            lambda batch: bala_ai_video_review.remove_review_asset(batch, asset_id),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(404, "Bala review asset not found") from exc
+
+
+@app.post("/bala-ai-video-review/api/{batch_id}/refresh")
+def refresh_bala_ai_video_review_batch(batch_id: str, token: str = ""):
+    return _mutate_bala_review_batch_checked(
+        batch_id,
+        token,
+        bala_ai_video_review.refresh_generated_assets,
+    )
+
+
+@app.post("/bala-ai-video-review/api/{batch_id}/regenerate")
+async def regenerate_bala_ai_video_review_asset(batch_id: str, req: BalaReviewRegenerateRequest, token: str = ""):
+    updated = await asyncio.to_thread(
+        _mutate_bala_review_batch_checked,
+        batch_id,
+        token,
+        lambda batch: _append_bala_review_regenerate_asset(batch, req),
+    )
+    matching_retry_ids = [
+        str(candidate.get("id") or "")
+        for item in updated.get("items") or []
+        for candidate in item.get("assets") or []
+        if str(candidate.get("regenerated_from_asset_id") or "") == str(req.asset_id or "").strip()
+    ]
+    if not matching_retry_ids:
+        raise HTTPException(400, "重跑任务已创建但未找到回写资产")
+    _, asset = _bala_review_find_asset(updated, matching_retry_ids[-1])
+    return {"ok": True, "batch": updated, "asset": asset}
+
+
+@app.post("/bala-ai-video-review/api/{batch_id}/export-video-input")
+def export_bala_ai_video_review_video_input(batch_id: str, req: BalaReviewExportVideoInputRequest, token: str = ""):
+    batch = _load_bala_review_batch_checked(batch_id, token)
+    manifest = bala_ai_video_review.export_video_input_manifest(
+        batch,
+        req.output_dir,
+        provider=req.provider or batch.get("video_provider") or "qn_img2video",
+    )
+    params = bala_ai_video_review.build_qn_img2video_initial_params(manifest)
+    if req.template_id:
+        params["template_id"] = req.template_id
+    if req.template_match:
+        params["template_match"] = req.template_match
+    if req.prompt:
+        params["prompt"] = req.prompt
+        params["custom_prompt"] = req.prompt
+    params["download_template_previews"] = True
+    params["download_videos"] = bool(req.download_videos)
+    return {
+        "ok": True,
+        **manifest,
+        "images": manifest.get("image_paths") or [],
+        "next_task": {
+            "adapter_id": BALA_AI_VIDEO_ADAPTER_ID,
+            "task_id": "qn_img2video_batch",
+            "params": params,
+        },
+    }
+
+
+@app.get("/bala-ai-video-review/{batch_id}")
+def get_bala_ai_video_review_board(batch_id: str, token: str = ""):
+    batch = _load_bala_review_batch_checked(batch_id, token)
+    title = html.escape(f"巴拉 AI 图片审核 - {batch.get('batch_id') or batch_id}", quote=True)
+    rows = []
+    for item in batch.get("items") or []:
+        style_code = html.escape(str(item.get("style_code") or ""), quote=True)
+        for asset in item.get("assets") or []:
+            if not isinstance(asset, dict) or asset.get("kind") != "ai":
+                continue
+            rows.append(
+                "<tr>"
+                f"<td>{style_code}</td>"
+                f"<td>{html.escape(str(asset.get('operation_type') or ''), quote=True)}</td>"
+                f"<td>{html.escape(str(asset.get('status') or ''), quote=True)}</td>"
+                f"<td>{html.escape(str(asset.get('filename') or Path(str(asset.get('path') or '')).name), quote=True)}</td>"
+                "</tr>"
+            )
+    body = "\n".join(rows) or "<tr><td colspan=\"4\">暂无生成图片</td></tr>"
+    return HTMLResponse(f"""<!doctype html>
+<html lang=\"zh-CN\">
+<head><meta charset=\"utf-8\"><title>{title}</title></head>
+<body>
+<h1>{title}</h1>
+<p>请在抓虾客户端中打开审核抽屉完成选择、重试和进入视频生成。</p>
+<table border=\"1\" cellspacing=\"0\" cellpadding=\"6\">
+<thead><tr><th>款号</th><th>操作</th><th>状态</th><th>文件</th></tr></thead>
+<tbody>{body}</tbody>
+</table>
+</body>
+</html>""")
 
 
 class AiImageJobRequest(BaseModel):
@@ -6501,6 +8664,162 @@ def create_ai_image_canvas(req: AiImageCanvasRequest):
     if not data_sink.get_ai_image_job(req.job_uid):
         raise HTTPException(404, f"AI image job not found: {req.job_uid}")
     return data_sink.create_ai_image_canvas(_model_payload(req, exclude_none=True))
+
+
+class AiVideoAssetInputRequest(BaseModel):
+    role: str = "reference_image"
+    sourceType: str = "local_file"
+    fileToken: Optional[str] = None
+    localPath: Optional[str] = None
+    path: Optional[str] = None
+    assetLibraryId: Optional[str] = None
+    remoteUrl: Optional[str] = None
+    sortOrder: int = 0
+
+
+class AiVideoPublicParametersRequest(BaseModel):
+    ratio: Optional[str] = None
+    resolution: Optional[str] = None
+    duration: Optional[int] = None
+    watermark: Optional[bool] = None
+    generateAudio: Optional[bool] = None
+
+
+class AiVideoCreateJobRequest(BaseModel):
+    requestUid: str
+    provider: str
+    model: str
+    prompt: str
+    assets: List[AiVideoAssetInputRequest] = []
+    parameters: AiVideoPublicParametersRequest = AiVideoPublicParametersRequest()
+    outputDir: str = ""
+
+
+class AiVideoValidateRequest(BaseModel):
+    provider: str
+    model: str
+    prompt: str = ""
+    assets: List[AiVideoAssetInputRequest] = []
+    parameters: AiVideoPublicParametersRequest = AiVideoPublicParametersRequest()
+    outputDir: str = ""
+
+
+class AiVideoUpdateJobRequest(BaseModel):
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    prompt: Optional[str] = None
+    assets: Optional[List[AiVideoAssetInputRequest]] = None
+    parameters: Optional[AiVideoPublicParametersRequest] = None
+    outputDir: Optional[str] = None
+
+
+class AiVideoRetryRequest(BaseModel):
+    requestUid: str
+
+
+def _ai_video_http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, ai_video_generation_service.AiVideoError):
+        return HTTPException(
+            status_code=int(exc.http_status or 400),
+            detail={
+                "ok": False,
+                "error": {
+                    "code": exc.code,
+                    "message": str(exc),
+                    "detail": exc.provider_message or None,
+                },
+            },
+        )
+    return HTTPException(status_code=500, detail=ai_video_generation_service.envelope_error(exc))
+
+
+@app.get("/ai-video/config")
+def ai_video_get_config():
+    return ai_video_generation_service.get_config()
+
+
+@app.post("/ai-video/validate")
+def ai_video_validate(req: AiVideoValidateRequest):
+    try:
+        payload = _model_payload(req, exclude_none=True)
+        result = ai_video_generation_service.validate_input(payload)
+        return {"ok": True, "data": result}
+    except Exception as exc:
+        raise _ai_video_http_error(exc) from exc
+
+
+@app.post("/ai-video/jobs")
+def ai_video_create_job(req: AiVideoCreateJobRequest):
+    try:
+        payload = _model_payload(req, exclude_none=True)
+        return ai_video_generation_service.create_job(payload)
+    except Exception as exc:
+        raise _ai_video_http_error(exc) from exc
+
+
+@app.get("/ai-video/jobs")
+def ai_video_list_jobs(status: str = "", provider: str = "", limit: int = 50):
+    try:
+        return ai_video_generation_service.list_jobs(status=status, provider=provider, limit=limit)
+    except Exception as exc:
+        raise _ai_video_http_error(exc) from exc
+
+
+@app.get("/ai-video/jobs/{job_id}")
+def ai_video_get_job(job_id: str):
+    try:
+        return ai_video_generation_service.get_job(job_id)
+    except Exception as exc:
+        raise _ai_video_http_error(exc) from exc
+
+
+@app.patch("/ai-video/jobs/{job_id}")
+def ai_video_update_job(job_id: str, req: AiVideoUpdateJobRequest):
+    try:
+        payload = _model_payload(req, exclude_none=True, exclude_unset=True)
+        return ai_video_generation_service.update_job(job_id, payload)
+    except Exception as exc:
+        raise _ai_video_http_error(exc) from exc
+
+
+@app.post("/ai-video/jobs/{job_id}/duplicate")
+def ai_video_duplicate_job(job_id: str):
+    try:
+        return ai_video_generation_service.duplicate_job(job_id)
+    except Exception as exc:
+        raise _ai_video_http_error(exc) from exc
+
+
+@app.post("/ai-video/jobs/{job_id}/retry")
+def ai_video_retry_job(job_id: str, req: AiVideoRetryRequest):
+    try:
+        return ai_video_generation_service.retry_job(job_id, req.requestUid)
+    except Exception as exc:
+        raise _ai_video_http_error(exc) from exc
+
+
+@app.delete("/ai-video/jobs/{job_id}")
+def ai_video_delete_job(job_id: str):
+    try:
+        return ai_video_generation_service.delete_job(job_id)
+    except Exception as exc:
+        raise _ai_video_http_error(exc) from exc
+
+
+@app.get("/ai-video/runs/{run_id}")
+def ai_video_get_run(run_id: str):
+    try:
+        return ai_video_generation_service.get_run(run_id)
+    except Exception as exc:
+        raise _ai_video_http_error(exc) from exc
+
+
+@app.post("/ai-video/runs/{run_id}/archive")
+def ai_video_retry_archive(run_id: str):
+    try:
+        return ai_video_generation_service.retry_archive(run_id)
+    except Exception as exc:
+        raise _ai_video_http_error(exc) from exc
 
 
 def _normalize_tmall_approval_batch_id(batch_id: str) -> str:
@@ -9661,4 +11980,4 @@ if __name__ == "__main__":
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
     )
-    uvicorn.run(app, host="127.0.0.1", port=port)
+    uvicorn.run(app, host="127.0.0.1", port=port, access_log=False)

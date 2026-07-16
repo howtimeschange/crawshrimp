@@ -397,6 +397,35 @@ contextBridge.exposeInMainWorld('cs', {
     () => apiCall('POST', '/ai-image/assets', payload || {})),
   createAiImageCanvas: (payload) => invokeWithApiFallback('create-ai-image-canvas', [payload],
     () => apiCall('POST', '/ai-image/canvases', payload || {})),
+  getAiVideoConfig: () => invokeWithApiFallback('ai-video:get-config', [],
+    () => apiCall('GET', '/ai-video/config')),
+  validateAiVideo: (payload) => invokeWithApiFallback('ai-video:validate', [payload],
+    () => apiCall('POST', '/ai-video/validate', payload || {})),
+  createAiVideoJob: (payload) => invokeWithApiFallback('ai-video:create-job', [payload],
+    () => apiCall('POST', '/ai-video/jobs', payload || {})),
+  listAiVideoJobs: (query) => invokeWithApiFallback('ai-video:list-jobs', [query || {}],
+    () => {
+      const params = new URLSearchParams()
+      if (query?.status) params.set('status', String(query.status))
+      if (query?.provider) params.set('provider', String(query.provider))
+      if (query?.limit) params.set('limit', String(query.limit))
+      const suffix = params.toString()
+      return apiCall('GET', `/ai-video/jobs${suffix ? `?${suffix}` : ''}`)
+    }),
+  getAiVideoJob: (jobId) => invokeWithApiFallback('ai-video:get-job', [jobId],
+    () => apiCall('GET', `/ai-video/jobs/${encodePathPart(jobId)}`)),
+  updateAiVideoJob: (jobId, payload) => invokeWithApiFallback('ai-video:update-job', [jobId, payload],
+    () => apiCall('PATCH', `/ai-video/jobs/${encodePathPart(jobId)}`, payload || {})),
+  duplicateAiVideoJob: (jobId) => invokeWithApiFallback('ai-video:duplicate-job', [jobId],
+    () => apiCall('POST', `/ai-video/jobs/${encodePathPart(jobId)}/duplicate`, {})),
+  retryAiVideoJob: (jobId, payload) => invokeWithApiFallback('ai-video:retry-job', [jobId, payload],
+    () => apiCall('POST', `/ai-video/jobs/${encodePathPart(jobId)}/retry`, payload || {})),
+  deleteAiVideoJobRecord: (jobId) => invokeWithApiFallback('ai-video:delete-job-record', [jobId],
+    () => apiCall('DELETE', `/ai-video/jobs/${encodePathPart(jobId)}`)),
+  getAiVideoRun: (runId) => invokeWithApiFallback('ai-video:get-run', [runId],
+    () => apiCall('GET', `/ai-video/runs/${encodePathPart(runId)}`)),
+  retryAiVideoArchive: (runId) => invokeWithApiFallback('ai-video:retry-archive', [runId],
+    () => apiCall('POST', `/ai-video/runs/${encodePathPart(runId)}/archive`, {})),
   probeTaskParams: (aid, tid, params, options) => ipcRenderer.invoke('probe-task-params', aid, tid, params, options),
   runTask:         (aid, tid, params, options) => ipcRenderer.invoke('run-task', aid, tid, params, options),
   pauseTask:       (aid, tid, instanceUid = '') => ipcRenderer.invoke('pause-task', aid, tid, instanceUid),
@@ -420,6 +449,51 @@ contextBridge.exposeInMainWorld('cs', {
   generateTmallApprovalAsset: (batchId, token, payload) => ipcRenderer.invoke('generate-tmall-approval-asset', batchId, token, payload),
   submitTmallApprovalGeneration: (batchId, token, payload) => ipcRenderer.invoke('submit-tmall-approval-generation', batchId, token, payload),
   submitTmallApprovalBatch: (batchId, token) => ipcRenderer.invoke('submit-tmall-approval-batch', batchId, token),
+  createBalaMaterialBatch: (rows, sourceTask) => invokeWithApiFallback('create-bala-material-batch', [rows || [], sourceTask || {}],
+    () => apiCall('POST', '/bala-ai-video-materials/api/from-rows', { rows: rows || [], source_task: sourceTask || {} })),
+  getBalaMaterialBatch: (batchId, token) => invokeWithApiFallback('get-bala-material-batch', [batchId, token],
+    () => apiCall('GET', `/bala-ai-video-materials/api/${encodePathPart(batchId)}?token=${encodePathPart(token)}`)),
+  saveBalaMaterialSelection: (batchId, token, selectedAssetIds) => invokeWithApiFallback('save-bala-material-selection', [batchId, token, selectedAssetIds || []],
+    () => apiCall('POST', `/bala-ai-video-materials/api/${encodePathPart(batchId)}/selection?token=${encodePathPart(token)}`, { selected_asset_ids: selectedAssetIds || [] })),
+  exportBalaAiInput: (batchId, token, payload) => invokeWithApiFallback('export-bala-ai-input', [batchId, token, payload || {}],
+    () => apiCall('POST', `/bala-ai-video-materials/api/${encodePathPart(batchId)}/export-ai-input?token=${encodePathPart(token)}`, payload || {})),
+  listBalaModelLibrary: (filters) => invokeWithApiFallback('list-bala-model-library', [filters || {}],
+    () => {
+      const suffix = queryString(filters || {})
+      return apiCall('GET', `/bala-ai-video-model-library/api${suffix ? `?${suffix}` : ''}`)
+    }),
+  listBalaVideoTemplates: (filters) => invokeWithApiFallback('list-bala-video-templates', [filters || {}],
+    () => {
+      const suffix = queryString(filters || {})
+      return apiCall('GET', `/bala-ai-video-templates/api${suffix ? `?${suffix}` : ''}`)
+    }),
+  runBalaSeedanceVideo: (payload) => invokeWithApiFallback('run-bala-seedance-video', [payload || {}],
+    () => apiCall('POST', '/bala-ai-video-seedance/api/run', payload || {})),
+  getBalaVideoProviderStatus: () => invokeWithApiFallback('get-bala-video-provider-status', [],
+    () => apiCall('GET', '/bala-ai-video-providers/api/status')),
+  preflightBalaVideoProvider: (payload) => invokeWithApiFallback('preflight-bala-video-provider', [payload || {}],
+    () => apiCall('POST', '/bala-ai-video-providers/api/preflight', payload || {})),
+  refreshBalaVideoProviderTask: (payload) => invokeWithApiFallback('refresh-bala-video-provider-task', [payload || {}],
+    () => apiCall('POST', '/bala-ai-video-providers/api/task', payload || {})),
+  runBalaHappyHorseVideo: (payload) => invokeWithApiFallback('run-bala-happyhorse-video', [payload || {}],
+    () => apiCall('POST', '/bala-ai-video-happyhorse/api/run', payload || {})),
+  getBalaReviewBatch: (batchId, token) => invokeWithApiFallback('get-bala-review-batch', [batchId, token],
+    () => apiCall('GET', `/bala-ai-video-review/api/${encodePathPart(batchId)}?token=${encodePathPart(token)}`)),
+  listBalaReviewWorkspaceBatches: (filters = {}) => invokeWithApiFallback('list-bala-review-workspace-batches', [filters || {}],
+    () => {
+      const suffix = queryString(filters || {})
+      return apiCall('GET', `/bala-ai-video-review-workspace/api/batches${suffix ? `?${suffix}` : ''}`)
+    }),
+  saveBalaReviewDecisions: (batchId, token, decisions) => invokeWithApiFallback('save-bala-review-decisions', [batchId, token, decisions || {}],
+    () => apiCall('POST', `/bala-ai-video-review/api/${encodePathPart(batchId)}/decisions?token=${encodePathPart(token)}`, { decisions: decisions || {} })),
+  deleteBalaReviewAsset: (batchId, token, assetId) => invokeWithApiFallback('delete-bala-review-asset', [batchId, token, assetId],
+    () => apiCall('DELETE', `/bala-ai-video-review/api/${encodePathPart(batchId)}/asset/${encodePathPart(assetId)}?token=${encodePathPart(token)}`)),
+  refreshBalaReviewBatch: (batchId, token) => invokeWithApiFallback('refresh-bala-review-batch', [batchId, token],
+    () => apiCall('POST', `/bala-ai-video-review/api/${encodePathPart(batchId)}/refresh?token=${encodePathPart(token)}`, {})),
+  regenerateBalaReviewAsset: (batchId, token, payload) => invokeWithApiFallback('regenerate-bala-review-asset', [batchId, token, payload || {}],
+    () => apiCall('POST', `/bala-ai-video-review/api/${encodePathPart(batchId)}/regenerate?token=${encodePathPart(token)}`, payload || {})),
+  exportBalaVideoInput: (batchId, token, payload) => invokeWithApiFallback('export-bala-video-input', [batchId, token, payload || {}],
+    () => apiCall('POST', `/bala-ai-video-review/api/${encodePathPart(batchId)}/export-video-input?token=${encodePathPart(token)}`, payload || {})),
   getCloudApprovalStatus: (options = {}) => ipcRenderer.invoke('get-cloud-approval-status', options || {}),
   saveCloudApprovalConfig: (payload) => ipcRenderer.invoke('save-cloud-approval-config', payload),
   enrollCloudMachine: (payload) => ipcRenderer.invoke('enroll-cloud-machine', payload),
@@ -451,8 +525,17 @@ contextBridge.exposeInMainWorld('cs', {
   patchSettings:   (cfg) => invokeWithApiFallback('patch-settings', [cfg],
     () => apiCall('PATCH', '/settings', cfg || {})),
   browseFile:      (opts) => ipcRenderer.invoke('browse-file', opts),
+  selectBalaWorkspace: (opts) => ipcRenderer.invoke('select-bala-workspace', opts || {}),
+  deleteBalaWorkspaceImage: (workspaceRoot, filePath) => ipcRenderer.invoke('delete-bala-workspace-image', workspaceRoot, filePath),
+  getBalaWorkspaceVideoMedia: (workspaceRoot, filePath) => ipcRenderer.invoke('get-bala-workspace-video-media', workspaceRoot, filePath),
+  readBalaWorkspaceManifest: (workspaceRoot) => ipcRenderer.invoke('read-bala-workspace-manifest', workspaceRoot),
+  writeBalaWorkspaceManifest: (workspaceRoot, payload) => ipcRenderer.invoke('write-bala-workspace-manifest', workspaceRoot, payload || {}),
+  authorizeLocalMediaRoot: (rootPath) => ipcRenderer.invoke('authorize-local-media-root', rootPath),
+  getLocalMediaUrl: (filePath) => ipcRenderer.invoke('get-local-media-url', filePath),
   readLocalImagePreview: (path) => invokeWithApiFallback('read-local-image-preview', [path],
     () => apiCall('POST', '/files/local-image-preview', { path })),
+  /** Compressed grid thumbnail (resized JPEG). Prefer this for libraries with many large images. */
+  readLocalImageThumbnail: (path, opts) => ipcRenderer.invoke('read-local-image-thumbnail', path, opts || {}),
   listDirectoryFiles: (path, opts) => ipcRenderer.invoke('list-directory-files', path, opts),
   renderPdfPreview:(path) => ipcRenderer.invoke('render-pdf-preview', path),
 

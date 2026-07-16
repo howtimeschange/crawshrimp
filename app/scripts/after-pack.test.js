@@ -11,6 +11,7 @@ const {
   requirePythonBundle,
   requirePythonScriptsBundle,
   requireProductSkills,
+  REQUIRED_VIDEO_INTEGRATION_FILES,
 } = require('./after-pack')
 
 const PRODUCT_SKILL_NAMES = [
@@ -18,6 +19,25 @@ const PRODUCT_SKILL_NAMES = [
   'web-automation-skill',
   'crawshrimp-adapter-skill',
 ]
+
+function createProductSkillFixtures(resourcesPath) {
+  const skillsRoot = path.join(resourcesPath, 'python-scripts', 'skills')
+  for (const name of PRODUCT_SKILL_NAMES) {
+    fs.mkdirSync(path.join(skillsRoot, name), { recursive: true })
+    fs.writeFileSync(path.join(skillsRoot, name, 'SKILL.md'), `# ${name}\n`)
+  }
+  return skillsRoot
+}
+
+function createVideoIntegrationFixtures(resourcesPath) {
+  const integrationsRoot = path.join(resourcesPath, 'python-scripts', 'integrations')
+  for (const relativePath of REQUIRED_VIDEO_INTEGRATION_FILES) {
+    const target = path.join(integrationsRoot, relativePath)
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, '')
+  }
+  return integrationsRoot
+}
 
 async function createAsarPackage(sourceDir, asarPath) {
   await asar.createPackage(sourceDir, asarPath)
@@ -126,11 +146,7 @@ test('requireProductSkills fails closed when a packaged product skill is missing
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-resources-'))
 
   try {
-    const skillsRoot = path.join(tmp, 'python-scripts', 'skills')
-    for (const name of PRODUCT_SKILL_NAMES) {
-      fs.mkdirSync(path.join(skillsRoot, name), { recursive: true })
-      fs.writeFileSync(path.join(skillsRoot, name, 'SKILL.md'), `# ${name}\n`)
-    }
+    const skillsRoot = createProductSkillFixtures(tmp)
 
     assert.doesNotThrow(() => requireProductSkills(tmp))
     fs.rmSync(path.join(skillsRoot, 'web-automation-skill', 'SKILL.md'))
@@ -248,6 +264,25 @@ test('requirePackagedAppAsar rejects Python scripts packed in real ASAR contents
     assert.throws(
       () => requirePackagedAppAsar(tmp),
       /must not be packaged inside app\.asar/
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('requirePythonScriptsBundle rejects resources without shared video integrations', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crawshrimp-resources-'))
+
+  try {
+    fs.mkdirSync(path.join(tmp, 'python-scripts', 'core'), { recursive: true })
+    fs.writeFileSync(path.join(tmp, 'python-scripts', 'core', 'api_server.py'), '')
+    fs.mkdirSync(path.join(tmp, 'python-scripts', 'adapters', 'good-adapter'), { recursive: true })
+    fs.writeFileSync(path.join(tmp, 'python-scripts', 'adapters', 'good-adapter', 'manifest.yaml'), '')
+    createProductSkillFixtures(tmp)
+
+    assert.throws(
+      () => requirePythonScriptsBundle(tmp),
+      /shared video integration/
     )
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

@@ -100,6 +100,16 @@ extraResources:
       - "!**/__pycache__/**"
       - "!**/.pytest_cache/**"
       - "!**/*.pyc"
+  - from: "../integrations"
+    to: python-scripts/integrations
+    filter:
+      - "seedanceCLI/**/*"
+      - "bailianCLI/**/*"
+      - "!**/.env"
+      - "!**/.env.local"
+      - "!**/node_modules/**"
+      - "!**/outputs/**"
+      - "!**/.DS_Store"
   # Python interpreter (downloaded by scripts/download-python.sh)
   # Actual copy happens in afterPack hook
 
