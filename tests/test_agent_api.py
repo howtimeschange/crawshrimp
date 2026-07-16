@@ -20,6 +20,7 @@ from core.agent.event_dto import public_agent_event
 from core.agent.providers import ProviderDisabledError
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
+from core.agent.trust import default_trust_profile
 
 
 def deterministic_provider_resolver(host, port, *args, **kwargs):
@@ -210,6 +211,47 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.assertEqual(bootstrap["pending_intent"]["missing_inputs"], ["item_codes", "cloud_path"])
         self.assertEqual(bootstrap["pending_intent"]["params"], {"mode": "current"})
         self.assertNotIn("cap-pending", json.dumps(bootstrap["pending_intent"], ensure_ascii=False))
+
+    def test_worker_bootstrap_includes_developer_workspace_tools_when_profile_allows(self):
+        store = AgentStore(self.root / "agent-runtime-dev.db")
+        service = AgentService(store, data_root=self.root, resolver=deterministic_provider_resolver, development_zone=True)
+        service.store_credential("1xm", "sk-worker-token")
+        try:
+            session = service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+            store.upsert_trust_profile(session["session_id"], default_trust_profile("developer_workspace", self.root))
+            turn = service.create_turn(session["session_id"], "read README", "auto", session["model_ref"])
+            token = service.issue_worker_token(turn["turn_id"], "worker-test")["token"]
+
+            bootstrap = service.worker_bootstrap(turn["turn_id"], token)
+            tool_names = {tool["name"] for tool in bootstrap["tools"]}
+
+            self.assertIn("workspace_read_file", tool_names)
+            self.assertIn("shell_exec", tool_names)
+            self.assertGreater(len(bootstrap["tools"]), 15)
+        finally:
+            service.close()
+
+    def test_execute_workspace_tool_records_diff_event(self):
+        store = AgentStore(self.root / "agent-runtime-workspace.db")
+        service = AgentService(store, data_root=self.root, resolver=deterministic_provider_resolver, development_zone=True)
+        try:
+            session = service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+            store.upsert_trust_profile(session["session_id"], default_trust_profile("developer_workspace", self.root))
+            turn = service.create_turn(session["session_id"], "write file", "auto", session["model_ref"])
+
+            result = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-write",
+                "workspace_write_file",
+                {"path": "notes.txt", "content": "hello\n", "overwrite": False},
+                "idem-write",
+            ))
+            events = store.list_events(turn["turn_id"], 0)
+
+            self.assertEqual(result["output"]["path"], "notes.txt")
+            self.assertTrue(any(event["type"] == "workspace_diff" for event in events))
+        finally:
+            service.close()
 
     def test_worker_scoped_approval_route_rejects_cross_turn_token(self):
         pending = self._create_pending_prepared_intent(state="awaiting_approval")

@@ -23,6 +23,9 @@ from core.agent.models import AgentStateConflict, ApprovalStateConflict, ModelRe
 from core.agent.policy import allows_session_grant, canonical_args_hash, task_risk
 from core.agent.providers import ProviderService
 from core.agent.store import AgentStore
+from core.agent.trust import default_trust_profile, stable_input_hash, summarize_permission_input
+from core.agent.workspace_tools import WorkspaceTools
+from core.agent.shell_tools import ShellTools
 from core.agent.tool_harness import orchestration_system_prompt, public_tool_definitions
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire, normalize_session_mode
 from core.agent.turn_lifecycle import FinishTurnCommand, TERMINAL_TURN_STATUSES
@@ -326,6 +329,66 @@ class AgentService:
             turn["attachment_refs"] = []
         return turn
 
+    def get_or_create_trust_profile(self, session_id: str) -> dict:
+        try:
+            return self.store.get_trust_profile(session_id)
+        except KeyError:
+            profile = default_trust_profile("operator_safe", self.data_root)
+            return self.store.upsert_trust_profile(session_id, profile)
+
+    def _workspace_root_for_session(self, session_id: str) -> Path:
+        profile = self.get_or_create_trust_profile(session_id)
+        return Path(profile["workspace_root"])
+
+    def request_permission(
+        self,
+        session_id: str,
+        turn_id: str,
+        tool_call_id: str,
+        tool_name: str,
+        args: dict,
+        summary: str = "",
+        destructive: bool = False,
+    ) -> dict:
+        request = self.store.create_permission_request({
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "tool_call_id": tool_call_id,
+            "tool_name": tool_name,
+            "summary": summary or f"{tool_name} requires permission",
+            "input_hash": stable_input_hash(tool_name, args or {}),
+            "input_summary": summarize_permission_input(args or {}),
+            "destructive": destructive,
+        })
+        self.store.append_event(turn_id, "permission_request", {
+            "permission_id": request["permission_id"],
+            "tool_call_id": tool_call_id,
+            "tool_name": tool_name,
+            "summary": request["summary"],
+            "input_summary": request["input_summary"],
+            "decision_options": ["allow_once", "allow_session", "allow_project", "deny"],
+            "state": "pending",
+        })
+        return request
+
+    def decide_permission(self, permission_id: str, decision: str) -> dict:
+        request = self.store.get_permission_request(permission_id)
+        scope = {
+            "allow_once": "once",
+            "allow_session": "session",
+            "allow_project": "project",
+            "deny": "none",
+        }.get(str(decision or "").strip(), "once")
+        decided = self.store.decide_permission(permission_id, decision, scope=scope)
+        self.store.append_event(decided["turn_id"], "permission_decided", {
+            "permission_id": permission_id,
+            "tool_call_id": decided["tool_call_id"],
+            "tool_name": decided["tool_name"],
+            "decision": decided["decision"],
+            "scope": decided["scope"],
+        })
+        return {**request, **decided}
+
     def get_turn(self, turn_id: str) -> dict:
         return self.store.get_turn(turn_id)
 
@@ -378,7 +441,8 @@ class AgentService:
                 "worker_process_id": binding["process_id"],
             })
         mode = normalize_session_mode(turn["mode"])
-        tools = public_tool_definitions(mode, development_zone=self.development_zone)
+        trust_profile = self.get_or_create_trust_profile(turn["session_id"])
+        tools = public_tool_definitions(mode, development_zone=self.development_zone, trust_profile=trust_profile)
         return {
             "turnId": turn["turn_id"],
             "turn": {
@@ -391,8 +455,8 @@ class AgentService:
             "model": turn["model_ref"],
             "provider": provider,
             "credentials": [selected_credential],
-            "tools": tools[:15],
-            "system_prompt": orchestration_system_prompt(mode, include_catalog=True),
+            "tools": tools,
+            "system_prompt": orchestration_system_prompt(mode, include_catalog=True, trust_profile=trust_profile),
             "selected_credential": selected_credential,
             "attachments": self.attachments.list_turn_refs(turn_id, worker_token_ref="turn_worker_token"),
             "pending_intent": self._worker_pending_intent_summary(turn_id),
@@ -720,8 +784,25 @@ class AgentService:
     ) -> dict:
         canonical = canonical_id_for_wire(wire_name)
         turn = self.store.get_turn(turn_id)
-        allowed = {tool.canonical_id for tool in build_tool_specs(turn["mode"], development_zone=self.development_zone)}
+        trust_profile = self.get_or_create_trust_profile(turn["session_id"])
+        allowed = {
+            tool.canonical_id
+            for tool in build_tool_specs(
+                turn["mode"],
+                development_zone=self.development_zone,
+                trust_profile=trust_profile,
+            )
+        }
         if canonical not in allowed:
+            if canonical.startswith("workspace.") or canonical.startswith("shell."):
+                self.store.append_event(turn_id, "permission_request", {
+                    "tool_call_id": tool_call_id,
+                    "tool_name": canonical,
+                    "summary": f"{canonical} is not allowed by current trust profile",
+                    "decision_options": ["allow_once", "allow_session", "allow_project", "deny"],
+                    "state": "blocked",
+                })
+                raise PermissionError("tool requires a trust profile that allows workspace/shell access")
             raise ValueError(f"unsupported agent tool: {wire_name}")
         if turn["status"] in TERMINAL_TURN_STATUSES:
             replayed = self.store.replay_completed_tool_call(
@@ -898,6 +979,41 @@ class AgentService:
                 args.get("artifact_ref", ""),
                 install_mode=args.get("install_mode", "copy"),
             )
+        if canonical.startswith("workspace."):
+            output = WorkspaceTools(self.store, self._workspace_root_for_session(session_id)).dispatch(
+                canonical,
+                session_id,
+                turn_id,
+                tool_call_id,
+                args,
+            )
+            if canonical in {"workspace.apply_patch", "workspace.write_file", "workspace.diff"}:
+                self.store.append_event(turn_id, "workspace_diff", {
+                    "tool_call_id": tool_call_id,
+                    "summary": output.get("summary") or output.get("path") or "workspace change",
+                    "checkpoint_id": output.get("checkpoint_id", ""),
+                    "files": output.get("files", []),
+                    "diff_stat": output.get("diff_stat", {}),
+                })
+            return output
+        if canonical.startswith("shell."):
+            output = await ShellTools(self.store, self._workspace_root_for_session(session_id)).dispatch(
+                canonical,
+                session_id,
+                turn_id,
+                tool_call_id,
+                args,
+            )
+            self.store.append_event(turn_id, "shell_task", {
+                "tool_call_id": tool_call_id,
+                "shell_task_id": output.get("shell_task_id", ""),
+                "status": output.get("status", ""),
+                "exit_code": output.get("exit_code", 0),
+                "cwd": output.get("cwd", "."),
+                "output": str(output.get("output", ""))[:4000],
+                "truncated": bool(output.get("truncated")),
+            })
+            return output
         raise CapabilityBindingError(f"unimplemented C1 tool: {canonical}")
 
     def start_explore_review(self, turn_id: str, tool_call_id: str, findings: dict | None) -> dict:
