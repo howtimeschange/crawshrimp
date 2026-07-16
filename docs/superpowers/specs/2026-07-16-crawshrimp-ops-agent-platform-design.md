@@ -57,6 +57,8 @@
 
 - 不把 Grok Build、Pi、Codex、Hermes 等外部 CLI/TUI 壳嵌为抓虾主界面。
 - 不整体重写 Python/FastAPI 后端。
+- 不为了“纯自研”重复实现 Grok Build、Pi 中已经成熟的 agent loop、provider、tool schema、memory、hook、sandbox、skill/agent definition 等基础能力。
+- 不无审查地整仓复制 Grok Build 或 Pi 源码；允许在 license、NOTICE、体积、平台和安全边界通过后，依赖、适配或小范围移植其中稳定模块。
 - 不替代“我的脚本 / 任务中心”的权威运行面。
 - 不给运营智能体开放 shell、任意文件读写、任意 JS eval、任意 CDP 命令。
 - 不允许模型仅凭文本声称任务完成；必须有 Gateway 持久事件和证据。
@@ -472,7 +474,70 @@ P0 最少需要支持四种结构化消息：
 
 结论：不需要把抓虾后端整体改写成 Grok Build 式 TypeScript 壳；但现有“工具循环 + 脚本优先提示词”的智能体骨架需要上移一层，变成“目标规划 + skill + 能力图谱 + 公开 trace + 复盘记忆”的产品级智能体。
 
-### 9.1 可以直接复用
+Grok Build 和 Pi 都应作为强参考和代码来源。原则不是“看完重新造”，而是“能依赖就依赖，能适配就适配，必须重写时才重写”。
+
+### 9.1 外部架构吸收策略
+
+优先级：
+
+1. **直接依赖**：稳定、可打包、可 pin 版本、许可证清晰的库，优先作为依赖接入，例如 Pi 的 provider/model/API/auth 抽象。
+2. **适配封装**：外部模块能力强但边界与抓虾不同，保留其内部实现，在抓虾侧加 adapter，让 Gateway 掌权。
+3. **小范围移植**：Grok Build 这类 Rust workspace 中若某个 crate 逻辑独立、Apache-2.0/NOTICE 清楚、平台成本可控，可以移植算法或结构，但必须记录来源和变更。
+4. **重写**：只有当外部代码与抓虾产品边界冲突、体积过大、运行时不适配 Electron/Python/Node、或会引入 shell/文件/CDP 越权时才重写。
+
+吸收前必须过五个检查：
+
+| 检查 | 要求 |
+|---|---|
+| License / NOTICE | 确认许可证、第三方 NOTICE、源码端口声明；提交中记录来源 |
+| Product fit | 外部能力必须服务运营智能体，不引入 coding-agent 主心智 |
+| Gateway boundary | 任何外部 loop/tool/memory/hook/sandbox 只能经 Gateway 权限与事件模型落地 |
+| Package fit | Electron 打包体积、Windows/macOS 可用性、离线启动、升级路径可控 |
+| Regression proof | 有单元/契约测试；涉及副作用时用 FakeRuntimeBridge 和独立 L2 环境验证 |
+
+### 9.2 Grok Build 可吸收点
+
+本地参考仓库：`/Users/xingyicheng/Documents/grok-build`。它是 Apache-2.0 的 Rust workspace，包含 agent、tools、tool runtime/types、memory、hooks、workspace、models、sampler、MCP、sandbox、plugin marketplace、compaction 等模块。抓虾不采用它的 TUI/CLI 壳，但可以吸收以下设计：
+
+| Grok Build 模块/设计 | 抓虾吸收方式 |
+|---|---|
+| `xai-grok-agent` 的 Markdown + YAML frontmatter agent definition | 作为抓虾 `AgentSkill` / Persona / SoulPolicy 定义文件参考：name、description、tools allowlist、skills、completionRequirement、promptMode |
+| ToolDescription / ToolSearchIndex / ToolSearchResult | 参考其 tool namespace、kind、title、JSON Schema、search snapshot，完善 Capability Graph 和 toolchain trace |
+| `xai-grok-memory` | 参考 SQLite、FTS/vector、chunker、watcher、query expansion、MMR 等设计；P0 先做低风险 OpsMemory，P1/P2 再考虑 FTS/向量 |
+| `xai-grok-hooks` | 参考 file-based discovery、matcher、trust、command/http runner；抓虾只做受控 lifecycle hook，不开放任意 shell hook |
+| `xai-grok-sandbox` | 参考 deny profile、路径策略、平台差异和真实 macOS/Linux 验证；用于未来动态 adapter 试跑隔离，不替代 Gateway approval |
+| `xai-grok-tools-api` / `xai-grok-tools` | 参考工具 schema、参数容错、工具结果、错误处理和 tool progress；不接入 read/write/bash/edit 这类通用高权限工具 |
+| `xai-grok-sampler` / shell event handling | 参考 streaming event、reasoning/text phase、tool call lifecycle、tool error recovery；公开 trace 仍由 Gateway 投影 |
+| `xai-grok-plugin-marketplace` | 参考技能/插件发现、安装、版本和信任模型；未来用于 adapter/skill registry，不绕过 install approval |
+| `xai-grok-mcp` | 参考 MCP 工具发现与 schema 管理；抓虾 P0 不引入外部 MCP 写权限 |
+| `xai-grok-compaction` | 参考长会话压缩策略；抓虾必须保留 event/review/output_ref 证据链，不用摘要替代事实 |
+
+禁止吸收的部分：
+
+- TUI/CLI 作为抓虾主界面。
+- 通用 shell、文件读写、任意编辑工具作为运营用户可直接调用能力。
+- subagent/headless coding workflow 作为产品默认心智。
+- 绕过抓虾 Gateway 的 workspace、permission、sandbox 或 tool execution。
+
+### 9.3 Pi 可吸收点
+
+Pi 已在 runtime spec 中定为模型/tool loop 与多供应商参考。运营智能体平台继续沿用该策略：
+
+| Pi 模块/设计 | 抓虾吸收方式 |
+|---|---|
+| `pi-agent-core` | 继续作为模型↔工具循环、Abort、事件、预算钩子和 sequential tool execution 的参考/依赖方向 |
+| `pi-ai` Provider / Models / API / Auth | 继续对齐 provider、model catalog、compat、refreshModels、按需注册、多供应商路由 |
+| Cross-provider handoff | 参考历史消息归一化和 provider 切换，抓虾保留 `ModelRef(provider_id, model_id)` |
+| Tool schema 和 streaming compat | 继续用于 1XM/OpenAI-compatible/Anthropic-compatible 兼容层 |
+
+Pi 的限制保持不变：
+
+- 不启用 Pi builtin `read` / `write` / `edit` / `bash`。
+- 不复制 Pi monorepo 源码进抓虾。
+- 不默认打包全部 builtin providers。
+- Pi 只做 loop/provider，业务权限、审批、会话、审计、凭证、任务生命周期仍归 Gateway。
+
+### 9.4 可以直接复用
 
 | 资产 | 复用方式 |
 |---|---|
@@ -487,7 +552,7 @@ P0 最少需要支持四种结构化消息：
 | Agent Worker | 复用 provider 配置、模型路由、GatewayClient、tool call loop、abort/settle 协议 |
 | Renderer 对话页 | 复用 `AgentWorkbench.vue`、`AgentThread`、`AgentComposer`、approval UI、result file 操作 |
 
-### 9.2 需要重构
+### 9.5 需要重构
 
 | 模块 | 当前问题 | 重构方向 |
 |---|---|---|
@@ -501,7 +566,7 @@ P0 最少需要支持四种结构化消息：
 | `agentWorkbenchState.js` | 事件投影已覆盖 message/step/tool/result/explore | 扩展为可重放 goal、plan、skill_run、capability_match、public_trace、memory_note、ops_review |
 | `core/api_server.py` / `app/src/main.js` | agent IPC/API 已经可用，但文件职责过大 | 新增路由和 IPC 时优先抽小模块，避免继续把智能体平台逻辑塞进大文件 |
 
-### 9.3 需要重写或新增
+### 9.6 需要重写或新增
 
 | 新模块 | 责任 |
 |---|---|
@@ -519,13 +584,14 @@ P0 最少需要支持四种结构化消息：
 | `app/agent-worker/src/opsReview.mjs` | Worker 侧复盘文本生成，但 evidence/trace 权威仍来自 Gateway |
 | Renderer inline components | `AgentInlineTraceCard`、`AgentInlineSkillCard`、`AgentInlineCapabilityCard`、`AgentInlineOpsReview` 等 |
 
-### 9.4 明确不重写
+### 9.7 明确不重写
 
 - 不把现有 Python/FastAPI 后端整体迁到 TypeScript。
 - 不重写 adapter/task 运行体系。
 - 不重写 Browser Workspace 为 Playwright-only。
 - 不把 `scripts.search/inspect/run` 拆成每个 adapter 一个 tool。
 - 不用模型文本替代 Gateway 事件、审批、任务状态和输出引用。
+- 不重新实现 Grok Build / Pi 已经成熟且可安全吸收的 provider、tool schema、agent definition、memory index、hook/sandbox 抽象；优先依赖或适配。
 
 ## 10. 后端落点
 
