@@ -281,6 +281,7 @@ class AgentStore:
                     scope TEXT NOT NULL DEFAULT 'once',
                     decided_by TEXT NOT NULL DEFAULT '',
                     expires_at TEXT NOT NULL DEFAULT '',
+                    consumed_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -474,6 +475,41 @@ class AgentStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_explore_reviews_session
                     ON agent_explore_reviews(session_id, updated_at);
+
+                CREATE TABLE IF NOT EXISTS agent_memories (
+                    memory_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    scope TEXT NOT NULL DEFAULT 'project',
+                    kind TEXT NOT NULL DEFAULT 'note',
+                    content TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    source_ref TEXT NOT NULL DEFAULT '',
+                    confidence REAL NOT NULL DEFAULT 0.8,
+                    expires_at TEXT NOT NULL DEFAULT '',
+                    deleted_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_memories_session_kind
+                    ON agent_memories(session_id, kind, deleted_at, updated_at);
+
+                CREATE TABLE IF NOT EXISTS agent_personas (
+                    session_id TEXT PRIMARY KEY REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    display_name TEXT NOT NULL,
+                    tone TEXT NOT NULL,
+                    interaction_rules_json TEXT NOT NULL DEFAULT '[]',
+                    user_preferences_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS agent_soul_policies (
+                    session_id TEXT PRIMARY KEY REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    principles_json TEXT NOT NULL DEFAULT '[]',
+                    refusal_rules_json TEXT NOT NULL DEFAULT '[]',
+                    escalation_rules_json TEXT NOT NULL DEFAULT '[]',
+                    review_rules_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             self._ensure_column(conn, "agent_tool_calls", "error", "TEXT NOT NULL DEFAULT ''")
@@ -501,6 +537,7 @@ class AgentStore:
             self._ensure_column(conn, "agent_approvals", "target_generation", "INTEGER")
             self._ensure_column(conn, "agent_approvals", "task_execution_fingerprint", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approvals", "evidence_hash", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_permissions", "consumed_at", "TEXT")
             self._ensure_column(conn, "agent_approval_grants", "schema_version", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(conn, "agent_approval_grants", "adapter_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approval_grants", "task_id", "TEXT NOT NULL DEFAULT ''")
@@ -1256,8 +1293,8 @@ class AgentStore:
                 INSERT INTO agent_permissions(
                     permission_id, session_id, turn_id, tool_call_id, tool_name,
                     summary, input_hash, input_summary_json, destructive, decision,
-                    scope, decided_by, expires_at, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    scope, decided_by, expires_at, consumed_at, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     permission_id,
@@ -1273,6 +1310,7 @@ class AgentStore:
                     str(ticket.get("scope") or "once"),
                     "",
                     str(ticket.get("expires_at") or ""),
+                    str(ticket.get("consumed_at") or ""),
                     now,
                     now,
                 ),
@@ -1318,8 +1356,8 @@ class AgentStore:
                 raise KeyError(permission_id)
         return self.get_permission_request(permission_id)
 
-    def find_permission_grant(self, session_id: str, tool_name: str, input_hash: str) -> dict | None:
-        with self._connect() as conn:
+    def find_permission_grant(self, session_id: str, tool_name: str, input_hash: str, tool_call_id: str = "") -> dict | None:
+        with self.transaction(immediate=True) as conn:
             row = conn.execute(
                 """
                 SELECT *
@@ -1328,7 +1366,10 @@ class AgentStore:
                   AND tool_name=?
                   AND input_hash=?
                   AND decision IN ('allow_once', 'allow_session', 'allow_project')
-                  AND scope IN ('once', 'session', 'project')
+                  AND (
+                    scope IN ('session', 'project')
+                    OR (scope='once' AND (consumed_at IS NULL OR consumed_at=''))
+                  )
                 ORDER BY
                   CASE scope
                     WHEN 'project' THEN 3
@@ -1339,6 +1380,55 @@ class AgentStore:
                 LIMIT 1
                 """,
                 (str(session_id or ""), str(tool_name or ""), str(input_hash or "")),
+            ).fetchone()
+            if row is not None and row["scope"] == "once":
+                consumed_at = _now_iso()
+                cursor = conn.execute(
+                    """
+                    UPDATE agent_permissions
+                    SET consumed_at=?, updated_at=?
+                    WHERE permission_id=? AND (consumed_at IS NULL OR consumed_at='')
+                    """,
+                    (consumed_at, consumed_at, row["permission_id"]),
+                )
+                if cursor.rowcount == 0:
+                    return None
+        return None if row is None else self._permission_from_row(row)
+
+    def find_permission_request(self, session_id: str, turn_id: str, tool_name: str, input_hash: str, tool_call_id: str = "") -> dict | None:
+        params = [str(session_id or ""), str(turn_id or ""), str(tool_name or ""), str(input_hash or ""), str(tool_call_id or "")]
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT *
+                FROM agent_permissions
+                WHERE session_id=?
+                  AND turn_id=?
+                  AND tool_name=?
+                  AND input_hash=?
+                  AND decision='pending'
+                ORDER BY CASE WHEN tool_call_id=? THEN 0 ELSE 1 END, created_at DESC
+                LIMIT 1
+                """,
+                tuple(params),
+            ).fetchone()
+        return None if row is None else self._permission_from_row(row)
+
+    def find_permission_denial(self, session_id: str, turn_id: str, tool_name: str, input_hash: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT *
+                FROM agent_permissions
+                WHERE session_id=?
+                  AND turn_id=?
+                  AND tool_name=?
+                  AND input_hash=?
+                  AND decision='deny'
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (str(session_id or ""), str(turn_id or ""), str(tool_name or ""), str(input_hash or "")),
             ).fetchone()
         return None if row is None else self._permission_from_row(row)
 
@@ -1449,10 +1539,37 @@ class AgentStore:
             )
         return self.get_shell_task(shell_task_id)
 
+    def update_shell_task_output(self, shell_task_id: str, output: str, truncated: bool, status: str = "", exit_code: int | None = None) -> dict:
+        safe_status = str(status or "").strip()
+        if safe_status and safe_status not in {"running", "completed", "failed", "timeout", "killed"}:
+            raise ValueError("shell task status is invalid")
+        output_payload = {"output": str(output or "")}
+        assignments = ["output_json=?", "truncated=?"]
+        values: list = [json.dumps(output_payload, ensure_ascii=False), 1 if truncated else 0]
+        if safe_status:
+            assignments.append("status=?")
+            values.append(safe_status)
+        if exit_code is not None:
+            assignments.append("exit_code=?")
+            values.append(int(exit_code or 0))
+        values.append(str(shell_task_id or ""))
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE agent_shell_tasks
+                SET {", ".join(assignments)}
+                WHERE shell_task_id=?
+                """,
+                values,
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(shell_task_id)
+        return self.get_shell_task(shell_task_id)
+
     def finish_shell_task(self, shell_task_id: str, status: str, exit_code: int, output: str, truncated: bool) -> dict:
         safe_status = str(status or "")
-        if safe_status not in {"completed", "failed", "timeout"}:
-            raise ValueError("shell task status must be completed, failed, or timeout")
+        if safe_status not in {"completed", "failed", "timeout", "killed"}:
+            raise ValueError("shell task status must be completed, failed, timeout, or killed")
         now = _now_iso()
         output_payload = {"output": str(output or "")}
         with self._connect() as conn:
@@ -1497,6 +1614,151 @@ class AgentStore:
                 (str(session_id or ""),),
             ).fetchall()
         return [self._shell_task_from_row(row) for row in rows]
+
+    def create_memory(self, session_id: str, memory: dict) -> dict:
+        memory_id = str(memory.get("memory_id") or f"mem-{uuid4().hex}")
+        now = _now_iso()
+        confidence = float(memory.get("confidence") if memory.get("confidence") is not None else 0.8)
+        confidence = max(0.0, min(1.0, confidence))
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_memories(
+                    memory_id, session_id, scope, kind, content, summary, source_ref,
+                    confidence, expires_at, deleted_at, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    memory_id,
+                    str(session_id or ""),
+                    str(memory.get("scope") or "project")[:40],
+                    str(memory.get("kind") or "note")[:80],
+                    str(memory.get("content") or "")[:4000],
+                    str(memory.get("summary") or "")[:1000],
+                    str(memory.get("source_ref") or "")[:240],
+                    confidence,
+                    str(memory.get("expires_at") or ""),
+                    "",
+                    now,
+                    now,
+                ),
+            )
+        return self.get_memory(memory_id)
+
+    def get_memory(self, memory_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_memories WHERE memory_id=?",
+                (str(memory_id or ""),),
+            ).fetchone()
+        if row is None:
+            raise KeyError(memory_id)
+        return self._memory_from_row(row)
+
+    def list_memories(self, session_id: str, kind: str = "", include_deleted: bool = False, limit: int = 100) -> list[dict]:
+        clauses = ["session_id=?"]
+        params: list = [str(session_id or "")]
+        if kind:
+            clauses.append("kind=?")
+            params.append(str(kind or ""))
+        if not include_deleted:
+            clauses.append("(deleted_at IS NULL OR deleted_at='')")
+        params.append(max(1, min(int(limit or 100), 500)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT *
+                FROM agent_memories
+                WHERE {" AND ".join(clauses)}
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [self._memory_from_row(row) for row in rows]
+
+    def forget_memory(self, session_id: str, memory_id: str) -> dict:
+        now = _now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE agent_memories
+                SET deleted_at=?, updated_at=?
+                WHERE session_id=? AND memory_id=? AND (deleted_at IS NULL OR deleted_at='')
+                """,
+                (now, now, str(session_id or ""), str(memory_id or "")),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(memory_id)
+        return self.get_memory(memory_id)
+
+    def upsert_persona(self, session_id: str, persona: dict) -> dict:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_personas(
+                    session_id, display_name, tone, interaction_rules_json, user_preferences_json, updated_at
+                ) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    display_name=excluded.display_name,
+                    tone=excluded.tone,
+                    interaction_rules_json=excluded.interaction_rules_json,
+                    user_preferences_json=excluded.user_preferences_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    str(session_id or ""),
+                    str(persona.get("display_name") or "抓虾运营智能体")[:120],
+                    str(persona.get("tone") or "pragmatic")[:80],
+                    json.dumps(list(persona.get("interaction_rules") or []), ensure_ascii=False),
+                    json.dumps(list(persona.get("user_preferences") or []), ensure_ascii=False),
+                    now,
+                ),
+            )
+        return self.get_persona(session_id)
+
+    def get_persona(self, session_id: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_personas WHERE session_id=?",
+                (str(session_id or ""),),
+            ).fetchone()
+        return None if row is None else self._persona_from_row(row)
+
+    def upsert_soul_policy(self, session_id: str, policy: dict) -> dict:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_soul_policies(
+                    session_id, principles_json, refusal_rules_json, escalation_rules_json, review_rules_json, updated_at
+                ) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    principles_json=excluded.principles_json,
+                    refusal_rules_json=excluded.refusal_rules_json,
+                    escalation_rules_json=excluded.escalation_rules_json,
+                    review_rules_json=excluded.review_rules_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    str(session_id or ""),
+                    json.dumps(list(policy.get("principles") or []), ensure_ascii=False),
+                    json.dumps(list(policy.get("refusal_rules") or []), ensure_ascii=False),
+                    json.dumps(list(policy.get("escalation_rules") or []), ensure_ascii=False),
+                    json.dumps(list(policy.get("review_rules") or []), ensure_ascii=False),
+                    now,
+                ),
+            )
+        return self.get_soul_policy(session_id)
+
+    def get_soul_policy(self, session_id: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_soul_policies WHERE session_id=?",
+                (str(session_id or ""),),
+            ).fetchone()
+        return None if row is None else self._soul_policy_from_row(row)
 
     def recover_interrupted_turns(self) -> list[dict]:
         recovered = []
@@ -3045,6 +3307,7 @@ class AgentStore:
             "scope": row["scope"],
             "decided_by": row["decided_by"],
             "expires_at": row["expires_at"],
+            "consumed_at": row["consumed_at"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -3078,6 +3341,42 @@ class AgentStore:
             "output_ref": row["output_ref"],
             "output": str(output.get("output") or ""),
             "truncated": bool(row["truncated"]),
+        }
+
+    def _memory_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "memory_id": row["memory_id"],
+            "session_id": row["session_id"],
+            "scope": row["scope"],
+            "kind": row["kind"],
+            "content": row["content"],
+            "summary": row["summary"],
+            "source_ref": row["source_ref"],
+            "confidence": float(row["confidence"] if row["confidence"] is not None else 0.8),
+            "expires_at": row["expires_at"],
+            "deleted_at": row["deleted_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _persona_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "session_id": row["session_id"],
+            "display_name": row["display_name"],
+            "tone": row["tone"],
+            "interaction_rules": _json_list(row["interaction_rules_json"]),
+            "user_preferences": _json_list(row["user_preferences_json"]),
+            "updated_at": row["updated_at"],
+        }
+
+    def _soul_policy_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "session_id": row["session_id"],
+            "principles": _json_list(row["principles_json"]),
+            "refusal_rules": _json_list(row["refusal_rules_json"]),
+            "escalation_rules": _json_list(row["escalation_rules_json"]),
+            "review_rules": _json_list(row["review_rules_json"]),
+            "updated_at": row["updated_at"],
         }
 
     def _session_from_row(self, row: sqlite3.Row) -> dict:

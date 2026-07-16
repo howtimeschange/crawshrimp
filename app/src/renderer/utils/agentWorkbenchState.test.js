@@ -116,6 +116,24 @@ test('reduceAgentEvents stores permission shell and diff cards', () => {
   assert.equal(session.workspaceDiffs[0].checkpoint_id, 'ck-1')
 })
 
+test('permission state defaults include project-level approval option', () => {
+  const next = reduceAgentEvents(emptyAgentWorkbenchState(), [
+    {
+      sequence: 1,
+      session_id: 's1',
+      turn_id: 't1',
+      type: 'permission_request',
+      payload: {
+        permission_id: 'perm-project-default',
+        tool_name: 'schedules.create',
+        summary: 'Create schedule',
+      },
+    },
+  ])
+
+  assert.deepEqual(next.sessions.s1.permissions[0].decision_options, ['allow_once', 'allow_session', 'allow_project', 'deny'])
+})
+
 test('event reducer keeps sessions and turns isolated while sharing provider selection', () => {
   let state = emptyAgentWorkbenchState()
   state = selectAgentSession(state, 'session-a')

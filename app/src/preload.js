@@ -327,6 +327,7 @@ contextBridge.exposeInMainWorld('cs', {
     cancelTurn: turnId => ipcRenderer.invoke('agent:cancel-turn', turnId),
     listEvents: (turnId, after = 0) => ipcRenderer.invoke('agent:list-events', turnId, after),
     decideApproval: (approvalId, decision) => ipcRenderer.invoke('agent:decide-approval', approvalId, decision),
+    decidePermission: (permissionId, decision) => ipcRenderer.invoke('agent:decide-permission', permissionId, decision),
     updateApprovalParams: (approvalId, params) => ipcRenderer.invoke('agent:update-approval-params', approvalId, params || {}),
     chooseExploreReview: (turnId, sessionId, reviewId, choice) => ipcRenderer.invoke('agent:choose-explore-review', turnId, sessionId, reviewId, choice),
     listProviders: () => invokeWithApiFallback('agent:list-providers', [],

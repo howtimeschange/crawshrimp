@@ -458,6 +458,7 @@ def _get_agent_service() -> AgentService:
                     output_path_checker=_is_agent_data_output_path,
                     provider_environ=os.environ,
                     development_zone=_agent_development_zone_enabled(),
+                    schedule_run_callback=lambda schedule_uid: _run_task_schedule(schedule_uid),
                 )
     return agent_service
 
@@ -9662,6 +9663,16 @@ async def decide_agent_approval(approval_id: str, req: AgentApprovalDecisionRequ
         if "approval_expired" in str(exc):
             raise HTTPException(status_code=410, detail="agent approval expired") from exc
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/agent/permissions/{permission_id}/decision")
+def decide_agent_permission(permission_id: str, req: AgentApprovalDecisionRequest):
+    try:
+        return _get_agent_service().decide_permission(permission_id, req.decision)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent permission not found") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

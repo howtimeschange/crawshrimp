@@ -21,6 +21,16 @@ SKILLS = {
         "version": "2026-07-17",
         "procedure_steps": ["prefer_api_first", "use_dom_when_needed", "record_evidence"],
     },
+    "data-analysis-skill": {
+        "name": "data-analysis-skill",
+        "version": "2026-07-17",
+        "procedure_steps": ["find_output_ref", "preview_table", "summarize_with_evidence"],
+    },
+    "scheduled-data-crawl-skill": {
+        "name": "scheduled-data-crawl-skill",
+        "version": "2026-07-17",
+        "procedure_steps": ["verify_capability", "create_schedule", "check_heartbeat", "review_run"],
+    },
 }
 
 
@@ -29,4 +39,8 @@ def select_skills(goal: dict) -> list[dict]:
     names = ["general-agent-skill"]
     if domain == "onboarding":
         names.extend(["web-onboarding-skill", "crawshrimp-adapter-skill", "web-automation-skill"])
+    if domain in {"analysis", "export"}:
+        names.append("data-analysis-skill")
+    if domain in {"monitor", "schedule"}:
+        names.append("scheduled-data-crawl-skill")
     return [SKILLS[name] for name in names if name in SKILLS]

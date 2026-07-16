@@ -3362,6 +3362,15 @@ secureHandle('agent:decide-approval', async (_, approvalId, decision) => {
   return apiCall('POST', `/agent/approvals/${encodeURIComponent(safeApprovalId)}/decision`, { decision: safeDecision })
 })
 
+secureHandle('agent:decide-permission', async (_, permissionId, decision) => {
+  const safePermissionId = assertShortText(permissionId, 'permissionId', 200)
+  const safeDecision = String(decision || '').trim()
+  if (!['allow_once', 'allow_session', 'allow_project', 'deny'].includes(safeDecision)) {
+    throw new Error('decision must be allow_once, allow_session, allow_project, or deny')
+  }
+  return apiCall('POST', `/agent/permissions/${encodeURIComponent(safePermissionId)}/decision`, { decision: safeDecision })
+})
+
 secureHandle('agent:update-approval-params', async (_, approvalId, params = {}) => {
   const safeApprovalId = assertShortText(approvalId, 'approvalId', 200)
   return apiCall('POST', `/agent/approvals/${encodeURIComponent(safeApprovalId)}/params`, {

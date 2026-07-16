@@ -34,6 +34,27 @@ class WorkspaceService:
     def _relative(self, path: Path) -> str:
         return path.resolve().relative_to(self.root).as_posix()
 
+    def _ensure_writable(self, path: Path) -> None:
+        if str(self.profile.get("mode") or "") in {"operator_safe", "restricted_prod"}:
+            raise WorkspaceDeniedPath("workspace write is denied by trust profile")
+        writable_roots = []
+        for item in self.profile.get("writable_roots") or []:
+            try:
+                writable_root = Path(str(item or "")).expanduser().resolve()
+                writable_root.relative_to(self.root)
+                writable_roots.append(writable_root)
+            except Exception:
+                continue
+        if not writable_roots:
+            raise WorkspaceDeniedPath("workspace has no writable roots")
+        for writable_root in writable_roots:
+            try:
+                path.resolve().relative_to(writable_root)
+                return
+            except ValueError:
+                continue
+        raise WorkspaceDeniedPath("path is outside writable roots")
+
     def _hash(self, path: Path) -> str:
         if not path.exists():
             return ""
@@ -86,6 +107,7 @@ class WorkspaceService:
 
     def write_file(self, path: str, content: str, overwrite: bool = False, tool_call_id: str = "") -> dict:
         target = self._resolve(path)
+        self._ensure_writable(target)
         existed = target.exists()
         if existed and not overwrite:
             raise FileExistsError(self._relative(target))
@@ -111,6 +133,7 @@ class WorkspaceService:
         changed = []
         for edit in edits:
             target = self._resolve(edit.get("path", ""))
+            self._ensure_writable(target)
             old = str(edit.get("old") or "")
             new = str(edit.get("new") or "")
             current = target.read_text(encoding="utf-8", errors="replace")

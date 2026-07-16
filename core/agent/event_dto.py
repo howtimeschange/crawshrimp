@@ -7,6 +7,15 @@ from typing import Any
 
 
 POLLUTION_KEYS = {"__proto__", "prototype", "constructor"}
+LOCAL_PATH_VALUE_RE = re.compile(
+    r"(?<![\w/])(?:/(?:Users|home|private|var|tmp|Volumes|opt|etc|Library)(?:/[^\s,;}\"']+)*)",
+    re.IGNORECASE,
+)
+WINDOWS_PATH_VALUE_RE = re.compile(r"(?<![\w])(?:[A-Za-z]:\\[^\s,;}\"']+)")
+SECRET_VALUE_RE = re.compile(
+    r"((?:token|api[_-]?key|authorization|password|secret)\s*[:=]\s*)([^\s,;}\"']+)",
+    re.IGNORECASE,
+)
 KNOWN_EVENT_TYPES = {
     "message_delta",
     "message",
@@ -35,6 +44,14 @@ KNOWN_EVENT_TYPES = {
     "explore_adapter_drafted",
     "explore_adapter_validated",
     "explore_installed",
+    "permission_request",
+    "permission_decided",
+    "shell_task",
+    "workspace_diff",
+    "memory_search",
+    "memory_updated",
+    "schedule_review",
+    "heartbeat_status",
 }
 PUBLIC_EVENT_KEYS = {
     "event_id",
@@ -119,6 +136,38 @@ PUBLIC_PAYLOAD_KEYS = {
     "artifact_ref",
     "valid",
     "analysis_context",
+    "permission_id",
+    "decision_options",
+    "shell_task_id",
+    "exit_code",
+    "cwd",
+    "output",
+    "checkpoint_id",
+    "diff_stat",
+    "lines_added",
+    "lines_removed",
+    "memory_id",
+    "memories",
+    "score",
+    "scope",
+    "source_ref",
+    "confidence",
+    "expires_at",
+    "deleted_at",
+    "schedule_uid",
+    "schedule",
+    "schedules",
+    "registered",
+    "last_run",
+    "heartbeat",
+    "health",
+    "heartbeat_age_seconds",
+    "recommendation",
+    "last_seen_at",
+    "run_id",
+    "frequency",
+    "time_of_day",
+    "weekday",
 }
 PUBLIC_RUN_FAILURE_PAYLOAD_KEYS = {
     "run_ref",
@@ -197,6 +246,14 @@ def is_forbidden_public_key(key: str) -> bool:
     return False
 
 
+def _public_string(value: str) -> str:
+    text = str(value or "")
+    text = LOCAL_PATH_VALUE_RE.sub("[workspace]", text)
+    text = WINDOWS_PATH_VALUE_RE.sub("[workspace]", text)
+    text = SECRET_VALUE_RE.sub(r"\1[redacted]", text)
+    return re.sub(r"\bsk-[A-Za-z0-9_-]+\b", "[redacted]", text)
+
+
 def _is_safe_relative_adapter_file(value: str) -> bool:
     if not isinstance(value, str):
         return False
@@ -223,6 +280,35 @@ def _is_safe_relative_adapter_file(value: str) -> bool:
             return False
     segments = candidate.split("/")
     return all(segment and segment not in {".", ".."} for segment in segments)
+
+
+def _is_safe_relative_workspace_path(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    candidate = value.strip()
+    if not candidate or len(candidate) > 500:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+        return False
+    if candidate.startswith(("/", "~", "\\")):
+        return False
+    if "\\" in candidate or "//" in candidate:
+        return False
+    if len(candidate) >= 2 and candidate[1] == ":" and candidate[0].isalpha():
+        return False
+    scheme_index = candidate.find(":")
+    if scheme_index > 0:
+        scheme = candidate[:scheme_index]
+        if scheme[0].isalpha() and all(ch.isalnum() or ch in "+.-" for ch in scheme):
+            return False
+    denied_segments = {".ssh", "id_rsa", "cookies", "login data", "keychain"}
+    for segment in candidate.split("/"):
+        if not segment or segment in {".", ".."}:
+            return False
+        lowered = segment.lower()
+        if lowered.startswith(".env") or lowered in denied_segments:
+            return False
+    return True
 
 
 def _sanitize_adapter_files(value: Any) -> list[str] | None:
@@ -261,6 +347,25 @@ def _sanitize_result_files(value: Any) -> list[dict] | None:
     return files or None
 
 
+def _sanitize_workspace_diff_files(value: Any) -> list[dict] | None:
+    if not isinstance(value, list):
+        return None
+    files: list[dict] = []
+    for item in value[:50]:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "").strip()
+        if not _is_safe_relative_workspace_path(path):
+            continue
+        files.append({
+            "path": path,
+            "operation": str(item.get("operation") or "")[:40],
+            "lines_added": max(0, int(item.get("lines_added") or 0)),
+            "lines_removed": max(0, int(item.get("lines_removed") or 0)),
+        })
+    return files or None
+
+
 def _sanitize_analysis_context(value: Any) -> list[dict] | None:
     if not isinstance(value, list):
         return None
@@ -290,7 +395,7 @@ def _sanitize_params_summary(value: Any) -> dict | None:
         if not safe_key or is_forbidden_public_key(safe_key):
             continue
         if child is None or isinstance(child, (str, int, float, bool)):
-            text = "" if child is None else str(child)
+            text = "" if child is None else _public_string(str(child))
             result[safe_key] = text if len(text) <= 240 else f"{text[:237]}..."
         elif isinstance(child, list):
             result[safe_key] = f"[列表 {len(child)} 项]"
@@ -302,8 +407,10 @@ def _sanitize_params_summary(value: Any) -> dict | None:
 def _clone_safe(value: Any, *, seen: set[int] | None = None, allow_evidence_binary: bool = False, allow_binary: bool = False) -> Any:
     if seen is None:
         seen = set()
-    if value is None or isinstance(value, str) or isinstance(value, bool):
+    if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, str):
+        return _public_string(value)
     if isinstance(value, int):
         return value
     if isinstance(value, float):
@@ -465,6 +572,14 @@ def public_agent_event(event: dict) -> dict:
     elif event_type == "analysis_source":
         source_file = _sanitize_analysis_context([payload])
         result["payload"] = source_file[0] if source_file else {}
+    elif event_type == "workspace_diff":
+        picked = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)
+        files = _sanitize_workspace_diff_files(payload.get("files"))
+        if files:
+            picked["files"] = files
+        else:
+            picked.pop("files", None)
+        result["payload"] = picked
     elif event_type == "run_failed":
         picked = _pick_public(payload, PUBLIC_RUN_FAILURE_PAYLOAD_KEYS)
         if "can_request_control" in payload:

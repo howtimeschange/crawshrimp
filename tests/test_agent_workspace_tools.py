@@ -54,6 +54,27 @@ class AgentWorkspaceToolsTests(unittest.TestCase):
         self.assertEqual(len(checkpoints), 1)
         self.assertEqual(checkpoints[0]["diff_stat"]["files_changed"], 1)
 
+    def test_operator_safe_denies_write_even_when_service_is_constructed_directly(self):
+        session = self.store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        self.store.upsert_trust_profile(session["session_id"], default_trust_profile("operator_safe", self.root))
+
+        with self.assertRaises(WorkspaceDeniedPath):
+            WorkspaceService(self.store, session["session_id"], self.root).write_file(
+                "adapters/demo/operator.txt",
+                "nope\n",
+                overwrite=False,
+            )
+
+    def test_write_must_stay_under_writable_roots(self):
+        profile = default_trust_profile("developer_workspace", self.root)
+        profile["writable_roots"] = [str((self.root / "adapters" / "demo").resolve())]
+        self.store.upsert_trust_profile(self.session["session_id"], profile)
+        service = self.service()
+
+        service.write_file("adapters/demo/allowed.txt", "ok\n", overwrite=False)
+        with self.assertRaises(WorkspaceDeniedPath):
+            service.write_file("outside.txt", "blocked\n", overwrite=False)
+
     def test_write_file_refuses_overwrite_without_flag(self):
         with self.assertRaises(FileExistsError):
             self.service().write_file("adapters/demo/task.py", "x\n", overwrite=False)

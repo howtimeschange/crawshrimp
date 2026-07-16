@@ -1,0 +1,87 @@
+import tempfile
+import unittest
+import ipaddress
+from pathlib import Path
+
+from core.agent.memory import OpsMemoryService
+from core.agent.models import ModelRef
+from core.agent.persona import PersonaService
+from core.agent.service import AgentService
+from core.agent.store import AgentStore
+from core.agent.trust import default_trust_profile
+
+
+def deterministic_provider_resolver(host, port, *args, **kwargs):
+    try:
+        ipaddress.ip_address(host)
+        address = host
+    except ValueError:
+        address = "93.184.216.34"
+    return [(None, None, None, None, (address, port))]
+
+
+class AgentMemoryPersonaTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.store = AgentStore(self.root / "agent-runtime.db")
+        self.service = AgentService(self.store, data_root=self.root, development_zone=True, resolver=deterministic_provider_resolver)
+        self.service.store_credential("1xm", "sk-worker-token")
+        self.session = self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        self.store.upsert_trust_profile(self.session["session_id"], default_trust_profile("developer_workspace", self.root))
+        self.turn = self.service.create_turn(
+            self.session["session_id"],
+            "以后森马云盘导出要先看款号 208326102205",
+            "auto",
+            self.session["model_ref"],
+        )
+
+    def tearDown(self):
+        self.service.close()
+        self.temp_dir.cleanup()
+
+    def test_memory_remember_search_and_forget_redacts_sensitive_text(self):
+        memory_service = OpsMemoryService(self.store, self.session["session_id"])
+        memory = memory_service.remember(
+            f"森马云盘导出要优先复用 batch_image_download；本地路径 {self.root}/secret 不要展示；token=sk-secret",
+            kind="workflow",
+            source_ref=f"{self.root}/private/source.md",
+            confidence=0.91,
+        )
+
+        matches = memory_service.search("森马 云盘 batch_image_download", limit=5)
+        forgotten = memory_service.forget(memory["memory_id"])
+        after_forget = memory_service.search("森马 云盘 batch_image_download", limit=5)
+
+        self.assertEqual(matches[0]["memory_id"], memory["memory_id"])
+        self.assertEqual(matches[0]["kind"], "workflow")
+        self.assertGreater(matches[0]["confidence"], 0.9)
+        self.assertNotIn(str(self.root), str(matches))
+        self.assertNotIn("sk-secret", str(matches))
+        self.assertTrue(forgotten["deleted_at"])
+        self.assertEqual(after_forget, [])
+
+    def test_default_persona_soul_and_bootstrap_memory_are_injected(self):
+        OpsMemoryService(self.store, self.session["session_id"]).remember(
+            "森马云盘款号导出优先搜索 semir-cloud-drive adapter。",
+            kind="preference",
+            confidence=0.8,
+        )
+        persona_service = PersonaService(self.store)
+        persona = persona_service.get_or_create_persona(self.session["session_id"])
+        soul = persona_service.get_or_create_soul_policy(self.session["session_id"])
+
+        token = self.service.issue_worker_token(self.turn["turn_id"], process_id="test-worker")["token"]
+        bootstrap = self.service.worker_bootstrap(self.turn["turn_id"], token)
+
+        self.assertEqual(persona["display_name"], "抓虾运营智能体")
+        self.assertIn("evidence_first", soul["principles"])
+        self.assertEqual(bootstrap["persona"]["display_name"], "抓虾运营智能体")
+        self.assertIn("soul_policy", bootstrap)
+        self.assertTrue(bootstrap["memories"])
+        self.assertIn("森马云盘", str(bootstrap["memories"]))
+        self.assertIn("人格、灵魂与记忆", bootstrap["system_prompt"])
+
+
+if __name__ == "__main__":
+    unittest.main()

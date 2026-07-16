@@ -33,6 +33,7 @@
             @retry-connection="loadProviders"
             @decide="decideApproval"
             @update-params="updateApprovalParams"
+            @decide-permission="decidePermission"
             @pick-attachment="pickApprovalAttachment"
             @choose-explore="chooseExploreReview"
             @open-result-file="openResultFile"
@@ -394,6 +395,23 @@ async function updateApprovalParams(params) {
     await pollEvents({ sessionId: approvalSessionId, turnId: approvalTurnId })
   } catch (error) {
     connection.error = error?.message || '更新参数失败'
+  }
+}
+
+async function decidePermission(payload = {}) {
+  const permissionId = String(payload.permission_id || payload.id || '').trim()
+  const safeDecision = ['allow_once', 'allow_session', 'allow_project', 'deny'].includes(payload.decision)
+    ? payload.decision
+    : 'deny'
+  if (!permissionId || typeof window.cs?.agent?.decidePermission !== 'function') return
+  const targetSessionId = state.selectedSessionId
+  const targetTurnId = state.sessions?.[targetSessionId]?.turnId
+  try {
+    connection.error = ''
+    await window.cs.agent.decidePermission(permissionId, safeDecision)
+    await pollEvents({ sessionId: targetSessionId, turnId: targetTurnId })
+  } catch (error) {
+    connection.error = error?.message || '提交权限决定失败'
   }
 }
 

@@ -26,6 +26,9 @@ from core.agent.store import AgentStore
 from core.agent.trust import default_trust_profile, stable_input_hash, summarize_permission_input
 from core.agent.workspace_tools import WorkspaceTools
 from core.agent.shell_tools import ShellTools
+from core.agent.memory import OpsMemoryService
+from core.agent.persona import PersonaService
+from core.agent.schedule_tools import AgentScheduleTools
 from core.agent.tool_harness import orchestration_system_prompt, public_tool_definitions
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire, normalize_session_mode
 from core.agent.turn_lifecycle import FinishTurnCommand, TERMINAL_TURN_STATUSES
@@ -255,6 +258,7 @@ class AgentService:
         output_path_checker=None,
         development_zone: bool = False,
         provider_environ: dict | None = None,
+        schedule_run_callback=None,
     ):
         self.store = store
         self.runtime_bridge = runtime_bridge
@@ -263,6 +267,7 @@ class AgentService:
         self.output_path_checker = output_path_checker
         self.data_root = Path(data_root) if data_root is not None else runtime_paths.data_root()
         self.development_zone = bool(development_zone)
+        self.schedule_run_callback = schedule_run_callback
         self.process_generation = f"gateway-{uuid4().hex}"
         self.owner = f"pid:{os.getpid()}"
         self._shutting_down = False
@@ -360,16 +365,49 @@ class AgentService:
             "input_summary": summarize_permission_input(args or {}),
             "destructive": destructive,
         })
+        self._emit_permission_request_event(turn_id, request)
+        return request
+
+    def _emit_permission_request_event(self, turn_id: str, request: dict) -> None:
         self.store.append_event(turn_id, "permission_request", {
             "permission_id": request["permission_id"],
-            "tool_call_id": tool_call_id,
-            "tool_name": tool_name,
+            "tool_call_id": request["tool_call_id"],
+            "tool_name": request["tool_name"],
             "summary": request["summary"],
             "input_summary": request["input_summary"],
             "decision_options": ["allow_once", "allow_session", "allow_project", "deny"],
             "state": "pending",
         })
-        return request
+
+    def _tool_requires_permission(self, canonical: str) -> bool:
+        return canonical in {"shell.exec", "workspace.apply_patch", "workspace.write_file", "schedules.create", "schedules.run_now"}
+
+    def _ensure_tool_permission(self, session_id: str, turn_id: str, tool_call_id: str, canonical: str, args: dict) -> None:
+        if not self._tool_requires_permission(canonical):
+            return
+        input_hash = stable_input_hash(canonical, args or {})
+        grant = self.store.find_permission_grant(session_id, canonical, input_hash, tool_call_id=tool_call_id)
+        if grant is not None:
+            return
+        denial = self.store.find_permission_denial(session_id, turn_id, canonical, input_hash)
+        if denial is not None:
+            raise PermissionError(f"permission denied for {canonical}: {denial['permission_id']}")
+        request = self.store.find_permission_request(session_id, turn_id, canonical, input_hash, tool_call_id=tool_call_id)
+        if request is None:
+            request = self.request_permission(
+                session_id,
+                turn_id,
+                tool_call_id,
+                canonical,
+                args or {},
+                summary=f"{canonical} requires permission before it can change the workspace or run a command",
+                destructive=(
+                    canonical.startswith("workspace.")
+                    or canonical.startswith("shell.")
+                    or canonical in {"schedules.create", "schedules.run_now"}
+                ),
+            )
+        raise PermissionError(f"permission required before executing {canonical}: {request['permission_id']}")
 
     def decide_permission(self, permission_id: str, decision: str) -> dict:
         request = self.store.get_permission_request(permission_id)
@@ -443,6 +481,15 @@ class AgentService:
         mode = normalize_session_mode(turn["mode"])
         trust_profile = self.get_or_create_trust_profile(turn["session_id"])
         tools = public_tool_definitions(mode, development_zone=self.development_zone, trust_profile=trust_profile)
+        memory_service = OpsMemoryService(self.store, turn["session_id"])
+        memories = memory_service.search(turn["content"], limit=5)
+        persona_service = PersonaService(self.store)
+        persona = persona_service.get_or_create_persona(turn["session_id"])
+        soul_policy = persona_service.get_or_create_soul_policy(turn["session_id"])
+        system_prompt = (
+            orchestration_system_prompt(mode, include_catalog=True, trust_profile=trust_profile)
+            + persona_service.prompt_block(turn["session_id"], memories)
+        )
         return {
             "turnId": turn["turn_id"],
             "turn": {
@@ -456,10 +503,13 @@ class AgentService:
             "provider": provider,
             "credentials": [selected_credential],
             "tools": tools,
-            "system_prompt": orchestration_system_prompt(mode, include_catalog=True, trust_profile=trust_profile),
+            "system_prompt": system_prompt,
             "selected_credential": selected_credential,
             "attachments": self.attachments.list_turn_refs(turn_id, worker_token_ref="turn_worker_token"),
             "pending_intent": self._worker_pending_intent_summary(turn_id),
+            "persona": persona,
+            "soul_policy": soul_policy,
+            "memories": memories,
             "expires_at": binding["expires_at"],
         }
 
@@ -826,6 +876,26 @@ class AgentService:
         if turn["status"] not in ACTIVE_WORKER_TURN_STATUSES:
             raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
 
+        replayed = self.store.replay_completed_tool_call(
+            turn_id=turn_id,
+            tool_call_id=tool_call_id,
+            tool_name=canonical,
+            args=args or {},
+            idempotency_key=idempotency_key,
+            schema_version=1,
+        )
+        if replayed is not None:
+            replay = {
+                "tool_call_id": replayed["tool_call_id"],
+                "status": replayed["status"],
+                "output": replayed["output"],
+            }
+            if replayed["status"] == "failed":
+                replay["error"] = replayed.get("error", "")
+            return replay
+
+        self._ensure_tool_permission(turn["session_id"], turn_id, tool_call_id, canonical, args or {})
+
         call, should_dispatch = self.store.begin_tool_call(
             turn_id=turn_id,
             tool_call_id=tool_call_id,
@@ -1012,6 +1082,86 @@ class AgentService:
                 "cwd": output.get("cwd", "."),
                 "output": str(output.get("output", ""))[:4000],
                 "truncated": bool(output.get("truncated")),
+            })
+            return output
+        if canonical.startswith("memory."):
+            memory_service = OpsMemoryService(self.store, session_id)
+            if canonical == "memory.remember":
+                output = memory_service.remember(
+                    args.get("content", ""),
+                    kind=args.get("kind", "note"),
+                    scope=args.get("scope", "project"),
+                    source_ref=args.get("source_ref", ""),
+                    confidence=args.get("confidence", 0.8),
+                    expires_at=args.get("expires_at", ""),
+                )
+                event_type = "memory_updated"
+            elif canonical == "memory.search":
+                output = {
+                    "memories": memory_service.search(
+                        args.get("query", ""),
+                        limit=args.get("limit", 5),
+                        kind=args.get("kind", ""),
+                    )
+                }
+                event_type = "memory_search"
+            elif canonical == "memory.forget":
+                output = memory_service.forget(args.get("memory_id", ""))
+                event_type = "memory_updated"
+            else:
+                raise CapabilityBindingError(f"unimplemented memory tool: {canonical}")
+            self.store.append_event(turn_id, event_type, {
+                "tool_call_id": tool_call_id,
+                "tool_name": canonical,
+                **(output if isinstance(output, dict) else {}),
+            })
+            return output
+        if canonical.startswith("schedules.") or canonical == "heartbeat.check":
+            schedule_tools = AgentScheduleTools(self.schedule_run_callback, data_root=self.data_root)
+            if canonical == "schedules.list":
+                output = schedule_tools.list(
+                    adapter_id=args.get("adapter_id", ""),
+                    task_id=args.get("task_id", ""),
+                    enabled=args.get("enabled") if isinstance(args.get("enabled"), bool) else None,
+                    keyword=args.get("keyword", ""),
+                    limit=args.get("limit", 20),
+                )
+                event_type = "schedule_review"
+            elif canonical == "schedules.create":
+                output = schedule_tools.create(
+                    adapter_id=args.get("adapter_id", ""),
+                    task_id=args.get("task_id", ""),
+                    title=args.get("title", ""),
+                    frequency=args.get("frequency", ""),
+                    time_of_day=args.get("time_of_day", ""),
+                    weekday=args.get("weekday"),
+                    params=args.get("params") if isinstance(args.get("params"), dict) else {},
+                    notify_channel=args.get("notify_channel", "none"),
+                )
+                event_type = "schedule_review"
+            elif canonical == "schedules.run_now":
+                output = await schedule_tools.run_now(args.get("schedule_uid", ""))
+                event_type = "schedule_review"
+            elif canonical == "schedules.review":
+                output = schedule_tools.review(
+                    args.get("schedule_uid", ""),
+                    stale_after_seconds=args.get("stale_after_seconds", 900),
+                )
+                event_type = "schedule_review"
+            elif canonical == "heartbeat.check":
+                output = schedule_tools.heartbeat_check(
+                    run_id=args.get("run_id", ""),
+                    adapter_id=args.get("adapter_id", ""),
+                    task_id=args.get("task_id", ""),
+                    stale_after_seconds=args.get("stale_after_seconds", 900),
+                )
+                event_type = "heartbeat_status"
+            else:
+                raise CapabilityBindingError(f"unimplemented schedule tool: {canonical}")
+            self.store.append_event(turn_id, event_type, {
+                "tool_call_id": tool_call_id,
+                "tool_name": canonical,
+                **(output if isinstance(output, dict) else {}),
             })
             return output
         raise CapabilityBindingError(f"unimplemented C1 tool: {canonical}")

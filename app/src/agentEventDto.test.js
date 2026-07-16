@@ -449,6 +449,61 @@ test('approval install adapter events omit malformed non-array files fields', ()
   assert.equal(result.payload.files, undefined)
 })
 
+test('permission shell and workspace diff events preserve card fields safely', () => {
+  const permission = normalizeAgentEventForRenderer({
+    type: 'permission_request',
+    payload: {
+      permission_id: 'perm-1',
+      tool_name: 'shell.exec',
+      summary: 'Run tests',
+      decision_options: ['allow_once', 'allow_session', 'deny'],
+      state: 'pending',
+      input_summary: { path: '/Users/me/secret', cmd: 'npm test' },
+    },
+  })
+  const shell = normalizeAgentEventForRenderer({
+    type: 'shell_task',
+    payload: {
+      shell_task_id: 'sh-1',
+      status: 'completed',
+      exit_code: 0,
+      cwd: '.',
+      output: 'ok',
+      truncated: false,
+      token: 'secret',
+    },
+  })
+  const diff = normalizeAgentEventForRenderer({
+    type: 'workspace_diff',
+    payload: {
+      checkpoint_id: 'wcp-1',
+      summary: '1 file changed',
+      files: [
+        { path: 'app/src/main.js', operation: 'patched', lines_added: 1, lines_removed: 0 },
+        { path: '.github/workflows/ci.yml', operation: 'created', lines_added: 8, lines_removed: 0 },
+        { path: 'docs.v1/spec.md', operation: 'updated', lines_added: 1, lines_removed: 1 },
+        { path: '/Users/me/private.js', operation: 'patched' },
+        { path: '../secret.js', operation: 'patched' },
+        { path: 'safe/.env.local', operation: 'patched' },
+        { path: 'https://example.test/app.js', operation: 'patched' },
+      ],
+      diff_stat: { files_changed: 1 },
+    },
+  })
+
+  assert.equal(permission.payload.permission_id, 'perm-1')
+  assert.equal(permission.payload.input_summary, undefined)
+  assert.deepEqual(permission.payload.decision_options, ['allow_once', 'allow_session', 'deny'])
+  assert.equal(shell.payload.shell_task_id, 'sh-1')
+  assert.equal(shell.payload.token, undefined)
+  assert.equal(diff.payload.checkpoint_id, 'wcp-1')
+  assert.deepEqual(diff.payload.files, [
+    { path: 'app/src/main.js', operation: 'patched', lines_added: 1, lines_removed: 0 },
+    { path: '.github/workflows/ci.yml', operation: 'created', lines_added: 8, lines_removed: 0 },
+    { path: 'docs.v1/spec.md', operation: 'updated', lines_added: 1, lines_removed: 1 },
+  ])
+})
+
 test('event list normalization accepts array and envelope forms', () => {
   const event = {
     event_id: 'evt-envelope',
@@ -463,6 +518,95 @@ test('event list normalization accepts array and envelope forms', () => {
     events: [{ event_id: 'evt-envelope', type: 'message_delta', payload: { text: 'hello' } }],
     cursor: 3,
   })
+})
+
+test('memory schedule and heartbeat events keep public fields safely', () => {
+  const memory = normalizeAgentEventForRenderer({
+    type: 'memory_search',
+    payload: {
+      memories: [{ memory_id: 'mem-1', kind: 'workflow', summary: '森马云盘导出', local_path: '/Users/me/private' }],
+      token: 'secret',
+    },
+  })
+  const schedule = normalizeAgentEventForRenderer({
+    type: 'schedule_review',
+    payload: {
+      message: '导出位于 /Users/me/private/out.xlsx token=sk-private-token',
+      schedule: {
+        schedule_uid: 'sched-1',
+        adapter_id: 'semir-cloud-drive',
+        task_id: 'batch_image_download',
+        title: '每日森马云盘导出',
+        params: {
+          output_dir: '[workspace]',
+          note: 'Windows path C:\\Users\\alice\\secret.xlsx and api_key=sk-api-secret',
+        },
+      },
+      health: 'never_run',
+      recommendation: '先运行一次',
+      local_path: '/Users/me/private',
+    },
+  })
+  const heartbeat = normalizeAgentEventForRenderer({
+    type: 'heartbeat_status',
+    payload: {
+      heartbeat: {
+        run_id: 1,
+        status: 'running',
+        health: 'stale',
+        heartbeat_age_seconds: 901,
+      },
+      websocket_url: 'ws://127.0.0.1/private',
+    },
+  })
+
+  assert.equal(memory.payload.memories[0].memory_id, 'mem-1')
+  assert.equal(memory.payload.token, undefined)
+  assert.equal(memory.payload.memories[0].local_path, undefined)
+  assert.equal(schedule.payload.schedule.schedule_uid, 'sched-1')
+  assert.equal(schedule.payload.local_path, undefined)
+  assert.match(schedule.payload.message, /\[workspace\]/)
+  assert.match(schedule.payload.message, /token=\[redacted\]/)
+  assert.match(schedule.payload.schedule.params.note, /\[workspace\]/)
+  assert.match(schedule.payload.schedule.params.note, /api_key=\[redacted\]/)
+  assert.doesNotMatch(JSON.stringify(schedule), /\/Users\/me\/private\/out\.xlsx|C:\\Users\\alice\\secret\.xlsx|sk-private-token|sk-api-secret/)
+  assert.equal(heartbeat.payload.heartbeat.health, 'stale')
+  assert.equal(heartbeat.payload.websocket_url, undefined)
+})
+
+test('explore review events preserve public review fields safely', () => {
+  const event = normalizeAgentEventForRenderer({
+    type: 'explore_choice_required',
+    payload: {
+      review_id: 'review-1',
+      target_summary: '新后台导出页面',
+      site_summary: '列表页支持筛选',
+      observed_constraints: ['需要登录', '接口结果在 /Users/me/private/cache.json'],
+      proposed_params: {
+        date_range: '近7日',
+        output_path: '/Users/me/private/export.xlsx',
+      },
+      risks: ['token=sk-private-token'],
+      test_evidence: ['browser.observe ok'],
+      choices: ['one_off', 'solidify'],
+      solidify_available: true,
+      next_tool: 'author.draft_adapter',
+      artifact_ref: 'artifact-public-ref',
+      valid: true,
+      local_path: '/Users/me/private',
+    },
+  })
+
+  assert.equal(event.type, 'explore_choice_required')
+  assert.equal(event.payload.review_id, 'review-1')
+  assert.deepEqual(event.payload.choices, ['one_off', 'solidify'])
+  assert.equal(event.payload.solidify_available, true)
+  assert.equal(event.payload.local_path, undefined)
+  assert.match(event.payload.observed_constraints[1], /\[workspace\]/)
+  assert.equal(event.payload.proposed_params.output_path, undefined)
+  assert.equal(event.payload.proposed_params.date_range, '近7日')
+  assert.match(event.payload.risks[0], /token=\[redacted\]/)
+  assert.doesNotMatch(JSON.stringify(event), /\/Users\/me\/private|sk-private-token/)
 })
 
 test('message delta events preserve public stream fields while dropping worker token', () => {

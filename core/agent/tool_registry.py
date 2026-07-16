@@ -38,6 +38,18 @@ EXPECTED_SHELL_IDS = (
     "shell.kill",
     "shell.task_output",
 )
+EXPECTED_MEMORY_IDS = (
+    "memory.remember",
+    "memory.search",
+    "memory.forget",
+)
+EXPECTED_SCHEDULE_IDS = (
+    "schedules.list",
+    "schedules.create",
+    "schedules.run_now",
+    "schedules.review",
+    "heartbeat.check",
+)
 
 # Product modes: auto/ask/manual are *approval preferences* (same tool surface).
 # Legacy Spec labels 执行/编写 still accepted for tests and older sessions.
@@ -84,6 +96,8 @@ def canonical_id_for_wire(wire_name: str) -> str:
         EXPECTED_WORKSPACE_READ_IDS,
         EXPECTED_WORKSPACE_WRITE_IDS,
         EXPECTED_SHELL_IDS,
+        EXPECTED_MEMORY_IDS,
+        EXPECTED_SCHEDULE_IDS,
     ):
         for canonical_id in ids:
             if wire_name_for(canonical_id) == wire:
@@ -125,6 +139,13 @@ def build_tool_specs(mode: str, development_zone: bool = False, trust_profile: d
         for shell_id in EXPECTED_SHELL_IDS:
             if shell_id not in ids:
                 ids.append(shell_id)
+    if trust_mode in {"developer_workspace", "trusted_project"}:
+        for memory_id in EXPECTED_MEMORY_IDS:
+            if memory_id not in ids:
+                ids.append(memory_id)
+        for schedule_id in EXPECTED_SCHEDULE_IDS:
+            if schedule_id not in ids:
+                ids.append(schedule_id)
     return [ToolSpec(canonical_id=item, wire_name=wire_name_for(item)) for item in ids]
 
 
@@ -136,4 +157,6 @@ def execution_tool_ids() -> set[str]:
         + EXPECTED_WORKSPACE_READ_IDS
         + EXPECTED_WORKSPACE_WRITE_IDS
         + EXPECTED_SHELL_IDS
+        + EXPECTED_MEMORY_IDS
+        + EXPECTED_SCHEDULE_IDS
     )

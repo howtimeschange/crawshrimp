@@ -81,6 +81,92 @@ class AgentTrustTests(unittest.TestCase):
         self.assertEqual(decided["scope"], "session")
         self.assertEqual(grant["permission_id"], request["permission_id"])
 
+    def test_allow_once_permission_is_consumed_once_across_retry_tool_call_ids(self):
+        request = self.store.create_permission_request({
+            "session_id": self.session["session_id"],
+            "turn_id": self.turn["turn_id"],
+            "tool_call_id": "call-shell-original",
+            "tool_name": "shell.exec",
+            "summary": "Run a single command",
+            "input_hash": "hash-shell-once",
+            "input_summary": {"cmd": "echo once"},
+            "destructive": False,
+        })
+        self.store.decide_permission(request["permission_id"], "allow_once", scope="once")
+
+        first_retry_grant = self.store.find_permission_grant(
+            self.session["session_id"],
+            "shell.exec",
+            "hash-shell-once",
+            tool_call_id="call-shell-retry-1",
+        )
+        second_retry_grant = self.store.find_permission_grant(
+            self.session["session_id"],
+            "shell.exec",
+            "hash-shell-once",
+            tool_call_id="call-shell-retry-2",
+        )
+
+        self.assertEqual(first_retry_grant["permission_id"], request["permission_id"])
+        self.assertEqual(second_retry_grant, None)
+        consumed = self.store.get_permission_request(request["permission_id"])
+        self.assertTrue(consumed["consumed_at"])
+
+    def test_allow_session_permission_is_not_consumed_by_lookup(self):
+        request = self.store.create_permission_request({
+            "session_id": self.session["session_id"],
+            "turn_id": self.turn["turn_id"],
+            "tool_call_id": "call-shell-original",
+            "tool_name": "shell.exec",
+            "summary": "Run repeated command",
+            "input_hash": "hash-shell-session",
+            "input_summary": {"cmd": "echo session"},
+            "destructive": False,
+        })
+        self.store.decide_permission(request["permission_id"], "allow_session", scope="session")
+
+        first_grant = self.store.find_permission_grant(self.session["session_id"], "shell.exec", "hash-shell-session")
+        second_grant = self.store.find_permission_grant(self.session["session_id"], "shell.exec", "hash-shell-session")
+
+        self.assertEqual(first_grant["permission_id"], request["permission_id"])
+        self.assertEqual(second_grant["permission_id"], request["permission_id"])
+        self.assertEqual(self.store.get_permission_request(request["permission_id"])["consumed_at"], "")
+
+    def test_find_permission_denial_is_turn_scoped(self):
+        request = self.store.create_permission_request({
+            "session_id": self.session["session_id"],
+            "turn_id": self.turn["turn_id"],
+            "tool_call_id": "call-shell-denied",
+            "tool_name": "shell.exec",
+            "summary": "Run denied command",
+            "input_hash": "hash-shell-denied",
+            "input_summary": {"cmd": "echo denied"},
+            "destructive": False,
+        })
+        self.store.decide_permission(request["permission_id"], "deny", scope="none")
+        other_turn = self.store.create_turn(
+            self.session["session_id"],
+            "next",
+            "auto",
+            self.session["model_ref"],
+        )
+
+        same_turn_denial = self.store.find_permission_denial(
+            self.session["session_id"],
+            self.turn["turn_id"],
+            "shell.exec",
+            "hash-shell-denied",
+        )
+        other_turn_denial = self.store.find_permission_denial(
+            self.session["session_id"],
+            other_turn["turn_id"],
+            "shell.exec",
+            "hash-shell-denied",
+        )
+
+        self.assertEqual(same_turn_denial["permission_id"], request["permission_id"])
+        self.assertEqual(other_turn_denial, None)
+
     def test_summarize_permission_input_redacts_sensitive_values(self):
         summary = summarize_permission_input({
             "cmd": "echo hello",

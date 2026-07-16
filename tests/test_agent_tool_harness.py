@@ -12,7 +12,7 @@ from core.agent.tool_harness import (
     packaged_skill_catalog,
     public_tool_definitions,
 )
-from core.agent.tool_registry import build_tool_specs
+from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire
 
 
 class AgentToolHarnessTests(unittest.TestCase):
@@ -101,7 +101,20 @@ class AgentToolHarnessTests(unittest.TestCase):
         self.assertIn("workspace_apply_patch", names)
         self.assertIn("workspace_write_file", names)
         self.assertIn("shell_exec", names)
+        self.assertIn("memory_remember", names)
+        self.assertIn("memory_search", names)
+        self.assertIn("schedules_create", names)
+        self.assertIn("schedules_review", names)
+        self.assertIn("heartbeat_check", names)
         self.assertGreater(len(tools), 15)
+
+    def test_developer_workspace_tool_wire_names_round_trip_to_canonical_ids(self):
+        profile = {"mode": "developer_workspace", "shell_policy": "allow_once"}
+        tools = build_tool_specs("auto", development_zone=True, trust_profile=profile)
+
+        for tool in tools:
+            with self.subTest(wire_name=tool.wire_name):
+                self.assertEqual(canonical_id_for_wire(tool.wire_name), tool.canonical_id)
 
     def test_operator_safe_hides_shell_and_write_tools(self):
         profile = {"mode": "operator_safe", "shell_policy": "deny"}
@@ -118,6 +131,9 @@ class AgentToolHarnessTests(unittest.TestCase):
 
         self.assertIn("workspace_read_file", prompt)
         self.assertIn("shell_exec", prompt)
+        self.assertIn("memory_search", prompt)
+        self.assertIn("schedules_create", prompt)
+        self.assertIn("shell_exec(background=true)", prompt)
         self.assertIn("只能通过 Gateway workspace/shell tools", prompt)
         self.assertNotIn("禁止：假装会用 shell/读写文件", prompt)
 

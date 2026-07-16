@@ -334,13 +334,14 @@ _TOOL_HARNESS: dict[str, dict] = {
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600, "default": 120},
                 "output_limit": {"type": "integer", "minimum": 1, "maximum": 200000, "default": 20000},
                 "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                "background": {"type": "boolean", "default": False, "description": "Run long commands in background and poll with shell.task_output."},
             },
             "required": ["cmd"],
             "additionalProperties": False,
         },
     },
     "shell.kill": {
-        "description": "P0 compatibility stub. Background shell kill is introduced in P1.",
+        "description": "Kill a running background shell task started by shell.exec(background=true).",
         "parameters": {
             "type": "object",
             "properties": {"shell_task_id": {"type": "string"}},
@@ -349,11 +350,118 @@ _TOOL_HARNESS: dict[str, dict] = {
         },
     },
     "shell.task_output": {
-        "description": "P0 compatibility stub. Background shell output polling is introduced in P1.",
+        "description": "Poll persisted output and status for a foreground or background shell task.",
         "parameters": {
             "type": "object",
-            "properties": {"shell_task_id": {"type": "string"}},
+            "properties": {
+                "shell_task_id": {"type": "string"},
+                "output_limit": {"type": "integer", "minimum": 1, "maximum": 200000, "default": 20000},
+            },
             "required": ["shell_task_id"],
+            "additionalProperties": False,
+        },
+    },
+    "memory.remember": {
+        "description": "Persist a safe operational memory for this agent session/project after redaction.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string"},
+                "kind": {"type": "string", "default": "note"},
+                "scope": {"type": "string", "default": "project"},
+                "source_ref": {"type": "string", "default": ""},
+                "confidence": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.8},
+                "expires_at": {"type": "string", "default": ""},
+            },
+            "required": ["content"],
+            "additionalProperties": False,
+        },
+    },
+    "memory.search": {
+        "description": "Search durable operational memories relevant to the current user goal.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+                "kind": {"type": "string", "default": ""},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    "memory.forget": {
+        "description": "Soft-delete one operational memory by memory_id.",
+        "parameters": {
+            "type": "object",
+            "properties": {"memory_id": {"type": "string"}},
+            "required": ["memory_id"],
+            "additionalProperties": False,
+        },
+    },
+    "schedules.list": {
+        "description": "List persisted Crawshrimp task schedules through the existing Task Center data store.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "adapter_id": {"type": "string", "default": ""},
+                "task_id": {"type": "string", "default": ""},
+                "enabled": {"type": "boolean"},
+                "keyword": {"type": "string", "default": ""},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "schedules.create": {
+        "description": "Create a persisted Crawshrimp task schedule for a verified adapter/task. Requires permission.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "adapter_id": {"type": "string"},
+                "task_id": {"type": "string"},
+                "title": {"type": "string"},
+                "frequency": {"type": "string", "enum": ["daily", "weekly"]},
+                "time_of_day": {"type": "string", "description": "HH:MM in UTC+8 product time."},
+                "weekday": {"type": "integer", "minimum": 1, "maximum": 7},
+                "params": {"type": "object", "additionalProperties": True},
+                "notify_channel": {"type": "string", "default": "none"},
+            },
+            "required": ["adapter_id", "task_id", "title", "frequency", "time_of_day"],
+            "additionalProperties": False,
+        },
+    },
+    "schedules.run_now": {
+        "description": "Run one persisted schedule immediately using the backend's existing task schedule runner. Requires permission.",
+        "parameters": {
+            "type": "object",
+            "properties": {"schedule_uid": {"type": "string"}},
+            "required": ["schedule_uid"],
+            "additionalProperties": False,
+        },
+    },
+    "schedules.review": {
+        "description": "Review schedule health, latest run, heartbeat age, and recommended next action.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "schedule_uid": {"type": "string"},
+                "stale_after_seconds": {"type": "integer", "minimum": 1, "maximum": 86400, "default": 900},
+            },
+            "required": ["schedule_uid"],
+            "additionalProperties": False,
+        },
+    },
+    "heartbeat.check": {
+        "description": "Check task run heartbeat freshness using existing task_runs.last_seen_at.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "run_id": {"type": "string", "default": ""},
+                "adapter_id": {"type": "string", "default": ""},
+                "task_id": {"type": "string", "default": ""},
+                "stale_after_seconds": {"type": "integer", "minimum": 1, "maximum": 86400, "default": 900},
+            },
             "additionalProperties": False,
         },
     },
@@ -614,6 +722,9 @@ def orchestration_system_prompt(
             "- 可以使用 workspace_read_file/workspace_list_dir/workspace_grep 了解项目。",
             "- 可以使用 workspace_apply_patch/workspace_write_file 修改受信工作区文件。",
             "- 可以使用 shell_exec 执行测试或诊断命令。",
+            "- 长时间命令用 shell_exec(background=true)，再用 shell_task_output 轮询；需要停止时用 shell_kill。",
+            "- 可以使用 memory_search 复用运营记忆；确认值得沉淀时用 memory_remember。",
+            "- 可以使用 schedules_list/schedules_create/schedules_review/heartbeat_check 管理定时抓取；创建和立即运行必须先获得权限。",
             "- 只能通过 Gateway workspace/shell tools 操作文件和命令，不要声称自己直接用了本地 shell。",
             "- 遇到 permission_request 或 denied path 时，解释原因并等待用户决定。",
         ])

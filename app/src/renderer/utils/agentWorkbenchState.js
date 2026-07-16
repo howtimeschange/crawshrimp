@@ -610,7 +610,7 @@ function normalizePermission(payload = {}) {
     state: String(payload.state || payload.decision || 'pending'),
     decision_options: Array.isArray(payload.decision_options)
       ? payload.decision_options.map(String)
-      : ['allow_once', 'allow_session', 'deny'],
+      : ['allow_once', 'allow_session', 'allow_project', 'deny'],
   }
 }
 

@@ -4,17 +4,27 @@
     <h3>{{ permission.tool_name }}</h3>
     <p>{{ permission.summary }}</p>
     <div class="actions" v-if="permission.state === 'pending'">
-      <button type="button" @click="$emit('decide', { permission_id: permission.permission_id, decision: 'allow_once' })">允许一次</button>
-      <button type="button" @click="$emit('decide', { permission_id: permission.permission_id, decision: 'allow_session' })">本会话允许</button>
-      <button type="button" @click="$emit('decide', { permission_id: permission.permission_id, decision: 'deny' })">拒绝</button>
+      <button v-if="decisionOptions.has('allow_once')" type="button" @click="$emit('decide', { permission_id: permission.permission_id, decision: 'allow_once' })">允许一次</button>
+      <button v-if="decisionOptions.has('allow_session')" type="button" @click="$emit('decide', { permission_id: permission.permission_id, decision: 'allow_session' })">本会话允许</button>
+      <button v-if="decisionOptions.has('allow_project')" type="button" @click="$emit('decide', { permission_id: permission.permission_id, decision: 'allow_project' })">本项目允许</button>
+      <button v-if="decisionOptions.has('deny')" type="button" @click="$emit('decide', { permission_id: permission.permission_id, decision: 'deny' })">拒绝</button>
     </div>
     <p v-else class="state">已处理：{{ permission.state }}</p>
   </section>
 </template>
 
 <script setup>
-defineProps({ permission: { type: Object, required: true } })
+import { computed } from 'vue'
+
+const props = defineProps({ permission: { type: Object, required: true } })
 defineEmits(['decide'])
+
+const decisionOptions = computed(() => {
+  const options = Array.isArray(props.permission?.decision_options)
+    ? props.permission.decision_options.map(String)
+    : ['allow_once', 'allow_session', 'allow_project', 'deny']
+  return new Set(options)
+})
 </script>
 
 <style scoped>

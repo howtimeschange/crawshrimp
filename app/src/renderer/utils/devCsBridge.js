@@ -324,6 +324,7 @@ export function createDevCsBridge() {
       cancelTurn: (turnId) => apiCall('POST', `/agent/turns/${encodePathPart(turnId)}/interrupt`, { reason: 'user_cancelled' }),
       listEvents: (turnId, after = 0) => apiCall('GET', `/agent/turns/${encodePathPart(turnId)}/events?after=${Math.max(0, Number(after || 0) || 0)}`),
       decideApproval: (approvalId, decision) => apiCall('POST', `/agent/approvals/${encodePathPart(approvalId)}/decision`, { decision }),
+      decidePermission: (permissionId, decision) => apiCall('POST', `/agent/permissions/${encodePathPart(permissionId)}/decision`, { decision }),
       listProviders: () => apiCall('GET', '/agent/providers'),
       saveProviderConfig: (payload = {}) => apiCall('POST', '/agent/providers', payload || {}),
       saveProviderCredential: (providerId, apiKey) => apiCall('POST', `/agent/providers/${encodePathPart(providerId)}/credentials`, { api_key: apiKey }),

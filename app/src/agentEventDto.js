@@ -1,6 +1,9 @@
 'use strict'
 
 const FORBIDDEN_PUBLIC_KEY_PATTERN = /(^|_)(path|token|secret|nonce)($|_)|api[-_]?key|credential|target_id|runtime_generation|target_generation|browser_generation|websocket|web_socket|browser_ws|cdp/i
+const LOCAL_PATH_VALUE_PATTERN = /(^|[^\w/])\/(?:Users|home|private|var|tmp|Volumes|opt|etc|Library)(?:\/[^\s,;}"']+)*/gi
+const WINDOWS_PATH_VALUE_PATTERN = /(^|[^\w])(?:[A-Za-z]:\\[^\s,;}"']+)/g
+const SECRET_VALUE_PATTERN = /((?:token|api[-_]?key|authorization|password|secret)\s*[:=]\s*)([^\s,;}"']+)/gi
 const POLLUTION_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
 const KNOWN_EVENT_TYPES = new Set([
   'message_delta',
@@ -21,6 +24,23 @@ const KNOWN_EVENT_TYPES = new Set([
   'binding_status',
   'browser_workspace_request',
   'result_files',
+  'analysis_source',
+  'explore_started',
+  'explore_findings',
+  'explore_choice_required',
+  'explore_choice_resolved',
+  'explore_one_off_completed',
+  'explore_adapter_drafted',
+  'explore_adapter_validated',
+  'explore_installed',
+  'permission_request',
+  'permission_decided',
+  'shell_task',
+  'workspace_diff',
+  'memory_search',
+  'memory_updated',
+  'schedule_review',
+  'heartbeat_status',
 ])
 const PUBLIC_EVENT_KEYS = new Set([
   'event_id',
@@ -92,6 +112,52 @@ const PUBLIC_PAYLOAD_KEYS = new Set([
   'summary',
   'arguments',
   'code',
+  'permission_id',
+  'decision_options',
+  'shell_task_id',
+  'exit_code',
+  'cwd',
+  'output',
+  'checkpoint_id',
+  'diff_stat',
+  'lines_added',
+  'lines_removed',
+  'review_id',
+  'choice',
+  'choices',
+  'solidify_available',
+  'target_summary',
+  'site_summary',
+  'observed_constraints',
+  'proposed_params',
+  'risks',
+  'test_evidence',
+  'next_tool',
+  'artifact_ref',
+  'valid',
+  'analysis_context',
+  'memory_id',
+  'memories',
+  'score',
+  'scope',
+  'source_ref',
+  'confidence',
+  'expires_at',
+  'deleted_at',
+  'schedule_uid',
+  'schedule',
+  'schedules',
+  'registered',
+  'last_run',
+  'heartbeat',
+  'health',
+  'heartbeat_age_seconds',
+  'recommendation',
+  'last_seen_at',
+  'run_id',
+  'frequency',
+  'time_of_day',
+  'weekday',
 ])
 const PUBLIC_APPROVAL_PAYLOAD_KEYS = new Set([
   'approval_id',
@@ -165,6 +231,14 @@ function isPlainObject(value) {
   return proto === Object.prototype || proto === null
 }
 
+function sanitizePublicString(value) {
+  return String(value || '')
+    .replace(LOCAL_PATH_VALUE_PATTERN, (match, prefix = '') => `${prefix}[workspace]`)
+    .replace(WINDOWS_PATH_VALUE_PATTERN, (match, prefix = '') => `${prefix}[workspace]`)
+    .replace(SECRET_VALUE_PATTERN, '$1[redacted]')
+    .replace(/\bsk-[A-Za-z0-9_-]+\b/g, '[redacted]')
+}
+
 function isSafeRelativeAdapterFile(value) {
   if (typeof value !== 'string') return false
   const candidate = value.trim()
@@ -179,6 +253,23 @@ function isSafeRelativeAdapterFile(value) {
   return segments.every(segment => segment && segment !== '.' && segment !== '..')
 }
 
+function isSafeRelativeWorkspacePath(value) {
+  if (typeof value !== 'string') return false
+  const candidate = value.trim()
+  if (!candidate || candidate.length > 500) return false
+  if (/[\u0000-\u001f\u007f]/.test(candidate)) return false
+  if (candidate.startsWith('/') || candidate.startsWith('~') || candidate.startsWith('\\')) return false
+  if (candidate.includes('\\') || candidate.includes('//')) return false
+  if (/^[A-Za-z]:/.test(candidate)) return false
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(candidate)) return false
+  const deniedSegments = new Set(['.ssh', 'id_rsa', 'cookies', 'login data', 'keychain'])
+  return candidate.split('/').every((segment) => {
+    if (!segment || segment === '.' || segment === '..') return false
+    const lowered = segment.toLowerCase()
+    return !lowered.startsWith('.env') && !deniedSegments.has(lowered)
+  })
+}
+
 function sanitizeAdapterFiles(value) {
   if (!Array.isArray(value)) return undefined
   const files = value
@@ -191,7 +282,8 @@ function sanitizeAdapterFiles(value) {
 function toCloneSafeValue(value, seen = new WeakSet(), options = {}) {
   if (value === null) return null
   const type = typeof value
-  if (type === 'string' || type === 'number' || type === 'boolean') {
+  if (type === 'string') return sanitizePublicString(value)
+  if (type === 'number' || type === 'boolean') {
     if (type === 'number' && !Number.isFinite(value)) return null
     return value
   }
@@ -308,6 +400,23 @@ function sanitizeResultFiles(value) {
   return files.length ? files : undefined
 }
 
+function sanitizeWorkspaceDiffFiles(value) {
+  if (!Array.isArray(value)) return undefined
+  const files = []
+  for (const item of value.slice(0, 50)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const filePath = String(item.path || '').trim()
+    if (!isSafeRelativeWorkspacePath(filePath)) continue
+    files.push({
+      path: filePath,
+      operation: String(item.operation || '').slice(0, 40),
+      lines_added: Math.max(0, Number(item.lines_added || 0) || 0),
+      lines_removed: Math.max(0, Number(item.lines_removed || 0) || 0),
+    })
+  }
+  return files.length ? files : undefined
+}
+
 function sanitizeParamsSummary(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
   const result = {}
@@ -316,7 +425,8 @@ function sanitizeParamsSummary(value) {
     const raw = value[key]
     if (raw === null || typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') {
       const text = raw === null ? '' : String(raw)
-      result[key] = text.length > 240 ? `${text.slice(0, 237)}...` : text
+      const sanitized = sanitizePublicString(text)
+      result[key] = sanitized.length > 240 ? `${sanitized.slice(0, 237)}...` : sanitized
     } else if (Array.isArray(raw)) {
       result[key] = `[列表 ${raw.length} 项]`
     } else if (typeof raw === 'object') {
@@ -341,6 +451,13 @@ function normalizePayloadForRenderer(type, payload = {}) {
     const picked = pickPublicKeys(safePayload, PUBLIC_PAYLOAD_KEYS)
     const files = sanitizeResultFiles(safePayload.files)
     if (files) picked.files = files
+    return picked
+  }
+  if (eventType === 'workspace_diff') {
+    const picked = pickPublicKeys(safePayload, PUBLIC_PAYLOAD_KEYS)
+    const files = sanitizeWorkspaceDiffFiles(safePayload.files)
+    if (files) picked.files = files
+    else delete picked.files
     return picked
   }
   if (eventType === 'run_failed') {

@@ -227,6 +227,10 @@ class AgentWorkerApiTests(unittest.TestCase):
 
             self.assertIn("workspace_read_file", tool_names)
             self.assertIn("shell_exec", tool_names)
+            self.assertIn("memory_search", tool_names)
+            self.assertIn("persona", bootstrap)
+            self.assertIn("soul_policy", bootstrap)
+            self.assertIn("memories", bootstrap)
             self.assertGreater(len(bootstrap["tools"]), 15)
         finally:
             service.close()
@@ -238,12 +242,29 @@ class AgentWorkerApiTests(unittest.TestCase):
             session = service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
             store.upsert_trust_profile(session["session_id"], default_trust_profile("developer_workspace", self.root))
             turn = service.create_turn(session["session_id"], "write file", "auto", session["model_ref"])
+            args = {"path": "notes.txt", "content": "hello\n", "overwrite": False}
+
+            with self.assertRaises(PermissionError):
+                asyncio.run(service.execute_tool(
+                    turn["turn_id"],
+                    "call-write-request",
+                    "workspace_write_file",
+                    args,
+                    "idem-write-request",
+                ))
+            permission_id = next(
+                event["payload"]["permission_id"]
+                for event in store.list_events(turn["turn_id"], 0)
+                if event["type"] == "permission_request"
+            )
+            self.assertTrue(store.get_permission_request(permission_id)["destructive"])
+            service.decide_permission(permission_id, "allow_session")
 
             result = asyncio.run(service.execute_tool(
                 turn["turn_id"],
                 "call-write",
                 "workspace_write_file",
-                {"path": "notes.txt", "content": "hello\n", "overwrite": False},
+                args,
                 "idem-write",
             ))
             events = store.list_events(turn["turn_id"], 0)
@@ -252,6 +273,124 @@ class AgentWorkerApiTests(unittest.TestCase):
             self.assertTrue(any(event["type"] == "workspace_diff" for event in events))
         finally:
             service.close()
+
+    def test_execute_memory_tools_records_safe_memory_events(self):
+        store = AgentStore(self.root / "agent-runtime-memory.db")
+        service = AgentService(store, data_root=self.root, resolver=deterministic_provider_resolver, development_zone=True)
+        try:
+            session = service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+            store.upsert_trust_profile(session["session_id"], default_trust_profile("developer_workspace", self.root))
+            turn = service.create_turn(session["session_id"], "remember semir export", "auto", session["model_ref"])
+
+            remembered = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-memory-remember",
+                "memory_remember",
+                {"content": f"森马导出使用 semir-cloud-drive，路径 {self.root}/secret", "kind": "workflow"},
+                "idem-memory-remember",
+            ))
+            searched = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-memory-search",
+                "memory_search",
+                {"query": "森马 semir-cloud-drive", "limit": 5},
+                "idem-memory-search",
+            ))
+            events = store.list_events(turn["turn_id"], 0)
+
+            self.assertEqual(remembered["status"], "completed")
+            self.assertTrue(searched["output"]["memories"])
+            self.assertNotIn(str(self.root), str(searched))
+            self.assertIn("memory_updated", [event["type"] for event in events])
+            self.assertIn("memory_search", [event["type"] for event in events])
+        finally:
+            service.close()
+
+    def test_execute_schedule_tools_require_permission_and_emit_review(self):
+        store = AgentStore(self.root / "agent-runtime-schedules.db")
+        service = AgentService(store, data_root=self.root, resolver=deterministic_provider_resolver, development_zone=True)
+        try:
+            session = service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+            store.upsert_trust_profile(session["session_id"], default_trust_profile("developer_workspace", self.root))
+            turn = service.create_turn(session["session_id"], "schedule semir export", "auto", session["model_ref"])
+            args = {
+                "adapter_id": "semir-cloud-drive",
+                "task_id": "batch_image_download",
+                "title": "每日森马云盘导出",
+                "frequency": "daily",
+                "time_of_day": "09:30",
+                "params": {"output_dir": str(self.root / "private-export"), "style_code": "208326102205"},
+            }
+
+            with self.assertRaises(PermissionError):
+                asyncio.run(service.execute_tool(
+                    turn["turn_id"],
+                    "call-schedule-create-request",
+                    "schedules_create",
+                    args,
+                    "idem-schedule-create-request",
+                ))
+            permission_id = next(
+                event["payload"]["permission_id"]
+                for event in store.list_events(turn["turn_id"], 0)
+                if event["type"] == "permission_request"
+            )
+            self.assertTrue(store.get_permission_request(permission_id)["destructive"])
+            service.decide_permission(permission_id, "allow_session")
+
+            created = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-schedule-create",
+                "schedules_create",
+                args,
+                "idem-schedule-create",
+            ))
+            reviewed = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-schedule-review",
+                "schedules_review",
+                {"schedule_uid": created["output"]["schedule"]["schedule_uid"]},
+                "idem-schedule-review",
+            ))
+            heartbeat = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-heartbeat",
+                "heartbeat_check",
+                {"adapter_id": "semir-cloud-drive", "task_id": "batch_image_download"},
+                "idem-heartbeat",
+            ))
+            events = store.list_events(turn["turn_id"], 0)
+
+            self.assertEqual(created["status"], "completed")
+            self.assertEqual(reviewed["output"]["health"], "never_run")
+            self.assertEqual(heartbeat["output"]["heartbeat"]["health"], "never_run")
+            self.assertIn("schedule_review", [event["type"] for event in events])
+            self.assertIn("heartbeat_status", [event["type"] for event in events])
+            self.assertNotIn(str(self.root / "private-export"), str(created))
+        finally:
+            service.close()
+
+    def test_permission_decision_route_publishes_permission_decided_event(self):
+        request = self.service.request_permission(
+            self.session["session_id"],
+            self.turn["turn_id"],
+            "call-shell",
+            "shell.exec",
+            {"cmd": "python -m unittest"},
+            summary="Run tests",
+        )
+
+        status, body = self._api_request(
+            "POST",
+            f"/agent/permissions/{request['permission_id']}/decision",
+            {"decision": "allow_session"},
+        )
+        public_events = public_agent_event(self.store.list_events(self.turn["turn_id"], 0)[-1])
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body["decision"], "allow_session")
+        self.assertEqual(public_events["type"], "permission_decided")
+        self.assertEqual(public_events["payload"]["permission_id"], request["permission_id"])
 
     def test_worker_scoped_approval_route_rejects_cross_turn_token(self):
         pending = self._create_pending_prepared_intent(state="awaiting_approval")
@@ -755,6 +894,71 @@ class AgentWorkerApiTests(unittest.TestCase):
             },
         })
         self.assertNotIn("takeover_reason", invalid["payload"])
+
+    def test_public_workspace_diff_allows_generic_workspace_paths_safely(self):
+        public_event = public_agent_event({
+            "event_id": "evt-workspace-diff-files-public",
+            "type": "workspace_diff",
+            "payload": {
+                "checkpoint_id": "wcp-public",
+                "summary": "workspace changed",
+                "files": [
+                    {"path": "app/src/main.js", "operation": "patched", "lines_added": 2, "lines_removed": 1},
+                    {"path": ".github/workflows/ci.yml", "operation": "created", "lines_added": 8, "lines_removed": 0},
+                    {"path": "docs.v1/spec.md", "operation": "updated", "lines_added": 1, "lines_removed": 1},
+                    {"path": "/Users/xingyicheng/private.js", "operation": "patched"},
+                    {"path": "../secret.js", "operation": "patched"},
+                    {"path": "scripts/../secret.js", "operation": "patched"},
+                    {"path": "~/.ssh/config", "operation": "patched"},
+                    {"path": ".env", "operation": "patched"},
+                    {"path": "safe/.env.local", "operation": "patched"},
+                    {"path": "https://example.test/app.js", "operation": "patched"},
+                    {"path": "C:\\private\\app.js", "operation": "patched"},
+                ],
+            },
+        })
+
+        self.assertEqual(public_event["payload"]["files"], [
+            {"path": "app/src/main.js", "operation": "patched", "lines_added": 2, "lines_removed": 1},
+            {"path": ".github/workflows/ci.yml", "operation": "created", "lines_added": 8, "lines_removed": 0},
+            {"path": "docs.v1/spec.md", "operation": "updated", "lines_added": 1, "lines_removed": 1},
+        ])
+        serialized_public = json.dumps(public_event, ensure_ascii=False)
+        for forbidden in (
+            "/Users/xingyicheng/private.js",
+            "../secret.js",
+            "scripts/../secret.js",
+            "~/.ssh/config",
+            ".env",
+            "safe/.env.local",
+            "https://example.test/app.js",
+            "C:\\private\\app.js",
+        ):
+            self.assertNotIn(forbidden, serialized_public)
+
+    def test_public_agent_event_redacts_sensitive_string_values(self):
+        public_event = public_agent_event({
+            "event_id": "evt-string-redaction",
+            "type": "schedule_review",
+            "payload": {
+                "message": "导出位于 /Users/xingyicheng/private/out.xlsx token=sk-private-token",
+                "schedule": {
+                    "schedule_uid": "sched-1",
+                    "params": {
+                        "note": "Windows path C:\\Users\\alice\\secret.xlsx and api_key=sk-api-secret",
+                    },
+                },
+            },
+        })
+
+        serialized_public = json.dumps(public_event, ensure_ascii=False)
+        self.assertIn("[workspace]", serialized_public)
+        self.assertIn("token=[redacted]", serialized_public)
+        self.assertIn("api_key=[redacted]", serialized_public)
+        self.assertNotIn("/Users/xingyicheng/private/out.xlsx", serialized_public)
+        self.assertNotIn("C:\\Users\\alice\\secret.xlsx", serialized_public)
+        self.assertNotIn("sk-private-token", serialized_public)
+        self.assertNotIn("sk-api-secret", serialized_public)
 
     def test_worker_token_cannot_call_public_agent_api_and_api_token_cannot_call_worker_api(self):
         token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]
