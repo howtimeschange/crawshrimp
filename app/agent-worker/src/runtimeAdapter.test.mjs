@@ -152,6 +152,39 @@ test('runtime passes safe attachment metadata and inspect helper but no generic 
   assert.equal(toolEvents.includes('capability_match'), true)
 })
 
+test('runtime accepts Gateway-provided workspace and shell tool names', async () => {
+  const seen = []
+  const provider = {
+    async *stream({ toolResults }) {
+      if (toolResults.length) {
+        yield { type: 'done' }
+        return
+      }
+      yield { type: 'tool_call', id: 'call-ws', name: 'workspace_read_file', arguments: { path: 'README.md' } }
+    },
+  }
+  const gateway = {
+    emit: async (event) => seen.push(event.type),
+    callTool: async (call) => ({ output: { path: call.arguments.path, text: 'ok' } }),
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-1',
+      provider: { id: 'faux-test', model: 'faux' },
+      credentials: [],
+      tools: [{ name: 'workspace_read_file', description: 'Read', parameters: { type: 'object' } }],
+    },
+    provider,
+    gateway,
+  })
+
+  const result = await runtime.startTurn({ turnId: 'turn-1', messages: [{ role: 'user', content: 'read file' }] })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(seen.includes('tool_call'), true)
+  assert.equal(seen.includes('tool_result'), true)
+})
+
 test('runtime materializes supplied attachments once into provider user content blocks across tool rounds', async () => {
   const providerMessages = []
   let inspectCount = 0

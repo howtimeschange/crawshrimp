@@ -17,6 +17,7 @@ from core.agent.tool_registry import build_tool_specs
 
 class AgentToolHarnessTests(unittest.TestCase):
     PRODUCT_SKILL_NAMES = {
+        "general-agent-skill",
         "crawshrimp-probe-skill",
         "web-automation-skill",
         "crawshrimp-adapter-skill",
@@ -88,8 +89,37 @@ class AgentToolHarnessTests(unittest.TestCase):
         names = {tool["name"] for tool in tools}
         self.assertIn("author_draft_adapter", names)
         self.assertIn("author_install_adapter", names)
-        self.assertLessEqual(len(tools), 15)
-        self.assertEqual(len(build_tool_specs("auto", development_zone=True)), 15)
+        self.assertGreaterEqual(len(tools), 15)
+        self.assertEqual(len(build_tool_specs("auto", development_zone=True)), len(tools))
+
+    def test_developer_workspace_exposes_workspace_and_shell_tools(self):
+        profile = {"mode": "developer_workspace", "shell_policy": "allow_once"}
+        tools = public_tool_definitions("auto", development_zone=True, trust_profile=profile)
+        names = {tool["name"] for tool in tools}
+
+        self.assertIn("workspace_read_file", names)
+        self.assertIn("workspace_apply_patch", names)
+        self.assertIn("workspace_write_file", names)
+        self.assertIn("shell_exec", names)
+        self.assertGreater(len(tools), 15)
+
+    def test_operator_safe_hides_shell_and_write_tools(self):
+        profile = {"mode": "operator_safe", "shell_policy": "deny"}
+        tools = public_tool_definitions("auto", development_zone=False, trust_profile=profile)
+        names = {tool["name"] for tool in tools}
+
+        self.assertNotIn("shell_exec", names)
+        self.assertNotIn("workspace_write_file", names)
+        self.assertIn("scripts_search", names)
+
+    def test_orchestration_prompt_allows_gateway_shell_not_fake_shell(self):
+        profile = {"mode": "developer_workspace", "shell_policy": "allow_once"}
+        prompt = orchestration_system_prompt("auto", include_catalog=True, trust_profile=profile)
+
+        self.assertIn("workspace_read_file", prompt)
+        self.assertIn("shell_exec", prompt)
+        self.assertIn("只能通过 Gateway workspace/shell tools", prompt)
+        self.assertNotIn("禁止：假装会用 shell/读写文件", prompt)
 
 
 if __name__ == "__main__":

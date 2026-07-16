@@ -11,16 +11,8 @@ import {
 } from './orchestrationState.mjs'
 
 const FORBIDDEN_TOOL_NAMES = new Set([
-  'shell',
   'sh',
-  'bash',
   'powershell',
-  'read',
-  'write',
-  'edit',
-  'read_file',
-  'write_file',
-  'edit_file',
   'read-file',
   'write-file',
   'edit-file',
@@ -51,6 +43,11 @@ function validateToolName(name) {
   if (raw !== canonical || !/^[a-z][a-z0-9_]{0,127}$/.test(raw)) {
     throw new Error(`Invalid tool name: ${name}`)
   }
+}
+
+function isToolAllowedByBootstrap(name, tools = []) {
+  const wanted = String(name || '')
+  return (Array.isArray(tools) ? tools : []).some(tool => String(tool?.name || '') === wanted)
 }
 
 function isAbortError(error) {
@@ -527,7 +524,6 @@ export function adaptProviderPayload(provider, payload) {
 
 export function validateBootstrap(input = {}) {
   const tools = Array.isArray(input.tools) ? input.tools : []
-  if (tools.length > 15) throw new Error('Bootstrap has too many tools')
   for (const tool of tools) {
     if (!tool?.name) throw new Error('Bootstrap tool name is required')
     validateToolName(tool.name)
@@ -658,8 +654,8 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       }, { signal: controller.signal })
     }
     const runGatewayTool = async (name, args = {}) => {
-      if (!suppliedToolNames.has(name)) {
-        throw new Error(`Tool was not supplied by Gateway: ${name}`)
+      if (!isToolAllowedByBootstrap(name, safeBootstrap.tools)) {
+        throw new Error(`Tool not in Gateway bootstrap: ${name}`)
       }
       if (orchestration.toolRounds >= TOOL_ROUND_LIMIT) {
         return { limited: true }
@@ -968,8 +964,8 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           const toolCall = normalizeToolCallEvent(event)
           if (!toolCall) continue
           sawToolCall = true
-          if (!suppliedToolNames.has(toolCall.name)) {
-            throw new Error(`Tool was not supplied by Gateway: ${toolCall.name}`)
+          if (!isToolAllowedByBootstrap(toolCall.name, safeBootstrap.tools)) {
+            throw new Error(`Tool not in Gateway bootstrap: ${toolCall.name}`)
           }
           if (orchestration.toolRounds >= TOOL_ROUND_LIMIT) {
             return { turnId, status: 'tool_round_limit', toolRounds: orchestration.toolRounds }

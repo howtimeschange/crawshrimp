@@ -23,6 +23,21 @@ EXPECTED_C3_IDS = (
     "author.validate_adapter",
     "author.install_adapter",
 )
+EXPECTED_WORKSPACE_READ_IDS = (
+    "workspace.read_file",
+    "workspace.list_dir",
+    "workspace.grep",
+    "workspace.diff",
+)
+EXPECTED_WORKSPACE_WRITE_IDS = (
+    "workspace.apply_patch",
+    "workspace.write_file",
+)
+EXPECTED_SHELL_IDS = (
+    "shell.exec",
+    "shell.kill",
+    "shell.task_output",
+)
 
 # Product modes: auto/ask/manual are *approval preferences* (same tool surface).
 # Legacy Spec labels 执行/编写 still accepted for tests and older sessions.
@@ -31,7 +46,7 @@ LEGACY_EXECUTION_MODES = ("执行", "编写")
 
 # Default orchestration pack: scripts + observe (C1+C2). C3 author only when
 # development_zone is enabled (product 探查/编写 path). chrome.health is dropped
-# when author tools are added so the MVP cap of 15 tools is preserved.
+# when author tools are added to keep the default product surface compact.
 ORCHESTRATION_TOOL_IDS = EXPECTED_C1_IDS + EXPECTED_C2_IDS
 # Redundant with chrome.ensure_open; free a slot for C3 author tools.
 _AUTHOR_ZONE_DROP_IDS = frozenset({"chrome.health"})
@@ -63,7 +78,13 @@ def wire_name_for(canonical_id: str) -> str:
 
 def canonical_id_for_wire(wire_name: str) -> str:
     wire = str(wire_name or "")
-    for ids in (*TOOL_MODES.values(), EXPECTED_C3_IDS):
+    for ids in (
+        *TOOL_MODES.values(),
+        EXPECTED_C3_IDS,
+        EXPECTED_WORKSPACE_READ_IDS,
+        EXPECTED_WORKSPACE_WRITE_IDS,
+        EXPECTED_SHELL_IDS,
+    ):
         for canonical_id in ids:
             if wire_name_for(canonical_id) == wire:
                 return canonical_id
@@ -82,7 +103,7 @@ def is_approval_preference_mode(mode: str) -> bool:
     return normalize_session_mode(mode) in APPROVAL_PREFERENCE_MODES
 
 
-def build_tool_specs(mode: str, development_zone: bool = False) -> list[ToolSpec]:
+def build_tool_specs(mode: str, development_zone: bool = False, trust_profile: dict | None = None) -> list[ToolSpec]:
     normalized = normalize_session_mode(mode)
     ids = list(TOOL_MODES.get(normalized, ORCHESTRATION_TOOL_IDS))
     # Author pack (draft/validate/install) when development zone is on —
@@ -93,10 +114,26 @@ def build_tool_specs(mode: str, development_zone: bool = False) -> list[ToolSpec
         for author_id in EXPECTED_C3_IDS:
             if author_id not in ids:
                 ids.append(author_id)
-    if len(ids) > 15:
-        raise ValueError("agent MVP tool registry cannot exceed 15 tools")
+    profile = trust_profile if isinstance(trust_profile, dict) else {}
+    trust_mode = str(profile.get("mode") or "").strip()
+    if trust_mode in {"developer_workspace", "trusted_project"}:
+        for workspace_id in EXPECTED_WORKSPACE_READ_IDS + EXPECTED_WORKSPACE_WRITE_IDS:
+            if workspace_id not in ids:
+                ids.append(workspace_id)
+    shell_policy = str(profile.get("shell_policy") or "deny").strip()
+    if shell_policy and shell_policy != "deny":
+        for shell_id in EXPECTED_SHELL_IDS:
+            if shell_id not in ids:
+                ids.append(shell_id)
     return [ToolSpec(canonical_id=item, wire_name=wire_name_for(item)) for item in ids]
 
 
 def execution_tool_ids() -> set[str]:
-    return set(EXPECTED_C1_IDS + EXPECTED_C2_IDS + EXPECTED_C3_IDS)
+    return set(
+        EXPECTED_C1_IDS
+        + EXPECTED_C2_IDS
+        + EXPECTED_C3_IDS
+        + EXPECTED_WORKSPACE_READ_IDS
+        + EXPECTED_WORKSPACE_WRITE_IDS
+        + EXPECTED_SHELL_IDS
+    )

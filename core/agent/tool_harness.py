@@ -1,6 +1,6 @@
 """Agent tool harness: rich schemas + orchestration teaching for Pi Worker.
 
-Tools stay a thin Crawshrimp Gateway surface (≤15). Script discovery is via
+Tools stay a thin Crawshrimp Gateway surface. Script discovery is via
 scripts.search over the full adapter catalog — no per-script tool registration.
 """
 
@@ -16,6 +16,7 @@ from core.agent.tool_registry import ToolSpec, build_tool_specs, wire_name_for
 logger = logging.getLogger(__name__)
 
 PRODUCT_SKILL_NAMES = (
+    "general-agent-skill",
     "crawshrimp-probe-skill",
     "web-automation-skill",
     "crawshrimp-adapter-skill",
@@ -247,6 +248,115 @@ _TOOL_HARNESS: dict[str, dict] = {
             "additionalProperties": False,
         },
     },
+    "workspace.read_file": {
+        "description": "Read a UTF-8 text file from the trusted workspace through Gateway path policy.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Workspace-relative file path."},
+                "max_bytes": {"type": "integer", "minimum": 1, "maximum": 262144, "default": 65536},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    "workspace.list_dir": {
+        "description": "List files/directories under the trusted workspace through Gateway path policy.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "default": ".", "description": "Workspace-relative directory path."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 200},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "workspace.grep": {
+        "description": "Search text in workspace files using a bounded Gateway grep.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Regular expression pattern."},
+                "path": {"type": "string", "default": ".", "description": "Workspace-relative file or directory."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100},
+            },
+            "required": ["pattern"],
+            "additionalProperties": False,
+        },
+    },
+    "workspace.apply_patch": {
+        "description": "Apply explicit old/new replacements to trusted workspace files with checkpoint recording.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "old": {"type": "string"},
+                            "new": {"type": "string"},
+                        },
+                        "required": ["path", "old", "new"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["edits"],
+            "additionalProperties": False,
+        },
+    },
+    "workspace.write_file": {
+        "description": "Create or overwrite a trusted workspace text file after Gateway permission checks.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "overwrite": {"type": "boolean", "default": False},
+            },
+            "required": ["path", "content"],
+            "additionalProperties": False,
+        },
+    },
+    "workspace.diff": {
+        "description": "Return the latest recorded workspace checkpoint/diff summary for the session.",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    "shell.exec": {
+        "description": "Run a foreground diagnostic/test command through Gateway shell policy and audit.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "cmd": {"type": "string", "description": "Command to execute."},
+                "cwd": {"type": "string", "default": ".", "description": "Workspace-relative working directory."},
+                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600, "default": 120},
+                "output_limit": {"type": "integer", "minimum": 1, "maximum": 200000, "default": 20000},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}},
+            },
+            "required": ["cmd"],
+            "additionalProperties": False,
+        },
+    },
+    "shell.kill": {
+        "description": "P0 compatibility stub. Background shell kill is introduced in P1.",
+        "parameters": {
+            "type": "object",
+            "properties": {"shell_task_id": {"type": "string"}},
+            "required": ["shell_task_id"],
+            "additionalProperties": False,
+        },
+    },
+    "shell.task_output": {
+        "description": "P0 compatibility stub. Background shell output polling is introduced in P1.",
+        "parameters": {
+            "type": "object",
+            "properties": {"shell_task_id": {"type": "string"}},
+            "required": ["shell_task_id"],
+            "additionalProperties": False,
+        },
+    },
 }
 
 
@@ -259,10 +369,10 @@ def harness_for_tool(canonical_id: str) -> dict:
     }
 
 
-def public_tool_definitions(mode: str, development_zone: bool = False) -> list[dict]:
+def public_tool_definitions(mode: str, development_zone: bool = False, trust_profile: dict | None = None) -> list[dict]:
     """Pi-compatible tool list: name + description + JSON Schema parameters."""
     tools: list[dict] = []
-    for tool in build_tool_specs(mode, development_zone=development_zone)[:15]:
+    for tool in build_tool_specs(mode, development_zone=development_zone, trust_profile=trust_profile):
         meta = harness_for_tool(tool.canonical_id)
         tools.append(
             {
@@ -296,7 +406,7 @@ def build_script_catalog_skill(max_adapters: int = 40, max_tasks_per_adapter: in
         "2. scripts_inspect(search_token, adapter_id, task_id) — 取 capability_ref 与 params；",
         "3. scripts_run(capability_ref, params) — 唯一执行入口，可能触发审批；",
         "4. scripts_get_run(run_ref) — 查询进度。",
-        "禁止：假装会用 shell/读写文件；禁止在未 search/inspect 时直接 run。",
+        "禁止：绕过 Gateway 假装直接操作本地文件或命令；禁止在未 search/inspect 时直接 run。",
         "目录摘要：",
     ]
     for adapter_id in sorted(by_adapter.keys())[: max(1, int(max_adapters))]:
@@ -328,11 +438,7 @@ def build_explore_author_skill(max_chars: int = 6000) -> str:
         "探查工具：chrome_ensure_open → chrome_list_tabs → browser_observe → knowledge_search。",
         "禁止建议 shell/open/xdg-open；禁止伪造已执行。",
     ]
-    skill_names = (
-        "crawshrimp-probe-skill",
-        "web-automation-skill",
-        "crawshrimp-adapter-skill",
-    )
+    skill_names = PRODUCT_SKILL_NAMES
     budget = max(800, int(max_chars or 6000))
     used = sum(len(line) + 1 for line in sections)
     for name in skill_names:
@@ -452,7 +558,13 @@ def _skill_excerpt_for_agent(skill_name: str, markdown: str, max_chars: int = 18
     return body[:max_chars]
 
 
-def orchestration_system_prompt(mode: str, *, include_catalog: bool = True, include_explore_skills: bool = True) -> str:
+def orchestration_system_prompt(
+    mode: str,
+    *,
+    include_catalog: bool = True,
+    include_explore_skills: bool = True,
+    trust_profile: dict | None = None,
+) -> str:
     from core.agent.policy import normalize_approval_preference
 
     preference = normalize_approval_preference(mode)
@@ -494,6 +606,17 @@ def orchestration_system_prompt(mode: str, *, include_catalog: bool = True, incl
         "若用户问「你会不会用脚本」，回答你会通过 scripts_search 调用项目内 Adapter，然后立即 search。",
         "成功标准：tools 返回可核对结果（run_ref / result_files / observe 摘要）或明确文字命中列表，而不是空口承诺。",
     ]
+    profile = trust_profile if isinstance(trust_profile, dict) else {}
+    if profile.get("mode") in {"developer_workspace", "trusted_project"}:
+        parts.extend([
+            "",
+            "## 工作区与 shell 规则",
+            "- 可以使用 workspace_read_file/workspace_list_dir/workspace_grep 了解项目。",
+            "- 可以使用 workspace_apply_patch/workspace_write_file 修改受信工作区文件。",
+            "- 可以使用 shell_exec 执行测试或诊断命令。",
+            "- 只能通过 Gateway workspace/shell tools 操作文件和命令，不要声称自己直接用了本地 shell。",
+            "- 遇到 permission_request 或 denied path 时，解释原因并等待用户决定。",
+        ])
     if include_catalog:
         catalog = build_script_catalog_skill()
         if catalog:
