@@ -249,6 +249,44 @@ class AgentStore:
                 CREATE INDEX IF NOT EXISTS idx_agent_approvals_turn
                     ON agent_approvals(turn_id, created_at);
 
+                CREATE TABLE IF NOT EXISTS agent_trust_profiles (
+                    trust_profile_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    mode TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    writable_roots_json TEXT NOT NULL DEFAULT '[]',
+                    denied_paths_json TEXT NOT NULL DEFAULT '[]',
+                    shell_policy TEXT NOT NULL,
+                    network_policy TEXT NOT NULL,
+                    destructive_policy TEXT NOT NULL,
+                    max_runtime_seconds INTEGER NOT NULL DEFAULT 120,
+                    max_output_bytes INTEGER NOT NULL DEFAULT 20000,
+                    checkpoint_policy TEXT NOT NULL DEFAULT 'before_write',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(session_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS agent_permissions (
+                    permission_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    turn_id TEXT NOT NULL REFERENCES agent_turns(turn_id) ON DELETE CASCADE,
+                    tool_call_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    input_hash TEXT NOT NULL,
+                    input_summary_json TEXT NOT NULL DEFAULT '{}',
+                    destructive INTEGER NOT NULL DEFAULT 0,
+                    decision TEXT NOT NULL DEFAULT 'pending',
+                    scope TEXT NOT NULL DEFAULT 'once',
+                    decided_by TEXT NOT NULL DEFAULT '',
+                    expires_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_permissions_lookup
+                    ON agent_permissions(session_id, tool_name, input_hash, decision, scope);
+
                 CREATE TABLE IF NOT EXISTS agent_approval_grants (
                     grant_id TEXT PRIMARY KEY,
                     approval_id TEXT NOT NULL REFERENCES agent_approvals(approval_id) ON DELETE CASCADE,
@@ -1107,6 +1145,158 @@ class AgentStore:
                 (turn_id, int(after_sequence or 0)),
             ).fetchall()
         return [self._event_from_row(row) for row in rows]
+
+    def upsert_trust_profile(self, session_id: str, profile: dict) -> dict:
+        now = _now_iso()
+        trust_profile_id = f"trust-{uuid4().hex}"
+        writable_roots = profile.get("writable_roots") if isinstance(profile.get("writable_roots"), list) else []
+        denied_paths = profile.get("denied_paths") if isinstance(profile.get("denied_paths"), list) else []
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_trust_profiles(
+                    trust_profile_id, session_id, mode, workspace_root, writable_roots_json,
+                    denied_paths_json, shell_policy, network_policy, destructive_policy,
+                    max_runtime_seconds, max_output_bytes, checkpoint_policy,
+                    created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    mode=excluded.mode,
+                    workspace_root=excluded.workspace_root,
+                    writable_roots_json=excluded.writable_roots_json,
+                    denied_paths_json=excluded.denied_paths_json,
+                    shell_policy=excluded.shell_policy,
+                    network_policy=excluded.network_policy,
+                    destructive_policy=excluded.destructive_policy,
+                    max_runtime_seconds=excluded.max_runtime_seconds,
+                    max_output_bytes=excluded.max_output_bytes,
+                    checkpoint_policy=excluded.checkpoint_policy,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    trust_profile_id,
+                    str(session_id or ""),
+                    str(profile.get("mode") or "operator_safe"),
+                    str(profile.get("workspace_root") or ""),
+                    json.dumps(writable_roots, ensure_ascii=False, sort_keys=True),
+                    json.dumps(denied_paths, ensure_ascii=False, sort_keys=True),
+                    str(profile.get("shell_policy") or "deny"),
+                    str(profile.get("network_policy") or "deny"),
+                    str(profile.get("destructive_policy") or "approval_required"),
+                    int(profile.get("max_runtime_seconds") or 120),
+                    int(profile.get("max_output_bytes") or 20000),
+                    str(profile.get("checkpoint_policy") or "before_write"),
+                    now,
+                    now,
+                ),
+            )
+        return self.get_trust_profile(session_id)
+
+    def get_trust_profile(self, session_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_trust_profiles WHERE session_id=?",
+                (str(session_id or ""),),
+            ).fetchone()
+        if row is None:
+            raise KeyError(session_id)
+        return self._trust_profile_from_row(row)
+
+    def create_permission_request(self, ticket: dict) -> dict:
+        permission_id = str(ticket.get("permission_id") or f"perm-{uuid4().hex}")
+        now = _now_iso()
+        input_summary = ticket.get("input_summary") if isinstance(ticket.get("input_summary"), dict) else {}
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_permissions(
+                    permission_id, session_id, turn_id, tool_call_id, tool_name,
+                    summary, input_hash, input_summary_json, destructive, decision,
+                    scope, decided_by, expires_at, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    permission_id,
+                    str(ticket.get("session_id") or ""),
+                    str(ticket.get("turn_id") or ""),
+                    str(ticket.get("tool_call_id") or ""),
+                    str(ticket.get("tool_name") or ""),
+                    str(ticket.get("summary") or ""),
+                    str(ticket.get("input_hash") or ""),
+                    json.dumps(input_summary, ensure_ascii=False, sort_keys=True),
+                    1 if ticket.get("destructive") else 0,
+                    "pending",
+                    str(ticket.get("scope") or "once"),
+                    "",
+                    str(ticket.get("expires_at") or ""),
+                    now,
+                    now,
+                ),
+            )
+        return self.get_permission_request(permission_id)
+
+    def get_permission_request(self, permission_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_permissions WHERE permission_id=?",
+                (str(permission_id or ""),),
+            ).fetchone()
+        if row is None:
+            raise KeyError(permission_id)
+        return self._permission_from_row(row)
+
+    def decide_permission(self, permission_id: str, decision: str, scope: str = "once", decided_by: str = "user") -> dict:
+        safe_decision = str(decision or "").strip()
+        if safe_decision not in {"allow_once", "allow_session", "allow_project", "deny"}:
+            raise ValueError("permission decision must be allow_once, allow_session, allow_project, or deny")
+        safe_scope = str(scope or "once").strip()
+        if safe_scope not in {"once", "session", "project", "none"}:
+            raise ValueError("permission scope must be once, session, project, or none")
+        if safe_decision == "deny" and safe_scope == "once":
+            safe_scope = "none"
+        now = _now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE agent_permissions
+                SET decision=?, scope=?, decided_by=?, updated_at=?
+                WHERE permission_id=?
+                """,
+                (
+                    safe_decision,
+                    safe_scope,
+                    str(decided_by or "user"),
+                    now,
+                    str(permission_id or ""),
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(permission_id)
+        return self.get_permission_request(permission_id)
+
+    def find_permission_grant(self, session_id: str, tool_name: str, input_hash: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT *
+                FROM agent_permissions
+                WHERE session_id=?
+                  AND tool_name=?
+                  AND input_hash=?
+                  AND decision IN ('allow_once', 'allow_session', 'allow_project')
+                  AND scope IN ('once', 'session', 'project')
+                ORDER BY
+                  CASE scope
+                    WHEN 'project' THEN 3
+                    WHEN 'session' THEN 2
+                    ELSE 1
+                  END DESC,
+                  updated_at DESC
+                LIMIT 1
+                """,
+                (str(session_id or ""), str(tool_name or ""), str(input_hash or "")),
+            ).fetchone()
+        return None if row is None else self._permission_from_row(row)
 
     def recover_interrupted_turns(self) -> list[dict]:
         recovered = []
@@ -2621,6 +2811,43 @@ class AgentStore:
         finally:
             if owned:
                 conn.close()
+
+    def _trust_profile_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "trust_profile_id": row["trust_profile_id"],
+            "session_id": row["session_id"],
+            "mode": row["mode"],
+            "workspace_root": row["workspace_root"],
+            "writable_roots": _json_list(row["writable_roots_json"]),
+            "denied_paths": _json_list(row["denied_paths_json"]),
+            "shell_policy": row["shell_policy"],
+            "network_policy": row["network_policy"],
+            "destructive_policy": row["destructive_policy"],
+            "max_runtime_seconds": int(row["max_runtime_seconds"] or 120),
+            "max_output_bytes": int(row["max_output_bytes"] or 20000),
+            "checkpoint_policy": row["checkpoint_policy"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _permission_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "permission_id": row["permission_id"],
+            "session_id": row["session_id"],
+            "turn_id": row["turn_id"],
+            "tool_call_id": row["tool_call_id"],
+            "tool_name": row["tool_name"],
+            "summary": row["summary"],
+            "input_hash": row["input_hash"],
+            "input_summary": _json_loads(row["input_summary_json"]),
+            "destructive": bool(row["destructive"]),
+            "decision": row["decision"],
+            "scope": row["scope"],
+            "decided_by": row["decided_by"],
+            "expires_at": row["expires_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
 
     def _session_from_row(self, row: sqlite3.Row) -> dict:
         return {
