@@ -5,7 +5,11 @@ const { EventEmitter, once } = require('node:events')
 const { PassThrough } = require('node:stream')
 const { test } = require('node:test')
 
-const { AGENT_WORKER_PROTOCOL_VERSION, createAgentWorkerSupervisor } = require('./agentWorkerSupervisor')
+const {
+  AGENT_WORKER_PROTOCOL_VERSION,
+  DEFAULT_RESTART_BACKOFF_MS,
+  createAgentWorkerSupervisor,
+} = require('./agentWorkerSupervisor')
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 function createDeferred() {
@@ -88,6 +92,51 @@ function fakeOptions(overrides = {}) {
   }
   return { options, workers, gatewayCalls }
 }
+
+test('worker restart defaults use the bounded 1s 4s 16s ladder', () => {
+  assert.deepEqual(DEFAULT_RESTART_BACKOFF_MS, [1000, 4000, 16000])
+  assert.equal(Object.isFrozen(DEFAULT_RESTART_BACKOFF_MS), true)
+})
+
+test('duplicate error and exit signals schedule only one replacement', async () => {
+  const fake = fakeOptions({ restartBackoffMs: [20, 40, 80] })
+  const supervisor = createAgentWorkerSupervisor(fake.options)
+  const start = supervisor.startTurn('turn-duplicate-crash')
+  fake.workers[0].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
+  await start
+
+  fake.workers[0].emit('error', new Error('transport failed'))
+  fake.workers[0].emit('exit', 23, null)
+  await delay(5)
+
+  assert.equal(supervisor.diagnostics().restartCount, 1)
+  assert.equal(supervisor.diagnostics().restartScheduled, true)
+  assert.equal(fake.workers.length, 1)
+  assert.equal(fake.gatewayCalls.filter(call => call.path === '/agent/turns/turn-duplicate-crash/interrupted').length, 1)
+
+  await delay(25)
+  assert.equal(fake.workers.length, 2)
+  assert.equal(supervisor.diagnostics().restartScheduled, false)
+  await supervisor.stop()
+})
+
+test('stop cancels a pending restart before a replacement spawns', async () => {
+  const fake = fakeOptions({ restartBackoffMs: [25, 50, 100] })
+  const supervisor = createAgentWorkerSupervisor(fake.options)
+  const start = supervisor.startTurn('turn-stop-pending-restart')
+  fake.workers[0].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
+  await start
+
+  fake.workers[0].emit('exit', 23, null)
+  await delay(5)
+  assert.equal(supervisor.diagnostics().restartScheduled, true)
+
+  await supervisor.stop()
+  await delay(30)
+
+  assert.equal(fake.workers.length, 1)
+  assert.equal(supervisor.diagnostics().restartScheduled, false)
+})
 
 test('worker crash interrupts running turn and restarts at most three times', async () => {
   const fake = fakeOptions()
@@ -318,6 +367,38 @@ test('drain fails closed when gateway interruption cannot be persisted', async (
   assert.deepEqual(supervisor.diagnostics().activeTurnIds, ['turn-drain-fail'])
   assert.match(supervisor.diagnostics().lastError, /gateway unavailable/)
   assert.doesNotMatch(JSON.stringify(supervisor.diagnostics()), /secret-token-should-redact/)
+})
+
+test('drain blocks late crash restart while gateway interruption is unresolved', async () => {
+  const interruptionStarted = createDeferred()
+  const releaseInterruption = createDeferred()
+  const fake = fakeOptions({
+    restartBackoffMs: [5, 10, 20],
+    postGateway: async (path, body) => {
+      fake.gatewayCalls.push({ path, body })
+      interruptionStarted.resolve()
+      await releaseInterruption.promise
+      throw new Error('gateway unavailable')
+    },
+  })
+  const supervisor = createAgentWorkerSupervisor(fake.options)
+  const start = supervisor.startTurn('turn-drain-race')
+  fake.workers[0].sendMessage({ type: 'hello', protocolVersion: AGENT_WORKER_PROTOCOL_VERSION })
+  await start
+
+  const draining = supervisor.drain()
+  await interruptionStarted.promise
+  fake.workers[0].emit('exit', 23, null)
+  await delay(10)
+
+  assert.equal(fake.workers.length, 1)
+  assert.equal(supervisor.diagnostics().restartCount, 0)
+  assert.equal(supervisor.diagnostics().restartScheduled, false)
+
+  releaseInterruption.resolve()
+  const drained = await draining
+  assert.equal(drained.ok, false)
+  assert.equal(fake.workers[0].killed, false)
 })
 
 test('broken pipe interrupts active turn through the gateway', async () => {

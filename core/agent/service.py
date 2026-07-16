@@ -25,10 +25,10 @@ from core.agent.providers import ProviderService
 from core.agent.store import AgentStore
 from core.agent.tool_harness import orchestration_system_prompt, public_tool_definitions
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire, normalize_session_mode
+from core.agent.turn_lifecycle import FinishTurnCommand, TERMINAL_TURN_STATUSES
 from core import runtime_paths
 
 ACTIVE_WORKER_TURN_STATUSES = {"queued", "running", "awaiting_input", "awaiting_approval"}
-TERMINAL_TURN_STATUSES = {"completed", "failed", "cancelled", "interrupted", "expired"}
 PREPARED_CLEANUP_STATE = "terminal_cleanup"
 CLAIMABLE_PREPARED_STATES = {"awaiting_input", "awaiting_approval", "dispatching", "dispatched"}
 NONTERMINAL_PREPARED_STATES = CLAIMABLE_PREPARED_STATES | {PREPARED_CLEANUP_STATE}
@@ -264,6 +264,8 @@ class AgentService:
         self.owner = f"pid:{os.getpid()}"
         self._shutting_down = False
         self._approval_waiters: dict[str, asyncio.Future] = {}
+        self._turn_finish_locks: dict[str, asyncio.Lock] = {}
+        self._prepared_cleanup_locks: dict[str, asyncio.Lock] = {}
         self.store.recover_stale_tool_calls(self.process_generation)
         if resolver is None:
             self.providers = ProviderService(store, self.data_root, environ=provider_environ)
@@ -331,15 +333,18 @@ class AgentService:
         return self.store.list_events(turn_id, after_sequence)
 
     async def recover_interrupted_turns(self) -> list[dict]:
+        recovered = []
         for turn in self.store.list_active_turns():
-            self._terminalize_pending_adapter_install_approvals_for_turn(
-                turn["turn_id"],
-                "interrupted",
-                "backend_restarted",
-            )
-        recovered = self.store.recover_interrupted_turns()
-        for turn in recovered:
-            self.attachments.cleanup_terminal_turn(turn["turn_id"])
+            recovered.append(await self.finish_turn(FinishTurnCommand(
+                turn_id=turn["turn_id"],
+                status="interrupted",
+                reason="backend_restarted",
+                checkpoint={
+                    **turn.get("checkpoint", {}),
+                    "recovered_from_status": turn["status"],
+                    "recovery_reason": "backend_restarted",
+                },
+            )))
         return recovered
 
     def list_active_turns(self) -> list[dict]:
@@ -483,37 +488,111 @@ class AgentService:
         return await self.decide_approval(approval_id, decision)
 
     async def cancel_turn(self, turn_id: str) -> dict:
-        return await self._finish_turn_with_prepared_cleanup(turn_id, "cancelled", "user_cancelled")
+        return await self.finish_turn(FinishTurnCommand(turn_id, "cancelled", "user_cancelled"))
 
     async def interrupt_turn(self, turn_id: str, reason: str) -> dict:
-        return await self._finish_turn_with_prepared_cleanup(turn_id, "interrupted", str(reason or "worker_interrupted"))
+        return await self.finish_turn(FinishTurnCommand(
+            turn_id,
+            "interrupted",
+            str(reason or "worker_interrupted"),
+        ))
 
-    async def _finish_turn_with_prepared_cleanup(self, turn_id: str, target: str, reason: str) -> dict:
-        turn = self.store.get_turn(turn_id)
-        if turn["status"] in TERMINAL_TURN_STATUSES:
-            self.store.revoke_worker_tokens_for_turn(turn_id)
-            return turn
-        intents = self.store.list_prepared_intents_for_turn(turn_id, NONTERMINAL_PREPARED_STATES)
-        for intent in intents:
-            await self._terminalize_prepared_intent(intent, target, reason)
+    def _finish_lock_for(self, turn_id: str) -> asyncio.Lock:
+        lock = self._turn_finish_locks.get(turn_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._turn_finish_locks[turn_id] = lock
+        return lock
+
+    async def finish_turn(self, command: FinishTurnCommand) -> dict:
+        if not isinstance(command, FinishTurnCommand):
+            raise TypeError("finish_turn requires FinishTurnCommand")
+        async with self._finish_lock_for(command.turn_id):
+            return await self._finish_turn_locked(command)
+
+    async def _finish_turn_locked(self, command: FinishTurnCommand) -> dict:
+        turn = self.store.get_turn(command.turn_id)
+        already_terminal = turn["status"] in TERMINAL_TURN_STATUSES
+
+        if not already_terminal and command.status == "completed":
+            intents = self.store.list_prepared_intents_for_turn(
+                command.turn_id,
+                NONTERMINAL_PREPARED_STATES,
+            )
+            if intents:
+                raise AgentStateConflict(
+                    command.turn_id,
+                    f"prepared_intent_{intents[0]['state']}",
+                    {"no_nonterminal_prepared_intents"},
+                )
+            pending = [
+                approval for approval in self.store.list_approvals_for_turn(command.turn_id)
+                if approval["state"] == "pending"
+            ]
+            if pending:
+                raise AgentStateConflict(
+                    command.turn_id,
+                    "pending_approval",
+                    {"no_pending_approvals"},
+                )
+            self._assert_turn_script_runs_terminal_success(command.turn_id)
+
+        cleanup_target = command.status
+        if already_terminal and cleanup_target == "completed":
+            cleanup_target = "failed"
+        if already_terminal or cleanup_target != "completed":
+            intents = self.store.list_prepared_intents_for_turn(
+                command.turn_id,
+                NONTERMINAL_PREPARED_STATES,
+            )
+            for intent in intents:
+                await self._terminalize_prepared_intent(
+                    intent,
+                    cleanup_target,
+                    command.reason or f"turn_{cleanup_target}",
+                    finalize_turn=False,
+                )
+            self._terminalize_pending_approvals_for_turn(
+                command.turn_id,
+                cleanup_target,
+                command.reason or f"turn_{cleanup_target}",
+            )
+
+        if already_terminal:
+            self.store.revoke_worker_tokens_for_turn(command.turn_id)
+            self.attachments.cleanup_terminal_turn(command.turn_id)
+            return self.store.get_turn(command.turn_id)
+
+        checkpoint = {
+            **turn.get("checkpoint", {}),
+            **dict(command.checkpoint),
+        }
+        if command.reason:
+            reason_key = {
+                "cancelled": "cancel_reason",
+                "interrupted": "interrupt_reason",
+                "failed": "error",
+                "expired": "expire_reason",
+            }.get(command.status)
+            if reason_key:
+                checkpoint[reason_key] = command.reason
+        known_secrets = self._known_provider_secrets(turn)
         try:
             result = self.store.transition_turn(
-                turn_id,
-                {"queued", "running", "awaiting_input", "awaiting_approval"},
-                target,
-                {
-                    **turn.get("checkpoint", {}),
-                    ("cancel_reason" if target == "cancelled" else "interrupt_reason"): reason,
-                },
+                command.turn_id,
+                ACTIVE_WORKER_TURN_STATUSES,
+                command.status,
+                _redact_secret(checkpoint, known_secrets),
                 revoke_worker_tokens=True,
             )
-            self._terminalize_pending_adapter_install_approvals_for_turn(turn_id, target, reason)
-            self.attachments.cleanup_terminal_turn(turn_id)
-            return result
         except AgentStateConflict:
-            self.store.revoke_worker_tokens_for_turn(turn_id)
-            self._terminalize_pending_adapter_install_approvals_for_turn(turn_id, target, reason)
-            return self.store.get_turn(turn_id)
+            latest = self.store.get_turn(command.turn_id)
+            if latest["status"] not in TERMINAL_TURN_STATUSES:
+                raise
+            self.store.revoke_worker_tokens_for_turn(command.turn_id)
+            result = latest
+        self.attachments.cleanup_terminal_turn(command.turn_id)
+        return result
 
     def _terminalize_pending_adapter_install_approvals_for_turn(self, turn_id: str, target: str, reason: str) -> list[dict]:
         pending = [
@@ -536,26 +615,48 @@ class AgentService:
                 waiter.set_exception(RuntimeError(reason))
         return finalized
 
-    def settle_turn(self, turn_id: str, status: str, checkpoint: dict | None = None) -> dict:
+    def _terminalize_pending_approvals_for_turn(self, turn_id: str, target: str, reason: str) -> list[dict]:
+        finalized = self._terminalize_pending_adapter_install_approvals_for_turn(turn_id, target, reason)
+        pending = [
+            approval
+            for approval in self.store.list_approvals_for_turn(turn_id)
+            if approval["state"] == "pending" and approval["canonical_tool"] != "author.install_adapter"
+        ]
+        if pending:
+            with self.store.transaction(immediate=True) as conn:
+                for approval in pending:
+                    current = self.store.get_approval(approval["approval_id"], conn=conn)
+                    if current["state"] != "pending":
+                        continue
+                    finalized.append(self.store.set_approval_terminal_state(
+                        approval["approval_id"],
+                        target,
+                        conn=conn,
+                    ))
+        for approval in finalized:
+            waiter = self._approval_waiters.pop(approval["approval_id"], None)
+            if waiter is not None and not waiter.done():
+                waiter.set_exception(RuntimeError(reason))
+        return finalized
+
+    async def settle_turn(self, turn_id: str, status: str, checkpoint: dict | None = None) -> dict:
         target = str(status or "").strip()
         if target not in {"completed", "failed", "cancelled", "interrupted"}:
             raise ValueError("agent turn settle status must be completed, failed, cancelled, or interrupted")
-        turn = self.store.get_turn(turn_id)
-        if turn["status"] in TERMINAL_TURN_STATUSES:
-            self.store.revoke_worker_tokens_for_turn(turn_id)
-            return turn
-        if target == "completed":
-            self._assert_turn_script_runs_terminal_success(turn_id)
-        known_secrets = self._known_provider_secrets(turn)
-        result = self.store.transition_turn(
-            turn_id,
-            {"queued", "running", "awaiting_input", "awaiting_approval"},
-            target,
-            _redact_secret({**turn.get("checkpoint", {}), **(checkpoint or {})}, known_secrets),
-            revoke_worker_tokens=True,
-        )
-        self.attachments.cleanup_terminal_turn(turn_id)
-        return result
+        reason = ""
+        if isinstance(checkpoint, dict):
+            reason = str(
+                checkpoint.get("cancel_reason")
+                or checkpoint.get("interrupt_reason")
+                or checkpoint.get("error")
+                or ""
+            )
+        return await self.finish_turn(FinishTurnCommand(
+            turn_id=turn_id,
+            status=target,
+            reason=reason,
+            checkpoint=checkpoint or {},
+        ))
 
     def _known_provider_secrets(self, turn: dict) -> list[str]:
         try:
@@ -2279,38 +2380,84 @@ class AgentService:
             else:
                 waiter.set_exception(RuntimeError(reason))
 
-    async def _terminalize_prepared_intent(self, intent: dict, target: str, reason: str) -> dict:
+    def _prepared_cleanup_lock_for(self, intent_id: str) -> asyncio.Lock:
+        lock = self._prepared_cleanup_locks.get(intent_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._prepared_cleanup_locks[intent_id] = lock
+        return lock
+
+    async def _terminalize_prepared_intent(
+        self,
+        intent: dict,
+        target: str,
+        reason: str,
+        *,
+        finalize_turn: bool = True,
+    ) -> dict:
         intent_id = str(intent.get("intent_id") or "")
         if not intent_id:
             raise KeyError("prepared intent id is required")
+        async with self._prepared_cleanup_lock_for(intent_id):
+            (
+                finalized,
+                effective_target,
+                effective_reason,
+                did_finalize,
+            ) = await self._terminalize_prepared_intent_locked(
+                intent_id, target, reason,
+            )
+        if did_finalize and finalize_turn and effective_target in {"cancelled", "interrupted", "expired", "failed"}:
+            await self.finish_turn(FinishTurnCommand(
+                turn_id=finalized["turn_id"],
+                status=effective_target,
+                reason=effective_reason,
+                checkpoint={
+                    "approval_id": finalized["approval_id"],
+                    "tool_call_id": finalized["tool_call_id"],
+                },
+            ))
+        return self.store.get_prepared_intent(finalized["intent_id"])
+
+    async def _terminalize_prepared_intent_locked(
+        self,
+        intent_id: str,
+        target: str,
+        reason: str,
+    ) -> tuple[dict, str, str, bool]:
         try:
             with self.store.transaction(immediate=True) as conn:
                 current = self.store.get_prepared_intent(intent_id, conn=conn)
                 previous_state = current["state"]
                 if previous_state == PREPARED_CLEANUP_STATE:
-                    return current
-                if previous_state not in CLAIMABLE_PREPARED_STATES:
-                    return current
-                claimed = self.store.update_prepared_intent_state(
-                    intent_id,
-                    CLAIMABLE_PREPARED_STATES,
-                    PREPARED_CLEANUP_STATE,
-                    reason,
-                    cleanup_target=target,
-                    cleanup_reason=reason,
-                    cleanup_previous_state=previous_state,
-                    conn=conn,
-                )
-                approval_state = {
-                    "expired": "expired",
-                    "rejected": "rejected",
-                    "cancelled": "rejected",
-                    "interrupted": "rejected",
-                }.get(target)
-                if approval_state:
-                    self.store.set_approval_terminal_state(current["approval_id"], approval_state, conn=conn)
+                    claimed = current
+                    target = current.get("cleanup_target") or target
+                    reason = current.get("cleanup_reason") or reason
+                    previous_state = current.get("cleanup_previous_state") or previous_state
+                elif previous_state not in CLAIMABLE_PREPARED_STATES:
+                    return current, target, reason, False
+                else:
+                    claimed = self.store.update_prepared_intent_state(
+                        intent_id,
+                        CLAIMABLE_PREPARED_STATES,
+                        PREPARED_CLEANUP_STATE,
+                        reason,
+                        cleanup_target=target,
+                        cleanup_reason=reason,
+                        cleanup_previous_state=previous_state,
+                        conn=conn,
+                    )
+                    approval_state = {
+                        "expired": "expired",
+                        "rejected": "rejected",
+                        "cancelled": "rejected",
+                        "interrupted": "rejected",
+                        "failed": "failed",
+                    }.get(target)
+                    if approval_state:
+                        self.store.set_approval_terminal_state(current["approval_id"], approval_state, conn=conn)
         except ApprovalStateConflict:
-            return self.store.get_prepared_intent(intent_id)
+            return self.store.get_prepared_intent(intent_id), target, reason, False
         claimed["_previous_state"] = previous_state
         await self._finish_claimed_terminal_cleanup(claimed, target, reason)
         finalized = self.store.update_prepared_intent_state(
@@ -2320,23 +2467,8 @@ class AgentService:
             reason,
             clear_cleanup=True,
         )
-        if target in {"cancelled", "interrupted", "expired", "failed"}:
-            try:
-                self.store.transition_turn(
-                    finalized["turn_id"],
-                    {"queued", "running", "awaiting_input", "awaiting_approval"},
-                    target,
-                    {
-                        ("cancel_reason" if target == "cancelled" else "interrupt_reason" if target == "interrupted" else "expire_reason" if target == "expired" else "error"): reason,
-                        "approval_id": finalized["approval_id"],
-                        "tool_call_id": finalized["tool_call_id"],
-                    },
-                    revoke_worker_tokens=True,
-                )
-            except AgentStateConflict:
-                self.store.revoke_worker_tokens_for_turn(finalized["turn_id"])
         self._notify_terminal_waiter(finalized, reason)
-        return self.store.get_prepared_intent(finalized["intent_id"])
+        return self.store.get_prepared_intent(finalized["intent_id"]), target, reason, True
 
     async def recover_prepared_intents(self) -> list[dict]:
         recovered = []
@@ -2393,21 +2525,17 @@ class AgentService:
                 "expired": "expire_reason",
                 "failed": "error",
             }.get(turn_target, "interrupt_reason")
-            try:
-                self.store.transition_turn(
-                    finalized["turn_id"],
-                    {"queued", "running", "awaiting_input", "awaiting_approval"},
-                    turn_target,
-                    {
-                        turn_reason_key: reason,
-                        "approval_id": finalized["approval_id"],
-                        "prepared_intent_state": target,
-                    },
-                    revoke_worker_tokens=True,
-                )
-            except AgentStateConflict:
-                self.store.revoke_worker_tokens_for_turn(finalized["turn_id"])
             self._notify_terminal_waiter(finalized, reason)
+            await self.finish_turn(FinishTurnCommand(
+                turn_id=finalized["turn_id"],
+                status=turn_target,
+                reason=reason,
+                checkpoint={
+                    turn_reason_key: reason,
+                    "approval_id": finalized["approval_id"],
+                    "prepared_intent_state": target,
+                },
+            ))
             self.store.append_worker_event(
                 turn_id=finalized["turn_id"],
                 event_id=f"prepared-recovered-{finalized['intent_id']}",

@@ -1084,7 +1084,7 @@ class AgentWorkerApiTests(unittest.TestCase):
             },
         )
         self.assertEqual(created[0], 200)
-        self.service.settle_turn(created[1]["turn_id"], "failed", {})
+        asyncio.run(self.service.settle_turn(created[1]["turn_id"], "failed", {}))
         self.assertEqual(self.store.get_attachment(attachment["attachment_id"])["state"], "deleted")
 
         deleted_bound = self._api_request(

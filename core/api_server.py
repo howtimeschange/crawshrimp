@@ -5608,9 +5608,7 @@ async def lifespan(app: FastAPI):
         try:
             agent = _get_agent_service()
             await agent.recover_prepared_intents()
-            recovered_turns = agent.recover_interrupted_turns()
-            if hasattr(recovered_turns, "__await__"):
-                await recovered_turns
+            await agent.recover_interrupted_turns()
         except Exception:
             app.state.owns_backend_instance = False
             instance_lock.close()
@@ -7097,9 +7095,9 @@ async def interrupt_agent_turn(turn_id: str, req: AgentTurnInterruptedRequest):
 
 
 @app.post("/agent/turns/{turn_id}/settle")
-def settle_agent_turn(turn_id: str, req: AgentTurnSettleRequest):
+async def settle_agent_turn(turn_id: str, req: AgentTurnSettleRequest):
     try:
-        return _get_agent_service().settle_turn(turn_id, req.status, req.checkpoint)
+        return await _get_agent_service().settle_turn(turn_id, req.status, req.checkpoint)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="agent turn not found") from exc
     except AgentStateConflict as exc:

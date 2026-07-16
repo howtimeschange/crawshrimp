@@ -7,6 +7,12 @@ const { redactSecret } = require('./secretRedaction')
 const AGENT_WORKER_PROTOCOL_VERSION = 'agent-worker.v1'
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted'])
 const MAX_STDOUT_FRAME_BYTES = 1024 * 1024
+const DEFAULT_RESTART_BACKOFF_MS = Object.freeze([1000, 4000, 16000])
+
+function normalizeDelay(value) {
+  const delay = Number(value)
+  return Number.isFinite(delay) && delay >= 0 ? delay : 0
+}
 
 function sanitizeDiagnostic(value) {
   return String(redactSecret(value || ''))
@@ -36,7 +42,7 @@ function createAgentWorkerSupervisor({
   spawnWorker,
   postGateway,
   restartMax = 3,
-  restartBackoffMs = 100,
+  restartBackoffMs = DEFAULT_RESTART_BACKOFF_MS,
 } = {}) {
   if (typeof spawnWorker !== 'function') throw new TypeError('spawnWorker is required')
   if (typeof postGateway !== 'function') throw new TypeError('postGateway is required')
@@ -46,12 +52,22 @@ function createAgentWorkerSupervisor({
   const pendingAborts = new Set()
   const pendingTerminals = new Set()
   const timers = new Set()
+  const configuredRestartDelays = Array.isArray(restartBackoffMs)
+    ? restartBackoffMs.map(normalizeDelay)
+    : Array.from({ length: restartMax }, () => normalizeDelay(restartBackoffMs))
+  const restartDelays = configuredRestartDelays.length > 0
+    ? configuredRestartDelays
+    : DEFAULT_RESTART_BACKOFF_MS
   let worker = null
   let ready = null
   let readySettled = false
   let readyWaiters = 0
   let restartCount = 0
   let stopping = false
+  let draining = false
+  let restartScheduled = false
+  let restartTimer = null
+  let restartGeneration = 0
   let replacingWorker = false
   let lastError = ''
   let stdoutBuffer = Buffer.alloc(0)
@@ -161,24 +177,50 @@ function createAgentWorkerSupervisor({
     }
   }
 
-  function scheduleRestart() {
-    if (stopping || restartCount >= restartMax) return
+  function clearRestartSchedule() {
+    if (restartTimer) {
+      clearTimeout(restartTimer)
+      timers.delete(restartTimer)
+    }
+    restartTimer = null
+    restartScheduled = false
+  }
+
+  function scheduleRestart(expectedGeneration = restartGeneration) {
+    if (
+      stopping
+      || draining
+      || restartScheduled
+      || expectedGeneration !== restartGeneration
+      || restartCount >= restartMax
+    ) return false
+
+    const delayIndex = Math.min(restartCount, restartDelays.length - 1)
+    const delayMs = restartDelays[delayIndex]
     restartCount += 1
     const timer = setTimeout(() => {
       timers.delete(timer)
-      if (!stopping) spawn()
-    }, restartBackoffMs)
+      if (restartTimer === timer) {
+        restartTimer = null
+        restartScheduled = false
+      }
+      if (!stopping && !draining && expectedGeneration === restartGeneration) spawn()
+    }, delayMs)
+    restartTimer = timer
+    restartScheduled = true
     timers.add(timer)
+    return true
   }
 
   async function interruptThenRestart(reason) {
+    const expectedGeneration = restartGeneration
     try {
       await interruptActiveTurns(reason)
     } catch (error) {
       lastError = sanitizeDiagnostic(error?.message || error)
       return
     }
-    scheduleRestart()
+    scheduleRestart(expectedGeneration)
   }
 
   function handleHello(message) {
@@ -306,8 +348,9 @@ function createAgentWorkerSupervisor({
     } catch (error) {
       if (error?.code === 'EPIPE' || /broken pipe/i.test(String(error?.message || error))) {
         lastError = 'worker pipe closed'
+        const expectedGeneration = restartGeneration
         await interruptActiveTurns('worker_broken_pipe')
-        scheduleRestart()
+        scheduleRestart(expectedGeneration)
         return { ok: false, interrupted: true }
       }
       throw error
@@ -358,18 +401,24 @@ function createAgentWorkerSupervisor({
   }
 
   async function drain(reason = 'worker_drained') {
+    restartGeneration += 1
+    draining = true
+    clearRestartSchedule()
     try {
       const interrupted = await interruptActiveTurns(reason)
       stopping = true
+      clearRestartSchedule()
       for (const timer of timers) clearTimeout(timer)
       timers.clear()
       clearWorkerListeners(worker)
       if (worker?.kill) worker.kill()
       worker = null
       ready = null
+      draining = false
       return { ok: true, interrupted }
     } catch (error) {
       lastError = sanitizeDiagnostic(error?.message || error)
+      draining = false
       return { ok: false, error: lastError }
     }
   }
@@ -382,6 +431,7 @@ function createAgentWorkerSupervisor({
     return {
       running: Boolean(worker),
       restartCount,
+      restartScheduled: Boolean(restartScheduled),
       lastError,
       activeTurnIds: [...turns.values()].filter(turn => !TERMINAL_STATUSES.has(turn.status)).map(turn => turn.turnId),
     }
@@ -399,5 +449,6 @@ function createAgentWorkerSupervisor({
 
 module.exports = {
   AGENT_WORKER_PROTOCOL_VERSION,
+  DEFAULT_RESTART_BACKOFF_MS,
   createAgentWorkerSupervisor,
 }

@@ -85,6 +85,10 @@ import {
   currentTurnCursor,
 } from '../utils/agentWorkbenchState.js'
 import { extractBrowserBindingsFromSessions } from '../utils/browserWorkspaceState.js'
+import {
+  createTurnPollCoordinator,
+  listActiveTurnPollingTargets,
+} from '../utils/agentTurnPolling.js'
 
 const state = reactive(loadWorkbenchSessions() || emptyAgentWorkbenchState())
 const emit = defineEmits(['browser-bindings-change', 'browser-panel-request'])
@@ -96,6 +100,7 @@ const openingResultRef = ref('')
 const providersPayload = ref({ providers: [], default_model: state.model })
 const connection = reactive({ loading: true, empty: false, error: '', reconnecting: false })
 let pollTimer = null
+const turnPollCoordinator = createTurnPollCoordinator(fetchTurnEvents)
 
 const providers = computed(() => {
   const items = providersPayload.value.providers || []
@@ -325,20 +330,39 @@ async function submitTurn(payload = {}) {
   }
 }
 
+async function fetchTurnEvents({ sessionId, turnId, after }) {
+  if (typeof window.cs?.agent?.listEvents !== 'function') return []
+  const payload = await window.cs.agent.listEvents(turnId, after)
+  const events = Array.isArray(payload) ? payload : (payload.events || [])
+  ObjectAssign(state, reduceAgentEvents(
+    state,
+    routeAgentEventsForTurn(events, { sessionId, turnId }),
+  ))
+  return events
+}
+
 async function pollEvents(target = {}) {
-  const sessionId = String(target.sessionId || target.session_id || state.selectedSessionId || '').trim()
-  const current = state.sessions[sessionId]
-  const turnId = String(target.turnId || target.turn_id || current?.turnId || '').trim()
-  if (!turnId || typeof window.cs?.agent?.listEvents !== 'function') return
-  try {
-    const payload = await window.cs.agent.listEvents(turnId, currentTurnCursor(state, { sessionId, turnId }))
-    const events = Array.isArray(payload) ? payload : (payload.events || [])
-    ObjectAssign(state, reduceAgentEvents(state, routeAgentEventsForTurn(events, { sessionId, turnId })))
-    connection.reconnecting = false
-  } catch (error) {
-    connection.reconnecting = true
-    connection.error = error?.message || ''
+  const explicitSessionId = String(target.sessionId || target.session_id || '').trim()
+  const explicitTurnId = String(target.turnId || target.turn_id || '').trim()
+  const targets = explicitTurnId
+    ? [{
+        sessionId: explicitSessionId || state.selectedSessionId,
+        turnId: explicitTurnId,
+        after: currentTurnCursor(state, {
+          sessionId: explicitSessionId || state.selectedSessionId,
+          turnId: explicitTurnId,
+        }),
+      }]
+    : listActiveTurnPollingTargets(state)
+  if (!targets.length || typeof window.cs?.agent?.listEvents !== 'function') return []
+
+  const results = await turnPollCoordinator.poll(targets)
+  const failures = results.filter(result => result.status === 'rejected')
+  connection.reconnecting = failures.length > 0
+  if (failures.length) {
+    connection.error = failures[0].reason?.message || ''
   }
+  return results
 }
 
 async function decideApproval(decision) {

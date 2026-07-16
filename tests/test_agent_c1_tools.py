@@ -748,16 +748,16 @@ class AgentC1RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.status_by_run["temu::goods_data"] = "running"
 
         with self.assertRaises(AgentStateConflict):
-            self.service.settle_turn(self.turn["turn_id"], "completed", {})
+            await self.service.settle_turn(self.turn["turn_id"], "completed", {})
         self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "running")
 
         self.bridge.status_by_run["temu::goods_data"] = "failed"
         with self.assertRaises(AgentStateConflict):
-            self.service.settle_turn(self.turn["turn_id"], "completed", {})
+            await self.service.settle_turn(self.turn["turn_id"], "completed", {})
         self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "running")
 
         self.bridge.status_by_run["temu::goods_data"] = "completed"
-        settled = self.service.settle_turn(self.turn["turn_id"], "completed", {})
+        settled = await self.service.settle_turn(self.turn["turn_id"], "completed", {})
 
         self.assertEqual(submitted["output"]["status"], "completed")
         self.assertEqual(settled["status"], "completed")

@@ -1,5 +1,14 @@
 import { pickHitFromFit, resolveCapabilityFit } from './capabilityBroker.mjs'
 import { parseContinuationDecision, parseTaskIntent } from './intentPlanner.mjs'
+import {
+  canAutoContinueExecute,
+  createOrchestrationState,
+  didInspect,
+  didRun,
+  hasSearchResult,
+  reduceOrchestrationState,
+  shouldForceToolChoice,
+} from './orchestrationState.mjs'
 
 const FORBIDDEN_TOOL_NAMES = new Set([
   'shell',
@@ -549,21 +558,14 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     const state = { aborted: false, controller }
     activeTurns.set(turnId, state)
 
-    const toolResults = []
-    let toolRounds = 0
+    let orchestration = createOrchestrationState()
     let messageDeltaSequence = 0
     let sawAssistantText = false
-    let lastSearchResult = null
-    let lastSearchToken = ''
-    let didInspect = false
-    let didRun = false
-    let executeNudgeCount = 0
     const executeIntent = isExecuteIntent(messages)
     const taskIntent = parseTaskIntent(messages, {
       sessionId: safeBootstrap.session_id || safeBootstrap.sessionId || safeBootstrap.session?.session_id,
       turnId,
     })
-    let lastCapabilityFit = null
     const analysisIntent = parseAnalysisIntent(messages)
     const messageId = `assistant-${turnId}`
     const readAttachment = async (attachmentId, options = {}) => {
@@ -631,12 +633,16 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       }, { signal: controller.signal })
     }
     const recordSearchResult = async (result, toolCallId) => {
-      lastSearchResult = result
       const nested = result && typeof result === 'object'
         ? (result.output && typeof result.output === 'object' ? result.output : result)
         : {}
-      lastSearchToken = String(nested.search_token || result?.search_token || '').trim()
-      lastCapabilityFit = resolveCapabilityFit(taskIntent, result)
+      const capabilityFit = resolveCapabilityFit(taskIntent, result)
+      orchestration = reduceOrchestrationState(orchestration, {
+        type: 'search_recorded',
+        result,
+        searchToken: String(nested.search_token || result?.search_token || '').trim(),
+        capabilityFit,
+      })
       await gateway.emit?.({
         type: 'capability_match',
         turnId,
@@ -645,9 +651,9 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         payload: {
           label: '匹配可用能力',
           code: 'capability.match',
-          status: lastCapabilityFit.fit,
-          fit: lastCapabilityFit,
-          summary: lastCapabilityFit.reason,
+          status: orchestration.lastCapabilityFit.fit,
+          fit: orchestration.lastCapabilityFit,
+          summary: orchestration.lastCapabilityFit.reason,
         },
       }, { signal: controller.signal })
     }
@@ -655,11 +661,11 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       if (!suppliedToolNames.has(name)) {
         throw new Error(`Tool was not supplied by Gateway: ${name}`)
       }
-      if (toolRounds >= TOOL_ROUND_LIMIT) {
+      if (orchestration.toolRounds >= TOOL_ROUND_LIMIT) {
         return { limited: true }
       }
       // Include turnId so event_id / idempotency keys never collide across turns (409).
-      const toolCallId = `auto-${String(turnId).slice(-12)}-${name.replace(/\W+/g, '_')}-${toolRounds + 1}`
+      const toolCallId = `auto-${String(turnId).slice(-12)}-${name.replace(/\W+/g, '_')}-${orchestration.toolRounds + 1}`
       const startEventId = `tool-start-${toolCallId}`
       await gateway.emit?.({
         type: 'tool_call',
@@ -681,13 +687,15 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         if (state.aborted || isAbortError(error)) throw error
         throw error
       }
-      toolRounds += 1
-      toolResults.push({ toolCallId, name, result })
+      orchestration = reduceOrchestrationState(orchestration, {
+        type: 'tool_completed',
+        toolCallId,
+        name,
+        result,
+      })
       if (isScriptsSearchToolName(name)) {
         await recordSearchResult(result, toolCallId)
       }
-      if (isScriptsInspectToolName(name)) didInspect = true
-      if (isScriptsRunToolName(name)) didRun = true
       const summary = publicToolResultSummary(name, result)
       const finishEventId = `tool-finish-${toolCallId}`
       await gateway.emit?.({
@@ -712,36 +720,39 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     }
 
     const autoContinueExecuteChain = async () => {
-      if (!executeIntent || !lastSearchResult || state.aborted) return { continued: false }
-      if (didRun) return { continued: false }
-      if (lastCapabilityFit?.fit === 'partially_satisfies') {
+      if (!canAutoContinueExecute(orchestration, {
+        executeIntent,
+        aborted: state.aborted,
+        limit: TOOL_ROUND_LIMIT,
+      })) return { continued: false }
+      if (orchestration.lastCapabilityFit?.fit === 'partially_satisfies') {
         await emitAssistantText(
-          `${lastCapabilityFit.reason || '现有能力只能完成部分目标。'}\n\n请确认是先执行可完成部分，还是进入探查/编写模式补齐剩余能力。`,
+          `${orchestration.lastCapabilityFit.reason || '现有能力只能完成部分目标。'}\n\n请确认是先执行可完成部分，还是进入探查/编写模式补齐剩余能力。`,
         )
         return { continued: true }
       }
-      if (lastCapabilityFit?.fit === 'no_match') {
+      if (orchestration.lastCapabilityFit?.fit === 'no_match') {
         await emitAssistantText(
-          `${lastCapabilityFit.reason || '现有脚本没有匹配该目标。'}\n\n可以进入探查/编写模式：先观察当前网页，再生成一次性自动化方案，确认后可固化为抓虾脚本。`,
+          `${orchestration.lastCapabilityFit.reason || '现有脚本没有匹配该目标。'}\n\n可以进入探查/编写模式：先观察当前网页，再生成一次性自动化方案，确认后可固化为抓虾脚本。`,
         )
         return { continued: true }
       }
-      const brokerPreferred = lastCapabilityFit && lastCapabilityFit.fit === 'fully_satisfies'
-        ? pickHitFromFit(lastSearchResult, lastCapabilityFit)
+      const brokerPreferred = orchestration.lastCapabilityFit && orchestration.lastCapabilityFit.fit === 'fully_satisfies'
+        ? pickHitFromFit(orchestration.lastSearchResult, orchestration.lastCapabilityFit)
         : null
-      const preferred = brokerPreferred || pickPreferredSearchHit(lastSearchResult, messages)
+      const preferred = brokerPreferred || pickPreferredSearchHit(orchestration.lastSearchResult, messages)
       if (!preferred) return { continued: false }
       const adapterId = String(preferred.adapter_id || '').trim()
       const taskId = String(preferred.task_id || '').trim()
-      const token = lastSearchToken
+      const token = orchestration.lastSearchToken
       if (!adapterId || !taskId || !token) return { continued: false }
 
       await emitAssistantText(
-        buildSearchSummaryText(lastSearchResult, { executeIntent: true })
+        buildSearchSummaryText(orchestration.lastSearchResult, { executeIntent: true })
         + `\n\n自动继续：对 \`${adapterId}/${taskId}\` 执行 inspect → run。`,
       )
 
-      if (!didInspect && suppliedToolNames.has('scripts_inspect')) {
+      if (!didInspect(orchestration) && suppliedToolNames.has('scripts_inspect')) {
         const inspected = await runGatewayTool('scripts_inspect', {
           search_token: token,
           adapter_id: adapterId,
@@ -750,12 +761,12 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         if (inspected?.limited) return { continued: true }
       }
 
-      if (!didRun && suppliedToolNames.has('scripts_run')) {
+      if (!didRun(orchestration) && suppliedToolNames.has('scripts_run')) {
         // Find capability_ref from last inspect tool result.
         let capabilityRef = ''
         let paramsSchema = []
-        for (let i = toolResults.length - 1; i >= 0; i -= 1) {
-          const item = toolResults[i]
+        for (let i = orchestration.toolResults.length - 1; i >= 0; i -= 1) {
+          const item = orchestration.toolResults[i]
           if (!isScriptsInspectToolName(item.name)) continue
           const body = item.result && typeof item.result === 'object'
             ? (item.result.output && typeof item.result.output === 'object' ? item.result.output : item.result)
@@ -901,7 +912,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     try {
       const pending = await handlePendingContinuation()
       if (pending.handled) {
-        return { turnId, status: 'completed', toolRounds }
+        return { turnId, status: 'completed', toolRounds: orchestration.toolRounds }
       }
       await emitIntentPlan()
       const materializedMessages = await materializeAttachmentMessages({
@@ -923,23 +934,22 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       }))
       const analysis = await prepareAnalysisEvidence()
       if (analysis.handled && !analysis.ready) {
-        return { turnId, status: 'completed', toolRounds }
+        return { turnId, status: 'completed', toolRounds: orchestration.toolRounds }
       }
       while (!state.aborted) {
         // After search (or a continue nudge), force tool calls until inspect+run when execute intent.
-        const forceTools = Boolean(
-          executeIntent
-          && lastSearchResult
-          && (!didInspect || !didRun)
-          && piTools.length
-          && (executeNudgeCount > 0 || toolResults.some((item) => isScriptsSearchToolName(item.name))),
-        )
+        const forceTools = shouldForceToolChoice(orchestration, {
+          executeIntent,
+          aborted: state.aborted,
+          hasTools: piTools.length > 0,
+          limit: TOOL_ROUND_LIMIT,
+        })
         const stream = provider.stream({
           model: safeBootstrap.provider,
           messages: messagesForProvider,
           tools: piTools,
           systemPrompt,
-          toolResults: [...toolResults],
+          toolResults: [...orchestration.toolResults],
           attachments: safeBootstrap.attachments,
           readAttachment,
           signal: controller.signal,
@@ -948,7 +958,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         let sawToolCall = false
         let sawStreamEvent = false
         for await (const event of stream) {
-          if (state.aborted) return { turnId, status: 'aborted', toolRounds }
+          if (state.aborted) return { turnId, status: 'aborted', toolRounds: orchestration.toolRounds }
           sawStreamEvent = true
           const textDelta = normalizeAssistantTextDeltaEvent(event)
           if (textDelta !== undefined && textDelta.length > 0) {
@@ -961,10 +971,10 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           if (!suppliedToolNames.has(toolCall.name)) {
             throw new Error(`Tool was not supplied by Gateway: ${toolCall.name}`)
           }
-          if (toolRounds >= TOOL_ROUND_LIMIT) {
-            return { turnId, status: 'tool_round_limit', toolRounds }
+          if (orchestration.toolRounds >= TOOL_ROUND_LIMIT) {
+            return { turnId, status: 'tool_round_limit', toolRounds: orchestration.toolRounds }
           }
-          const startEventId = `tool-start-${toolCall.id || toolRounds + 1}`
+          const startEventId = `tool-start-${toolCall.id || orchestration.toolRounds + 1}`
           await gateway.emit?.({
             type: 'tool_call',
             turnId,
@@ -982,19 +992,21 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           try {
             result = await gateway.callTool(toolCall, { signal: controller.signal })
           } catch (error) {
-            if (state.aborted || isAbortError(error)) return { turnId, status: 'aborted', toolRounds }
+            if (state.aborted || isAbortError(error)) return { turnId, status: 'aborted', toolRounds: orchestration.toolRounds }
             throw error
           }
-          if (state.aborted) return { turnId, status: 'aborted', toolRounds }
-          toolRounds += 1
-          toolResults.push({ toolCallId: toolCall.id, name: toolCall.name, result })
+          if (state.aborted) return { turnId, status: 'aborted', toolRounds: orchestration.toolRounds }
+          orchestration = reduceOrchestrationState(orchestration, {
+            type: 'tool_completed',
+            toolCallId: toolCall.id,
+            name: toolCall.name,
+            result,
+          })
           if (isScriptsSearchToolName(toolCall.name)) {
-            await recordSearchResult(result, toolCall.id || toolRounds)
+            await recordSearchResult(result, toolCall.id || orchestration.toolRounds)
           }
-          if (isScriptsInspectToolName(toolCall.name)) didInspect = true
-          if (isScriptsRunToolName(toolCall.name)) didRun = true
           const summary = publicToolResultSummary(toolCall.name, result)
-          const finishEventId = `tool-finish-${toolCall.id || toolRounds}`
+          const finishEventId = `tool-finish-${toolCall.id || orchestration.toolRounds}`
           await gateway.emit?.({
             type: 'tool_result',
             turnId,
@@ -1015,82 +1027,90 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
               summary,
             },
           }, { signal: controller.signal })
-          if (toolRounds >= TOOL_ROUND_LIMIT) {
-            return { turnId, status: 'tool_round_limit', toolRounds }
+          if (orchestration.toolRounds >= TOOL_ROUND_LIMIT) {
+            return { turnId, status: 'tool_round_limit', toolRounds: orchestration.toolRounds }
           }
         }
-        if (state.aborted) return { turnId, status: 'aborted', toolRounds }
+        if (state.aborted) return { turnId, status: 'aborted', toolRounds: orchestration.toolRounds }
         if (!sawToolCall) {
           // Provider stream ended without more tools.
-          if (!sawAssistantText && toolRounds === 0) {
+          if (!sawAssistantText && orchestration.toolRounds === 0) {
             // Truly empty: no tools, no text (silent provider completion).
             console.error('[agent-worker] empty_completion', { turnId, sawStreamEvent })
             await emitTurnError(EMPTY_COMPLETION_MESSAGE, 'empty_completion')
             return {
               turnId,
               status: 'empty_completion',
-              toolRounds,
+              toolRounds: orchestration.toolRounds,
               error: EMPTY_COMPLETION_MESSAGE,
             }
           }
 
           // Execute intent: after search, auto-chain inspect→run when the model stalls.
-          if (executeIntent && lastSearchResult && !didRun && toolRounds < TOOL_ROUND_LIMIT) {
+          if (canAutoContinueExecute(orchestration, {
+            executeIntent,
+            aborted: state.aborted,
+            limit: TOOL_ROUND_LIMIT,
+          })) {
             try {
               const auto = await autoContinueExecuteChain()
               if (auto.continued) {
-                return { turnId, status: 'completed', toolRounds }
+                return { turnId, status: 'completed', toolRounds: orchestration.toolRounds }
               }
             } catch (error) {
-              if (state.aborted || isAbortError(error)) return { turnId, status: 'aborted', toolRounds }
+              if (state.aborted || isAbortError(error)) return { turnId, status: 'aborted', toolRounds: orchestration.toolRounds }
               console.error('[agent-worker] auto_execute_chain_failed', error)
               await emitTurnError(String(error?.message || error || '自动执行失败'), 'auto_execute_failed')
               return {
                 turnId,
                 status: 'error',
-                toolRounds,
+                toolRounds: orchestration.toolRounds,
                 error: String(error?.message || error || '自动执行失败'),
               }
             }
           }
 
-          if (lastSearchResult && !sawAssistantText) {
-            await emitAssistantText(buildSearchSummaryText(lastSearchResult, { executeIntent }))
-            return { turnId, status: 'completed', toolRounds }
+          if (hasSearchResult(orchestration) && !sawAssistantText) {
+            await emitAssistantText(buildSearchSummaryText(orchestration.lastSearchResult, { executeIntent }))
+            return { turnId, status: 'completed', toolRounds: orchestration.toolRounds }
           }
-          if (!sawAssistantText && toolRounds > 0) {
+          if (!sawAssistantText && orchestration.toolRounds > 0) {
             await emitAssistantText(
-              `已执行 ${toolRounds} 个工具步骤，但模型未输出说明。请继续补充参数，或明确「执行 / 只列出结果」。`,
+              `已执行 ${orchestration.toolRounds} 个工具步骤，但模型未输出说明。请继续补充参数，或明确「执行 / 只列出结果」。`,
             )
-            return { turnId, status: 'completed', toolRounds }
+            return { turnId, status: 'completed', toolRounds: orchestration.toolRounds }
           }
-          return { turnId, status: 'completed', toolRounds }
+          return { turnId, status: 'completed', toolRounds: orchestration.toolRounds }
         }
 
         // Model called tools this round; if execute intent still incomplete after search, auto-chain.
-        if (executeIntent && lastSearchResult && !didRun && toolRounds < TOOL_ROUND_LIMIT) {
+        if (canAutoContinueExecute(orchestration, {
+          executeIntent,
+          aborted: state.aborted,
+          limit: TOOL_ROUND_LIMIT,
+        })) {
           // Give model one more natural round first only if it already inspected.
-          if (!didInspect) {
+          if (!didInspect(orchestration)) {
             try {
               const auto = await autoContinueExecuteChain()
               if (auto.continued) {
-                return { turnId, status: 'completed', toolRounds }
+                return { turnId, status: 'completed', toolRounds: orchestration.toolRounds }
               }
             } catch (error) {
-              if (state.aborted || isAbortError(error)) return { turnId, status: 'aborted', toolRounds }
+              if (state.aborted || isAbortError(error)) return { turnId, status: 'aborted', toolRounds: orchestration.toolRounds }
               console.error('[agent-worker] auto_execute_chain_failed', error)
               await emitTurnError(String(error?.message || error || '自动执行失败'), 'auto_execute_failed')
               return {
                 turnId,
                 status: 'error',
-                toolRounds,
+                toolRounds: orchestration.toolRounds,
                 error: String(error?.message || error || '自动执行失败'),
               }
             }
           }
         }
       }
-      return { turnId, status: 'aborted', toolRounds }
+      return { turnId, status: 'aborted', toolRounds: orchestration.toolRounds }
     } finally {
       activeTurns.delete(turnId)
     }

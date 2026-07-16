@@ -149,8 +149,8 @@ class ApiTaskLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(lock.handle)
 
     async def test_health_exposes_backend_runtime_identity(self):
-        with patch("core.api_server.CDPBridge") as bridge_cls:
-            bridge_cls.return_value.is_available.return_value = True
+        bridge = type("FakeBridge", (), {"is_available": lambda self, timeout=None: True})()
+        with patch("core.api_server.get_bridge", return_value=bridge):
             with patch("core.api_server.adapter_loader.list_all", return_value=[{"id": "demo"}]):
                 with patch("core.api_server.sched_module.list_jobs", return_value=[]):
                     with patch.dict("os.environ", {"CRAWSHRIMP_BACKEND_INSTANCE_ID": "desktop-launch-123"}, clear=False):
@@ -597,7 +597,7 @@ class ApiTaskLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 seen["timeout"] = timeout
                 return False
 
-        with patch("core.api_server.CDPBridge", return_value=FakeBridge()):
+        with patch("core.api_server.get_bridge", return_value=FakeBridge()):
             with patch("core.api_server.adapter_loader.list_all", return_value=[]):
                 with patch("core.api_server.sched_module.list_jobs", return_value=[]):
                     result = api_server.health()
@@ -608,17 +608,16 @@ class ApiTaskLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(seen["timeout"], 0.5)
 
     async def test_health_remains_ready_when_config_is_invalid(self):
-        with patch("core.api_server.load_config", side_effect=ValueError("bad config")):
-            with patch("core.api_server.CDPBridge", return_value=type("FakeBridge", (), {"is_available": lambda self, timeout=None: False})()):
-                with patch("core.api_server.adapter_loader.list_all", return_value=[]):
-                    with patch("core.api_server.sched_module.list_jobs", return_value=[]):
-                        result = api_server.health()
+        with patch("core.api_server.get_bridge", side_effect=ValueError("bad config")):
+            with patch("core.api_server.adapter_loader.list_all", return_value=[]):
+                with patch("core.api_server.sched_module.list_jobs", return_value=[]):
+                    result = api_server.health()
 
         self.assertEqual(result["status"], "ok")
         self.assertFalse(result["chrome"])
 
     async def test_health_degrades_when_adapter_or_scheduler_status_fails(self):
-        with patch("core.api_server.CDPBridge", return_value=type("FakeBridge", (), {"is_available": lambda self, timeout=None: False})()):
+        with patch("core.api_server.get_bridge", return_value=type("FakeBridge", (), {"is_available": lambda self, timeout=None: False})()):
             with patch("core.api_server.adapter_loader.list_all", side_effect=RuntimeError("adapter metadata broken")):
                 with patch("core.api_server.sched_module.list_jobs", side_effect=RuntimeError("scheduler unavailable")):
                     result = api_server.health()
@@ -630,14 +629,14 @@ class ApiTaskLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("scheduler unavailable", result["warnings"])
 
     async def test_probe_health_skips_expensive_component_checks(self):
-        with patch("core.api_server.CDPBridge") as bridge_cls:
+        with patch("core.api_server.get_bridge") as get_bridge:
             with patch("core.api_server.adapter_loader.list_all") as list_all:
                 with patch("core.api_server.sched_module.list_jobs") as list_jobs:
                     result = api_server.health(probe=True)
 
         self.assertEqual(result["status"], "ok")
         self.assertIn("runtime", result)
-        bridge_cls.assert_not_called()
+        get_bridge.assert_not_called()
         list_all.assert_not_called()
         list_jobs.assert_not_called()
 
