@@ -1,28 +1,31 @@
-# 抓虾产品内运营智能体平台方案
+# 抓虾通用智能体平台方案
 
 | 项 | 内容 |
 |---|---|
-| 文档 ID | `crawshrimp-ops-agent-platform` |
+| 文档 ID | `crawshrimp-general-agent-platform` |
 | 日期 | 2026-07-16 |
 | 分支 | `codex/agent-browser-workspace` |
 | 状态 | 定稿；进入实施计划前需用户复核 |
 | 首个标杆场景 | 新后台接入：把未知页面沉淀为可复用抓虾导出能力 |
-| 核心体验要求 | 有记忆、有人格、有灵魂、会使用和沉淀 skills、支持定时任务和心跳 |
+| 核心体验要求 | 有记忆、有人格、有灵魂、会使用和沉淀 skills、可自主使用 shell/文件系统、支持定时任务和心跳 |
 
 ## 1. 结论
 
-抓虾智能体应定位为产品内的运营任务智能体平台，而不是脚本搜索器、脚本菜单增强，或外部 coding-agent 壳。
+抓虾智能体应定位为产品内的通用智能体平台：以网页自动化 harness 工程化为第一重点，并深度适配抓虾现有 adapter/task/data/browser 生态。它不是脚本搜索器、脚本菜单增强，也不只是运营低代码助手。
 
 用户输入的是运营目标，例如“这个页面以后要能自动导出”，系统负责观察页面、搜索历史知识、判断现有能力是否可复用、形成探查 review、让用户选择单次处理或固化，最后在审批后把可靠流程沉淀成抓虾 adapter/task。
 
-现有 adapter/task 仍是核心资产，但它们在新平台中是 `Capability`，不是产品心智。平台心智从“我知道要跑哪个脚本”升级为“我知道要完成哪个运营目标”。
+现有 adapter/task 仍是核心资产，但它们在新平台中是 `Capability`，不是产品心智。平台心智从“我知道要跑哪个脚本”升级为“我知道要完成哪个目标，并能自主使用合适工具把能力沉淀下来”。
 
-智能体必须具备以下五个产品特征：
+方向上应尽量贴近 Grok Build 这类通用 coding agent 的强内核：agent loop、tool schema、shell、文件读写、patch/edit、长任务、hook、sandbox、workspace、permission、memory、skills 都是一等能力。抓虾的差异在于：把网页自动化、浏览器绑定、抓取数据、adapter/task 固化、任务中心和定时运行做成工程化 harness，而不是把智能体限制在几个业务按钮里。
+
+智能体必须具备以下六个产品特征：
 
 - **记忆**：能记住运营上下文、历史任务、用户偏好、页面经验和已沉淀流程，并在后续任务中主动复用。
 - **人格**：有稳定、可感知的交互风格，像一个可靠运营同事，而不是每次随机口吻的工具调用器。
 - **灵魂**：有一组不可随意漂移的工作原则，例如证据优先、不伪装成功、尊重审批、帮助用户沉淀能力。
 - **Skills**：能按任务选择合适技能包，遵守技能步骤完成网页观察、脚本固化、数据分析，并把成功流程反向沉淀成新 skill 或 adapter 经验。
+- **自主权**：在受信工作区内能读取文件、写文件、打 patch、执行 shell、安装依赖、运行测试、分析失败并继续迭代；权限由 trust profile、sandbox、approval、审计和回滚点管理，而不是一刀切禁用。
 - **持续性**：能把稳定任务配置成定时数据抓取，用心跳判断长跑任务是否健康，并在卡住、跳过、失败时给出可复盘证据。
 
 ## 2. 背景
@@ -43,7 +46,7 @@
 
 ### 3.1 一句话目标
 
-在抓虾桌面产品内构建“目标驱动”的运营智能体平台：智能体理解用户业务目标，自动规划、匹配能力、执行、观察、分析、复盘，并把成功探索沉淀为可复用能力。
+在抓虾桌面产品内构建“目标驱动”的通用智能体平台：智能体理解用户目标，自动规划、匹配能力、读写工作区、执行 shell/浏览器/脚本、观察、分析、复盘，并把成功探索沉淀为可复用能力。
 
 ### 3.2 成功标准
 
@@ -55,6 +58,7 @@
 | 证据闭环 | 结论必须引用 event、review、output_ref、截图、页面观察或运行结果 |
 | 可复盘 | 任务结束后自动生成 review，说明达成情况、阻塞点、产物和下一步 |
 | 可沉淀 | 一次性网页探索可被用户选择固化为 adapter，但不能绕过校验和审批 |
+| 可自主构建 | 智能体可在授权工作区读写文件、执行 shell、编辑脚本、跑测试，并把 diff、命令、产物和风险解释清楚 |
 | 可持续运行 | 可把已验证的数据抓取任务设为定时任务，并用心跳/看门狗发现卡住、跳过、失败和需要登录 |
 
 ### 3.3 非目标
@@ -64,7 +68,8 @@
 - 不为了“纯自研”重复实现 Grok Build、Pi 中已经成熟的 agent loop、provider、tool schema、memory、hook、sandbox、skill/agent definition 等基础能力。
 - 不无审查地整仓复制 Grok Build 或 Pi 源码；允许在 license、NOTICE、体积、平台和安全边界通过后，依赖、适配或小范围移植其中稳定模块。
 - 不替代“我的脚本 / 任务中心”的权威运行面。
-- 不给运营智能体开放 shell、任意文件读写、任意 JS eval、任意 CDP 命令。
+- 不把 shell、文件写入、编辑、依赖安装、测试运行永久排除在智能体能力之外；这些是通用智能体必备能力，但必须通过工作区、权限、沙箱、审计、diff 和回滚边界开放。
+- 不允许无边界的系统级越权：任意 JS eval、任意 CDP 命令、敏感路径读写、凭证读取、生产发布/删除/上传等高风险副作用仍必须按风险等级审批或禁止。
 - 不允许模型仅凭文本声称任务完成；必须有 Gateway 持久事件和证据。
 - 不允许 `author.validate_adapter` 动态执行生成脚本；动态试跑必须是单独能力并按真实风险审批。
 
@@ -109,6 +114,7 @@ User Goal
   -> Planner Layer
   -> Skill Layer
   -> Capability Graph
+  -> Workspace / Shell Layer
   -> Schedule / Heartbeat Layer
   -> Gateway Tool Execution
   -> Evidence / Output / Review
@@ -220,15 +226,16 @@ AgentSkill {
 }
 ```
 
-平台首批定义的 skills。P0 必须启用前三个；数据分析和定时抓取按后续分期开启，但 schema 和 trace 边界从一开始保留：
+平台首批定义的 skills。P0 必须启用前四个；数据分析和定时抓取按后续分期开启，但 schema 和 trace 边界从一开始保留：
 
 | Skill | 用途 | 关系 |
 |---|---|---|
+| `general-agent-skill` | 任务分解、文件搜索、shell 执行、patch/edit、测试、复盘 | 通用智能体底座；P0 即引入权限模型 |
 | `web-onboarding-skill` | 新后台页面观察、判断导出路径、形成 explore review | 驱动首个标杆场景 |
-| `crawshrimp-adapter-skill` | 生成 manifest/task/script 草稿并解释校验要求 | 约束 `author.*` 路径 |
+| `crawshrimp-adapter-skill` | 生成 manifest/task/script 草稿并解释校验要求 | 约束 `author.*` 与 workspace 写入路径 |
 | `web-automation-skill` | 选择 API-first、DOM、下载、分页、表格读取等网页操作策略 | 约束观察和一次性操作 |
 | `data-analysis-skill` | 基于 output_ref 做表格预览、摘要、诊断和报告 | 服务后续数据分析与组合任务 |
-| `scheduled-data-crawl-skill` | 把稳定导出任务配置为定时抓取，定义心跳、跳过策略、失败复盘 | 服务 P2 定时数据抓取 |
+| `scheduled-data-crawl-skill` | 把稳定导出任务配置为定时抓取，定义心跳、跳过策略、失败复盘 | 服务 P3 定时数据抓取 |
 
 Skill 使用规则：
 
@@ -245,7 +252,7 @@ Skill 使用规则：
 ```text
 CapabilityNode {
   capability_id
-  source             // adapter_task | data_tool | browser_tool | author_tool | ai_tool | knowledge
+  source             // adapter_task | data_tool | browser_tool | author_tool | workspace_tool | ai_tool | knowledge
   adapter_id
   task_id
   title
@@ -283,9 +290,46 @@ P0 图谱来源：
 | 数据 | `data.list_outputs`、`data.preview_table`、`data.summarize_output` |
 | 浏览器观察 | `browser.observe`、`knowledge.search` |
 | 编写固化 | `author.draft_adapter`、`author.validate_adapter`、`author.install_adapter` |
+| 工作区 | `workspace.read_file`、`workspace.list_dir`、`workspace.grep`、`workspace.apply_patch`、`workspace.write_file`、`workspace.diff` |
+| Shell | `shell.exec`、`shell.kill`、`shell.task_output` |
 | 状态 | turn/session/event/approval/attachment/prepared intent |
 
 Renderer 和 Worker 不得保存或回写私有运行时对象。公开事件必须经过 DTO allowlist。
+
+工作区和 shell 工具不是普通运营按钮，而是通用智能体内核能力。默认可见，但按 `TrustProfile` 决定是否需要逐次确认、会话确认、项目确认或禁止：
+
+```text
+TrustProfile {
+  mode                  // operator_safe | developer_workspace | trusted_project | restricted_prod
+  workspace_root
+  writable_roots[]
+  denied_paths[]
+  shell_policy          // deny | read_only_commands | allow_once | allow_session | allow_project
+  network_policy        // deny | allowlist | inherited
+  destructive_policy    // deny | approval_required | allow_with_rollback
+  max_runtime_seconds
+  max_output_bytes
+  secrets_redaction
+  checkpoint_policy     // before_write | before_shell_write | before_install | manual
+}
+```
+
+推荐默认：
+
+| 模式 | 适用场景 | shell / 写文件策略 |
+|---|---|---|
+| `operator_safe` | 普通运营用户跑现有能力、看数据、定时导出 | shell 默认不可用；文件写入仅限导出/报告/approval artifact |
+| `developer_workspace` | 新后台接入、adapter 草稿、自动化脚本固化 | 允许读仓库、写 development zone、打 patch、跑测试；高风险命令逐次审批 |
+| `trusted_project` | 内部工程/高级用户明确授权的通用智能体会话 | 允许 session/project 级 shell 与文件编辑；仍记录 diff、命令和 checkpoint |
+| `restricted_prod` | 生产账号、真实后台、带远端写入风险任务 | 禁止 shell 和任意文件写入；仅允许经过 allowlist 的抓虾工具 |
+
+执行层原则：
+
+- shell / write / edit / apply_patch 是能力节点，不能从模型文本直接落地；必须产生 Gateway tool_call、permission、progress、result 和 public trace。
+- 文件写入优先使用 patch/edit；整文件 write 需要说明是否新建/覆盖、旧内容摘要、diff 和回滚点。
+- shell 支持长任务、超时、后台任务、kill、输出截断和后续 `task_output`，参考 Grok Build 的 bash/monitor/task_output 模型。
+- 所有命令必须绑定 cwd、环境、超时、输出限制、network policy 和 denied_paths；禁止隐式读取钥匙串、浏览器 profile、token、`.env` 等敏感文件。
+- 在网页自动化 harness 场景，shell 主要用于依赖探测、生成/验证脚本、运行 adapter tests、分析输出文件；浏览器真实副作用仍走 Browser Binding 和审批。
 
 ### 5.7 Memory Layer
 
@@ -447,7 +491,7 @@ OpsRunHeartbeat {
 | 调研 | Zara、Renner、Macy's 类目调研 |
 | 批量运营动作 | 优惠券创建、批量发信、案例批量编辑 |
 
-这些域不各自新增一堆 agent tool。它们统一进入 Capability Graph，由 planner 选择 `scripts.*` 或 `author.*` 路径。
+这些域不各自新增一堆业务专用 agent tool。它们统一进入 Capability Graph，由 planner 选择 `scripts.*`、`browser.*`、`data.*`、`author.*`、`workspace.*` 或 `shell.*` 路径。
 
 ## 7. UI 形态
 
@@ -455,7 +499,7 @@ OpsRunHeartbeat {
 
 用户应该像现在一样在智能体对话里表达目标、确认计划、查看证据和复盘。只有当任务需要观察或操作网页时，系统才展开内置浏览器窗口；任务结束或用户收起后，界面回到对话主线。
 
-`AgentWorkbench.vue` 可以继续作为实现文件名，但产品心智必须是“对话中的运营智能体”，不是“工作台页面”。
+`AgentWorkbench.vue` 可以继续作为实现文件名，但产品心智必须是“对话中的通用智能体”，不是“工作台页面”。
 
 P0 页面结构：
 
@@ -466,6 +510,8 @@ P0 页面结构：
 | Capability Match | 在对话中说明命中的现有能力、匹配原因和不足项 |
 | Explore Review | 在对话中展示页面观察结果、固化选择、风险提示和 `one_off` / `solidify` 操作 |
 | Approval | 继续沿用现有 approval UI，作为对话中的确认卡片 |
+| Permission | shell、写文件、patch/edit、依赖安装、网络访问等高自主动作在对话里请求 AllowOnce/AllowSession/AllowProject/Deny |
+| Shell / Diff | 命令进度、长任务输出、文件 diff、checkpoint 和回滚方式以内联卡片展示 |
 | Browser Workspace | 仅在 `browser.observe`、网页执行、截图证据、审批取证等浏览器任务发生时展开内置浏览器窗口 |
 | Schedule | 用户要求“以后每天/每周自动导出”时，在对话里展示定时任务预览、启停、下次运行时间和 Task Center 深链 |
 | Heartbeat / Watchdog | 长跑或定时任务运行时，在对话/任务中心显示最近心跳、当前 phase、是否 stale/blocked |
@@ -478,6 +524,7 @@ P0 交互规则：
 - Planner 需要观察网页时，先在对话里说明原因，再展开内置浏览器窗口。
 - Browser Workspace 绑定当前 session/turn/run，必须仍使用已有 Browser Binding 和安全事件流。
 - 浏览器窗口可以由用户手动收起；收起不等于取消任务。
+- shell/write/edit 不打开独立工作台；只在对话流展示权限、命令输出、diff 和结果。
 - 定时任务创建、启用、停用和立即运行可以在对话中完成，但必须同步到 Task Center 权威 schedule。
 - 心跳状态可以在对话里摘要展示；完整运行历史仍深链到任务中心或 run detail。
 - 任务完成、阻塞或失败后，智能体在对话中给出复盘摘要；浏览器窗口可保持收起状态。
@@ -544,7 +591,7 @@ AgentPublicTraceItem {
 - Renderer 只消费 `AgentPublicTrace` 或等价 public event DTO，不读取私有 checkpoint、worker 内存或原始 provider payload。
 - 公开思路摘要不得成为权限依据；真实权限仍由 Gateway tool policy、Browser Binding、egress、approval 和 install policy 决定。
 
-结构化消息最少包含以下类型；P0 首批必须支持前四种，P2 开启 schedule/heartbeat 后补齐后两种：
+结构化消息最少包含以下类型；P0 首批必须支持前七种，schedule/heartbeat 开启后补齐后两种：
 
 | 消息 | 触发时机 | 最低内容 |
 |---|---|---|
@@ -552,6 +599,9 @@ AgentPublicTraceItem {
 | `toolchain_trace` | tool call 开始/完成/失败 | 工具名、目的、状态、安全参数摘要、证据/产物引用 |
 | `capability_match_summary` | 搜索现有能力后 | 命中项、匹配依据、未满足项、是否复用 |
 | `evidence_chain` | review 或任务结束时 | review_id、output_ref、截图/页面摘要、事件引用 |
+| `permission_request` | shell/write/edit/destructive/network/install 前 | 工具名、摘要、影响范围、一次/会话/项目授权选项、拒绝原因 |
+| `workspace_diff` | 文件写入、patch、adapter 草稿后 | 文件列表、diff stat、checkpoint、回滚方式 |
+| `shell_task` | 命令执行或长任务运行中 | cwd、命令摘要、状态、输出摘要、exit code、kill/task_output |
 | `schedule_summary` | 创建/更新/触发定时任务后 | schedule_uid、频率、下次运行、参数摘要、启停状态 |
 | `heartbeat_summary` | 长跑任务或定时任务运行中 | run_id、phase、last_seen_at、health、stale/blocked 原因 |
 
@@ -568,45 +618,46 @@ Grok Build 和 Pi 都应作为强参考和代码来源。原则不是“看完�
 1. **直接依赖**：稳定、可打包、可 pin 版本、许可证清晰的库，优先作为依赖接入，例如 Pi 的 provider/model/API/auth 抽象。
 2. **适配封装**：外部模块能力强但边界与抓虾不同，保留其内部实现，在抓虾侧加 adapter，让 Gateway 掌权。
 3. **小范围移植**：Grok Build 这类 Rust workspace 中若某个 crate 逻辑独立、Apache-2.0/NOTICE 清楚、平台成本可控，可以移植算法或结构，但必须记录来源和变更。
-4. **重写**：只有当外部代码与抓虾产品边界冲突、体积过大、运行时不适配 Electron/Python/Node、或会引入 shell/文件/CDP 越权时才重写。
+4. **重写**：只有当外部代码与抓虾产品边界冲突、体积过大、运行时不适配 Electron/Python/Node、或无法纳入抓虾 permission/sandbox/audit 模型时才重写。
 
 吸收前必须过五个检查：
 
 | 检查 | 要求 |
 |---|---|
 | License / NOTICE | 确认许可证、第三方 NOTICE、源码端口声明；提交中记录来源 |
-| Product fit | 外部能力必须服务运营智能体，不引入 coding-agent 主心智 |
-| Gateway boundary | 任何外部 loop/tool/memory/hook/sandbox 只能经 Gateway 权限与事件模型落地 |
+| Product fit | 外部能力必须服务“通用智能体 + 网页自动化 harness + 抓虾生态适配”，不把用户困在脚本菜单 |
+| Gateway boundary | 任何外部 loop/tool/memory/hook/sandbox 只能经 Gateway 权限、审计、事件和 permission 模型落地 |
 | Package fit | Electron 打包体积、Windows/macOS 可用性、离线启动、升级路径可控 |
 | Regression proof | 有单元/契约测试；涉及副作用时用 FakeRuntimeBridge 和独立 L2 环境验证 |
 
 ### 9.2 Grok Build 可吸收点
 
-本地参考仓库：`/Users/xingyicheng/Documents/grok-build`。它是 Apache-2.0 的 Rust workspace，包含 agent、tools、tool runtime/types、memory、hooks、workspace、models、sampler、MCP、sandbox、plugin marketplace、compaction 等模块。抓虾不采用它的 TUI/CLI 壳，但可以吸收以下设计：
+本地参考仓库：`/Users/xingyicheng/Documents/grok-build`。它是 Apache-2.0 的 Rust workspace，包含 agent、tools、tool runtime/types、memory、hooks、workspace、models、sampler、MCP、sandbox、plugin marketplace、compaction 等模块。README 明确其 agent 会理解代码库、编辑文件、执行 shell、搜索 web、管理长任务，并支持 headless/CI/ACP 嵌入。抓虾不采用它的 TUI/CLI 壳，但应尽量吸收它的通用 agent 内核：
 
 | Grok Build 模块/设计 | 抓虾吸收方式 |
 |---|---|
 | `xai-grok-agent` 的 Markdown + YAML frontmatter agent definition | 作为抓虾 `AgentSkill` / Persona / SoulPolicy 定义文件参考：name、description、tools allowlist、skills、completionRequirement、promptMode |
 | ToolDescription / ToolSearchIndex / ToolSearchResult | 参考其 tool namespace、kind、title、JSON Schema、search snapshot，完善 Capability Graph 和 toolchain trace |
-| `xai-grok-memory` | 参考 SQLite、FTS/vector、chunker、watcher、query expansion、MMR 等设计；P0 先做低风险 OpsMemory，P1/P2 再考虑 FTS/向量 |
-| `xai-grok-hooks` | 参考 file-based discovery、matcher、trust、command/http runner；抓虾只做受控 lifecycle hook，不开放任意 shell hook |
-| `xai-grok-sandbox` | 参考 deny profile、路径策略、平台差异和真实 macOS/Linux 验证；用于未来动态 adapter 试跑隔离，不替代 Gateway approval |
-| `xai-grok-tools-api` / `xai-grok-tools` | 参考工具 schema、参数容错、工具结果、错误处理和 tool progress；不接入 read/write/bash/edit 这类通用高权限工具 |
-| `xai-grok-sampler` / shell event handling | 参考 streaming event、reasoning/text phase、tool call lifecycle、tool error recovery；公开 trace 仍由 Gateway 投影 |
+| `xai-grok-memory` | 参考 SQLite、FTS/vector、chunker、watcher、query expansion、MMR 等设计；P0 先做低风险 OpsMemory，P2 再考虑 FTS/向量 |
+| `xai-grok-hooks` | 参考 file-based discovery、matcher、trust、command/http runner；抓虾做受控 lifecycle hook，并允许在 trusted workspace 中触发命令 hook |
+| `xai-grok-sandbox` | 参考 OS sandbox、deny profile、路径策略、child network restriction、auto-allow-bash、平台差异和真实 macOS/Linux 验证；用于 shell/write/edit 的安全底座 |
+| `xai-grok-tools-api` / `xai-grok-tools` | 优先参考或适配 `read_file`、`list_dir`、`grep`、`apply_patch`、`write`、`bash`、`monitor`、`kill_task`、`task_output`、`scheduler` 等通用工具能力 |
+| `xai-grok-workspace-types` | 参考 ToolDef、ToolProgress、ToolOutputChunk、PermissionRequest、AllowOnce/AllowSession/AllowProject/Deny，用于抓虾 Gateway permission/event DTO |
+| `xai-grok-sampler` / shell event handling | 参考 streaming event、reasoning/text phase、tool call lifecycle、tool error recovery、long-running task；公开 trace 仍由 Gateway 投影 |
 | `xai-grok-plugin-marketplace` | 参考技能/插件发现、安装、版本和信任模型；未来用于 adapter/skill registry，不绕过 install approval |
 | `xai-grok-mcp` | 参考 MCP 工具发现与 schema 管理；抓虾 P0 不引入外部 MCP 写权限 |
 | `xai-grok-compaction` | 参考长会话压缩策略；抓虾必须保留 event/review/output_ref 证据链，不用摘要替代事实 |
 
-禁止吸收的部分：
+禁止或限制吸收的部分：
 
 - TUI/CLI 作为抓虾主界面。
-- 通用 shell、文件读写、任意编辑工具作为运营用户可直接调用能力。
-- subagent/headless coding workflow 作为产品默认心智。
+- 无 permission/sandbox/audit/checkpoint 的裸 shell、裸文件写入和裸编辑。
+- subagent/headless coding workflow 不作为普通运营用户默认心智；但可以作为 trusted_project / CI / 内部工程模式能力。
 - 绕过抓虾 Gateway 的 workspace、permission、sandbox 或 tool execution。
 
 ### 9.3 Pi 可吸收点
 
-Pi 已在 runtime spec 中定为模型/tool loop 与多供应商参考。运营智能体平台继续沿用该策略：
+Pi 已在 runtime spec 中定为模型/tool loop 与多供应商参考。通用智能体平台继续沿用该策略：
 
 | Pi 模块/设计 | 抓虾吸收方式 |
 |---|---|
@@ -615,9 +666,9 @@ Pi 已在 runtime spec 中定为模型/tool loop 与多供应商参考。运营�
 | Cross-provider handoff | 参考历史消息归一化和 provider 切换，抓虾保留 `ModelRef(provider_id, model_id)` |
 | Tool schema 和 streaming compat | 继续用于 1XM/OpenAI-compatible/Anthropic-compatible 兼容层 |
 
-Pi 的限制保持不变：
+Pi 的限制调整为：
 
-- 不启用 Pi builtin `read` / `write` / `edit` / `bash`。
+- 不直接裸启用 Pi builtin `read` / `write` / `edit` / `bash`；允许在抓虾 Gateway 包装后作为 workspace/shell tool backend。
 - 不复制 Pi monorepo 源码进抓虾。
 - 不默认打包全部 builtin providers。
 - Pi 只做 loop/provider，业务权限、审批、会话、审计、凭证、任务生命周期仍归 Gateway。
@@ -630,7 +681,7 @@ Pi 的限制保持不变：
 | `AgentService` | 复用 turn 生命周期、worker token、审批、恢复、prepared approval、Browser Binding、egress 和 terminal cleanup |
 | `AgentStore` | 复用现有 `agent_sessions`、`agent_turns`、`agent_events`、`agent_tool_calls`、`agent_approvals`、`agent_prepared_intents`、`agent_explore_reviews` |
 | `event_dto.py` | 继续做 public DTO allowlist；新增 trace 字段也必须经过同一清洗边界 |
-| Tool Registry / Tool Harness | 复用 15 个以内 Gateway tool surface：`scripts.*`、`browser.observe`、`knowledge.search`、`data.*`、`author.*` |
+| Tool Registry / Tool Harness | 复用 Gateway tool surface，并扩展为两类工具：抓虾专用工具 `scripts.*` / `browser.*` / `data.*` / `author.*`，通用工作区工具 `workspace.*` / `shell.*` |
 | Adapter/task 体系 | 复用 `adapters/*/manifest.yaml`、任务引擎、输出文件、现有 capability profile 和风险策略 |
 | Author tools | 复用 draft/validate/install 的 development zone、静态校验、copy/no-overwrite、hash/approval 边界 |
 | Browser Workspace / Binding | 复用内置浏览器、binding、lease、screenshot/evidence、按需展开机制 |
@@ -643,6 +694,8 @@ Pi 的限制保持不变：
 |---|---|---|
 | Worker orchestration | 现在偏“模型看到工具描述后自行调用” | 拆成确定性管线：goal classify -> skill select -> plan -> capability match -> execute -> review |
 | `tool_harness.py` 中的 product skills | 目前更像 prompt 注入，不是可版本化 product skill | 迁到 `core/agent/skills.py` + `agent_skills/agent_skill_runs`，保留 tool 描述只做执行约束 |
+| Tool permission | 现有审批更偏 adapter/install 和浏览器任务 | 扩展为通用 `PermissionRequest`：shell/write/edit/destructive/network/install 均可 AllowOnce/AllowSession/AllowProject/Deny |
+| Workspace execution | 当前 author 只支持 draft/validate/install 的受控写入 | 增加 `WorkspaceService`，支持 read/list/grep/patch/write/diff/checkpoint/rollback/test command |
 | Capability 发现 | `scripts.search` 可用，但缺少跨 adapter/data/browser/author 的统一图谱视角 | 建 `CapabilityGraph` facade，把现有脚本 profile、knowledge、review/install 记录统一索引 |
 | `AgentService` | 已承担 session、审批、工具执行、恢复等多职责 | 增加 goal/plan/review/memory 的 service 边界；必要时拆分审批、trace、review 子服务 |
 | `AgentStore` | 现有表够支撑运行，但缺少目标、计划、记忆、skill trace 的正式模型 | 增加稳定 schema；P0 可先在 events/checkpoint 兼容，但迁移路径必须明确 |
@@ -664,6 +717,9 @@ Pi 的限制保持不变：
 | `core/agent/memory.py` | 运营记忆写入、读取、置信度、过期、脱敏、用户查看/禁用/删除 |
 | `core/agent/review.py` | `OpsReview` 生成、证据聚合、next actions、memory candidates |
 | `core/agent/public_trace.py` | 对话内公开思路摘要、工具链轨迹、证据链 DTO 和投影规则 |
+| `core/agent/trust.py` | TrustProfile、permission policy、risk classification、AllowOnce/AllowSession/AllowProject |
+| `core/agent/workspace.py` | 工作区 root、denied paths、checkpoint、diff、rollback、file operation wrapper |
+| `core/agent/shell.py` | shell 命令执行、长任务、输出截断、kill/task_output、env/network policy |
 | `app/agent-worker/src/goalPlanner.mjs` | Worker 侧 goal/plan 协调客户端；调用 Gateway 权威接口，不私存状态 |
 | `app/agent-worker/src/skillSelector.mjs` | Worker 侧 skill 选择和版本回传 |
 | `app/agent-worker/src/opsReview.mjs` | Worker 侧复盘文本生成，但 evidence/trace 权威仍来自 Gateway |
@@ -694,6 +750,9 @@ core/agent/review.py
 core/agent/public_trace.py
 core/agent/schedules.py
 core/agent/heartbeat.py
+core/agent/trust.py
+core/agent/workspace.py
+core/agent/shell.py
 ```
 
 建议扩展：
@@ -707,6 +766,8 @@ core/agent/capabilities/knowledge.py
 core/agent/capabilities/author.py
 core/scheduler.py
 core/data_sink.py
+core/agent/workspace_tools.py
+core/agent/shell_tools.py
 ```
 
 Worker 侧建议新增：
@@ -718,6 +779,8 @@ app/agent-worker/src/skillSelector.mjs
 app/agent-worker/src/personaPolicy.mjs
 app/agent-worker/src/opsReview.mjs
 app/agent-worker/src/schedulePlanner.mjs
+app/agent-worker/src/permissionClient.mjs
+app/agent-worker/src/workspaceClient.mjs
 ```
 
 Renderer 侧建议复用和扩展：
@@ -734,6 +797,9 @@ app/src/renderer/components/AgentInlineMemoryNote.vue       // 对话内记忆�
 app/src/renderer/components/AgentInlineTraceCard.vue        // 对话内公开思路摘要/工具链轨迹
 app/src/renderer/components/AgentInlineScheduleCard.vue     // 对话内定时任务摘要/启停/下次运行
 app/src/renderer/components/AgentInlineHeartbeatCard.vue    // 对话内运行心跳/卡住状态
+app/src/renderer/components/AgentInlinePermissionCard.vue   // 对话内 shell/write/edit 权限确认
+app/src/renderer/components/AgentInlineDiffCard.vue         // 对话内文件变更 diff/checkpoint
+app/src/renderer/components/AgentInlineShellCard.vue        // 对话内 shell 命令进度/输出/长任务
 ```
 
 不建议新增 `AgentGoalHeader`、`Persona Strip`、`Memory Panel` 这类常驻工作台模块；这些信息应进入对话消息或可展开详情。
@@ -773,6 +839,27 @@ agent_public_traces
   trace_id, session_id, turn_id, goal_id, kind, title, summary,
   payload_json, created_at
 
+agent_trust_profiles
+  trust_profile_id, session_id, mode, workspace_root, writable_roots_json,
+  denied_paths_json, shell_policy, network_policy, destructive_policy,
+  checkpoint_policy, created_at, updated_at
+
+agent_permissions
+  permission_id, session_id, turn_id, tool_call_id, tool_name, summary,
+  input_summary_json, destructive, decision, scope, decided_by, expires_at, created_at
+
+agent_workspace_checkpoints
+  checkpoint_id, session_id, goal_id, root, git_head, diff_stat_json,
+  files_json, reason, created_at
+
+agent_workspace_changes
+  change_id, checkpoint_id, tool_call_id, path, operation, old_hash,
+  new_hash, lines_added, lines_removed, diff_ref, created_at
+
+agent_shell_tasks
+  shell_task_id, session_id, turn_id, tool_call_id, cwd, command_summary,
+  status, started_at, completed_at, exit_code, output_ref, truncated
+
 task_schedules                      // existing; Task Center 权威定时任务
   schedule_uid, adapter_id, task_id, title, enabled, frequency, time_of_day,
   weekday, params_json, notify_channel, notify_template, last_run_id,
@@ -792,14 +879,19 @@ agent_heartbeat_reviews
   stale_after_seconds, last_seen_at, finding_json, created_at
 ```
 
-P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public trace，再在迁移中落正式表；但 schema 设计必须从一开始稳定，避免后续难以迁移。
+P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public trace、permission、workspace change 和 shell task，再在迁移中落正式表；但 schema 设计必须从一开始稳定，避免后续难以迁移。
 
 定时任务优先复用现有 `task_schedules` 和 `task_runs`，不要复制一套并行 scheduler schema。`agent_schedule_bindings` 只保存智能体目标、能力、审批和心跳策略的绑定关系。
 
 ## 12. 安全边界
 
 - Gateway/SQLite 是唯一权威。
-- Worker 只负责模型循环、规划和工具编排，不直连 CDP、磁盘、shell 或 adapter 目录。
+- Worker 只负责模型循环、规划和工具编排，不直连 CDP、磁盘、shell 或 adapter 目录；shell/文件操作必须经 Gateway workspace/shell tools。
+- shell、文件写入、patch/edit、依赖安装、测试运行是允许能力，但必须绑定 TrustProfile、PermissionRequest、workspace root、denied paths、checkpoint、public trace 和 tool result。
+- `operator_safe` 默认不开放 shell；`developer_workspace` 和 `trusted_project` 可开放 shell/write/edit，且支持 AllowOnce、AllowSession、AllowProject、Deny。
+- 对 `.env`、浏览器 profile、keychain、SSH key、API token、cookie、系统目录、生产导出目录等敏感路径默认 deny；需要显式 allowlist 才能读写。
+- shell 命令必须限制 cwd、环境变量、超时、输出大小和网络策略；长任务必须可 kill，可读取 task_output，不得无限静默运行。
+- 文件写入前后必须生成 checkpoint/diff；覆盖已有文件时必须能解释 old/new、变更行数和回滚方式。
 - `author.install_adapter` 必须等待人工审批，且批准后复验服务端 hash。
 - `solidify` 必须在 development zone，不能在普通运营模式静默开启。
 - `browser.observe` 默认只读；点击、输入、下载、提交必须走明确 tool 和审批边界。
@@ -824,20 +916,30 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public
 - 增加 `AgentPublicTrace` 最小 DTO，用于展示公开思路摘要和工具链轨迹。
 - 生成基础 Capability Graph。
 - 增加默认运营人格和灵魂策略。
-- 增加 P0 skill registry，并默认启用 `web-onboarding-skill`、`crawshrimp-adapter-skill`、`web-automation-skill`。
+- 增加 P0 skill registry，并默认启用 `general-agent-skill`、`web-onboarding-skill`、`crawshrimp-adapter-skill`、`web-automation-skill`。
+- 增加最小 TrustProfile、PermissionRequest、workspace read/grep/apply_patch/write/diff、shell.exec contract；P0 至少在 `developer_workspace` 中可用于 adapter 草稿、校验和测试。
 - 将“这个页面以后要能自动导出”识别为 onboarding goal。
 - 串起 skill selection -> observe -> knowledge/search -> capability match -> explore review -> one_off/solidify。
 - 固化路径复用现有 author tools 和审批。
-- UI 保持智能体对话为主；Goal、Plan、Skill、Capability Match、公开思路摘要、工具链轨迹、Explore Review、Memory、Ops Review 以对话内结构化消息呈现；只有浏览器任务发生时才展开内置浏览器窗口。
+- UI 保持智能体对话为主；Goal、Plan、Skill、Capability Match、公开思路摘要、工具链轨迹、Permission、Shell、Diff、Explore Review、Memory、Ops Review 以对话内结构化消息呈现；只有浏览器任务发生时才展开内置浏览器窗口。
 
-### P1：运营记忆
+### P1：通用工作区自主权
+
+- 对齐 Grok Build 的 workspace/tool/sandbox 思路，完善 `workspace.*` 和 `shell.*` 工具。
+- 支持 AllowOnce、AllowSession、AllowProject、Deny 权限流。
+- 支持 shell 长任务、输出流、后台任务、kill、task_output、超时、输出截断。
+- 支持 checkpoint、diff、rollback、文件变更审计。
+- 支持受控 hook：pre-tool、post-tool、pre-install、post-review；hook 可以是 command/http，但必须受 trust profile 管理。
+- 支持 trusted_project 模式，让高级用户把抓虾当作通用智能体使用。
+
+### P2：运营记忆
 
 - 记录成功 explore review、adapter aliases、字段解释、失败分类。
 - Planner 使用 memory 降低重复追问。
 - 复盘卡支持“记住这个流程/别再这样做/下次默认此参数”。
 - 支持用户调整人格偏好，例如“更简洁”“更解释原因”“更主动建议沉淀”。
 
-### P2：定时数据抓取与心跳
+### P3：定时数据抓取与心跳
 
 - 支持用户在对话中说“以后每天/每周自动导出”，智能体生成 schedule preview。
 - 复用现有 `task_schedules`、APScheduler、Task Center 和 run-now。
@@ -847,13 +949,13 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public
 - Watchdog 识别 stale、skipped、require_login、blocked、failed、completed。
 - 支持定时任务启用/停用/立即运行/查看下次运行时间的对话内卡片。
 
-### P3：多能力组合任务
+### P4：多能力组合任务
 
 - 支持一个 goal 下多个 scripts/data/browser 步骤。
 - 支持导出结果后自动分析，生成带 evidence 的运营结论。
 - 支持 blocked 状态恢复。
 
-### P4：更多业务智能体
+### P5：更多业务智能体
 
 - 商品/SKU 经营诊断。
 - 素材/云盘/AI 生产。
@@ -875,6 +977,11 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public
 - Toolchain trace 的 completed/failed 状态必须来自 `agent_tool_calls` 或 Gateway event，不能来自模型文本。
 - Memory 写入拒绝敏感字段。
 - Memory 读取低置信内容时不能触发副作用。
+- TrustProfile 能区分 `operator_safe`、`developer_workspace`、`trusted_project`、`restricted_prod`，并影响 shell/write/edit 权限。
+- PermissionRequest 支持 AllowOnce、AllowSession、AllowProject、Deny；拒绝后工具不能执行。
+- `workspace.apply_patch` / `workspace.write_file` 生成 checkpoint、diff stat、workspace change 记录。
+- `shell.exec` 绑定 cwd、env、timeout、output limit、network policy；输出被截断时有 output_ref 或 task_output 后续读取。
+- denied paths 覆盖 `.env`、密钥、浏览器 profile、token/cookie、系统目录；默认不能被 shell 或文件工具绕过。
 - Schedule planner 只允许已验证 capability 创建定时任务；一次性 explore review 不能直接定时。
 - Schedule create/patch 会复核 frequency、time_of_day、weekday、params、capability profile hash。
 - Heartbeat policy 能把超时 run 标为 stale/blocked，而不是 completed。
@@ -888,6 +995,9 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public
 - cancel/interrupt/recovery 后无 dangling 状态。
 - Renderer 能从事件重放出 Goal/Plan/Review 卡片。
 - Renderer 能从事件重放出对话内 Trace 卡片；收起/展开不影响任务状态。
+- FakeRuntimeBridge 跑通 permission request -> allow once -> shell.exec -> shell_task trace -> result。
+- FakeRuntimeBridge 跑通 workspace.apply_patch -> diff card -> rollback checkpoint。
+- `operator_safe` 下 shell/write/edit 请求被拦截；`developer_workspace` 下同请求可审批执行。
 - FakeRuntimeBridge 跑通 schedule preview -> approval -> create task_schedule -> run-now -> heartbeat -> review。
 - 定时任务触发时若同任务已 active，记录 skipped review，不并发抢浏览器。
 - 心跳超时生成 heartbeat review，并在对话/Task Center 中显示 blocked/stale。
@@ -895,23 +1005,24 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public
 
 ### L2 边界
 
-真实浏览器 L2 不作为 P0 自动测试默认项。若运行，必须使用独立端口、独立 data_root、独立 Electron user-data，且不复用正在运行的开发前后端。必须由用户明确提供安全页面、账号、allowlist 和执行授权。定时任务 L2 还必须使用短周期测试 schedule、明确的测试输出目录和可清理的测试账号/页面。
+真实浏览器 L2 不作为 P0 自动测试默认项。若运行，必须使用独立端口、独立 data_root、独立 Electron user-data，且不复用正在运行的开发前后端。必须由用户明确提供安全页面、账号、allowlist 和执行授权。shell/workspace L2 还必须使用临时仓库或独立 worktree、临时 HOME/环境变量、明确 denied paths、可删除测试输出目录。定时任务 L2 还必须使用短周期测试 schedule、明确的测试输出目录和可清理的测试账号/页面。
 
 ## 15. 决策
 
-1. 抓虾主产品继续使用自己的桌面壳和 Gateway，不使用 Grok Build 作为主壳。
-2. 现有脚本体系升级为 Capability Graph，而不是继续扩脚本菜单。
+1. 抓虾主产品继续使用自己的桌面壳和 Gateway，不使用 Grok Build 作为主壳；但智能体内核要尽量贴近 Grok Build 的通用 agent/tool/workspace/sandbox 能力。
+2. 现有脚本体系升级为 Capability Graph，而不是继续扩脚本菜单；通用 workspace/shell/file tools 也进入 Capability Graph。
 3. 首个标杆场景从“SKU 经营诊断”改为“新后台接入”。
-4. 智能体必须有记忆、人格、灵魂和 skills，但这些能力不能绕过安全边界。
-5. P0 重点验证真正智能体链路：目标、人格/灵魂策略、skill、计划、公开思路摘要、工具链轨迹、观察、知识、能力匹配、review、固化、审批、记忆、复盘。
+4. 智能体必须有记忆、人格、灵魂、skills 和自主工作区能力，但这些能力不能绕过安全边界。
+5. P0 重点验证真正智能体链路：目标、人格/灵魂策略、skill、计划、公开思路摘要、工具链轨迹、权限请求、shell/文件工具、观察、知识、能力匹配、review、固化、审批、记忆、复盘。
 6. UI 以智能体对话为主，不做独立运营工作台；内置浏览器只在执行浏览器任务时按需展开。
-7. 所有真实副作用继续走现有 Gateway 权限和审批。
-8. 允许重构现有智能体架构，但重构目标是产品级 goal/skill/memory/review 平台；不是把后端整体改写成另一个壳。
+7. 所有真实副作用继续走 Gateway 权限、permission、审批、sandbox、checkpoint 和审计；Gateway 是放权的控制面，不是限制智能体能力的借口。
+8. 允许重构现有智能体架构，但重构目标是通用 agent loop + goal/skill/memory/review/workspace 平台；不是把后端整体改写成另一个壳。
 9. 定时数据抓取与心跳是平台一等能力；实现必须复用现有 Task Schedule / Task Center / `task_runs` heartbeat 底座。
+10. shell、文件读写、patch/edit、长任务、hook、sandbox 是通用智能体一等能力；实现应优先参考 Grok Build，而不是重造弱化版。
 
 ## 16. 给实施计划的边界
 
-实施计划必须先做 P0 新后台接入，不得同时展开 SKU 诊断、AI 生产、定时监控等 P1/P2/P3/P4 能力。P0 需要为 schedule/heartbeat 预留 DTO/schema 边界，但不要求一次实现完整定时抓取。
+实施计划必须先做 P0 新后台接入和最小通用工作区能力，不得同时展开 SKU 诊断、AI 生产、定时监控等 P2/P3/P4/P5 业务能力。P0 需要落下 TrustProfile、PermissionRequest、workspace/shell DTO 和基础工具契约；需要为 schedule/heartbeat 预留 DTO/schema 边界，但不要求一次实现完整定时抓取。
 
 每个实现项必须保留以下原则：
 
@@ -919,6 +1030,8 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review/public
 - 人格稳定但不越权。
 - 灵魂原则可审计。
 - Skill 使用可追踪。
+- shell/write/edit 是可授权能力，不是被永久禁用的能力。
+- 权限可以放宽到 session/project，但必须可撤销、可审计、可回滚。
 - 计划可见。
 - 公开思路摘要可审计。
 - 工具链轨迹来自 Gateway 记录。
