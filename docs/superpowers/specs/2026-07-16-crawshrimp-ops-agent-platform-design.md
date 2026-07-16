@@ -370,24 +370,33 @@ OpsReview {
 
 ## 7. UI 形态
 
-`AgentWorkbench.vue` 从聊天面板升级为运营任务工作台。
+核心原则：智能体对话仍是主界面。不要把 P0 做成新的运营任务工作台、仪表盘或多卡片控制台。
+
+用户应该像现在一样在智能体对话里表达目标、确认计划、查看证据和复盘。只有当任务需要观察或操作网页时，系统才展开内置浏览器窗口；任务结束或用户收起后，界面回到对话主线。
+
+`AgentWorkbench.vue` 可以继续作为实现文件名，但产品心智必须是“对话中的运营智能体”，不是“工作台页面”。
 
 P0 页面结构：
 
-| 区域 | 内容 |
+| 区域 / 时机 | 形态 |
 |---|---|
-| Goal Header | 当前运营目标、状态、平台、对象 |
-| Persona Strip | 当前智能体人格、工作原则、技能模式 |
-| Plan Card | 步骤、输入、审批点、预期产物 |
-| Skill Trace | 本次采用的 skill、版本和关键证据要求 |
-| Capability Match Card | 命中的现有能力、匹配原因、不足项 |
-| Explore Review Card | 页面观察结果、固化选择、风险提示 |
-| Approval Card | 继续沿用现有 approval UI |
-| Browser Workspace | 右侧页面观察和执行画面 |
-| Memory Panel | 本次引用/写入的运营记忆 |
-| Ops Review Card | 任务完成/阻塞/失败复盘 |
+| 智能体对话 | 默认主界面；用户输入目标、智能体回复计划、证据、问题、审批请求和复盘 |
+| Goal / Plan / Persona / Skill | 作为对话流里的紧凑内联卡片或可展开消息，不做固定页头、侧栏或常驻面板 |
+| Capability Match | 在对话中说明命中的现有能力、匹配原因和不足项 |
+| Explore Review | 在对话中展示页面观察结果、固化选择、风险提示和 `one_off` / `solidify` 操作 |
+| Approval | 继续沿用现有 approval UI，作为对话中的确认卡片 |
+| Browser Workspace | 仅在 `browser.observe`、网页执行、截图证据、审批取证等浏览器任务发生时展开内置浏览器窗口 |
+| Memory / Ops Review | 在任务结束时以对话复盘形式展示；可进入详情，但不作为主页面常驻模块 |
+| 我的脚本 / 任务中心 | 仍是权威运行和历史详情入口；智能体对话可以深链过去，但不把用户默认带离对话 |
 
-P0 不要求完整重做 UI，但必须让用户看见“目标 -> 计划 -> 证据 -> 复盘”的主线，而不是只看聊天文本。
+P0 交互规则：
+
+- 默认只显示智能体对话，不预先展开浏览器区域。
+- Planner 需要观察网页时，先在对话里说明原因，再展开内置浏览器窗口。
+- Browser Workspace 绑定当前 session/turn/run，必须仍使用已有 Browser Binding 和安全事件流。
+- 浏览器窗口可以由用户手动收起；收起不等于取消任务。
+- 任务完成、阻塞或失败后，智能体在对话中给出复盘摘要；浏览器窗口可保持收起状态。
+- “目标 -> 计划 -> 证据 -> 复盘”的主线必须可见，但承载方式是对话流中的结构化消息，而不是独立工作台布局。
 
 ## 8. 后端落点
 
@@ -424,17 +433,20 @@ app/agent-worker/src/personaPolicy.mjs
 app/agent-worker/src/opsReview.mjs
 ```
 
-Renderer 侧建议新增：
+Renderer 侧建议复用和扩展：
 
 ```text
-app/src/renderer/components/AgentGoalHeader.vue
-app/src/renderer/components/AgentPlanCard.vue
-app/src/renderer/components/AgentPersonaStrip.vue
-app/src/renderer/components/AgentSkillTrace.vue
-app/src/renderer/components/CapabilityMatchCard.vue
-app/src/renderer/components/AgentMemoryPanel.vue
-app/src/renderer/components/OpsReviewCard.vue
+app/src/renderer/views/AgentWorkbench.vue                  // 对话主界面
+app/src/renderer/views/BrowserWorkspace.vue                 // 按需展开的内置浏览器
+app/src/renderer/components/AgentInlineGoalCard.vue         // 对话内目标摘要
+app/src/renderer/components/AgentInlinePlanCard.vue         // 对话内计划摘要
+app/src/renderer/components/AgentInlineCapabilityCard.vue   // 对话内能力匹配
+app/src/renderer/components/AgentInlineExploreReview.vue    // 对话内探查 review
+app/src/renderer/components/AgentInlineOpsReview.vue        // 对话内任务复盘
+app/src/renderer/components/AgentInlineMemoryNote.vue       // 对话内记忆引用/写入说明
 ```
+
+不建议新增 `AgentGoalHeader`、`Persona Strip`、`Memory Panel` 这类常驻工作台模块；这些信息应进入对话消息或可展开详情。
 
 ## 9. 数据表建议
 
@@ -494,7 +506,7 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review，再�
 - 将“这个页面以后要能自动导出”识别为 onboarding goal。
 - 串起 skill selection -> observe -> knowledge/search -> capability match -> explore review -> one_off/solidify。
 - 固化路径复用现有 author tools 和审批。
-- UI 展示 Goal Header、Persona Strip、Plan Card、Skill Trace、Capability Match、Explore Review、Memory Panel、Ops Review。
+- UI 保持智能体对话为主；Goal、Plan、Skill、Capability Match、Explore Review、Memory、Ops Review 以对话内结构化消息呈现；只有浏览器任务发生时才展开内置浏览器窗口。
 
 ### P1：运营记忆
 
@@ -549,7 +561,8 @@ P0 可以先用 existing event/checkpoint payload 承载 goal/plan/review，再�
 3. 首个标杆场景从“SKU 经营诊断”改为“新后台接入”。
 4. 智能体必须有记忆、人格、灵魂和 skills，但这些能力不能绕过安全边界。
 5. P0 重点验证真正智能体链路：目标、人格/灵魂策略、skill、计划、观察、知识、能力匹配、review、固化、审批、记忆、复盘。
-6. 所有真实副作用继续走现有 Gateway 权限和审批。
+6. UI 以智能体对话为主，不做独立运营工作台；内置浏览器只在执行浏览器任务时按需展开。
+7. 所有真实副作用继续走现有 Gateway 权限和审批。
 
 ## 14. 给实施计划的边界
 
