@@ -313,6 +313,24 @@ class AgentStore:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS agent_shell_tasks (
+                    shell_task_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    turn_id TEXT NOT NULL DEFAULT '',
+                    tool_call_id TEXT NOT NULL DEFAULT '',
+                    cwd TEXT NOT NULL,
+                    command_summary TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    completed_at TEXT NOT NULL DEFAULT '',
+                    exit_code INTEGER NOT NULL DEFAULT 0,
+                    output_ref TEXT NOT NULL DEFAULT '',
+                    output_json TEXT NOT NULL DEFAULT '{}',
+                    truncated INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_shell_tasks_session
+                    ON agent_shell_tasks(session_id, started_at);
+
                 CREATE TABLE IF NOT EXISTS agent_approval_grants (
                     grant_id TEXT PRIMARY KEY,
                     approval_id TEXT NOT NULL REFERENCES agent_approvals(approval_id) ON DELETE CASCADE,
@@ -1400,6 +1418,85 @@ class AgentStore:
                 (str(session_id or ""),),
             ).fetchall()
         return [self._workspace_checkpoint_from_row(row) for row in rows]
+
+    def create_shell_task(self, session_id: str, turn_id: str, tool_call_id: str, cwd: str, command_summary: str) -> dict:
+        shell_task_id = f"sh-{uuid4().hex}"
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_shell_tasks(
+                    shell_task_id, session_id, turn_id, tool_call_id, cwd,
+                    command_summary, status, started_at, completed_at, exit_code,
+                    output_ref, output_json, truncated
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    shell_task_id,
+                    str(session_id or ""),
+                    str(turn_id or ""),
+                    str(tool_call_id or ""),
+                    str(cwd or "."),
+                    str(command_summary or "")[:500],
+                    "running",
+                    now,
+                    "",
+                    0,
+                    "",
+                    "{}",
+                    0,
+                ),
+            )
+        return self.get_shell_task(shell_task_id)
+
+    def finish_shell_task(self, shell_task_id: str, status: str, exit_code: int, output: str, truncated: bool) -> dict:
+        safe_status = str(status or "")
+        if safe_status not in {"completed", "failed", "timeout"}:
+            raise ValueError("shell task status must be completed, failed, or timeout")
+        now = _now_iso()
+        output_payload = {"output": str(output or "")}
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE agent_shell_tasks
+                SET status=?, completed_at=?, exit_code=?, output_json=?, truncated=?
+                WHERE shell_task_id=?
+                """,
+                (
+                    safe_status,
+                    now,
+                    int(exit_code or 0),
+                    json.dumps(output_payload, ensure_ascii=False),
+                    1 if truncated else 0,
+                    str(shell_task_id or ""),
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(shell_task_id)
+        return self.get_shell_task(shell_task_id)
+
+    def get_shell_task(self, shell_task_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_shell_tasks WHERE shell_task_id=?",
+                (str(shell_task_id or ""),),
+            ).fetchone()
+        if row is None:
+            raise KeyError(shell_task_id)
+        return self._shell_task_from_row(row)
+
+    def list_shell_tasks(self, session_id: str) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM agent_shell_tasks
+                WHERE session_id=?
+                ORDER BY started_at ASC
+                """,
+                (str(session_id or ""),),
+            ).fetchall()
+        return [self._shell_task_from_row(row) for row in rows]
 
     def recover_interrupted_turns(self) -> list[dict]:
         recovered = []
@@ -2963,6 +3060,24 @@ class AgentStore:
             "files": _json_list(row["files_json"]),
             "reason": row["reason"],
             "created_at": row["created_at"],
+        }
+
+    def _shell_task_from_row(self, row: sqlite3.Row) -> dict:
+        output = _json_loads(row["output_json"])
+        return {
+            "shell_task_id": row["shell_task_id"],
+            "session_id": row["session_id"],
+            "turn_id": row["turn_id"],
+            "tool_call_id": row["tool_call_id"],
+            "cwd": row["cwd"],
+            "command_summary": row["command_summary"],
+            "status": row["status"],
+            "started_at": row["started_at"],
+            "completed_at": row["completed_at"],
+            "exit_code": int(row["exit_code"] or 0),
+            "output_ref": row["output_ref"],
+            "output": str(output.get("output") or ""),
+            "truncated": bool(row["truncated"]),
         }
 
     def _session_from_row(self, row: sqlite3.Row) -> dict:
