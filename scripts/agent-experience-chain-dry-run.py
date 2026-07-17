@@ -29,6 +29,7 @@ from core.agent.models import ModelRef
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
 from core.agent.tool_harness import build_explore_author_skill, public_tool_definitions
+from core.agent.trust import default_trust_profile
 
 
 DEFAULT_REPORT = ROOT / "docs/superpowers/verification/2026-07-14-agent-experience-chain-dry-run-report.json"
@@ -246,7 +247,24 @@ async def run_existing_script_flow(service: AgentService, store: AgentStore, out
 
 async def run_no_match_observe_author_flow(service: AgentService, store: AgentStore) -> dict:
     session = service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+    trust_profile = default_trust_profile("developer_workspace", service.data_root)
+    store.upsert_trust_profile(session["session_id"], trust_profile)
+
+    def seed_explore_prerequisites(candidate_turn: dict, suffix: str) -> None:
+        turn_id = candidate_turn["turn_id"]
+        store.append_event_once(
+            turn_id,
+            "explore_binding_acquired",
+            {"browser_binding_id": f"ux-binding-{suffix}", "run_uid": f"explore:{turn_id}", "state": "active"},
+            f"explore-binding-acquired:{turn_id}:{suffix}",
+        )
+        for index, tool_name in enumerate(("browser.observe", "knowledge.search"), start=1):
+            tool_call_id = f"ux-{suffix}-{index}"
+            store.begin_tool_call(turn_id, tool_call_id, tool_name, {}, f"idem-{tool_call_id}")
+            store.complete_tool_call(tool_call_id, {"ok": True})
+
     turn = service.create_turn(session["session_id"], "探查一个当前没有脚本的新站点自动化任务", "auto", session["model_ref"])
+    seed_explore_prerequisites(turn, "one-off")
     with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[]):
         search = await service.execute_tool(
             turn["turn_id"],
@@ -265,16 +283,16 @@ async def run_no_match_observe_author_flow(service: AgentService, store: AgentSt
     ) if review else {}
 
     solidify_turn = service.create_turn(session["session_id"], "把探查结果固化成抓虾脚本", "auto", session["model_ref"])
-    solidify_review = service.start_explore_review(
-        solidify_turn["turn_id"],
-        "ux-solidify-review",
-        {
-            "target_summary": "New web automation",
-            "site_summary": "Unknown workbench",
-            "observed_constraints": ["Need observe before writing an adapter"],
-            "test_evidence": ["scripts.search: 0 matches", "packaged skill playbook loaded"],
-        },
-    )
+    seed_explore_prerequisites(solidify_turn, "solidify")
+    with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[]):
+        await service.execute_tool(
+            solidify_turn["turn_id"],
+            "ux-search-solidify",
+            "scripts_search",
+            {"query": "另一个仓库里完全没有的新站点自动化任务", "limit": 5},
+            "ux-search-solidify",
+        )
+    solidify_review = store.get_explore_review_for_turn(solidify_turn["turn_id"])
     solidify = service.choose_explore_review(
         solidify_turn["turn_id"],
         session["session_id"],
@@ -283,14 +301,18 @@ async def run_no_match_observe_author_flow(service: AgentService, store: AgentSt
     )
 
     skill_text = build_explore_author_skill()
-    tool_names = {tool["name"] for tool in public_tool_definitions("auto", development_zone=True)}
+    tool_names = {
+        tool["name"]
+        for tool in public_tool_definitions("auto", development_zone=True, trust_profile=trust_profile)
+    }
     public_text = _public_json(explore_events)
     result_count = (search.get("output") or {}).get("result_count")
+    explore_event_types = [_event_type(event) for event in explore_events]
     checks = {
         "no_match_search_result": int(result_count if result_count is not None else -1) == 0,
         "explore_review_created": bool(review and review.get("state") == "exploring"),
-        "review_events_visible": [_event_type(event) for event in explore_events]
-        == ["explore_started", "explore_findings", "explore_choice_required"],
+        "review_events_visible": "explore_binding_acquired" in explore_event_types
+        and explore_event_types[-3:] == ["explore_started", "explore_findings", "explore_choice_required"],
         "one_off_choice_completes_without_install": one_off.get("state") == "one_off_completed",
         "solidify_routes_to_author_draft": solidify.get("next_tool") == "author.draft_adapter",
         "author_tools_available": {"author_draft_adapter", "author_validate_adapter", "author_install_adapter"}.issubset(tool_names),

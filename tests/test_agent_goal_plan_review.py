@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core.agent.models import ModelRef
+from core.agent.models import AgentStateConflict, ModelRef
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
 
@@ -97,7 +97,12 @@ class AgentGoalPlanReviewTests(unittest.TestCase):
         self.store.append_event_once(
             turn["turn_id"],
             "capability_match_summary",
-            {"fit": "no_match", "matches": [], "summary": "没有完整匹配"},
+            {
+                "fit": "no_match",
+                "matches": [],
+                "summary": "没有完整匹配",
+                "confirmed_after_tool_call_id": "call-evidence-3",
+            },
             f"capability-match:{turn['turn_id']}:test",
         )
         self.service.record_onboarding_progress(turn["turn_id"])
@@ -115,3 +120,36 @@ class AgentGoalPlanReviewTests(unittest.TestCase):
         review = self.store.get_latest_event(turn["turn_id"], "ops_review")
         self.assertIsNotNone(review)
         self.assertEqual(review["payload"]["outcome"], "one_off_completed")
+
+    def test_full_match_cannot_complete_without_persisted_explore_review(self):
+        turn = self.service.create_turn(
+            self.session["session_id"], "这个页面以后要能自动导出", "auto", self.session["model_ref"],
+        )
+        self.store.append_event_once(
+            turn["turn_id"],
+            "explore_binding_acquired",
+            {"browser_binding_id": "bb-reuse", "run_uid": f"explore:{turn['turn_id']}", "state": "active"},
+            f"explore-binding-acquired:{turn['turn_id']}:bb-reuse",
+        )
+        search_call_id = "call-reuse-3"
+        for index, tool_name in enumerate(("browser.observe", "knowledge.search", "scripts.search"), start=1):
+            tool_call_id = f"call-reuse-{index}"
+            self.store.begin_tool_call(turn["turn_id"], tool_call_id, tool_name, {}, f"idem-reuse-{index}")
+            self.store.complete_tool_call(tool_call_id, {"status": "completed"})
+        self.store.append_event_once(
+            turn["turn_id"],
+            "capability_match_summary",
+            {
+                "fit": "fully_satisfies",
+                "matches": [{"capability_id": "script:existing/export"}],
+                "summary": "existing capability",
+                "confirmed_after_tool_call_id": search_call_id,
+            },
+            f"capability-match:{turn['turn_id']}:reuse-without-review",
+        )
+
+        with self.assertRaises(AgentStateConflict):
+            asyncio.run(self.service.settle_turn(turn["turn_id"], "completed"))
+
+        self.assertIsNone(self.store.get_explore_review_for_turn(turn["turn_id"]))
+        self.assertNotEqual(self.store.get_turn(turn["turn_id"])["status"], "completed")

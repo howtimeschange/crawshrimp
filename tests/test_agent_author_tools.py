@@ -46,6 +46,37 @@ def _manifest(adapter_id: str = "agent-demo") -> str:
     )
 
 
+def _authorize_solidify(service: AgentService, store: AgentStore, session: dict, turn: dict, root: Path) -> dict:
+    store.upsert_trust_profile(session["session_id"], default_trust_profile("developer_workspace", root))
+    suffix = turn["turn_id"]
+    store.append_event_once(
+        turn["turn_id"],
+        "explore_binding_acquired",
+        {"browser_binding_id": f"bb-{suffix}", "run_uid": f"explore:{suffix}", "state": "active"},
+        f"explore-binding-acquired:{suffix}:author-test",
+    )
+    search_call_id = f"call-author-ready-3-{suffix}"
+    for index, tool_name in enumerate(("browser.observe", "knowledge.search", "scripts.search"), start=1):
+        tool_call_id = f"call-author-ready-{index}-{suffix}"
+        store.begin_tool_call(turn["turn_id"], tool_call_id, tool_name, {}, f"idem-author-ready-{index}-{suffix}")
+        store.complete_tool_call(tool_call_id, {"ok": True, "result_count": 0})
+    store.append_event_once(
+        turn["turn_id"],
+        "capability_match_summary",
+        {
+            "fit": "no_match",
+            "matches": [],
+            "summary": "author test no match",
+            "confirmed_after_tool_call_id": search_call_id,
+        },
+        f"capability-match:{suffix}:author-test",
+    )
+    service.record_onboarding_progress(turn["turn_id"])
+    review = store.get_explore_review_for_turn(turn["turn_id"])
+    service.choose_explore_review(turn["turn_id"], session["session_id"], review["review_id"], "solidify")
+    return review
+
+
 class FakeBrowserWorkspace:
     def __init__(self, target_id="tab-1"):
         self.binding = SimpleNamespace(
@@ -250,6 +281,27 @@ class AgentAuthorToolTests(unittest.TestCase):
         self.assertFalse(self.author.discard_artifact(self.session["session_id"], draft["artifact_ref"]))
         self.assertTrue((runtime_dir / "manifest.yaml").exists())
 
+    def test_discard_artifact_removes_new_hash_when_older_same_id_is_installed(self):
+        installed = self._draft_valid_adapter("shared-adapter-id")
+        installed_report = self.author.validate_adapter(self.session["session_id"], installed["artifact_ref"])
+        self.author.install_adapter(
+            self.session["session_id"],
+            installed["artifact_ref"],
+            approved_hash=installed_report["content_hash"],
+        )
+        newer = self.author.draft_adapter(
+            self.session["session_id"],
+            files={
+                "manifest.yaml": _manifest("shared-adapter-id"),
+                "scripts/export.js": "newer artifact content",
+            },
+        )
+        newer_root = self.root / "agent-artifacts" / self.session["session_id"] / newer["artifact_id"]
+
+        self.assertTrue(self.author.discard_artifact(self.session["session_id"], newer["artifact_ref"]))
+        self.assertFalse(newer_root.exists())
+        self.assertTrue((self.root / "adapters" / "shared-adapter-id").exists())
+
     def test_browser_observe_uses_restricted_snapshot_runner_without_eval_args(self):
         runner = Mock()
         runner.observe.return_value = {"ok": True, "title": "Demo", "url": "https://example.com"}
@@ -367,6 +419,13 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
             "编写",
             self.session["model_ref"],
         )
+        _authorize_solidify(self.service, self.store, self.session, self.turn, self.root)
+
+    def _start_fresh_author_turn(self, content: str) -> None:
+        self.turn = self.service.create_turn(
+            self.session["session_id"], content, "编写", self.session["model_ref"],
+        )
+        _authorize_solidify(self.service, self.store, self.session, self.turn, self.root)
 
     def _clear_loader_state(self):
         adapter_loader._adapters.clear()
@@ -454,6 +513,23 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["output"]["content_hash"], approval["artifact_hash"])
         self.assertTrue(self._runtime_adapter_dir("approval-agent").exists())
 
+    async def test_install_revalidates_trust_after_pending_approval(self):
+        draft = await self._draft_valid_adapter("trust-race-agent")
+        task, approval = await self._start_install(
+            draft,
+            call_id="call-install-trust-race",
+            idem="idem-install-trust-race",
+        )
+        self.store.upsert_trust_profile(
+            self.session["session_id"], default_trust_profile("operator_safe", self.root)
+        )
+
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+
+        with self.assertRaisesRegex(PermissionError, "developer workspace trust"):
+            await asyncio.wait_for(task, timeout=1)
+        self.assertFalse(self._runtime_adapter_dir("trust-race-agent").exists())
+
     async def test_model_supplied_approved_hash_is_ignored_and_exact_artifact_hash_is_revalidated(self):
         draft = await self._draft_valid_adapter("fake-hash-agent")
         task, approval = await self._start_install(draft, approved_hash="0" * 64)
@@ -463,6 +539,7 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["output"]["content_hash"], approval["artifact_hash"])
         self.assertTrue(self._runtime_adapter_dir("fake-hash-agent").exists())
 
+        self._start_fresh_author_turn("install mutated adapter")
         draft = await self._draft_valid_adapter("mutated-agent")
         task, approval = await self._start_install(draft, call_id="call-install-mutated", idem="idem-install-mutated")
         (self._artifact_dir(draft) / "scripts" / "export.js").write_text("mutated", encoding="utf-8")
@@ -689,6 +766,7 @@ class AgentAuthorToolServiceTests(unittest.TestCase):
         self.addCleanup(self.service.close)
         self.session = self.service.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         self.turn = self.service.create_turn(self.session["session_id"], "draft", "编写", self.session["model_ref"])
+        _authorize_solidify(self.service, self.store, self.session, self.turn, self.root)
 
     def test_service_dispatches_author_tool_in_development_zone(self):
         result = asyncio.run(
@@ -713,6 +791,7 @@ class AgentAuthorToolServiceTests(unittest.TestCase):
         self.addCleanup(service.close)
         session = service.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         turn = service.create_turn(session["session_id"], "draft", "编写", session["model_ref"])
+        _authorize_solidify(service, store, session, turn, explicit_root)
         with patch.dict(os.environ, {"CRAWSHRIMP_DATA": str(global_root)}, clear=False):
             result = asyncio.run(
                 service.execute_tool(
@@ -762,7 +841,7 @@ class AgentExploreChoiceTests(unittest.TestCase):
         self.store.upsert_trust_profile(self.session["session_id"], default_trust_profile("developer_workspace", self.root))
         self.turn = self.service.create_turn(self.session["session_id"], "找不到现有脚本，探查页面", "编写", self.session["model_ref"])
 
-    def _start_review(self):
+    def _start_review(self, findings: dict | None = None):
         self.store.append_event_once(
             self.turn["turn_id"],
             "explore_binding_acquired",
@@ -782,10 +861,22 @@ class AgentExploreChoiceTests(unittest.TestCase):
         self.store.append_event_once(
             self.turn["turn_id"],
             "capability_match_summary",
-            {"fit": "no_match", "matches": [], "summary": "未找到可复用脚本"},
+            {
+                "fit": "no_match",
+                "matches": [],
+                "summary": "未找到可复用脚本",
+                "confirmed_after_tool_call_id": "call-explore-3",
+            },
             f"capability-match:{self.turn['turn_id']}:no-match",
         )
-        self.service.record_onboarding_progress(self.turn["turn_id"])
+        self.service.start_explore_review(
+            self.turn["turn_id"],
+            "call-explore-3",
+            findings or {
+                "target_summary": "未找到可复用脚本",
+                "test_evidence": ["browser.observe", "knowledge.search", "scripts.search"],
+            },
+        )
         return self.store.get_explore_review_for_turn(self.turn["turn_id"])
 
     def test_no_match_emits_durable_review_then_one_off_completion_without_writing_files(self):
@@ -807,6 +898,67 @@ class AgentExploreChoiceTests(unittest.TestCase):
         self.assertFalse((self.root / "agent-artifacts").exists())
         self.assertFalse((self.root / "adapters").exists())
 
+    def test_author_draft_is_rejected_after_one_off_choice(self):
+        review = self._start_review()
+        self.service.choose_explore_review(
+            self.turn["turn_id"], self.session["session_id"], review["review_id"], "one_off"
+        )
+
+        with self.assertRaisesRegex(PermissionError, "solidify"):
+            asyncio.run(self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-draft-after-one-off",
+                "author_draft_adapter",
+                {"files": {"manifest.yaml": _manifest("forbidden-one-off"), "scripts/export.js": "ok"}},
+                "idem-draft-after-one-off",
+            ))
+
+        self.assertFalse((self.root / "agent-artifacts").exists())
+
+    def test_author_draft_is_rejected_when_trust_downgrades_to_operator_safe(self):
+        review = self._start_review()
+        self.service.choose_explore_review(
+            self.turn["turn_id"], self.session["session_id"], review["review_id"], "solidify"
+        )
+        self.store.upsert_trust_profile(
+            self.session["session_id"], default_trust_profile("operator_safe", self.root)
+        )
+
+        with self.assertRaisesRegex(PermissionError, "developer workspace trust"):
+            asyncio.run(self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-operator-safe-draft",
+                "author_draft_adapter",
+                {"files": {"manifest.yaml": _manifest("operator-safe"), "scripts/export.js": "ok"}},
+                "idem-operator-safe-draft",
+            ))
+
+        self.assertFalse((self.root / "agent-artifacts").exists())
+
+    def test_author_install_is_rejected_under_operator_safe_before_dispatch(self):
+        review = self._start_review()
+        self.service.choose_explore_review(
+            self.turn["turn_id"], self.session["session_id"], review["review_id"], "solidify"
+        )
+        self.store.upsert_trust_profile(
+            self.session["session_id"], default_trust_profile("operator_safe", self.root)
+        )
+
+        with patch.object(
+            self.service,
+            "_install_adapter_with_approval",
+            new=AsyncMock(return_value={"adapter_id": "must-not-install"}),
+        ) as install:
+            with self.assertRaisesRegex(PermissionError, "developer workspace trust"):
+                asyncio.run(self.service.execute_tool(
+                    self.turn["turn_id"],
+                    "call-operator-safe-install",
+                    "author_install_adapter",
+                    {"artifact_ref": "forbidden"},
+                    "idem-operator-safe-install",
+                ))
+            install.assert_not_awaited()
+
     def test_solidify_choice_only_enters_draft_trajectory_inside_development_zone(self):
         review = self._start_review()
         choice = self.service.choose_explore_review(
@@ -826,20 +978,14 @@ class AgentExploreChoiceTests(unittest.TestCase):
             locked.start_explore_review(locked_turn["turn_id"], "call-locked-explore", {})
 
     def test_explore_findings_redact_websocket_and_local_file_locations(self):
-        review = self.service.start_explore_review(
-            self.turn["turn_id"],
-            "call-redaction",
-            {
+        review = self._start_review({
                 "target_summary": "调试 ws://127.0.0.1:9222/devtools/page/a",
                 "observed_constraints": [
                     "macOS 缓存位于 /tmp/crawshrimp-export.csv",
                     r"Windows 缓存位于 C:\Users\alice\export.csv",
                     "配置位于 /Users/alice/.crawshrimp-dev/chrome-profile",
                 ],
-            },
-            allowed_choices=[],
-            _coordinator_ready=True,
-        )
+            })
 
         rendered = json.dumps(review, ensure_ascii=False)
         self.assertNotIn("ws://", rendered)

@@ -409,7 +409,7 @@ class AgentService:
             payload["trace_id"],
         )
 
-    def ensure_capability_match(self, turn_id: str) -> dict:
+    def ensure_capability_match(self, turn_id: str, *, confirmed_after_tool_call_id: str = "") -> dict:
         context = self._ensure_turn_product_context(turn_id)
         graph = CapabilityGraph(self.store)
         if not graph.list_nodes(limit=1):
@@ -418,11 +418,22 @@ class AgentService:
         catalog_revision = match["catalog_revision"]
         turn = self.store.get_turn(turn_id)
         payload = public_capability_match_summary(turn, context["goal"], match)
+        confirmation_id = str(confirmed_after_tool_call_id or "")
+        if confirmation_id:
+            call = self.store.get_tool_call(confirmation_id)
+            if (
+                call["turn_id"] != turn_id
+                or call["tool_name"] != "scripts.search"
+                or call["status"] != "completed"
+            ):
+                raise PermissionError("capability match confirmation requires a completed scripts.search call")
+            payload["confirmed_after_tool_call_id"] = confirmation_id
+        suffix = f":after:{confirmation_id}" if confirmation_id else ""
         event = self.store.append_event_once(
             turn_id,
             "capability_match_summary",
             payload,
-            f"capability-match:{turn_id}:{catalog_revision}",
+            f"capability-match:{turn_id}:{catalog_revision}{suffix}",
         )
         self.record_onboarding_progress(turn_id)
         return event
@@ -445,22 +456,17 @@ class AgentService:
                 "site_summary": str(match.get("summary") or ""),
                 "test_evidence": evidence,
             }
-            recommendation = "reuse"
         else:
             findings = {
                 "target_summary": str(match.get("summary") or "未找到完整可复用能力。"),
                 "observed_constraints": ["当前任务需要一次性执行或沉淀新适配器。"],
                 "test_evidence": evidence,
             }
-            recommendation = ""
         tool_evidence = snapshot["evidence"].get("tools") or []
         self.start_explore_review(
             turn_id,
             (tool_evidence[-1] if tool_evidence else {}).get("tool_call_id", ""),
             findings,
-            allowed_choices=snapshot["allowed_choices"],
-            recommendation=recommendation,
-            _coordinator_ready=True,
         )
         return self.onboarding.snapshot(turn_id)
 
@@ -1222,6 +1228,8 @@ class AgentService:
                 replay["error"] = replayed.get("error", "")
             return replay
 
+        if canonical in {"author.draft_adapter", "author.validate_adapter", "author.install_adapter"}:
+            self._assert_author_tool_authorized(turn_id, turn["session_id"])
         self._ensure_tool_permission(turn["session_id"], turn_id, tool_call_id, canonical, args or {})
 
         call, should_dispatch = self.store.begin_tool_call(
@@ -1252,7 +1260,9 @@ class AgentService:
             output = await self._dispatch_c1_tool(canonical, session_id, turn_id, tool_call_id, args or {})
             stored = self.store.complete_tool_call(tool_call_id, output)
             self._record_explore_author_progress(canonical, session_id, turn_id, tool_call_id, output)
-            if canonical in {"browser.observe", "knowledge.search", "scripts.search"}:
+            if canonical == "scripts.search":
+                self.ensure_capability_match(turn_id, confirmed_after_tool_call_id=tool_call_id)
+            elif canonical in {"browser.observe", "knowledge.search"}:
                 self.record_onboarding_progress(turn_id)
             self._project_tool_trace(tool_call_id)
         except asyncio.CancelledError:
@@ -1495,14 +1505,15 @@ class AgentService:
         turn_id: str,
         tool_call_id: str,
         findings: dict | None,
-        *,
-        allowed_choices: list[str] | None = None,
-        recommendation: str = "",
-        _coordinator_ready: bool = False,
     ) -> dict:
         """Persist a no-match exploration review before a user chooses its outcome."""
-        if not _coordinator_ready:
+        snapshot = self.onboarding.snapshot(turn_id)
+        if not snapshot["ready_for_review"]:
             raise PermissionError("explore review requires authoritative onboarding readiness")
+        tool_evidence = snapshot["evidence"].get("tools") or []
+        authoritative_tool_call_id = str((tool_evidence[-1] if tool_evidence else {}).get("tool_call_id") or "")
+        if str(tool_call_id or "") != authoritative_tool_call_id:
+            raise PermissionError("explore review tool evidence does not match authoritative onboarding readiness")
         turn = self.store.get_turn(turn_id)
         if turn["status"] in TERMINAL_TURN_STATUSES:
             raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
@@ -1529,17 +1540,32 @@ class AgentService:
             **{key: payload[key] for key in ("target_summary", "site_summary") if key in payload},
         })
         self._append_explore_event(turn_id, review["review_id"], "explore_findings", payload)
-        choices = list(_EXPLORE_CHOICES if allowed_choices is None else allowed_choices)
+        choices = list(snapshot["allowed_choices"])
         choice_payload = {
             "review_id": review["review_id"],
             "state": review["state"],
             "choices": choices,
             "solidify_available": bool(self.development_zone and "solidify" in choices),
         }
-        if recommendation:
-            choice_payload["recommendation"] = recommendation
+        if snapshot["recommendation"] == "reuse":
+            choice_payload["recommendation"] = "reuse"
         self._append_explore_event(turn_id, review["review_id"], "explore_choice_required", choice_payload)
         return payload
+
+    def _assert_author_tool_authorized(self, turn_id: str, session_id: str) -> None:
+        if not self.development_zone:
+            raise PermissionError("adapter authoring is available only in the development zone")
+        trust_mode = str(self.get_or_create_trust_profile(session_id).get("mode") or "")
+        if trust_mode not in {"developer_workspace", "trusted_project"}:
+            raise PermissionError("adapter authoring requires developer workspace trust")
+        review = self.store.get_explore_review_for_turn(turn_id)
+        if (
+            review is None
+            or review["session_id"] != session_id
+            or review.get("choice") != "solidify"
+            or review.get("state") != "reviewing_adapter"
+        ):
+            raise PermissionError("adapter authoring requires a persisted solidify choice in reviewing_adapter state")
 
     def choose_explore_review(self, turn_id: str, session_id: str, review_id: str, choice: str) -> dict:
         safe_choice = str(choice or "").strip()
@@ -1768,6 +1794,7 @@ class AgentService:
         if consumed["state"] != "consumed" or decided.get("state") not in {"approved", "consumed"}:
             raise RuntimeError("approval_not_usable")
         self._raise_if_turn_terminal_before_adapter_install(turn_id)
+        self._assert_author_tool_authorized(turn_id, session_id)
         result = author.install_validated_adapter(session_id, descriptor)
         try:
             self.store.transition_turn(

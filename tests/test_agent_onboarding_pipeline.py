@@ -88,12 +88,13 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
         )
         self.store.complete_tool_call(tool_call_id, output or {"ok": True})
         self.service.record_onboarding_progress(self.turn["turn_id"])
+        return tool_call_id
 
     def _complete_ordered_chain(self):
         self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
         self._complete_tool("browser.observe", 1)
         self._complete_tool("knowledge.search", 2)
-        self._complete_tool("scripts.search", 3, {"result_count": 0})
+        return self._complete_tool("scripts.search", 3, {"result_count": 0})
 
     def test_observe_alone_does_not_start_explore_review(self):
         self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
@@ -111,15 +112,20 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
         snapshot = self.service.onboarding_snapshot(self.turn["turn_id"])
 
         self.assertFalse(snapshot["ready_for_review"])
-        self.assertIn("capability_match_summary", snapshot["missing_steps"])
+        self.assertIn("post_search_capability_match_summary", snapshot["missing_steps"])
         self.assertIsNone(self.store.get_explore_review_for_turn(self.turn["turn_id"]))
 
     def test_no_match_starts_review_after_ordered_evidence_and_gateway_match(self):
-        self._complete_ordered_chain()
+        search_call_id = self._complete_ordered_chain()
         self.store.append_event_once(
             self.turn["turn_id"],
             "capability_match_summary",
-            {"fit": "no_match", "matches": [], "summary": "没有匹配能力"},
+            {
+                "fit": "no_match",
+                "matches": [],
+                "summary": "没有匹配能力",
+                "confirmed_after_tool_call_id": search_call_id,
+            },
             "capability-match:test-no-match",
         )
 
@@ -131,7 +137,7 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
         self.assertEqual(snapshot["allowed_choices"], ["one_off", "solidify"])
 
     def test_full_match_recommends_reuse_and_rejects_author_choices(self):
-        self._complete_ordered_chain()
+        search_call_id = self._complete_ordered_chain()
         self.store.append_event_once(
             self.turn["turn_id"],
             "capability_match_summary",
@@ -139,6 +145,7 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
                 "fit": "fully_satisfies",
                 "matches": [{"capability_id": "cap-existing", "label": "可复用脚本"}],
                 "summary": "已有能力可复用",
+                "confirmed_after_tool_call_id": search_call_id,
             },
             "capability-match:test-full",
         )
@@ -158,11 +165,11 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
             )
 
     def test_duplicate_one_off_choice_is_idempotent(self):
-        self._complete_ordered_chain()
+        search_call_id = self._complete_ordered_chain()
         self.store.append_event_once(
             self.turn["turn_id"],
             "capability_match_summary",
-            {"fit": "no_match", "matches": []},
+            {"fit": "no_match", "matches": [], "confirmed_after_tool_call_id": search_call_id},
             "capability-match:test-idem",
         )
         self.service.record_onboarding_progress(self.turn["turn_id"])
@@ -183,11 +190,11 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
         self.assertEqual(len(completed_events), 1)
 
     def test_duplicate_choice_revalidates_session_ownership_before_idempotent_return(self):
-        self._complete_ordered_chain()
+        search_call_id = self._complete_ordered_chain()
         self.store.append_event_once(
             self.turn["turn_id"],
             "capability_match_summary",
-            {"fit": "no_match", "matches": []},
+            {"fit": "no_match", "matches": [], "confirmed_after_tool_call_id": search_call_id},
             "capability-match:test-cross-session",
         )
         self.service.record_onboarding_progress(self.turn["turn_id"])
@@ -212,12 +219,69 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
 
         self.assertIsNone(self.store.get_explore_review_for_turn(self.turn["turn_id"]))
 
-    def test_late_capability_match_converges_onboarding_once(self):
-        self._complete_ordered_chain()
+    def test_forgeable_coordinator_ready_flag_is_not_accepted(self):
+        with self.assertRaises(TypeError):
+            self.service.start_explore_review(
+                self.turn["turn_id"],
+                "call-forged-ready",
+                {"target_summary": "manual bypass"},
+                _coordinator_ready=True,
+            )
+
         self.assertIsNone(self.store.get_explore_review_for_turn(self.turn["turn_id"]))
 
-        self.service.ensure_capability_match(self.turn["turn_id"])
-        self.service.ensure_capability_match(self.turn["turn_id"])
+    def test_ready_direct_start_validates_authoritative_snapshot_itself(self):
+        search_call_id = self._complete_ordered_chain()
+        self.store.append_event_once(
+            self.turn["turn_id"],
+            "capability_match_summary",
+            {
+                "fit": "no_match",
+                "matches": [],
+                "confirmed_after_tool_call_id": search_call_id,
+            },
+            "capability-match:test-direct-ready",
+        )
+
+        review = self.service.start_explore_review(
+            self.turn["turn_id"],
+            search_call_id,
+            {"target_summary": "authoritative ready"},
+        )
+
+        self.assertEqual(review["state"], "exploring")
+
+    def test_bootstrap_match_requires_post_search_gateway_confirmation(self):
+        early = self.service.ensure_capability_match(self.turn["turn_id"])
+        search_call_id = self._complete_ordered_chain()
+
+        snapshot = self.service.onboarding_snapshot(self.turn["turn_id"])
+
+        self.assertFalse(snapshot["ready_for_review"])
+        self.assertIn("post_search_capability_match_summary", snapshot["missing_steps"])
+        self.assertIsNone(self.store.get_explore_review_for_turn(self.turn["turn_id"]))
+
+        confirmed = self.service.ensure_capability_match(
+            self.turn["turn_id"],
+            confirmed_after_tool_call_id=search_call_id,
+        )
+        snapshot = self.service.onboarding_snapshot(self.turn["turn_id"])
+
+        self.assertGreater(confirmed["sequence"], early["sequence"])
+        self.assertEqual(confirmed["payload"]["confirmed_after_tool_call_id"], search_call_id)
+        self.assertTrue(snapshot["ready_for_review"])
+        self.assertIsNotNone(self.store.get_explore_review_for_turn(self.turn["turn_id"]))
+
+    def test_late_capability_match_converges_onboarding_once(self):
+        search_call_id = self._complete_ordered_chain()
+        self.assertIsNone(self.store.get_explore_review_for_turn(self.turn["turn_id"]))
+
+        self.service.ensure_capability_match(
+            self.turn["turn_id"], confirmed_after_tool_call_id=search_call_id,
+        )
+        self.service.ensure_capability_match(
+            self.turn["turn_id"], confirmed_after_tool_call_id=search_call_id,
+        )
 
         review = self.store.get_explore_review_for_turn(self.turn["turn_id"])
         choice_required = [

@@ -15,7 +15,8 @@ class OnboardingCoordinator:
         review = self.store.get_explore_review_for_turn(turn_id)
         binding = self._active_explore_binding(events)
         ordered_tools, tool_missing = self._ordered_tools(tool_calls)
-        match_event = self._latest_event(events, "capability_match_summary")
+        search_tool_call_id = str((ordered_tools[-1] if not tool_missing and ordered_tools else {}).get("tool_call_id") or "")
+        match_event = self._latest_confirmed_match(events, search_tool_call_id)
         match = dict((match_event or {}).get("payload") or {})
         fit = str(match.get("fit") or "")
 
@@ -24,7 +25,11 @@ class OnboardingCoordinator:
             missing_steps.append("explore_binding")
         missing_steps.extend(tool_missing)
         if match_event is None:
-            missing_steps.append("capability_match_summary")
+            missing_steps.append(
+                "post_search_capability_match_summary"
+                if search_tool_call_id
+                else "capability_match_summary"
+            )
 
         ready_for_review = not missing_steps
         recommendation = "reuse" if fit == "fully_satisfies" else ("author_or_one_off" if ready_for_review else "")
@@ -59,6 +64,18 @@ class OnboardingCoordinator:
     def _latest_event(events: list[dict], event_type: str) -> dict | None:
         for event in reversed(events):
             if event.get("type") == event_type:
+                return event
+        return None
+
+    @staticmethod
+    def _latest_confirmed_match(events: list[dict], search_tool_call_id: str) -> dict | None:
+        if not search_tool_call_id:
+            return None
+        for event in reversed(events):
+            if event.get("type") != "capability_match_summary":
+                continue
+            payload = event.get("payload") or {}
+            if str(payload.get("confirmed_after_tool_call_id") or "") == search_tool_call_id:
                 return event
         return None
 

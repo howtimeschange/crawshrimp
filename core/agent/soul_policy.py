@@ -19,7 +19,10 @@ def evaluate_completion(goal: dict, events: list[dict], tool_calls: list[dict], 
                 violations.append(f"missing onboarding steps: {', '.join(missing_steps)}")
             review_state = str(onboarding_snapshot.get("review_state") or "")
             recommendation = str(onboarding_snapshot.get("recommendation") or "")
-            if recommendation != "reuse" and review_state not in {"one_off_completed", "installed"}:
+            review = ((onboarding_snapshot.get("evidence") or {}).get("review"))
+            if review is None:
+                violations.append("missing persisted explore review evidence")
+            elif recommendation != "reuse" and review_state not in {"one_off_completed", "installed"}:
                 violations.append("missing authoritative onboarding choice outcome")
         else:
             missing_tools = sorted(ONBOARDING_REQUIRED_TOOLS - completed_tools)

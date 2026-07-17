@@ -79,4 +79,44 @@ GREEN:
 Self-review:
 - Protected untracked docs remained unstaged.
 - No services, browser, Electron, L2, push, merge, or PR were started/performed.
-- The only test-only internal proof use is the sanitizer unit case for `start_explore_review(..., _coordinator_ready=True)`; public/default direct calls are covered as rejected.
+- Superseded by the second review fix wave below: the test-only `_coordinator_ready` proof was removed entirely.
+
+---
+
+Task 4 second review fix wave
+
+Status: DONE
+
+Findings addressed:
+- Every Gateway `author.draft_adapter`, `author.validate_adapter`, and `author.install_adapter` dispatch now requires a turn-owned persisted explore review in `reviewing_adapter` with `choice=solidify`, `development_zone=True`, and trust mode `developer_workspace` or `trusted_project`. Install rechecks the same authorization immediately before the approved copy side effect.
+- Removed the `_coordinator_ready` parameter. `start_explore_review()` now derives readiness, the authoritative `scripts.search` tool call, choices, and reuse recommendation from the persisted onboarding snapshot.
+- Preserved Worker bootstrap's early Gateway capability match while adding a distinct Gateway-owned post-`scripts.search` confirmation summary. Onboarding accepts only a confirmation bound to the ordered completed search call.
+- Reuse completion now requires a persisted explore review. A computed `recommendation=reuse` with no review no longer lets settle/crash paths claim success.
+- Artifact cleanup now compares the drafted artifact hash with the installed adapter hash, so an older adapter with the same `adapter_id` but different content no longer protects an uninstalled draft from cleanup.
+- Repaired `scripts/agent-experience-chain-dry-run.py` so both one-off and solidify scenarios build persisted binding/observe/knowledge/search evidence and let the authoritative coordinator create the review; there is no direct unready review start.
+- Kept adapter install copy-only, no-overwrite, allow-once approval, and post-approval artifact hash revalidation unchanged.
+- Left Worker provider execution/bootstrap material unchanged as explicitly out of Task 4 scope.
+
+RED evidence:
+- `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_onboarding_pipeline tests.test_agent_author_tools.AgentAuthorToolTests.test_discard_artifact_removes_new_hash_when_older_same_id_is_installed tests.test_agent_author_tools.AgentExploreChoiceTests.test_author_draft_is_rejected_after_one_off_choice tests.test_agent_author_tools.AgentExploreChoiceTests.test_author_draft_is_rejected_when_trust_downgrades_to_operator_safe tests.test_agent_author_tools.AgentExploreChoiceTests.test_author_install_is_rejected_under_operator_safe_before_dispatch tests.test_agent_goal_plan_review.AgentGoalPlanReviewTests.test_full_match_cannot_complete_without_persisted_explore_review -v`
+  - Result: 19 tests run, 7 failures and 1 error.
+  - Expected gaps: early bootstrap match incorrectly satisfied post-search ordering; `_coordinator_ready=True` forged readiness; ready direct start still required a private flag; same-ID older adapter blocked cleanup; one-off/operator-safe author calls dispatched; reuse completed without a review.
+- `PYTHONPATH=. venv/bin/python scripts/agent-experience-chain-dry-run.py --write-report <temporary-report>`
+  - Result: failed before report creation with `PermissionError: explore review requires authoritative onboarding readiness` at the direct solidify review start.
+- With the final pre-copy trust recheck temporarily removed, `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_install_revalidates_trust_after_pending_approval -v`
+  - Result: 1 test run, 1 failure because an operator-safe downgrade during pending approval still installed.
+
+GREEN evidence:
+- `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_onboarding_pipeline tests.test_agent_author_tools tests.test_agent_turn_lifecycle tests.test_agent_goal_plan_review tests.test_agent_api tests.test_agent_capability_graph tests.test_agent_browser_binding -v`
+  - Result: 137 tests run, OK.
+- `PYTHONPATH=. venv/bin/python scripts/agent-experience-chain-dry-run.py --write-report <temporary-report>`
+  - Result: status `passed`; 3 of 3 fake-runtime scenarios passed.
+- `node --test app/agent-worker/src/runtimeAdapter.test.mjs`
+  - Result: 27 tests, 27 pass.
+- `PYTHONPATH=. venv/bin/python -m py_compile core/agent/onboarding.py core/agent/service.py core/agent/soul_policy.py core/agent/capabilities/author.py scripts/agent-experience-chain-dry-run.py`
+  - Result: exit 0.
+
+Self-review:
+- Author authorization is checked before a new tool call begins and again at the actual approved install side effect; completed idempotent replays remain replayable after the review reaches `installed`.
+- The post-search confirmation is Gateway-generated and bound to a completed `scripts.search` call on the same turn. Worker bootstrap still receives its early match summary.
+- Protected untracked docs were not modified or staged. No service, browser, Electron, live L2, push, merge, or PR was started/performed.

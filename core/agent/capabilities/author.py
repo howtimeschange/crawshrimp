@@ -151,8 +151,12 @@ class AuthorCapabilities:
         if report.valid:
             manifest = adapter_loader._load_manifest(root)
             adapter_id = str(getattr(manifest, "id", "") or "") if manifest is not None else ""
-        if adapter_id and (self.data_root / "adapters" / adapter_id).exists():
-            return False
+        if adapter_id:
+            installed_root = self.data_root / "adapters" / adapter_id
+            if installed_root.exists():
+                installed_report = validate_adapter_dir(installed_root)
+                if installed_report.valid and installed_report.content_hash == report.content_hash:
+                    return False
         shutil.rmtree(root)
         return True
 
