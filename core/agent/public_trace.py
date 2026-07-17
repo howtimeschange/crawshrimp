@@ -36,13 +36,57 @@ def public_reasoning_summary(goal: dict, skills: list[dict], plan: dict) -> dict
     }
 
 
-def toolchain_trace_item(tool_call: dict, output: dict | None = None, error: str = "") -> dict:
+def _public_tool_status(status: str) -> str:
+    value = str(status or "").strip().lower()
+    if value in {"completed", "failed", "running", "blocked", "skipped"}:
+        return value
+    if value in {"pending", "dispatched"}:
+        return "running"
+    return "blocked"
+
+
+def _collect_output_refs(value) -> list[str]:
+    refs: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in {"output_ref", "run_ref", "artifact_ref"} and isinstance(item, str) and item:
+                refs.append(item)
+            refs.extend(_collect_output_refs(item))
+    elif isinstance(value, list):
+        for item in value:
+            refs.extend(_collect_output_refs(item))
+    return list(dict.fromkeys(refs))[:20]
+
+
+def project_toolchain_trace(store, tool_call_id: str) -> dict:
+    call = store.get_tool_call(tool_call_id)
+    turn = store.get_turn(call["turn_id"])
+    goal_event = store.get_latest_event(call["turn_id"], "goal_identified")
+    status = _public_tool_status(call.get("status"))
+    safe_error = str(redact_public(call.get("error") or ""))
+    summary = f"{call['tool_name']} {status}"
+    if safe_error:
+        summary = f"{summary}: {safe_error[:240]}"
     return {
+        "trace_id": f"trace:tool:{tool_call_id}:{status}",
+        "session_id": turn["session_id"],
+        "turn_id": call["turn_id"],
+        "goal_id": str((goal_event or {}).get("payload", {}).get("goal_id") or ""),
         "kind": "toolchain_trace",
-        "tool_call_id": str(tool_call.get("tool_call_id") or tool_call.get("id") or ""),
-        "canonical_tool": str(tool_call.get("tool_name") or tool_call.get("canonical_tool") or ""),
-        "safe_args_summary": redact_public(tool_call.get("input") or tool_call.get("args") or {}),
-        "status": "failed" if error else str((output or {}).get("status") or "completed"),
-        "output_summary": redact_public(output or {}),
-        "error": redact_public(error) if error else "",
+        "title": "工具执行轨迹",
+        "summary": summary,
+        "items": [{
+            "item_id": tool_call_id,
+            "label": call["tool_name"],
+            "purpose": f"执行 {call['tool_name']}",
+            "source": "tool_call",
+            "status": status,
+            "canonical_tool": call["tool_name"],
+            "safe_args_summary": redact_public(call.get("input") or {}),
+            "evidence_refs": [],
+            "output_refs": _collect_output_refs(call.get("output") or {}),
+            "review_refs": [],
+            "approval_id": "",
+            "risk_summary": "",
+        }],
     }

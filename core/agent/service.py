@@ -23,7 +23,7 @@ from core.agent.models import AgentStateConflict, ApprovalStateConflict, ModelRe
 from core.agent.planner import build_goal, build_plan
 from core.agent.policy import allows_session_grant, canonical_args_hash, task_risk
 from core.agent.providers import ProviderService
-from core.agent.public_trace import public_reasoning_summary
+from core.agent.public_trace import project_toolchain_trace, public_reasoning_summary
 from core.agent.skills import public_skill_selection, select_skills
 from core.agent.store import AgentStore
 from core.agent.trust import default_trust_profile, stable_input_hash, summarize_permission_input
@@ -378,6 +378,15 @@ class AgentService:
             f"trace:reasoning:{turn_id}",
         )
         return {"goal": goal, "plan": plan, "skills": skills, "reasoning_summary": trace_event["payload"]}
+
+    def _project_tool_trace(self, tool_call_id: str) -> dict:
+        payload = project_toolchain_trace(self.store, tool_call_id)
+        return self.store.append_event_once(
+            payload["turn_id"],
+            "toolchain_trace",
+            payload,
+            payload["trace_id"],
+        )
 
     def get_or_create_trust_profile(self, session_id: str) -> dict:
         try:
@@ -914,6 +923,7 @@ class AgentService:
             )
             if replayed is None:
                 raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
+            self._project_tool_trace(replayed["tool_call_id"])
             replay = {
                 "tool_call_id": replayed["tool_call_id"],
                 "status": replayed["status"],
@@ -934,6 +944,7 @@ class AgentService:
             schema_version=1,
         )
         if replayed is not None:
+            self._project_tool_trace(replayed["tool_call_id"])
             replay = {
                 "tool_call_id": replayed["tool_call_id"],
                 "status": replayed["status"],
@@ -956,6 +967,7 @@ class AgentService:
             owner=self.owner,
         )
         if not should_dispatch:
+            self._project_tool_trace(call["tool_call_id"])
             replay = {
                 "tool_call_id": call["tool_call_id"],
                 "status": call["status"],
@@ -965,16 +977,20 @@ class AgentService:
                 replay["error"] = call.get("error", "")
             return replay
 
+        self._project_tool_trace(tool_call_id)
+
         try:
             session_id = turn["session_id"]
             output = await self._dispatch_c1_tool(canonical, session_id, turn_id, tool_call_id, args or {})
             self._record_explore_author_progress(canonical, session_id, turn_id, tool_call_id, output)
             stored = self.store.complete_tool_call(tool_call_id, output)
+            self._project_tool_trace(tool_call_id)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             try:
                 self.store.fail_tool_call(tool_call_id, str(exc))
+                self._project_tool_trace(tool_call_id)
             except Exception as cleanup_exc:
                 if hasattr(exc, "add_note"):
                     exc.add_note(f"tool call failure persistence failed: {cleanup_exc}")

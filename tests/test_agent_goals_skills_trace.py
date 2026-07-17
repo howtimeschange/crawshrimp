@@ -2,7 +2,7 @@ import unittest
 
 from core.agent.goals import classify_goal
 from core.agent.skills import select_skills
-from core.agent.public_trace import public_reasoning_summary, toolchain_trace_item
+from core.agent.public_trace import public_reasoning_summary, redact_public
 
 
 class AgentGoalsSkillsTraceTests(unittest.TestCase):
@@ -35,13 +35,15 @@ class AgentGoalsSkillsTraceTests(unittest.TestCase):
         self.assertIn("onboarding", summary["summary"])
         self.assertNotIn("system prompt", str(summary).lower())
 
-    def test_toolchain_trace_redacts_paths_and_tokens(self):
-        trace = toolchain_trace_item(
-            {"tool_call_id": "call-1", "tool_name": "shell.exec", "input": {"cwd": "/Users/xingyicheng/project", "token": "secret"}},
-            {"status": "completed", "output": "/Users/xingyicheng/project ok"},
-        )
+    def test_public_trace_redacts_paths_and_tokens(self):
+        trace = redact_public({
+            "tool_call_id": "call-1",
+            "tool_name": "shell.exec",
+            "input": {"cwd": "/Users/xingyicheng/project", "token": "secret"},
+            "output": "/Users/xingyicheng/project ok",
+        })
 
-        self.assertEqual(trace["canonical_tool"], "shell.exec")
+        self.assertEqual(trace["tool_name"], "shell.exec")
         self.assertNotIn("/Users/xingyicheng", str(trace))
         self.assertNotIn("secret", str(trace))
 
