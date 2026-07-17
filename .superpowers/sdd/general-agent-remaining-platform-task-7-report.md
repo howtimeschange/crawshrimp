@@ -47,3 +47,25 @@ GREEN validation:
 - Snapshot retention/quota is not defined here. Task 7 keeps preimages to make rollback reliable.
 - Binary patching remains unsupported by `apply_patch`; invalid UTF-8 and NUL-bearing files are rejected to avoid silent corruption.
 - Rollback UI is status-only. A button needs a separate renderer/API command path that creates a permissioned agent tool call.
+
+## Review Remediation
+
+Follow-up review found three gaps: private snapshot paths could follow preseeded symlinks, concurrent rollback claims could return an empty in-progress result, and the private-tree symlink regression needed explicit coverage.
+
+RED remediation run:
+
+- `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_workspace_rollback -v`
+  - Failed as expected on root/session private symlink snapshot writes, symlinked private rollback reads returning `restored`, and second rollback claim missing `checkpoint_id`/`rolling_back`.
+
+Fixes:
+
+- Added lstat-based private component validation for `data_root`, `agent-workspace-checkpoints`, session dir, temp dir, final checkpoint dir, manifest parent/file, and blob parent/file.
+- Snapshot creation now rejects pre-existing symlink/special private components before blob or manifest writes and creates missing `data_root` safely when needed.
+- Rollback reads now block on private symlink/special components without mutating workspace targets.
+- `claim_workspace_rollback()` now returns a stable in-progress result with `checkpoint_id` and `rollback_status='rolling_back'`; only terminal stored results are marked `idempotent_replay`.
+
+GREEN remediation validation:
+
+- `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_workspace_rollback tests.test_agent_workspace_tools tests.test_agent_store tests.test_agent_trust tests.test_agent_tool_harness tests.test_agent_capability_graph tests.test_agent_api -v` -> 106 tests OK.
+- `node --test app/src/agentEventDto.test.js app/src/renderer/utils/agentWorkbenchState.test.js app/src/renderer/components/AgentDiffCard.test.js` -> 60 tests OK.
+- `venv/bin/python -m py_compile core/agent/workspace.py core/agent/store.py` -> OK.

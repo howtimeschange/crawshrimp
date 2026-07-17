@@ -303,13 +303,16 @@ class WorkspaceService:
         checkpoint = claimed["checkpoint"]
         if not claimed.get("should_execute"):
             result = dict(claimed.get("result") or {})
-            result["idempotent_replay"] = True
+            if result.get("rollback_status") in {"restored", "partial_refused", "blocked", "unavailable"}:
+                result["idempotent_replay"] = True
             return result
         try:
             result = self._execute_rollback(checkpoint)
-        except WorkspaceDeniedPath:
-            self.store.finish_workspace_rollback(checkpoint_id, self.session_id, tool_call_id, "available", {}, "")
-            raise
+        except WorkspaceDeniedPath as exc:
+            if str(exc).startswith("checkpoint belongs"):
+                self.store.finish_workspace_rollback(checkpoint_id, self.session_id, tool_call_id, "available", {}, "")
+                raise
+            result = self._rollback_result(checkpoint, "blocked", [], checkpoint.get("files", []), "rollback blocked by workspace safety policy")
         except Exception as exc:
             result = self._rollback_result(checkpoint, "blocked", [], checkpoint.get("files", []), f"rollback blocked: {type(exc).__name__}")
         return self.store.finish_workspace_rollback(
@@ -347,7 +350,8 @@ class WorkspaceService:
             preimage = None
             if entry.get("existed"):
                 blob = self._snapshot_dir(checkpoint) / str(entry.get("preimage_blob") or "")
-                if not blob.is_file() or blob.is_symlink():
+                self._validate_private_parent(blob.parent)
+                if not self._is_private_regular_file(blob):
                     raise ValueError("snapshot blob missing")
                 preimage = blob.read_bytes()
                 if self._hash_bytes(preimage) != public.get("old_hash"):
@@ -477,11 +481,17 @@ class WorkspaceService:
         }
 
     def _write_snapshot(self, checkpoint_id: str, changes: list[_PreparedChange], reason: str, git_head: str) -> Path:
-        session_dir = self._private_root() / self.session_id
-        session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        data_root = self._ensure_private_data_root()
+        private_root = self._ensure_private_dir(data_root / "agent-workspace-checkpoints", parent=data_root)
+        session_dir = self._ensure_private_dir(private_root / self.session_id, parent=private_root)
         tmp_dir = session_dir / f".{checkpoint_id}.tmp-{uuid4().hex}"
         files_dir = tmp_dir / "files"
-        files_dir.mkdir(parents=True, mode=0o700)
+        if tmp_dir.exists() or tmp_dir.is_symlink():
+            raise WorkspaceDeniedPath("private checkpoint temp path already exists")
+        os.mkdir(tmp_dir, 0o700)
+        self._validate_private_dir(tmp_dir)
+        os.mkdir(files_dir, 0o700)
+        self._validate_private_dir(files_dir)
         manifest_files = []
         created_dirs: list[str] = []
         for index, change in enumerate(changes):
@@ -516,7 +526,11 @@ class WorkspaceService:
         _fsync_dir(files_dir)
         _fsync_dir(tmp_dir)
         final_dir = session_dir / checkpoint_id
+        if final_dir.exists() or final_dir.is_symlink():
+            raise WorkspaceDeniedPath("private checkpoint path already exists")
+        self._validate_private_dir(session_dir)
         os.replace(tmp_dir, final_dir)
+        self._validate_private_dir(final_dir)
         _fsync_dir(session_dir)
         return final_dir
 
@@ -528,10 +542,10 @@ class WorkspaceService:
 
     def _load_manifest(self, checkpoint: dict) -> dict:
         snapshot_dir = self._snapshot_dir(checkpoint)
-        if not snapshot_dir.is_dir() or snapshot_dir.is_symlink():
-            raise ValueError("snapshot directory missing")
+        self._validate_private_checkpoint_dir(snapshot_dir)
         manifest_path = snapshot_dir / "manifest.json"
-        if not manifest_path.is_file() or manifest_path.is_symlink():
+        self._validate_private_parent(manifest_path.parent)
+        if not self._is_private_regular_file(manifest_path):
             raise ValueError("snapshot manifest missing")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest.get("schema_version") != 1:
@@ -578,6 +592,54 @@ class WorkspaceService:
                 path.rmdir()
             except OSError:
                 pass
+
+    def _ensure_private_dir(self, path: Path, parent: Path | None = None) -> Path:
+        if parent is not None:
+            self._validate_private_dir(parent)
+        if path.exists() or path.is_symlink():
+            self._validate_private_dir(path)
+            return path
+        if parent is None:
+            self._validate_private_parent(path.parent)
+        os.mkdir(path, 0o700)
+        self._validate_private_dir(path)
+        return path
+
+    def _ensure_private_data_root(self) -> Path:
+        if self.data_root.exists() or self.data_root.is_symlink():
+            self._validate_private_dir(self.data_root)
+            return self.data_root
+        self._validate_private_parent(self.data_root.parent)
+        os.mkdir(self.data_root, 0o700)
+        self._validate_private_dir(self.data_root)
+        return self.data_root
+
+    def _validate_private_checkpoint_dir(self, checkpoint_dir: Path) -> None:
+        self._validate_private_dir(self.data_root)
+        private_root = self._private_root()
+        self._validate_private_dir(private_root)
+        session_dir = private_root / self.session_id
+        self._validate_private_dir(session_dir)
+        self._validate_private_dir(checkpoint_dir)
+
+    def _validate_private_parent(self, path: Path) -> None:
+        if path.exists() or path.is_symlink():
+            self._validate_private_dir(path)
+
+    def _validate_private_dir(self, path: Path) -> None:
+        try:
+            st = path.lstat()
+        except FileNotFoundError as exc:
+            raise WorkspaceDeniedPath("private checkpoint directory missing") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise WorkspaceDeniedPath("private checkpoint directory is not a real directory")
+
+    def _is_private_regular_file(self, path: Path) -> bool:
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return False
+        return stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
 
     def _compensate(self, installed: list[_PreparedChange]) -> None:
         created_dirs: list[str] = []

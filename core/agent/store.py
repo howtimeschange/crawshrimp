@@ -1678,6 +1678,8 @@ class AgentStore:
             if checkpoint["session_id"] != str(session_id or ""):
                 return {"checkpoint": checkpoint, "should_execute": True, "result": {}}
             status = checkpoint.get("rollback_status") or "unavailable"
+            if status == "rolling_back":
+                return {"checkpoint": checkpoint, "should_execute": False, "result": self._workspace_rollback_in_progress_result(checkpoint)}
             if status in {"restored", "partial_refused", "blocked", "unavailable"}:
                 return {"checkpoint": checkpoint, "should_execute": False, "result": checkpoint.get("rollback_result") or {
                     "checkpoint_id": checkpoint["checkpoint_id"],
@@ -1703,6 +1705,8 @@ class AgentStore:
                     (str(checkpoint_id or ""),),
                 ).fetchone()
                 checkpoint = self._workspace_checkpoint_from_row(row)
+                if checkpoint.get("rollback_status") == "rolling_back":
+                    return {"checkpoint": checkpoint, "should_execute": False, "result": self._workspace_rollback_in_progress_result(checkpoint)}
                 return {"checkpoint": checkpoint, "should_execute": False, "result": checkpoint.get("rollback_result") or {}}
             row = conn.execute(
                 "SELECT * FROM agent_workspace_checkpoints WHERE checkpoint_id=?",
@@ -1795,6 +1799,18 @@ class AgentStore:
         if row is None:
             raise KeyError(checkpoint_id)
         return self._workspace_checkpoint_from_row(row)
+
+    def _workspace_rollback_in_progress_result(self, checkpoint: dict) -> dict:
+        return {
+            "checkpoint_id": checkpoint.get("checkpoint_id", ""),
+            "summary": "Workspace rollback is already in progress.",
+            "files": [],
+            "diff_stat": {"files_changed": 0, "lines_added": 0, "lines_removed": 0},
+            "rollback_available": False,
+            "rollback_status": "rolling_back",
+            "restored_count": 0,
+            "refused_count": 0,
+        }
 
     def list_workspace_checkpoints(self, session_id: str) -> list[dict]:
         with self._connect() as conn:

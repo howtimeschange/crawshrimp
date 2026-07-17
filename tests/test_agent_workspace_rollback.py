@@ -242,6 +242,101 @@ class AgentWorkspaceRollbackTests(unittest.TestCase):
         self.assertNotIn("agent-workspace-checkpoints", str(listing))
         self.assertNotIn("agent-workspace-checkpoints", str(grep))
 
+    def test_preseeded_private_root_symlink_blocks_snapshot_before_workspace_mutation(self):
+        outside = self.root / "outside-private"
+        outside.mkdir()
+        private_root = self.data_root / "agent-workspace-checkpoints"
+        os.symlink(outside, private_root)
+        before = self.read_all()
+
+        with self.assertRaises(WorkspaceDeniedPath):
+            self.service().apply_patch([{"path": "a.txt", "old": "A", "new": "A2"}])
+
+        self.assertEqual(self.read_all(), before)
+        self.assertEqual(list(outside.rglob("*")), [])
+        self.assertEqual(self.store.list_workspace_checkpoints(self.session["session_id"]), [])
+
+    def test_preseeded_private_session_symlink_blocks_snapshot_before_blob_write(self):
+        outside = self.root / "outside-session"
+        outside.mkdir()
+        private_root = self.data_root / "agent-workspace-checkpoints"
+        private_root.mkdir()
+        os.symlink(outside, private_root / self.session["session_id"])
+        before = self.read_all()
+
+        with self.assertRaises(WorkspaceDeniedPath):
+            self.service().apply_patch([{"path": "a.txt", "old": "A", "new": "A2"}])
+
+        self.assertEqual(self.read_all(), before)
+        self.assertEqual(list(outside.rglob("*")), [])
+        self.assertEqual(self.store.list_workspace_checkpoints(self.session["session_id"]), [])
+
+    def test_rollback_blocks_when_private_root_or_session_component_is_symlink(self):
+        result = self.service().apply_patch([{"path": "a.txt", "old": "A", "new": "A2"}])
+        checkpoint_root = self.data_root / "agent-workspace-checkpoints"
+        outside = self.root / "outside-checkpoints"
+        checkpoint_root.rename(outside)
+        os.symlink(outside, checkpoint_root)
+
+        blocked = self.service().rollback(result["checkpoint_id"], tool_call_id="rb-private-root")
+
+        self.assertEqual(blocked["rollback_status"], "blocked")
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "A2\n")
+
+        self.store.create_workspace_checkpoint(
+            self.session["session_id"],
+            str(self.root.resolve()),
+            [{"path": "b.txt", "operation": "patched", "old_hash": "", "new_hash": "", "lines_added": 0, "lines_removed": 0}],
+            {"files_changed": 1},
+            "separator",
+        )
+        checkpoint_root.unlink()
+        outside.rename(checkpoint_root)
+        result_2 = self.service().apply_patch([{"path": "b.txt", "old": "B", "new": "B2"}])
+        session_dir = checkpoint_root / self.session["session_id"]
+        outside_session = self.root / "outside-session-checkpoints"
+        session_dir.rename(outside_session)
+        os.symlink(outside_session, session_dir)
+
+        blocked_2 = self.service().rollback(result_2["checkpoint_id"], tool_call_id="rb-private-session")
+
+        self.assertEqual(blocked_2["rollback_status"], "blocked")
+        self.assertEqual((self.root / "b.txt").read_text(encoding="utf-8"), "B2\n")
+
+    def test_concurrent_rollback_claim_reports_in_progress_then_replays_terminal_result(self):
+        result = self.service().apply_patch([{"path": "a.txt", "old": "A", "new": "A2"}])
+        first = self.store.claim_workspace_rollback(result["checkpoint_id"], self.session["session_id"], "rb-1")
+
+        self.assertTrue(first["should_execute"])
+        second = self.store.claim_workspace_rollback(result["checkpoint_id"], self.session["session_id"], "rb-2")
+
+        self.assertFalse(second["should_execute"])
+        self.assertEqual(second["result"]["checkpoint_id"], result["checkpoint_id"])
+        self.assertEqual(second["result"]["rollback_status"], "rolling_back")
+        self.assertNotEqual(second["result"], {})
+
+        terminal = {
+            "checkpoint_id": result["checkpoint_id"],
+            "summary": "Rollback restored all unchanged files.",
+            "files": [],
+            "diff_stat": {"files_changed": 0, "lines_added": 0, "lines_removed": 0},
+            "rollback_available": False,
+            "rollback_status": "restored",
+            "restored_count": 1,
+            "refused_count": 0,
+        }
+        self.store.finish_workspace_rollback(
+            result["checkpoint_id"],
+            self.session["session_id"],
+            "rb-1",
+            "restored",
+            terminal,
+        )
+        replay = self.store.claim_workspace_rollback(result["checkpoint_id"], self.session["session_id"], "rb-3")
+
+        self.assertFalse(replay["should_execute"])
+        self.assertEqual(replay["result"], terminal)
+
 
 if __name__ == "__main__":
     unittest.main()

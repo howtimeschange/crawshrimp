@@ -1501,7 +1501,7 @@ class AgentService:
                 args,
             )
             if canonical in {"workspace.apply_patch", "workspace.write_file", "workspace.diff", "workspace.rollback"}:
-                if canonical == "workspace.rollback" and output.get("idempotent_replay"):
+                if canonical == "workspace.rollback" and (output.get("idempotent_replay") or output.get("rollback_status") == "rolling_back"):
                     return output
                 payload = {
                     "tool_call_id": tool_call_id,
