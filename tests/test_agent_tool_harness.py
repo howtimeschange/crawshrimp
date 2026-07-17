@@ -115,6 +115,15 @@ class AgentToolHarnessTests(unittest.TestCase):
         self.assertFalse(rollback["parameters"]["additionalProperties"])
         self.assertEqual(canonical_id_for_wire("workspace_rollback"), "workspace.rollback")
 
+    def test_schedule_patch_confirmed_schema_allows_first_phase_without_approval(self):
+        profile = {"mode": "developer_workspace", "shell_policy": "allow_once"}
+        tools = public_tool_definitions("auto", development_zone=True, trust_profile=profile)
+        patch_tool = {tool["name"]: tool for tool in tools}["schedules_patch_confirmed"]
+
+        self.assertEqual(patch_tool["parameters"]["required"], ["preview_id", "schedule_uid"])
+        self.assertIn("approval_id", patch_tool["parameters"]["properties"])
+        self.assertFalse(patch_tool["parameters"]["additionalProperties"])
+
     def test_developer_workspace_tool_wire_names_round_trip_to_canonical_ids(self):
         profile = {"mode": "developer_workspace", "shell_policy": "allow_once"}
         tools = build_tool_specs("auto", development_zone=True, trust_profile=profile)

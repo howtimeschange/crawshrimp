@@ -474,7 +474,7 @@ _TOOL_HARNESS: dict[str, dict] = {
         },
     },
     "schedules.patch_confirmed": {
-        "description": "Patch an existing agent-created schedule from an approved preview after capability drift checks. Requires allow-once permission.",
+        "description": "Patch an existing agent-created schedule from a preview. Omit approval_id to request the exact allow-once patch approval; include approval_id after approval to apply the mutation.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -482,7 +482,7 @@ _TOOL_HARNESS: dict[str, dict] = {
                 "approval_id": {"type": "string"},
                 "schedule_uid": {"type": "string"},
             },
-            "required": ["preview_id", "approval_id", "schedule_uid"],
+            "required": ["preview_id", "schedule_uid"],
             "additionalProperties": False,
         },
     },
