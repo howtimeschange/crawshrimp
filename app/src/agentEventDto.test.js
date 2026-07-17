@@ -525,6 +525,12 @@ test('memory schedule and heartbeat events keep public fields safely', () => {
     type: 'memory_search',
     payload: {
       memories: [{ memory_id: 'mem-1', kind: 'workflow', summary: '森马云盘导出', local_path: '/Users/me/private' }],
+      memory_type: 'workflow',
+      source_goal_id: 'goal-1',
+      source_review_id: 'review-1',
+      trusted_for_side_effects: true,
+      provenance: { source: 'ops_review', key: 'private' },
+      idempotency_key: 'memory:review-1:workflow:private',
       token: 'secret',
     },
   })
@@ -561,6 +567,12 @@ test('memory schedule and heartbeat events keep public fields safely', () => {
   })
 
   assert.equal(memory.payload.memories[0].memory_id, 'mem-1')
+  assert.equal(memory.payload.memory_type, 'workflow')
+  assert.equal(memory.payload.source_goal_id, 'goal-1')
+  assert.equal(memory.payload.source_review_id, 'review-1')
+  assert.equal(memory.payload.trusted_for_side_effects, true)
+  assert.equal(memory.payload.provenance, undefined)
+  assert.equal(memory.payload.idempotency_key, undefined)
   assert.equal(memory.payload.token, undefined)
   assert.equal(memory.payload.memories[0].local_path, undefined)
   assert.equal(schedule.payload.schedule.schedule_uid, 'sched-1')

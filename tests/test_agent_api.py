@@ -289,7 +289,7 @@ class AgentWorkerApiTests(unittest.TestCase):
                 turn["turn_id"],
                 "call-memory-remember",
                 "memory_remember",
-                {"content": f"森马导出使用 semir-cloud-drive，路径 {self.root}/secret", "kind": "workflow"},
+                {"content": "森马导出使用 semir-cloud-drive。", "kind": "workflow", "scope": "workflow"},
                 "idem-memory-remember",
             ))
             searched = asyncio.run(service.execute_tool(

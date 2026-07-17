@@ -361,13 +361,14 @@ _TOOL_HARNESS: dict[str, dict] = {
         },
     },
     "memory.remember": {
-        "description": "Persist a safe operational memory for this agent session/project after redaction.",
+        "description": "Persist a safe public operational memory for this agent session after policy validation.",
         "parameters": {
             "type": "object",
             "properties": {
                 "content": {"type": "string"},
-                "kind": {"type": "string", "default": "note"},
-                "scope": {"type": "string", "default": "project"},
+                "kind": {"type": "string", "enum": ["preference", "field_knowledge", "workflow", "page_pattern", "failure_pattern"], "default": "workflow"},
+                "memory_type": {"type": "string", "enum": ["preference", "field_knowledge", "workflow", "page_pattern", "failure_pattern"], "default": "workflow"},
+                "scope": {"type": "string", "enum": ["user", "platform", "adapter", "task", "page", "field", "workflow"], "default": "workflow"},
                 "source_ref": {"type": "string", "default": ""},
                 "confidence": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.8},
                 "expires_at": {"type": "string", "default": ""},
@@ -383,7 +384,8 @@ _TOOL_HARNESS: dict[str, dict] = {
             "properties": {
                 "query": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
-                "kind": {"type": "string", "default": ""},
+                "kind": {"type": "string", "enum": ["", "preference", "field_knowledge", "workflow", "page_pattern", "failure_pattern"], "default": ""},
+                "memory_type": {"type": "string", "enum": ["", "preference", "field_knowledge", "workflow", "page_pattern", "failure_pattern"], "default": ""},
             },
             "required": ["query"],
             "additionalProperties": False,

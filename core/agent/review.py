@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import re
+
+from core.agent.memory import OpsMemoryService, SensitiveMemoryRejected
 from core.agent.models import OpsReview
 from core.agent.onboarding import OnboardingCoordinator
 from core.agent.soul_policy import evaluate_completion
@@ -20,6 +23,75 @@ def _output_refs(value) -> list[str]:
         for item in value:
             refs.extend(_output_refs(item))
     return _unique(refs)
+
+
+def _memory_key(value: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]+", "-", str(value or "").strip().lower()).strip("-")[:80]
+
+
+def _review_memory_candidates(events: list[dict], review_id: str) -> list[dict]:
+    rows: list[dict] = []
+    for event in events:
+        if event["type"] != "explore_findings":
+            continue
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        target = str(payload.get("target_summary") or "").strip()
+        if target:
+            rows.append({"scope": "page", "kind": "page_pattern", "key": "target-summary", "content": target})
+        site = str(payload.get("site_summary") or "").strip()
+        if site:
+            rows.append({"scope": "workflow", "kind": "workflow", "key": "site-summary", "content": site})
+        for index, item in enumerate(payload.get("observed_constraints") or []):
+            text = str(item or "").strip()
+            if text:
+                rows.append({"scope": "workflow", "kind": "failure_pattern", "key": f"constraint-{index}", "content": text})
+        params = payload.get("proposed_params") if isinstance(payload.get("proposed_params"), dict) else {}
+        adapter_id = str(params.get("adapter_id") or "").strip()
+        if adapter_id:
+            rows.append({"scope": "adapter", "kind": "workflow", "key": f"adapter-{adapter_id}", "content": f"可复用 adapter: {adapter_id}"})
+        for key, value in sorted(params.items()):
+            if str(key).startswith("field_"):
+                text = str(value or "").strip()
+                if text:
+                    rows.append({"scope": "field", "kind": "field_knowledge", "key": str(key), "content": text})
+    unique: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        dedupe = (row["scope"], _memory_key(row["key"] or row["content"]))
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+        unique.append({
+            **row,
+            "idempotency_key": f"memory:{review_id}:{row['scope']}:{_memory_key(row['key'] or row['content'])}",
+        })
+    return unique[:8]
+
+
+def _persist_review_memories(store, turn: dict, events: list[dict], review_id: str, goal_id: str) -> list[dict]:
+    service = OpsMemoryService(store, turn["session_id"])
+    writes: list[dict] = []
+    for candidate in _review_memory_candidates(events, review_id):
+        try:
+            memory = service.remember(
+                candidate["content"],
+                scope=candidate["scope"],
+                kind=candidate["kind"],
+                confidence=0.8,
+                source_goal_id=goal_id,
+                source_review_id=review_id,
+                provenance={"source": "ops_review", "event_type": "explore_findings", "key": candidate["key"]},
+                idempotency_key=candidate["idempotency_key"],
+            )
+        except (SensitiveMemoryRejected, ValueError):
+            continue
+        writes.append({
+            "memory_id": memory["memory_id"],
+            "scope": memory["scope"],
+            "memory_type": memory["memory_type"],
+            "source_review_id": review_id,
+        })
+    return writes
 
 
 def build_ops_review(store, turn_id: str, terminal_status: str) -> OpsReview:
@@ -70,9 +142,12 @@ def build_ops_review(store, turn_id: str, terminal_status: str) -> OpsReview:
     if reason:
         findings.append(reason)
     findings.extend(str(item) for item in policy["violations"])
+    review_id = f"review:{turn_id}"
+    goal_id = str(goal.get("goal_id") or f"goal:{turn_id}")
+    memory_writes = _persist_review_memories(store, turn, events, review_id, goal_id)
     return OpsReview(
-        review_id=f"review:{turn_id}",
-        goal_id=str(goal.get("goal_id") or f"goal:{turn_id}"),
+        review_id=review_id,
+        goal_id=goal_id,
         plan_id=str(plan.get("plan_id") or f"plan:{turn_id}"),
         outcome=outcome,
         evidence_refs=evidence_refs,
@@ -84,7 +159,7 @@ def build_ops_review(store, turn_id: str, terminal_status: str) -> OpsReview:
             {"skill_id": str(item.get("skill_id") or ""), "version": str(item.get("version") or "")}
             for item in skills
         ],
-        memory_writes=[],
+        memory_writes=memory_writes,
         next_actions=["Review blocked findings before the next execution"] if policy["violations"] else [],
         reusable_workflow_candidates=[],
     )

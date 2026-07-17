@@ -78,6 +78,43 @@ class AgentGoalPlanReviewTests(unittest.TestCase):
         self.assertEqual(reviews[0]["payload"]["outcome"], "cancelled")
         self.assertEqual(reviews[0]["payload"]["goal_id"], f"goal:{turn['turn_id']}")
 
+    def test_cancel_review_writes_low_risk_memory_once(self):
+        turn = self.service.create_turn(
+            self.session["session_id"], "这个页面以后要能自动导出", "auto", self.session["model_ref"],
+        )
+        self.store.append_event_once(
+            turn["turn_id"],
+            "explore_findings",
+            {
+                "target_summary": "导出入口在页面右上角工具栏。",
+                "site_summary": "Semir 云盘页面可以按款号搜索。/Users/alice/private.xlsx",
+                "observed_constraints": ["失败时先刷新页面后重试。", "cookie=session"],
+                "proposed_params": {
+                    "adapter_id": "semir-cloud-drive",
+                    "field_style_code": "款号",
+                    "local_path": "/Users/alice/private.xlsx",
+                    "field_secret": "token=secret",
+                },
+            },
+            f"explore-findings:{turn['turn_id']}:test",
+        )
+
+        asyncio.run(self.service.cancel_turn(turn["turn_id"]))
+        asyncio.run(self.service.cancel_turn(turn["turn_id"]))
+
+        review = self.store.get_latest_event(turn["turn_id"], "ops_review")
+        memories = self.store.list_memories(self.session["session_id"], include_deleted=True)
+
+        self.assertEqual(len(review["payload"]["memory_writes"]), 4)
+        self.assertEqual(len(memories), 4)
+        self.assertEqual(len({item["memory_id"] for item in memories}), 4)
+        self.assertTrue(all(item["source_review_id"] == f"review:{turn['turn_id']}" for item in memories))
+        self.assertNotIn("/Users/alice", str(review))
+        self.assertNotIn("cookie=session", str(review))
+        self.assertNotIn("token=secret", str(review))
+        self.assertNotIn("idempotency_key", str(review["payload"]["memory_writes"]))
+        self.assertNotIn("provenance", str(review["payload"]["memory_writes"]))
+
     def test_onboarding_with_gateway_evidence_can_complete_and_records_review(self):
         turn = self.service.create_turn(
             self.session["session_id"], "这个页面以后要能自动导出", "auto", self.session["model_ref"],

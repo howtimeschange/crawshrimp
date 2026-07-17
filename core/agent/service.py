@@ -752,7 +752,13 @@ class AgentService:
         trust_profile = self.get_or_create_trust_profile(turn["session_id"])
         tools = public_tool_definitions(mode, development_zone=self.development_zone, trust_profile=trust_profile)
         memory_service = OpsMemoryService(self.store, turn["session_id"])
-        memories = memory_service.search(turn["content"], limit=5)
+        searched_memories = memory_service.search(turn["content"], limit=5)
+        memories = [item for item in searched_memories if item.get("trusted_for_side_effects")]
+        memory_hints = [
+            {**item, "hint_only": True, "usage": "display_only_not_executable"}
+            for item in searched_memories
+            if not item.get("trusted_for_side_effects")
+        ]
         persona_service = PersonaService(self.store)
         persona = persona_service.get_or_create_persona(turn["session_id"])
         soul_policy = persona_service.get_or_create_soul_policy(turn["session_id"])
@@ -780,6 +786,7 @@ class AgentService:
             "persona": persona,
             "soul_policy": soul_policy,
             "memories": memories,
+            "memory_hints": memory_hints,
             "goal": context["goal"],
             "plan": context["plan"],
             "skills": context["skills"],
@@ -1523,13 +1530,16 @@ class AgentService:
         if canonical.startswith("memory."):
             memory_service = OpsMemoryService(self.store, session_id)
             if canonical == "memory.remember":
+                if any(args.get(key) for key in ("source_goal_id", "source_review_id", "provenance", "idempotency_key")):
+                    raise PermissionError("review memory provenance is Gateway-owned")
                 output = memory_service.remember(
                     args.get("content", ""),
-                    kind=args.get("kind", "note"),
-                    scope=args.get("scope", "project"),
+                    kind=args.get("kind", args.get("memory_type", "workflow")),
+                    scope=args.get("scope", "workflow"),
                     source_ref=args.get("source_ref", ""),
                     confidence=args.get("confidence", 0.8),
                     expires_at=args.get("expires_at", ""),
+                    memory_type=args.get("memory_type", ""),
                 )
                 event_type = "memory_updated"
             elif canonical == "memory.search":
@@ -1538,6 +1548,7 @@ class AgentService:
                         args.get("query", ""),
                         limit=args.get("limit", 5),
                         kind=args.get("kind", ""),
+                        memory_type=args.get("memory_type", ""),
                     )
                 }
                 event_type = "memory_search"

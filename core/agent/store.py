@@ -88,6 +88,29 @@ def _canonical_request_hash(tool_name: str, schema_version: int, args: dict) -> 
     return hashlib.sha256(body).hexdigest()
 
 
+def _canonical_memory_payload(session_id: str, memory: dict) -> str:
+    provenance = memory.get("provenance") if isinstance(memory.get("provenance"), dict) else {}
+    body = json.dumps(
+        {
+            "session_id": str(session_id or ""),
+            "scope": str(memory.get("scope") or "workflow")[:40],
+            "kind": str(memory.get("kind") or "workflow")[:80],
+            "content": str(memory.get("content") or "")[:4000],
+            "summary": str(memory.get("summary") or "")[:1000],
+            "source_ref": str(memory.get("source_ref") or "")[:240],
+            "confidence": max(0.0, min(1.0, float(memory.get("confidence") if memory.get("confidence") is not None else 0.8))),
+            "source_goal_id": str(memory.get("source_goal_id") or "")[:160],
+            "source_review_id": str(memory.get("source_review_id") or "")[:160],
+            "provenance": provenance,
+            "expires_at": str(memory.get("expires_at") or ""),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
 def file_object_fingerprint(path: str | Path, block_size: int = 65536) -> dict:
     target = Path(path)
     stat = target.stat()
@@ -526,12 +549,16 @@ class AgentStore:
                 CREATE TABLE IF NOT EXISTS agent_memories (
                     memory_id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
-                    scope TEXT NOT NULL DEFAULT 'project',
-                    kind TEXT NOT NULL DEFAULT 'note',
+                    scope TEXT NOT NULL DEFAULT 'workflow',
+                    kind TEXT NOT NULL DEFAULT 'workflow',
                     content TEXT NOT NULL,
                     summary TEXT NOT NULL DEFAULT '',
                     source_ref TEXT NOT NULL DEFAULT '',
                     confidence REAL NOT NULL DEFAULT 0.8,
+                    source_goal_id TEXT NOT NULL DEFAULT '',
+                    source_review_id TEXT NOT NULL DEFAULT '',
+                    provenance_json TEXT NOT NULL DEFAULT '{}',
+                    idempotency_key TEXT,
                     expires_at TEXT NOT NULL DEFAULT '',
                     deleted_at TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
@@ -609,11 +636,22 @@ class AgentStore:
             self._ensure_column(conn, "agent_capabilities", "execution_fingerprint", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_capabilities", "available", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(conn, "agent_capabilities", "availability_reason", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_memories", "source_goal_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_memories", "source_review_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_memories", "provenance_json", "TEXT NOT NULL DEFAULT '{}'")
+            self._ensure_column(conn, "agent_memories", "idempotency_key", "TEXT")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tool_calls_idempotency
                 ON agent_tool_calls(idempotency_key)
                 WHERE idempotency_key IS NOT NULL
+                """
+            )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_memories_idempotency
+                ON agent_memories(idempotency_key)
+                WHERE idempotency_key IS NOT NULL AND idempotency_key != ''
                 """
             )
 
@@ -1718,23 +1756,42 @@ class AgentStore:
         now = _now_iso()
         confidence = float(memory.get("confidence") if memory.get("confidence") is not None else 0.8)
         confidence = max(0.0, min(1.0, confidence))
+        idempotency_key = str(memory.get("idempotency_key") or "").strip()
+        provenance = memory.get("provenance") if isinstance(memory.get("provenance"), dict) else {}
         with self._connect() as conn:
+            if idempotency_key:
+                existing = conn.execute(
+                    "SELECT * FROM agent_memories WHERE idempotency_key=?",
+                    (idempotency_key,),
+                ).fetchone()
+                if existing is not None:
+                    if existing["session_id"] != str(session_id or ""):
+                        raise AgentIdempotencyConflict("memory idempotency key belongs to another session")
+                    existing_payload = self._memory_from_row(existing)
+                    if _canonical_memory_payload(session_id, existing_payload) != _canonical_memory_payload(session_id, memory):
+                        raise AgentIdempotencyConflict("memory idempotency key reused with different payload")
+                    return self._memory_from_row(existing)
             conn.execute(
                 """
                 INSERT INTO agent_memories(
                     memory_id, session_id, scope, kind, content, summary, source_ref,
-                    confidence, expires_at, deleted_at, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                    confidence, source_goal_id, source_review_id, provenance_json, idempotency_key,
+                    expires_at, deleted_at, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     memory_id,
                     str(session_id or ""),
-                    str(memory.get("scope") or "project")[:40],
-                    str(memory.get("kind") or "note")[:80],
+                    str(memory.get("scope") or "workflow")[:40],
+                    str(memory.get("kind") or "workflow")[:80],
                     str(memory.get("content") or "")[:4000],
                     str(memory.get("summary") or "")[:1000],
                     str(memory.get("source_ref") or "")[:240],
                     confidence,
+                    str(memory.get("source_goal_id") or "")[:160],
+                    str(memory.get("source_review_id") or "")[:160],
+                    json.dumps(provenance, ensure_ascii=False, sort_keys=True),
+                    idempotency_key or None,
                     str(memory.get("expires_at") or ""),
                     "",
                     now,
@@ -3781,6 +3838,7 @@ class AgentStore:
         }
 
     def _memory_from_row(self, row: sqlite3.Row) -> dict:
+        keys = set(row.keys())
         return {
             "memory_id": row["memory_id"],
             "session_id": row["session_id"],
@@ -3790,6 +3848,10 @@ class AgentStore:
             "summary": row["summary"],
             "source_ref": row["source_ref"],
             "confidence": float(row["confidence"] if row["confidence"] is not None else 0.8),
+            "source_goal_id": row["source_goal_id"] if "source_goal_id" in keys else "",
+            "source_review_id": row["source_review_id"] if "source_review_id" in keys else "",
+            "provenance": _json_loads(row["provenance_json"]) if "provenance_json" in keys else {},
+            "idempotency_key": (row["idempotency_key"] or "") if "idempotency_key" in keys else "",
             "expires_at": row["expires_at"],
             "deleted_at": row["deleted_at"],
             "created_at": row["created_at"],
