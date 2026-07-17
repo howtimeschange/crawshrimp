@@ -192,7 +192,6 @@ _TOOL_HARNESS: dict[str, dict] = {
             "properties": {
                 "browser_binding_id": {"type": "string"},
                 "run_uid": {"type": "string"},
-                "current_tab_id": {"type": "string"},
             },
             "additionalProperties": False,
         },

@@ -5,6 +5,34 @@ from core.agent.event_dto import public_agent_event
 
 
 class AgentLifecycleEventDtoTests(unittest.TestCase):
+    def test_explore_binding_events_keep_public_ids_and_drop_private_browser_fields(self):
+        event = public_agent_event({
+            "event_id": "event-explore-binding",
+            "turn_id": "turn-1",
+            "sequence": 4,
+            "type": "explore_binding_released",
+            "payload": {
+                "browser_binding_id": "bb_public",
+                "run_uid": "explore:turn-1",
+                "state": "released",
+                "url": "https://seller.example.test/page",
+                "title": "Seller",
+                "target_id": "target-private",
+                "owner": "turn-1",
+                "runtime_generation": "g1",
+                "webSocketDebuggerUrl": "ws://private",
+            },
+        })
+
+        self.assertEqual(event["payload"]["browser_binding_id"], "bb_public")
+        self.assertEqual(event["payload"]["run_uid"], "explore:turn-1")
+        self.assertEqual(event["payload"]["state"], "released")
+        self.assertNotIn("url", event["payload"])
+        self.assertNotIn("target_id", event["payload"])
+        self.assertNotIn("owner", event["payload"])
+        self.assertNotIn("runtime_generation", event["payload"])
+        self.assertNotIn("target-private", json.dumps(event))
+
     def test_product_lifecycle_events_use_dedicated_public_allowlist(self):
         event = public_agent_event({
             "event_id": "event-1",

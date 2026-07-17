@@ -388,6 +388,36 @@ class BrowserRuntimeService:
             raise BindingNotFound("browser binding not found for run")
         return self.get_current(row["binding_id"])
 
+    def get_current_private_row_for_run(self, run_uid: str) -> dict:
+        row = self.store.active_main_for_run(str(run_uid or "").strip())
+        if not row:
+            raise BindingNotFound("browser binding not found for run")
+        self.get_current(row["binding_id"])
+        return row
+
+    def assert_current_owned_binding(
+        self,
+        binding_id: str,
+        *,
+        owner: str,
+        run_uid: str,
+        adapter_id: str,
+        task_id: str,
+        main: bool | None = None,
+    ) -> BrowserBinding:
+        row = self.store.get_binding(str(binding_id or "").strip())
+        if not row:
+            raise BindingNotFound("browser binding not found")
+        if (
+            str(row.get("owner") or "") != str(owner or "")
+            or str(row.get("run_uid") or "") != str(run_uid or "")
+            or str(row.get("adapter_id") or "") != str(adapter_id or "")
+            or str(row.get("task_id") or "") != str(task_id or "")
+            or (main is not None and bool(row.get("is_main")) != bool(main))
+        ):
+            raise BindingNotOwned("browser binding owner mismatch")
+        return self.get_current(row["binding_id"])
+
     def list_active_install_blockers(self) -> list[dict]:
         blockers = []
         for row in self.store.list_active_bindings():

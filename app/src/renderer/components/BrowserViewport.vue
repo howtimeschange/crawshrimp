@@ -94,9 +94,11 @@
 
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { browserPreviewErrorCopy } from '../utils/browserViewport.js'
 
 const props = defineProps({
   binding: { type: Object, default: null },
+  watchState: { type: Object, default: () => ({}) },
 })
 
 defineEmits(['open-real-window'])
@@ -141,6 +143,7 @@ const footerLabel = computed(() => {
   return `${surfaceBounds.value.width}×${surfaceBounds.value.height} · 原生视图`
 })
 const statusClass = computed(() => `state-${surfaceStatus.value}`)
+const watchErrorOverlay = computed(() => ({ copy: browserPreviewErrorCopy(props.watchState.error) }))
 const overlayState = computed(() => {
   if (!props.binding) return { title: '暂无浏览器任务', copy: '当前智能体还没有可观看的浏览器绑定。', retry: false }
   const state = String(props.binding.state || props.binding.status || '')
@@ -148,7 +151,11 @@ const overlayState = computed(() => {
   if (state === 'invalid') return { title: '浏览器已重启，请重新运行任务', copy: '当前预览对应的浏览器会话已失效。', retry: false }
   if (state === 'closed') return { title: '目标页面已关闭', copy: '任务保留，但当前浏览器页面不可继续观看。', retry: false }
   if (state === 'concurrency_full') return { title: '当前已有 2 个任务运行', copy: '请等待或停止一个任务后再启动新的浏览器任务。', retry: false }
-  if (surfaceStatus.value === 'error') return { title: '内嵌浏览器连接失败', copy: surfaceError.value || '请重新运行任务。', retry: false }
+  if (surfaceStatus.value === 'error') return {
+    title: '内嵌浏览器连接失败',
+    copy: props.watchState.error ? watchErrorOverlay.value.copy : browserPreviewErrorCopy(surfaceError.value),
+    retry: false,
+  }
   if (surfaceStatus.value === 'starting') return { title: '正在连接内嵌浏览器', copy: '正在把任务页面挂载到当前工作区。', retry: false }
   if (surfaceStatus.value !== 'live' && !devFixture.value) return { title: '等待内嵌浏览器', copy: '任务页面准备好后会直接显示在这里。', retry: false }
   return null

@@ -38,6 +38,7 @@ from core.agent.schedule_tools import AgentScheduleTools
 from core.agent.tool_harness import orchestration_system_prompt, public_tool_definitions
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire, normalize_session_mode
 from core.agent.turn_lifecycle import FinishTurnCommand, TERMINAL_TURN_STATUSES
+from core.browser_workspace.service import BindingNotFound, BindingNotOwned, BrowserRuntimeService
 from core import runtime_paths
 
 ACTIVE_WORKER_TURN_STATUSES = {"queued", "running", "awaiting_input", "awaiting_approval"}
@@ -55,6 +56,8 @@ PREPARED_CLEANUP_STATE = "terminal_cleanup"
 CLAIMABLE_PREPARED_STATES = {"awaiting_input", "awaiting_approval", "dispatching", "dispatched"}
 NONTERMINAL_PREPARED_STATES = CLAIMABLE_PREPARED_STATES | {PREPARED_CLEANUP_STATE}
 FILE_INPUT_TYPES = {"file", "file_excel", "file_csv"}
+EXPLORE_ADAPTER_ID = "agent-explore"
+EXPLORE_TASK_ID = "browser.observe"
 
 
 def _is_missing_prepared_cleanup_error(exc: Exception) -> bool:
@@ -275,6 +278,7 @@ class AgentService:
         development_zone: bool = False,
         provider_environ: dict | None = None,
         schedule_run_callback=None,
+        browser_workspace: BrowserRuntimeService | None = None,
     ):
         self.store = store
         self.runtime_bridge = runtime_bridge
@@ -284,6 +288,7 @@ class AgentService:
         self.data_root = Path(data_root) if data_root is not None else runtime_paths.data_root()
         self.development_zone = bool(development_zone)
         self.schedule_run_callback = schedule_run_callback
+        self.browser_workspace = browser_workspace
         self.process_generation = f"gateway-{uuid4().hex}"
         self.owner = f"pid:{os.getpid()}"
         self._shutting_down = False
@@ -546,6 +551,78 @@ class AgentService:
     def list_events(self, turn_id: str, after_sequence: int = 0) -> list[dict]:
         return self.store.list_events(turn_id, after_sequence)
 
+    @staticmethod
+    def _explore_run_uid(turn_id: str) -> str:
+        return f"explore:{turn_id}"
+
+    @staticmethod
+    def _public_explore_binding(binding) -> dict:
+        return {
+            "browser_binding_id": binding.binding_id,
+            "run_uid": binding.run_uid,
+            "state": binding.state,
+            "url": binding.url,
+            "title": binding.title,
+        }
+
+    def _browser_workspace(self) -> BrowserRuntimeService:
+        if self.browser_workspace is None:
+            from core.api_server import browser_workspace
+            self.browser_workspace = browser_workspace
+        return self.browser_workspace
+
+    def acquire_explore_binding(self, turn_id: str, target_id: str, url: str = "", title: str = "") -> dict:
+        self.store.get_turn(turn_id)
+        safe_target_id = str(target_id or "").strip()
+        if not safe_target_id:
+            raise ValueError("target_id is required")
+        workspace = self._browser_workspace()
+        run_uid = self._explore_run_uid(turn_id)
+        try:
+            row = workspace.get_current_private_row_for_run(run_uid)
+        except BindingNotFound:
+            binding = workspace.allocate_binding_request(
+                run_uid=run_uid,
+                target_id=safe_target_id,
+                adapter_id=EXPLORE_ADAPTER_ID,
+                task_id=EXPLORE_TASK_ID,
+                owner=turn_id,
+                url=str(url or ""),
+                title=str(title or ""),
+                main=True,
+            )
+        else:
+            if (
+                str(row.get("owner") or "") != turn_id
+                or str(row.get("adapter_id") or "") != EXPLORE_ADAPTER_ID
+                or str(row.get("task_id") or "") != EXPLORE_TASK_ID
+                or str(row.get("target_id") or "") != safe_target_id
+            ):
+                raise PermissionError("explore binding is already owned by a different target or task")
+            binding = workspace.get_current(row["binding_id"])
+        payload = self._public_explore_binding(binding)
+        self.store.append_event_once(
+            turn_id,
+            "explore_binding_acquired",
+            payload,
+            f"explore-binding-acquired:{turn_id}:{binding.binding_id}",
+        )
+        return payload
+
+    def assert_explore_binding_owner(self, turn_id: str, browser_binding_id: str):
+        try:
+            binding = self._browser_workspace().assert_current_owned_binding(
+                browser_binding_id,
+                owner=turn_id,
+                run_uid=self._explore_run_uid(turn_id),
+                adapter_id=EXPLORE_ADAPTER_ID,
+                task_id=EXPLORE_TASK_ID,
+                main=True,
+            )
+        except BindingNotOwned as exc:
+            raise PermissionError("explore binding owner mismatch") from exc
+        return self._public_explore_binding(binding)
+
     async def recover_interrupted_turns(self) -> list[dict]:
         recovered = []
         for turn in self.store.list_active_turns():
@@ -797,6 +874,7 @@ class AgentService:
             )
 
         if already_terminal:
+            self._release_explore_binding_for_turn(command.turn_id)
             self.store.revoke_worker_tokens_for_turn(command.turn_id)
             self.attachments.cleanup_terminal_turn(command.turn_id)
             self._ensure_ops_review(command.turn_id, turn["status"])
@@ -828,11 +906,39 @@ class AgentService:
             latest = self.store.get_turn(command.turn_id)
             if latest["status"] not in TERMINAL_TURN_STATUSES:
                 raise
+            self._release_explore_binding_for_turn(command.turn_id)
             self.store.revoke_worker_tokens_for_turn(command.turn_id)
             result = latest
+        self._release_explore_binding_for_turn(command.turn_id)
         self.attachments.cleanup_terminal_turn(command.turn_id)
         self._ensure_ops_review(command.turn_id, result["status"])
         return result
+
+    def _release_explore_binding_for_turn(self, turn_id: str) -> None:
+        if self.browser_workspace is None:
+            return
+        workspace = self._browser_workspace()
+        run_uid = self._explore_run_uid(turn_id)
+        try:
+            row = workspace.get_current_private_row_for_run(run_uid)
+        except BindingNotFound:
+            return
+        binding = workspace.assert_current_owned_binding(
+            row["binding_id"],
+            owner=turn_id,
+            run_uid=run_uid,
+            adapter_id=EXPLORE_ADAPTER_ID,
+            task_id=EXPLORE_TASK_ID,
+            main=True,
+        )
+        released = workspace.release_binding(binding.binding_id, turn_id)
+        payload = self._public_explore_binding(released)
+        self.store.append_event_once(
+            turn_id,
+            "explore_binding_released",
+            payload,
+            f"explore-binding-released:{turn_id}:{binding.binding_id}",
+        )
 
     def _terminalize_pending_adapter_install_approvals_for_turn(self, turn_id: str, target: str, reason: str) -> list[dict]:
         pending = [
@@ -1156,7 +1262,6 @@ class AgentService:
         if canonical == "browser.observe":
             result = await BrowserCapabilities().observe_async(
                 session_id,
-                current_tab_id=args.get("current_tab_id", ""),
                 run_uid=args.get("run_uid", ""),
                 browser_binding_id=args.get("browser_binding_id", ""),
             )

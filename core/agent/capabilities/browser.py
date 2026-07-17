@@ -19,7 +19,7 @@ class BrowserCapabilities:
         self.observe_runner = observe_runner
         self.browser_workspace = browser_workspace
 
-    def observe(self, session_id: str, current_tab_id: str = "", run_uid: str = "", browser_binding_id: str = "", focused_binding_id: str = "") -> dict:
+    def observe(self, session_id: str, run_uid: str = "", browser_binding_id: str = "") -> dict:
         if self.observe_runner is not None:
             binding = self._resolve_binding(run_uid=run_uid, browser_binding_id=browser_binding_id)
             result = self.observe_runner.observe(
@@ -30,9 +30,9 @@ class BrowserCapabilities:
                 target_generation=binding.target_generation,
             )
             return self._public_observe_result(dict(result or {}), binding)
-        return asyncio.run(self.observe_async(session_id, current_tab_id, run_uid=run_uid, browser_binding_id=browser_binding_id))
+        return asyncio.run(self.observe_async(session_id, run_uid=run_uid, browser_binding_id=browser_binding_id))
 
-    async def observe_async(self, session_id: str, current_tab_id: str = "", run_uid: str = "", browser_binding_id: str = "") -> dict:
+    async def observe_async(self, session_id: str, run_uid: str = "", browser_binding_id: str = "") -> dict:
         if self.observe_runner is not None:
             binding = self._resolve_binding(run_uid=run_uid, browser_binding_id=browser_binding_id)
             result = self.observe_runner.observe(
@@ -60,7 +60,7 @@ class BrowserCapabilities:
             tabs = await asyncio.to_thread(bridge.get_tabs)
         tab = next((item for item in tabs if str(item.get("id") or "") == tab_id and item.get("type") == "page"), None)
         if not tab:
-            raise RuntimeError("browser.observe current_tab_id was not found")
+            raise RuntimeError("browser.observe bound target was not found")
         ws_url = bridge.get_tab_ws_url(tab) or str(tab.get("webSocketDebuggerUrl") or "")
         if not ws_url:
             raise RuntimeError("browser.observe tab does not expose a CDP websocket")

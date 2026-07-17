@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +10,8 @@ from core.agent.models import ModelRef, ToolInvocation
 from core.agent.approvals import ApprovalBindingMismatch, ApprovalService
 from core.agent.store import AgentStore
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
-from core.browser_workspace.service import BrowserRuntimeService
+from core.agent.service import AgentService
+from core.browser_workspace.service import BindingNotActive, BrowserRuntimeService
 from core.browser_workspace.store import BrowserBindingStore
 
 
@@ -29,6 +31,12 @@ class AgentBrowserBindingTests(unittest.TestCase):
         self.agent_store = AgentStore(self.root / "agent.db")
         self.session = self.agent_store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         self.turn = self.agent_store.create_turn(self.session["session_id"], "run", "auto", self.session["model_ref"])
+        self.other_turn = self.agent_store.create_turn(self.session["session_id"], "other", "auto", self.session["model_ref"])
+        self.service = AgentService(
+            self.agent_store,
+            data_root=self.root,
+            browser_workspace=self.browser_workspace,
+        )
         self.approvals = ApprovalService(self.agent_store)
 
     def tearDown(self):
@@ -118,7 +126,7 @@ class AgentBrowserBindingTests(unittest.TestCase):
         browser = BrowserCapabilities(observe_runner=runner, browser_workspace=self.browser_workspace)
 
         with self.assertRaises(BrowserBindingRequired):
-            browser.observe(session_id=self.session["session_id"], focused_binding_id="bb-ui-focus")
+            browser.observe(session_id=self.session["session_id"])
 
         binding = self.bind(run_uid="run-observe", target_id="target-observe")
         runner.observe.return_value = {"ok": True, "target_id": "target-observe"}
@@ -165,6 +173,67 @@ class AgentBrowserBindingTests(unittest.TestCase):
         self.assertEqual(public["browser_binding_id"], binding.binding_id)
         for private_field in {"runtime_id", "runtime_generation", "target_id", "target_generation", "owner", "profile_path", "cdp_base_url"}:
             self.assertNotIn(private_field, public)
+
+    def test_turn_acquires_one_idempotent_explore_binding(self):
+        first = self.service.acquire_explore_binding(
+            self.turn["turn_id"],
+            "target-selected",
+            url="https://seller.example.test/page",
+            title="Seller",
+        )
+        second = self.service.acquire_explore_binding(
+            self.turn["turn_id"],
+            "target-selected",
+            url="https://seller.example.test/page",
+            title="Seller",
+        )
+
+        self.assertEqual(first["browser_binding_id"], second["browser_binding_id"])
+        self.assertEqual(first["run_uid"], f"explore:{self.turn['turn_id']}")
+        self.assertEqual(first["url"], "https://seller.example.test/page")
+        for private_field in {"target_id", "owner", "runtime_generation", "target_generation", "cdp_base_url", "browser_ws_url"}:
+            self.assertNotIn(private_field, first)
+
+    def test_turn_cannot_rebind_explore_binding_to_different_target(self):
+        self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
+
+        with self.assertRaises(PermissionError):
+            self.service.acquire_explore_binding(self.turn["turn_id"], "target-other")
+
+    def test_other_turn_cannot_reuse_explore_binding(self):
+        binding = self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
+
+        with self.assertRaises(PermissionError):
+            self.service.assert_explore_binding_owner(
+                self.other_turn["turn_id"],
+                binding["browser_binding_id"],
+            )
+
+    def test_terminal_turn_releases_owned_explore_binding(self):
+        binding = self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
+
+        asyncio.run(self.service.cancel_turn(self.turn["turn_id"]))
+
+        with self.assertRaises(BindingNotActive):
+            self.browser_workspace.get_current(binding["browser_binding_id"])
+        events = self.agent_store.list_events(self.turn["turn_id"])
+        by_type = {event["type"]: event for event in events}
+        self.assertIn("explore_binding_acquired", by_type)
+        self.assertIn("explore_binding_released", by_type)
+        released_payload = by_type["explore_binding_released"]["payload"]
+        self.assertEqual(released_payload["browser_binding_id"], binding["browser_binding_id"])
+        self.assertEqual(released_payload["run_uid"], f"explore:{self.turn['turn_id']}")
+        self.assertNotIn("target_id", released_payload)
+        self.assertNotIn("owner", released_payload)
+
+    def test_terminal_cleanup_does_not_release_ordinary_script_binding(self):
+        ordinary = self.bind(run_uid=f"scripts:{self.turn['turn_id']}", target_id="target-script")
+        self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
+
+        asyncio.run(self.service.cancel_turn(self.turn["turn_id"]))
+
+        current = self.browser_workspace.get_current(ordinary.binding_id)
+        self.assertEqual(current.binding_id, ordinary.binding_id)
 
 
 if __name__ == "__main__":

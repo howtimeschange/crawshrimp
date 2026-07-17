@@ -632,6 +632,35 @@ test('message delta events preserve public stream fields while dropping worker t
   })
 })
 
+test('explore binding events keep public ids and redact private browser fields', () => {
+  const event = normalizeAgentEventForRenderer({
+    event_id: 'event-explore-binding',
+    turn_id: 'turn-1',
+    sequence: 4,
+    type: 'explore_binding_acquired',
+    payload: {
+      browser_binding_id: 'bb_public',
+      run_uid: 'explore:turn-1',
+      state: 'bound',
+      url: 'https://seller.example.test/page',
+      title: 'Seller',
+      target_id: 'target-private',
+      owner: 'turn-1',
+      runtime_generation: 'g1',
+      webSocketDebuggerUrl: 'ws://private',
+    },
+  })
+
+  assert.equal(event.payload.browser_binding_id, 'bb_public')
+  assert.equal(event.payload.run_uid, 'explore:turn-1')
+  assert.equal(event.payload.state, 'bound')
+  assert.equal(event.payload.url, undefined)
+  assert.equal(event.payload.target_id, undefined)
+  assert.equal(event.payload.owner, undefined)
+  assert.equal(event.payload.runtime_generation, undefined)
+  assert.doesNotMatch(JSON.stringify(event), /target-private|ws:\/\/private/)
+})
+
 test('product lifecycle events use dedicated allowlists and redact nested trace data', () => {
   const event = normalizeAgentEventForRenderer({
     event_id: 'event-1', turn_id: 'turn-1', sequence: 1, type: 'toolchain_trace',

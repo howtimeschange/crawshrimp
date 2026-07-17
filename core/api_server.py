@@ -459,6 +459,7 @@ def _get_agent_service() -> AgentService:
                     provider_environ=os.environ,
                     development_zone=_agent_development_zone_enabled(),
                     schedule_run_callback=lambda schedule_uid: _run_task_schedule(schedule_uid),
+                    browser_workspace=browser_workspace,
                 )
     return agent_service
 
