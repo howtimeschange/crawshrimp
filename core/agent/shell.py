@@ -70,7 +70,7 @@ class ShellService:
             if not SANDBOX_EXEC or not Path(SANDBOX_EXEC).exists():
                 raise ShellDeniedCommand("network deny requires sandbox-exec")
             return
-        if policy == "allowlist" and self.profile.get("allowed_hosts"):
+        if policy == "allowlist":
             raise ShellDeniedCommand("shell host allowlist cannot be enforced by the selected launcher")
         if policy not in {"allowlist", "deny"}:
             raise ShellDeniedCommand("unsupported shell network policy")

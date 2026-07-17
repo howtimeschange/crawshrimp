@@ -68,7 +68,11 @@ class AgentHooksSandboxRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_trusted_project_command_hook_is_argv_only_and_audited(self):
         out = self.root / "hook.txt"
-        self._profile("trusted_project", hooks={"pre_tool": [{"type": "command", "argv": ["python", "-c", f"open({str(out)!r}, 'w').write('ok')"]}]})
+        self._profile(
+            "trusted_project",
+            network_policy="deny",
+            hooks={"pre_tool": [{"type": "command", "argv": ["python", "-c", f"open({str(out)!r}, 'w').write('ok')"]}]},
+        )
 
         await HookService(self.store, self.session["session_id"], self.root).pre_tool(
             self.turn["turn_id"], "call-hook", "shell.exec", {}
@@ -79,8 +83,32 @@ class AgentHooksSandboxRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(audits[0]["kind"], "command")
         self.assertNotIn(str(out), str(audits))
 
+    async def test_command_hook_allowlist_without_hosts_fails_closed(self):
+        self._profile(
+            "trusted_project",
+            allowed_hosts=[],
+            hooks={"pre_tool": [{"type": "command", "argv": ["python", "-c", "print('blocked')"]}]},
+        )
+
+        with self.assertRaises(HookDenied):
+            await HookService(self.store, self.session["session_id"], self.root).pre_tool(
+                self.turn["turn_id"], "call-empty-allowlist", "shell.exec", {}
+            )
+
+    async def test_command_hook_allowlist_with_hosts_still_fails_closed(self):
+        self._profile(
+            "trusted_project",
+            allowed_hosts=["example.com"],
+            hooks={"pre_tool": [{"type": "command", "argv": ["python", "-c", "print('blocked')"]}]},
+        )
+
+        with self.assertRaises(HookDenied):
+            await HookService(self.store, self.session["session_id"], self.root).pre_tool(
+                self.turn["turn_id"], "call-host-allowlist", "shell.exec", {}
+            )
+
     async def test_pre_install_hook_can_block_install(self):
-        self._profile("trusted_project", hooks={"pre_install": [{"type": "command", "argv": ["python", "-c", "raise SystemExit(7)"]}]})
+        self._profile("trusted_project", network_policy="deny", hooks={"pre_install": [{"type": "command", "argv": ["python", "-c", "raise SystemExit(7)"]}]})
 
         with self.assertRaises(HookDenied):
             await HookService(self.store, self.session["session_id"], self.root).pre_install(
@@ -108,7 +136,7 @@ class AgentHooksSandboxRecoveryTests(unittest.IsolatedAsyncioTestCase):
             server.server_close()
 
     async def test_post_review_hook_cannot_mutate_persisted_review_outcome(self):
-        self._profile("trusted_project", hooks={"post_review": [{"type": "command", "argv": ["python", "-c", "print('post')"]}]})
+        self._profile("trusted_project", network_policy="deny", hooks={"post_review": [{"type": "command", "argv": ["python", "-c", "print('post')"]}]})
         event = self.service._ensure_ops_review(self.turn["turn_id"], "failed")
         await asyncio.sleep(0.1)
 

@@ -158,7 +158,7 @@ class HookService:
                 raise HookDenied("network deny requires sandbox-exec")
             profile = "(version 1)\n(allow default)\n(deny network*)\n"
             return [str(SANDBOX_EXEC), "-p", profile, *argv]
-        if policy == "allowlist" and self.profile.get("allowed_hosts"):
+        if policy == "allowlist":
             raise HookDenied("command hook host allowlist cannot be enforced by the selected launcher")
         if policy not in {"allowlist", "deny"}:
             raise HookDenied("unsupported hook network policy")

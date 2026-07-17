@@ -18,6 +18,7 @@ class AgentShellToolsTests(unittest.IsolatedAsyncioTestCase):
         self.session = self.store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         self.turn = self.store.create_turn(self.session["session_id"], "shell", "auto", self.session["model_ref"])
         profile = default_trust_profile("developer_workspace", self.root)
+        profile["network_policy"] = "deny"
         self.store.upsert_trust_profile(self.session["session_id"], profile)
 
     async def asyncTearDown(self):
@@ -160,6 +161,15 @@ class AgentShellToolsTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(ShellDeniedCommand):
             await self.service().exec("python -c \"print('no host launcher')\"")
+
+    async def test_network_allowlist_without_hosts_fails_closed_for_arbitrary_shell(self):
+        profile = default_trust_profile("developer_workspace", self.root)
+        profile["network_policy"] = "allowlist"
+        profile["allowed_hosts"] = []
+        self.store.upsert_trust_profile(self.session["session_id"], profile)
+
+        with self.assertRaises(ShellDeniedCommand):
+            await self.service().exec("python -c \"print('empty allowlist blocked')\"")
 
     async def test_shell_task_persists_process_metadata(self):
         result = await self.service().exec(
