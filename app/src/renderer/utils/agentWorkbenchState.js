@@ -41,6 +41,8 @@ export function createSessionState(sessionId, patch = {}) {
     permissions: Array.isArray(patch.permissions) ? patch.permissions : [],
     shellTasks: Array.isArray(patch.shellTasks) ? patch.shellTasks : [],
     workspaceDiffs: Array.isArray(patch.workspaceDiffs) ? patch.workspaceDiffs : [],
+    scheduleCards: Array.isArray(patch.scheduleCards) ? patch.scheduleCards.map(normalizeScheduleCard).filter(Boolean) : [],
+    heartbeatCards: Array.isArray(patch.heartbeatCards) ? patch.heartbeatCards.map(normalizeHeartbeatCard).filter(Boolean) : [],
     pendingAnalysisSource: normalizeAnalysisSource(patch.pendingAnalysisSource),
     runFailure: normalizeRunFailure(patch.runFailure),
     turnCursors: patch.turnCursors && typeof patch.turnCursors === 'object' ? { ...patch.turnCursors } : {},
@@ -429,6 +431,12 @@ function reduceAgentEvent(state, event) {
     current.shellTasks = upsertById(current.shellTasks, { ...normalizeShellTask(payload), turnId }, 'shell_task_id').slice(-20)
   } else if (type === 'workspace_diff') {
     current.workspaceDiffs = upsertById(current.workspaceDiffs, { ...normalizeWorkspaceDiff(payload), turnId }, 'checkpoint_id').slice(-20)
+  } else if (type === 'schedule_review') {
+    const card = normalizeScheduleCard({ ...payload, turnId })
+    if (card) current.scheduleCards = upsertById(current.scheduleCards, card, 'id').slice(-20)
+  } else if (type === 'heartbeat_status') {
+    const card = normalizeHeartbeatCard({ ...payload, turnId })
+    if (card) current.heartbeatCards = upsertById(current.heartbeatCards, card, 'id').slice(-20)
   } else if (type === 'approval_required') {
     const evidence = normalizeApprovalEvidence(payload)
     const bindingId = normalizeBindingId(payload)
@@ -493,6 +501,8 @@ function cloneSession(session) {
     permissions: [...(session.permissions || [])],
     shellTasks: [...(session.shellTasks || [])],
     workspaceDiffs: [...(session.workspaceDiffs || [])],
+    scheduleCards: [...(session.scheduleCards || [])],
+    heartbeatCards: [...(session.heartbeatCards || [])],
     timeline: normalizeTimeline(session.timeline, session),
     exploreReview: normalizeExploreReview(session.exploreReview),
     pendingAnalysisSource: normalizeAnalysisSource(session.pendingAnalysisSource),
@@ -514,6 +524,8 @@ export function clearTurnProjection(state, turnId) {
     session.permissions = (session.permissions || []).filter(item => String(item.turnId || '') !== targetTurnId)
     session.shellTasks = (session.shellTasks || []).filter(item => String(item.turnId || '') !== targetTurnId)
     session.workspaceDiffs = (session.workspaceDiffs || []).filter(item => String(item.turnId || '') !== targetTurnId)
+    session.scheduleCards = (session.scheduleCards || []).filter(item => String(item.turnId || '') !== targetTurnId)
+    session.heartbeatCards = (session.heartbeatCards || []).filter(item => String(item.turnId || '') !== targetTurnId)
     if (String(session.turnId || '') === targetTurnId) {
       session.pendingApproval = null
       session.exploreReview = null
@@ -551,6 +563,8 @@ function timelineKindForEvent(type = '') {
   if (type.startsWith('permission_')) return 'permission'
   if (type === 'shell_task') return 'shell'
   if (type === 'workspace_diff') return 'diff'
+  if (type === 'schedule_review') return 'schedule'
+  if (type === 'heartbeat_status') return 'heartbeat'
   if (['goal_identified'].includes(type)) return 'goal'
   if (['plan_created', 'skill_selected'].includes(type)) return 'plan'
   if (['reasoning_summary', 'capability_match_summary', 'toolchain_trace', 'evidence_chain'].includes(type)) return 'trace'
@@ -582,6 +596,8 @@ function appendTimelineForEvent(session, event, type, payload, turnId) {
   if (type === 'permission_request' || type === 'permission_decided') itemPayload = { ...normalizePermission(payload), turnId }
   if (type === 'shell_task') itemPayload = { ...normalizeShellTask(payload), turnId }
   if (type === 'workspace_diff') itemPayload = { ...normalizeWorkspaceDiff(payload), turnId }
+  if (type === 'schedule_review') itemPayload = normalizeScheduleCard({ ...payload, turnId }) || itemPayload
+  if (type === 'heartbeat_status') itemPayload = normalizeHeartbeatCard({ ...payload, turnId }) || itemPayload
   if (type.startsWith('explore_')) itemPayload = mergeExploreReview(null, payload) || itemPayload
   if (type === 'approval_required') itemPayload = { ...(session.pendingApproval || itemPayload), turnId }
   upsertTimelineItem(session, {
@@ -867,6 +883,63 @@ function upsertById(rows = [], item = {}, key = 'id') {
   const next = source.filter(row => row?.[key] !== item[key])
   next.push(existing ? { ...existing, ...item } : item)
   return next
+}
+
+function normalizeScheduleCard(payload = {}) {
+  const summary = payload.schedule_summary && typeof payload.schedule_summary === 'object' ? payload.schedule_summary : payload.schedule || {}
+  const heartbeat = payload.heartbeat_summary && typeof payload.heartbeat_summary === 'object' ? payload.heartbeat_summary : {}
+  const scheduleUid = String(payload.schedule_uid || summary.schedule_uid || '').trim()
+  const reviewId = String(payload.review_id || heartbeat.review_id || '').trim()
+  if (!scheduleUid && !reviewId) return null
+  const id = scheduleUid ? `schedule-${scheduleUid}` : `schedule-review-${reviewId}`
+  return {
+    id,
+    review_id: reviewId,
+    schedule_uid: scheduleUid,
+    title: String(summary.title || payload.title || '定时任务').slice(0, 120),
+    status: String(summary.last_status || payload.status || '').slice(0, 80),
+    enabled: Boolean(summary.enabled),
+    disabled: summary.enabled === false,
+    requires_confirmation: Boolean(payload.requires_confirmation || payload.approval_id),
+    frequency: String(summary.frequency || payload.frequency || '').slice(0, 40),
+    time_of_day: String(summary.time_of_day || payload.time_of_day || '').slice(0, 20),
+    weekday: summary.weekday ?? payload.weekday ?? null,
+    next_run: String(summary.next_run || payload.next_run || '').slice(0, 80),
+    next_run_source: String(summary.next_run_source || payload.next_run_source || '').slice(0, 80),
+    classification: String(heartbeat.classification || payload.classification || '').slice(0, 80),
+    action: String(heartbeat.action || payload.action || '').slice(0, 80),
+    reason: String(heartbeat.reason || payload.reason || '').slice(0, 600),
+    adapter_id: String(summary.adapter_id || payload.adapter_id || '').slice(0, 120),
+    task_id: String(summary.task_id || payload.task_id || '').slice(0, 120),
+    turnId: String(payload.turnId || payload.turn_id || ''),
+  }
+}
+
+function normalizeHeartbeatCard(payload = {}) {
+  const summary = payload.heartbeat_summary && typeof payload.heartbeat_summary === 'object' ? payload.heartbeat_summary : payload.heartbeat || payload
+  const run = payload.task_run_summary && typeof payload.task_run_summary === 'object' ? payload.task_run_summary : {}
+  const reviewId = String(payload.review_id || summary.review_id || '').trim()
+  const runId = summary.run_id ?? payload.run_id ?? run.run_id ?? ''
+  if (!reviewId && !runId) return null
+  return {
+    id: reviewId ? `heartbeat-${reviewId}` : `heartbeat-run-${runId}`,
+    review_id: reviewId,
+    schedule_uid: String(payload.schedule_uid || summary.schedule_uid || payload.schedule_summary?.schedule_uid || '').slice(0, 120),
+    run_id: runId,
+    run_uid: String(summary.run_uid || run.run_uid || '').slice(0, 160),
+    classification: String(summary.classification || payload.classification || '').slice(0, 80),
+    status: String(summary.status || run.status || payload.status || '').slice(0, 80),
+    severity: String(summary.severity || payload.severity || 'info').slice(0, 40),
+    action: String(summary.action || payload.action || '').slice(0, 80),
+    reason: String(summary.reason || payload.reason || '').slice(0, 600),
+    phase: String(summary.phase || run.phase || '').slice(0, 120),
+    heartbeat_age_seconds: Number(summary.heartbeat_age_seconds ?? run.heartbeat_age_seconds ?? 0) || 0,
+    stale_after_seconds: Number(summary.stale_after_seconds ?? 0) || 0,
+    output_ref: String(summary.output_ref || payload.output_ref || run.output_ref || '').slice(0, 240),
+    adapter_id: String(run.adapter_id || payload.adapter_id || '').slice(0, 120),
+    task_id: String(run.task_id || payload.task_id || '').slice(0, 120),
+    turnId: String(payload.turnId || payload.turn_id || ''),
+  }
 }
 
 function normalizePermission(payload = {}) {
@@ -1255,6 +1328,8 @@ function projectSelectedState(state) {
     permissions: session.permissions || [],
     shellTasks: session.shellTasks || [],
     workspaceDiffs: session.workspaceDiffs || [],
+    scheduleCards: session.scheduleCards || [],
+    heartbeatCards: session.heartbeatCards || [],
   }
 }
 
@@ -1317,6 +1392,8 @@ export function serializeWorkbenchSessions(state) {
       permissions: Array.isArray(session.permissions) ? session.permissions.slice(-20).map(normalizePermission) : [],
       shellTasks: Array.isArray(session.shellTasks) ? session.shellTasks.slice(-20).map(normalizeShellTask) : [],
       workspaceDiffs: Array.isArray(session.workspaceDiffs) ? session.workspaceDiffs.slice(-20).map(normalizeWorkspaceDiff) : [],
+      scheduleCards: Array.isArray(session.scheduleCards) ? session.scheduleCards.slice(-20).map(normalizeScheduleCard).filter(Boolean) : [],
+      heartbeatCards: Array.isArray(session.heartbeatCards) ? session.heartbeatCards.slice(-20).map(normalizeHeartbeatCard).filter(Boolean) : [],
       pendingAnalysisSource: normalizeAnalysisSource(session.pendingAnalysisSource),
       pendingApproval: null,
       turnCursors: session.turnCursors && typeof session.turnCursors === 'object' ? { ...session.turnCursors } : {},
@@ -1355,6 +1432,8 @@ export function hydrateWorkbenchSessions(raw, base = emptyAgentWorkbenchState())
       permissions: value.permissions,
       shellTasks: value.shellTasks,
       workspaceDiffs: value.workspaceDiffs,
+      scheduleCards: value.scheduleCards,
+      heartbeatCards: value.heartbeatCards,
       pendingAnalysisSource: value.pendingAnalysisSource,
       pendingApproval: null,
       turnCursors: value.turnCursors,

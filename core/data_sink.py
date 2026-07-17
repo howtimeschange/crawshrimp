@@ -30,6 +30,10 @@ class AiVideoRetryConflictError(Exception):
     """Raised when a retry loses the Job status/current-Run compare-and-swap."""
 
 
+class HeartbeatReviewConflictError(Exception):
+    """Raised when an immutable heartbeat review idempotency key is reused for different content."""
+
+
 class _SafeTemplateVars(dict):
     def __missing__(self, key):
         return ""
@@ -186,6 +190,38 @@ def init_db():
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_task_schedules_adapter_task_enabled
             ON task_schedules (adapter_id, task_id, enabled, archived, updated_at)
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS agent_heartbeat_reviews (
+                review_id TEXT PRIMARY KEY,
+                schedule_uid TEXT NOT NULL DEFAULT '',
+                run_id INTEGER,
+                run_uid TEXT NOT NULL DEFAULT '',
+                instance_uid TEXT NOT NULL DEFAULT '',
+                adapter_id TEXT NOT NULL DEFAULT '',
+                task_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                classification TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'info',
+                action TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                heartbeat_age_seconds INTEGER,
+                stale_after_seconds INTEGER NOT NULL DEFAULT 900,
+                output_ref TEXT NOT NULL DEFAULT '',
+                output_files_json TEXT NOT NULL DEFAULT '[]',
+                source_status TEXT NOT NULL DEFAULT '',
+                source_phase TEXT NOT NULL DEFAULT '',
+                idempotency_key TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_agent_heartbeat_reviews_schedule
+            ON agent_heartbeat_reviews (schedule_uid, created_at DESC)
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_agent_heartbeat_reviews_run
+            ON agent_heartbeat_reviews (run_id, created_at DESC)
         """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS cloud_machine_credentials (
@@ -2061,6 +2097,157 @@ def record_task_schedule_run(
     if run_id is not None:
         fields["last_run_id"] = int(run_id)
     return update_task_schedule(schedule_uid, **fields)
+
+
+def _normalize_review_output_files(value: Any) -> list[str]:
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+            value = parsed
+        except Exception:
+            value = [value]
+    if not isinstance(value, list):
+        return []
+    refs: list[str] = []
+    for item in value:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        if text.startswith("outref-") and "/" not in text and "\\" not in text:
+            refs.append(text)
+    return refs
+
+
+def _heartbeat_review_conflict_fields(row: Mapping[str, Any], source: Mapping[str, Any]) -> list[str]:
+    changed: list[str] = []
+    for key in ("schedule_uid", "run_id", "run_uid", "instance_uid", "adapter_id", "task_id", "status", "classification", "severity", "action", "source_status", "source_phase"):
+        left = row.get(key)
+        right = source.get(key)
+        if key == "run_id":
+            left = int(left or 0)
+            right = int(right or 0)
+        else:
+            left = str(left or "")
+            right = str(right or "")
+        if left != right:
+            changed.append(key)
+    return changed
+
+
+def record_agent_heartbeat_review(review: Mapping[str, Any]) -> dict:
+    """Insert an immutable heartbeat review, returning the existing row on exact idempotent replay."""
+    source = dict(review or {})
+    key = str(source.get("idempotency_key") or "").strip()
+    if not key:
+        raise ValueError("idempotency_key is required")
+    now = _now_iso()
+    output_files = _normalize_review_output_files(source.get("output_files") or source.get("output_files_json") or [])
+    row = {
+        "review_id": str(source.get("review_id") or f"review_{uuid.uuid4().hex}").strip(),
+        "schedule_uid": str(source.get("schedule_uid") or "").strip(),
+        "run_id": int(source.get("run_id") or 0) or None,
+        "run_uid": str(source.get("run_uid") or "").strip(),
+        "instance_uid": str(source.get("instance_uid") or "").strip(),
+        "adapter_id": str(source.get("adapter_id") or "").strip(),
+        "task_id": str(source.get("task_id") or "").strip(),
+        "status": str(source.get("status") or source.get("source_status") or "").strip(),
+        "classification": str(source.get("classification") or "").strip(),
+        "severity": str(source.get("severity") or "info").strip() or "info",
+        "action": str(source.get("action") or "").strip(),
+        "reason": str(source.get("reason") or "").strip(),
+        "heartbeat_age_seconds": source.get("heartbeat_age_seconds"),
+        "stale_after_seconds": max(1, int(source.get("stale_after_seconds") or 900)),
+        "output_ref": str(source.get("output_ref") or (output_files[0] if output_files else "")).strip(),
+        "output_files_json": json.dumps(output_files, ensure_ascii=False),
+        "source_status": str(source.get("source_status") or source.get("status") or "").strip(),
+        "source_phase": str(source.get("source_phase") or "").strip(),
+        "idempotency_key": key,
+        "created_at": str(source.get("created_at") or now),
+    }
+    if not row["review_id"]:
+        row["review_id"] = f"review_{uuid.uuid4().hex}"
+    if not row["classification"]:
+        raise ValueError("classification is required")
+    with _get_conn() as conn:
+        existing = conn.execute(
+            "SELECT * FROM agent_heartbeat_reviews WHERE idempotency_key=?",
+            (key,),
+        ).fetchone()
+        if existing:
+            existing_row = dict(existing)
+            changed = _heartbeat_review_conflict_fields(existing_row, row)
+            if changed:
+                raise HeartbeatReviewConflictError(f"heartbeat review idempotency conflict: {', '.join(changed)}")
+            return _decode_agent_heartbeat_review(existing_row)
+        conn.execute("""
+            INSERT INTO agent_heartbeat_reviews (
+                review_id, schedule_uid, run_id, run_uid, instance_uid, adapter_id, task_id,
+                status, classification, severity, action, reason, heartbeat_age_seconds,
+                stale_after_seconds, output_ref, output_files_json, source_status, source_phase,
+                idempotency_key, created_at
+            )
+            VALUES (
+                :review_id, :schedule_uid, :run_id, :run_uid, :instance_uid, :adapter_id, :task_id,
+                :status, :classification, :severity, :action, :reason, :heartbeat_age_seconds,
+                :stale_after_seconds, :output_ref, :output_files_json, :source_status, :source_phase,
+                :idempotency_key, :created_at
+            )
+        """, row)
+        conn.commit()
+    return get_agent_heartbeat_review(row["review_id"]) or row
+
+
+def _decode_agent_heartbeat_review(row: Mapping[str, Any]) -> dict:
+    result = dict(row)
+    try:
+        parsed = json.loads(str(result.get("output_files_json") or "[]"))
+        result["output_files"] = parsed if isinstance(parsed, list) else []
+    except Exception:
+        result["output_files"] = []
+    return result
+
+
+def get_agent_heartbeat_review(review_id: str) -> Optional[dict]:
+    rid = str(review_id or "").strip()
+    if not rid:
+        return None
+    with _get_conn() as conn:
+        row = conn.execute("SELECT * FROM agent_heartbeat_reviews WHERE review_id=?", (rid,)).fetchone()
+        return _decode_agent_heartbeat_review(dict(row)) if row else None
+
+
+def list_agent_heartbeat_reviews(
+    schedule_uid: str = "",
+    run_id: Optional[int] = None,
+    adapter_id: str = "",
+    task_id: str = "",
+    limit: int = 20,
+) -> List[dict]:
+    clauses: list[str] = []
+    values: list[Any] = []
+    if str(schedule_uid or "").strip():
+        clauses.append("schedule_uid=?")
+        values.append(str(schedule_uid or "").strip())
+    if run_id is not None:
+        clauses.append("run_id=?")
+        values.append(int(run_id))
+    if str(adapter_id or "").strip():
+        clauses.append("adapter_id=?")
+        values.append(str(adapter_id or "").strip())
+    if str(task_id or "").strip():
+        clauses.append("task_id=?")
+        values.append(str(task_id or "").strip())
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    values.append(max(1, min(int(limit or 20), 100)))
+    with _get_conn() as conn:
+        rows = conn.execute(f"""
+            SELECT *
+            FROM agent_heartbeat_reviews
+            {where}
+            ORDER BY created_at DESC
+            LIMIT ?
+        """, values).fetchall()
+        return [_decode_agent_heartbeat_review(dict(row)) for row in rows]
 
 
 def begin_run(adapter_id: str, task_id: str, run_uid: str = "", status: str = "running", browser_binding_id: str = "") -> int:

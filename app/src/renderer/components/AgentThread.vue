@@ -94,6 +94,16 @@
         />
         <AgentShellCard v-else-if="item.kind === 'shell'" :task="item.payload" />
         <AgentDiffCard v-else-if="item.kind === 'diff'" :diff="item.payload" />
+        <AgentInlineScheduleCard
+          v-else-if="item.kind === 'schedule'"
+          :card="item.payload"
+          @schedule-card-action="$emit('schedule-card-action', $event)"
+        />
+        <AgentInlineHeartbeatCard
+          v-else-if="item.kind === 'heartbeat'"
+          :card="item.payload"
+          @heartbeat-card-action="$emit('heartbeat-card-action', $event)"
+        />
         <AgentInlineGoalCard v-else-if="item.kind === 'goal'" :item="item" />
         <AgentInlinePlanCard v-else-if="item.kind === 'plan'" :item="item" />
         <AgentInlineTraceCard v-else-if="item.kind === 'trace'" :item="item" />
@@ -113,6 +123,8 @@ import AgentExploreReviewCard from './AgentExploreReviewCard.vue'
 import AgentPermissionCard from './AgentPermissionCard.vue'
 import AgentShellCard from './AgentShellCard.vue'
 import AgentDiffCard from './AgentDiffCard.vue'
+import AgentInlineScheduleCard from './AgentInlineScheduleCard.vue'
+import AgentInlineHeartbeatCard from './AgentInlineHeartbeatCard.vue'
 import AgentInlineGoalCard from './AgentInlineGoalCard.vue'
 import AgentInlinePlanCard from './AgentInlinePlanCard.vue'
 import AgentInlineTraceCard from './AgentInlineTraceCard.vue'
@@ -135,7 +147,7 @@ const props = defineProps({
   runStatus: { type: String, default: 'idle' },
   openingRef: { type: String, default: '' },
 })
-defineEmits(['retry-connection', 'decide', 'update-params', 'pick-attachment', 'choose-explore', 'decide-permission', 'open-result-file', 'analyze-result-file'])
+defineEmits(['retry-connection', 'decide', 'update-params', 'pick-attachment', 'choose-explore', 'decide-permission', 'open-result-file', 'analyze-result-file', 'schedule-card-action', 'heartbeat-card-action'])
 
 const timelineItems = computed(() => {
   const explicit = Array.isArray(props.timeline) ? props.timeline.filter(isVisibleTimelineItem) : []
@@ -187,7 +199,7 @@ function isVisibleTimelineItem(item) {
   if (item.kind === 'message' || item.kind === 'result_files') return true
   if (item.kind === 'step') return true
   if (item.kind === 'approval') return item.eventType === 'approval_required'
-  return ['explore', 'permission', 'shell', 'diff', 'goal', 'plan', 'trace', 'ops_review', 'memory'].includes(item.kind)
+  return ['explore', 'permission', 'shell', 'diff', 'schedule', 'heartbeat', 'goal', 'plan', 'trace', 'ops_review', 'memory'].includes(item.kind)
 }
 
 function timelineItemClass(item) {

@@ -183,6 +183,46 @@ test('timeline includes existing card kinds in gateway order', () => {
   ])
 })
 
+test('schedule and heartbeat events replay into deterministic card state', () => {
+  const events = [
+    {
+      event_id: 'schedule-review-1',
+      sequence: 1,
+      session_id: 'session-schedule',
+      turn_id: 'turn-schedule',
+      type: 'schedule_review',
+      payload: {
+        review_id: 'review-schedule-1',
+        schedule_uid: 'sched-1',
+        schedule_summary: { schedule_uid: 'sched-1', title: '每日导出', enabled: true, next_run: '', next_run_source: 'scheduler_projection_unavailable' },
+        heartbeat_summary: { review_id: 'review-schedule-1', classification: 'stale', action: 'blocked' },
+      },
+    },
+    {
+      event_id: 'heartbeat-1',
+      sequence: 2,
+      session_id: 'session-schedule',
+      turn_id: 'turn-schedule',
+      type: 'heartbeat_status',
+      payload: {
+        review_id: 'review-heartbeat-1',
+        heartbeat_summary: { review_id: 'review-heartbeat-1', run_id: 12, classification: 'completed', output_ref: 'outref-public-12345678' },
+        task_run_summary: { run_id: 12, status: 'done' },
+      },
+    },
+  ]
+
+  const once = reduceAgentEvents(emptyAgentWorkbenchState(), events)
+  const twice = reduceAgentEvents(once, events)
+  const session = once.sessions['session-schedule']
+
+  assert.deepEqual(twice.sessions['session-schedule'].scheduleCards, session.scheduleCards)
+  assert.deepEqual(twice.sessions['session-schedule'].heartbeatCards, session.heartbeatCards)
+  assert.equal(session.scheduleCards[0].schedule_uid, 'sched-1')
+  assert.equal(session.heartbeatCards[0].classification, 'completed')
+  assert.deepEqual(session.timeline.map(item => item.kind), ['schedule', 'heartbeat'])
+})
+
 test('event reducer de-duplicates sequence and keeps approval pending', () => {
   const state = reduceAgentEvents(emptyAgentWorkbenchState(), [
     { sequence: 1, type: 'message_delta', payload: { text: '正在' } },

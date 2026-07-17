@@ -11,6 +11,7 @@ from typing import Any, Callable
 from core import data_sink
 from core import runtime_paths
 from core import scheduler as sched_module
+from core.agent.heartbeat import HeartbeatService
 from core.agent.public_trace import redact_public
 
 
@@ -216,17 +217,14 @@ class AgentScheduleTools:
         return {"schedule_uid": uid, "status": "submitted", "result": redact_public(result or {})}
 
     def review(self, schedule_uid: str, stale_after_seconds: int = 900) -> dict:
-        with self._data_root_context():
-            schedule = data_sink.get_task_schedule_detail(schedule_uid)
-            if not schedule:
-                raise KeyError(schedule_uid)
-            run = None
-            if schedule.get("last_run_id"):
-                run = data_sink.get_run(int(schedule.get("last_run_id") or 0))
-            if run is None:
-                run = data_sink.get_latest_run(str(schedule.get("adapter_id") or ""), str(schedule.get("task_id") or ""))
-        status = _safe_run(run, stale_after_seconds=max(1, int(stale_after_seconds or 900)))
-        return {"schedule": _safe_schedule(schedule), "last_run": status, "health": status["health"], "recommendation": status["recommendation"]}
+        service = HeartbeatService(data_root=self.data_root)
+        result = service.review_schedule(schedule_uid, stale_after_seconds=max(1, int(stale_after_seconds or 900)))
+        heartbeat = result.get("heartbeat_summary") if isinstance(result.get("heartbeat_summary"), dict) else {}
+        result["schedule"] = result.get("schedule_summary") or {}
+        result["last_run"] = result.get("task_run_summary") or {}
+        result["health"] = heartbeat.get("classification") or result.get("classification") or ""
+        result["recommendation"] = heartbeat.get("reason") or ""
+        return result
 
     def heartbeat_check(
         self,
@@ -235,11 +233,12 @@ class AgentScheduleTools:
         task_id: str = "",
         stale_after_seconds: int = 900,
     ) -> dict:
-        run = None
-        with self._data_root_context():
-            if str(run_id or "").strip():
-                run = data_sink.get_run(int(run_id))
-            elif adapter_id and task_id:
-                run = data_sink.get_latest_run(adapter_id, task_id)
-        status = _safe_run(run, stale_after_seconds=max(1, int(stale_after_seconds or 900)))
-        return {"heartbeat": status}
+        service = HeartbeatService(data_root=self.data_root)
+        result = service.review_run(
+            run_id=run_id,
+            adapter_id=adapter_id,
+            task_id=task_id,
+            stale_after_seconds=max(1, int(stale_after_seconds or 900)),
+        )
+        result["heartbeat"] = result.get("heartbeat_summary") or {}
+        return result

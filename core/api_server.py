@@ -53,6 +53,7 @@ from core.agent.approvals import (
 )
 from core.agent.attachments import AttachmentValidationError
 from core.agent.event_dto import public_agent_events
+from core.agent.heartbeat import HeartbeatService
 from core.agent.capabilities.scripts import (
     CapabilityBindingError,
     TaskExecutionSnapshot,
@@ -6558,6 +6559,12 @@ async def lifespan(app: FastAPI):
         orphaned_runs = data_sink.stop_orphaned_active_runs()
         if orphaned_active_runs:
             _cleanup_orphaned_runtime_artifacts(orphaned_active_runs)
+            heartbeat_service = HeartbeatService()
+            for run in orphaned_active_runs:
+                try:
+                    heartbeat_service.record_orphaned_run(run, reason="backend_restart")
+                except Exception as exc:
+                    logger.warning("Failed to record orphaned heartbeat review for run %s: %s", run.get("id"), exc)
         if orphaned_runs:
             logger.warning("Marked %s orphaned active task run(s) as stopped after backend startup", orphaned_runs)
 
@@ -10749,6 +10756,15 @@ async def _run_task_schedule(schedule_uid: str):
     jid = f"{adapter_id}::{task_id}"
     if _task_is_active(jid) or _browser_task_has_durable_run_conflict(adapter_id, task_id, instance_uid):
         logger.warning("Skip task schedule %s because %s is already active", schedule_uid, jid)
+        conflict = data_sink.find_active_task_run_conflict(adapter_id, task_id, instance_uid)
+        HeartbeatService().record_skipped_schedule(
+            schedule_uid=schedule_uid,
+            instance_uid=instance_uid,
+            adapter_id=adapter_id,
+            task_id=task_id,
+            conflict=conflict,
+            reason="任务正在运行中，本次定时触发已跳过",
+        )
         data_sink.update_task_instance(
             schedule_run["instance_uid"],
             status="failed",
@@ -10766,6 +10782,15 @@ async def _run_task_schedule(schedule_uid: str):
     async with lock:
         if _task_has_live_control(jid) or _browser_task_has_durable_run_conflict(adapter_id, task_id, instance_uid):
             logger.warning("Skip task schedule %s because a manual run is active", schedule_uid)
+            conflict = data_sink.find_active_task_run_conflict(adapter_id, task_id, instance_uid)
+            HeartbeatService().record_skipped_schedule(
+                schedule_uid=schedule_uid,
+                instance_uid=instance_uid,
+                adapter_id=adapter_id,
+                task_id=task_id,
+                conflict=conflict,
+                reason="任务正在运行中，本次定时触发已跳过",
+            )
             data_sink.update_task_instance(
                 schedule_run["instance_uid"],
                 status="failed",

@@ -14,6 +14,8 @@ from core.agent.planner import build_goal, build_plan
 from core.agent.schedules import ScheduleCapabilityRejected, ScheduleService
 from core.agent.skills import select_skills
 from core.agent.store import AgentStore
+from core.agent.heartbeat import HeartbeatReviewConflictError, HeartbeatService
+from core.agent.schedule_tools import AgentScheduleTools
 
 
 class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
@@ -453,6 +455,149 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
         with patch.object(self.schedules, "_refresh_installed_capability", return_value=None):
             with self.assertRaises(ScheduleCapabilityRejected):
                 self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
+
+
+class HeartbeatReviewPersistenceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        patcher = patch("core.runtime_paths.data_root", return_value=self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        data_sink.init_db()
+
+    def _schedule(self):
+        return data_sink.create_task_schedule(
+            adapter_id="tmall-ops-assistant",
+            task_id="daily-export",
+            title="每日导出",
+            frequency="daily",
+            time_of_day="09:00",
+            weekday=None,
+            params={"output_dir": "/Users/example/private", "mode": "daily"},
+            notify_channel="dingtalk",
+        )
+
+    def _age_run(self, run_id, seconds):
+        stale_at = (datetime.now() - timedelta(seconds=seconds)).isoformat()
+        with data_sink._get_conn() as conn:
+            conn.execute("UPDATE task_runs SET last_seen_at=? WHERE id=?", (stale_at, run_id))
+            conn.commit()
+
+    def test_stale_run_persists_blocked_review_without_mutating_task_run(self):
+        schedule = self._schedule()
+        run_id = data_sink.begin_run(schedule["adapter_id"], schedule["task_id"], run_uid="run-stale")
+        data_sink.record_task_schedule_run(schedule["schedule_uid"], run_id=run_id, instance_uid="inst-stale", status="running")
+        self._age_run(run_id, 901)
+
+        result = HeartbeatService().review_run(run_id=run_id, schedule_uid=schedule["schedule_uid"], stale_after_seconds=900)
+
+        self.assertEqual(result["heartbeat_summary"]["classification"], "stale")
+        self.assertEqual(result["heartbeat_summary"]["action"], "blocked")
+        self.assertEqual(data_sink.get_run(run_id)["status"], "running")
+        rows = data_sink.list_agent_heartbeat_reviews(run_id=run_id)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["review_id"], result["review_id"])
+        self.assertEqual(rows[0]["classification"], "stale")
+
+    def test_same_task_conflict_records_skipped_review_and_no_second_run(self):
+        schedule = self._schedule()
+        conflict_run_id = data_sink.begin_run(schedule["adapter_id"], schedule["task_id"], run_uid="run-active")
+        before = data_sink.list_runs(schedule["adapter_id"], schedule["task_id"])
+
+        review = HeartbeatService().record_skipped_schedule(
+            schedule_uid=schedule["schedule_uid"],
+            instance_uid="inst-skip",
+            adapter_id=schedule["adapter_id"],
+            task_id=schedule["task_id"],
+            conflict=data_sink.find_active_task_run_conflict(schedule["adapter_id"], schedule["task_id"]),
+            reason="same task already running",
+        )
+
+        after = data_sink.list_runs(schedule["adapter_id"], schedule["task_id"])
+        self.assertEqual([row["id"] for row in before], [row["id"] for row in after])
+        self.assertEqual(review["heartbeat_summary"]["classification"], "skipped")
+        self.assertEqual(review["heartbeat_summary"]["action"], "skipped")
+        self.assertEqual(review["heartbeat_summary"]["conflict_run_id"], conflict_run_id)
+
+    def test_login_or_captcha_phase_classifies_require_login_without_private_fields(self):
+        run_id = data_sink.begin_run("tmall-ops-assistant", "daily-export", run_uid="run-login")
+        data_sink.heartbeat_run(run_id, phase="captcha_required", current_row=2)
+
+        result = HeartbeatService().review_run(run_id=run_id)
+        serialized = str(result)
+
+        self.assertEqual(result["heartbeat_summary"]["classification"], "require_login")
+        self.assertEqual(result["heartbeat_summary"]["action"], "login_required")
+        self.assertNotIn("browser_binding_id", serialized)
+        self.assertNotIn("/Users/", serialized)
+
+    def test_orphaned_run_review_links_recovered_run(self):
+        run_id = data_sink.begin_run("tmall-ops-assistant", "daily-export", run_uid="run-orphan")
+        snapshot = data_sink.get_run(run_id)
+        data_sink.stop_orphaned_active_runs()
+
+        result = HeartbeatService().record_orphaned_run(snapshot, reason="backend_restart")
+
+        self.assertEqual(result["heartbeat_summary"]["classification"], "orphaned")
+        self.assertEqual(result["heartbeat_summary"]["run_id"], run_id)
+        self.assertEqual(data_sink.get_run(run_id)["status"], "stopped")
+
+    def test_completed_run_review_exposes_output_ref_not_local_path(self):
+        schedule = self._schedule()
+        run_id = data_sink.begin_run(schedule["adapter_id"], schedule["task_id"], run_uid="run-done")
+        data_sink.finish_run(run_id, 7, ["/Users/example/private/export.xlsx", "outref-public-12345678"])
+        data_sink.record_task_schedule_run(schedule["schedule_uid"], run_id=run_id, instance_uid="inst-done", status="completed")
+
+        result = HeartbeatService().review_run(run_id=run_id, schedule_uid=schedule["schedule_uid"])
+
+        self.assertEqual(result["heartbeat_summary"]["classification"], "completed")
+        self.assertEqual(result["heartbeat_summary"]["output_ref"], "outref-public-12345678")
+        self.assertEqual(result["task_run_summary"]["output_files"], ["outref-public-12345678"])
+        self.assertNotIn("/Users/", str(result))
+
+    def test_idempotency_replay_returns_same_row_and_conflict_raises(self):
+        first = data_sink.record_agent_heartbeat_review({
+            "review_id": "review-fixed",
+            "run_id": 1,
+            "status": "running",
+            "classification": "healthy",
+            "severity": "info",
+            "idempotency_key": "heartbeat-review:test:1",
+        })
+        replay = data_sink.record_agent_heartbeat_review({
+            "review_id": "review-other",
+            "run_id": 1,
+            "status": "running",
+            "classification": "healthy",
+            "severity": "info",
+            "idempotency_key": "heartbeat-review:test:1",
+        })
+
+        self.assertEqual(replay["review_id"], first["review_id"])
+        with self.assertRaises(HeartbeatReviewConflictError):
+            data_sink.record_agent_heartbeat_review({
+                "review_id": "review-conflict",
+                "run_id": 1,
+                "status": "running",
+                "classification": "stale",
+                "severity": "warning",
+                "idempotency_key": "heartbeat-review:test:1",
+            })
+
+    def test_schedule_and_heartbeat_tools_return_same_persisted_public_summary(self):
+        schedule = self._schedule()
+        run_id = data_sink.begin_run(schedule["adapter_id"], schedule["task_id"], run_uid="run-tool")
+        data_sink.record_task_schedule_run(schedule["schedule_uid"], run_id=run_id, instance_uid="inst-tool", status="running")
+
+        review = AgentScheduleTools().review(schedule["schedule_uid"])
+        heartbeat = AgentScheduleTools().heartbeat_check(adapter_id=schedule["adapter_id"], task_id=schedule["task_id"])
+
+        self.assertEqual(review["heartbeat_summary"]["review_id"], heartbeat["heartbeat_summary"]["review_id"])
+        self.assertEqual(review["schedule_summary"]["schedule_uid"], schedule["schedule_uid"])
+        self.assertEqual(review["schedule_summary"]["next_run_source"], "scheduler_projection_unavailable")
+        self.assertEqual(heartbeat["task_run_summary"]["run_id"], run_id)
 
 
 if __name__ == "__main__":

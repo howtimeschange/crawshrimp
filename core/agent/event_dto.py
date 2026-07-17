@@ -141,6 +141,15 @@ PUBLIC_PAYLOAD_KEYS = {
     "summary",
     "arguments",
     "review_id",
+    "classification",
+    "severity",
+    "action",
+    "heartbeat_summary",
+    "schedule_summary",
+    "task_run_summary",
+    "next_run",
+    "next_run_source",
+    "instance_uid",
     "choice",
     "choices",
     "solidify_available",
@@ -248,6 +257,53 @@ PUBLIC_LIFECYCLE_PAYLOAD_KEYS = {
     "reusable_workflow_candidates",
     "principles_checked",
     "can_claim_success",
+}
+PUBLIC_HEARTBEAT_SUMMARY_KEYS = {
+    "review_id",
+    "classification",
+    "status",
+    "severity",
+    "action",
+    "reason",
+    "run_id",
+    "run_uid",
+    "phase",
+    "heartbeat_age_seconds",
+    "stale_after_seconds",
+    "created_at",
+    "output_ref",
+    "schedule_uid",
+}
+PUBLIC_SCHEDULE_SUMMARY_KEYS = {
+    "schedule_uid",
+    "adapter_id",
+    "task_id",
+    "title",
+    "enabled",
+    "frequency",
+    "time_of_day",
+    "weekday",
+    "last_run_id",
+    "last_instance_uid",
+    "last_status",
+    "last_triggered_at",
+    "next_run",
+    "next_run_source",
+}
+PUBLIC_TASK_RUN_SUMMARY_KEYS = {
+    "run_id",
+    "run_uid",
+    "adapter_id",
+    "task_id",
+    "status",
+    "phase",
+    "current_row",
+    "records_count",
+    "last_seen_at",
+    "heartbeat_age_seconds",
+    "output_ref",
+    "output_files",
+    "error",
 }
 LIFECYCLE_NESTED_LIST_KEYS = {"steps", "items", "skill_trace", "memory_writes"}
 LIFECYCLE_PRIVATE_KEYS = {
@@ -520,6 +576,15 @@ def _sanitize_params_summary(value: Any) -> dict | None:
 def _sanitize_schedule_payload(payload: dict) -> dict:
     picked = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)
     picked.pop("params", None)
+    picked.pop("heartbeat_summary", None)
+    picked.pop("schedule_summary", None)
+    picked.pop("task_run_summary", None)
+    if isinstance(payload.get("heartbeat_summary"), dict):
+        picked["heartbeat_summary"] = _pick_public(payload["heartbeat_summary"], PUBLIC_HEARTBEAT_SUMMARY_KEYS)
+    if isinstance(payload.get("schedule_summary"), dict):
+        picked["schedule_summary"] = _pick_public(payload["schedule_summary"], PUBLIC_SCHEDULE_SUMMARY_KEYS)
+    if isinstance(payload.get("task_run_summary"), dict):
+        picked["task_run_summary"] = _pick_public(payload["task_run_summary"], PUBLIC_TASK_RUN_SUMMARY_KEYS)
     if isinstance(payload.get("schedule"), dict):
         schedule = _pick_public(payload["schedule"], PUBLIC_PAYLOAD_KEYS)
         schedule.pop("params", None)
@@ -907,7 +972,7 @@ def public_agent_event(event: dict) -> dict:
         else:
             picked.pop("takeover_reason", None)
         result["payload"] = picked
-    elif event_type in {"schedule_preview", "schedule_summary", "schedule_review"}:
+    elif event_type in {"schedule_preview", "schedule_summary", "schedule_review", "heartbeat_status"}:
         result["payload"] = _sanitize_schedule_payload(payload)
     elif event_type in {"tool_result", "tool_finished"}:
         picked = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)

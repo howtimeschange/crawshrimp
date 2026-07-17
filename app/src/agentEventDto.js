@@ -143,6 +143,15 @@ const PUBLIC_PAYLOAD_KEYS = new Set([
   'restored_count',
   'refused_count',
   'review_id',
+  'classification',
+  'severity',
+  'action',
+  'heartbeat_summary',
+  'schedule_summary',
+  'task_run_summary',
+  'next_run',
+  'next_run_source',
+  'instance_uid',
   'choice',
   'choices',
   'solidify_available',
@@ -303,6 +312,53 @@ const PUBLIC_EVIDENCE_KEYS = new Set([
   'message',
   'evidence_unavailable',
 ])
+const PUBLIC_HEARTBEAT_SUMMARY_KEYS = new Set([
+  'review_id',
+  'classification',
+  'status',
+  'severity',
+  'action',
+  'reason',
+  'run_id',
+  'run_uid',
+  'phase',
+  'heartbeat_age_seconds',
+  'stale_after_seconds',
+  'created_at',
+  'output_ref',
+  'schedule_uid',
+])
+const PUBLIC_SCHEDULE_SUMMARY_KEYS = new Set([
+  'schedule_uid',
+  'adapter_id',
+  'task_id',
+  'title',
+  'enabled',
+  'frequency',
+  'time_of_day',
+  'weekday',
+  'last_run_id',
+  'last_instance_uid',
+  'last_status',
+  'last_triggered_at',
+  'next_run',
+  'next_run_source',
+])
+const PUBLIC_TASK_RUN_SUMMARY_KEYS = new Set([
+  'run_id',
+  'run_uid',
+  'adapter_id',
+  'task_id',
+  'status',
+  'phase',
+  'current_row',
+  'records_count',
+  'last_seen_at',
+  'heartbeat_age_seconds',
+  'output_ref',
+  'output_files',
+  'error',
+])
 
 function isForbiddenPublicKey(key) {
   const raw = String(key || '')
@@ -457,6 +513,20 @@ function pickPublicKeys(source, allowedKeys) {
     if (next !== undefined) result[key] = next
   }
   return result
+}
+
+function sanitizeScheduleHeartbeatPayload(payload = {}) {
+  const picked = pickPublicKeys(payload, PUBLIC_PAYLOAD_KEYS)
+  if (payload.heartbeat_summary && typeof payload.heartbeat_summary === 'object') {
+    picked.heartbeat_summary = pickPublicKeys(payload.heartbeat_summary, PUBLIC_HEARTBEAT_SUMMARY_KEYS)
+  }
+  if (payload.schedule_summary && typeof payload.schedule_summary === 'object') {
+    picked.schedule_summary = pickPublicKeys(payload.schedule_summary, PUBLIC_SCHEDULE_SUMMARY_KEYS)
+  }
+  if (payload.task_run_summary && typeof payload.task_run_summary === 'object') {
+    picked.task_run_summary = pickPublicKeys(payload.task_run_summary, PUBLIC_TASK_RUN_SUMMARY_KEYS)
+  }
+  return picked
 }
 
 function sanitizePublicUrl(value) {
@@ -752,6 +822,9 @@ function normalizePayloadForRenderer(type, payload = {}) {
   }
   if (eventType === 'capability_match_summary') {
     return sanitizeCapabilityMatchSummary(safePayload)
+  }
+  if (eventType === 'schedule_review' || eventType === 'heartbeat_status') {
+    return sanitizeScheduleHeartbeatPayload(safePayload)
   }
   if (eventType === 'explore_binding_acquired' || eventType === 'explore_binding_released' || eventType === 'explore_binding_release_blocked') {
     return sanitizeExploreBindingPayload(safePayload)

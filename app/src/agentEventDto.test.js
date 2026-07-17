@@ -87,6 +87,52 @@ test('known renderer events preserve public text status progress and tool fields
   assertNoForbiddenPublicFields(result)
 })
 
+test('schedule and heartbeat summaries preserve public review fields and drop private runtime detail', () => {
+  const result = normalizeAgentEventForRenderer({
+    event_id: 'evt-heartbeat',
+    sequence: 10,
+    type: 'heartbeat_status',
+    payload: {
+      review_id: 'review-1',
+      classification: 'stale',
+      severity: 'warning',
+      action: 'blocked',
+      schedule_uid: 'sched-1',
+      next_run: '',
+      next_run_source: 'scheduler_projection_unavailable',
+      output_ref: 'outref-public-12345678',
+      instance_uid: 'inst-1',
+      heartbeat_summary: {
+        review_id: 'review-1',
+        classification: 'stale',
+        action: 'blocked',
+        heartbeat_age_seconds: 901,
+        private_path: '/Users/example/private',
+        browser_ws_url: 'ws://127.0.0.1:9222/private',
+      },
+      schedule_summary: {
+        schedule_uid: 'sched-1',
+        title: '每日导出',
+        next_run: '',
+        next_run_source: 'scheduler_projection_unavailable',
+        params_json: '{"token":"secret"}',
+      },
+      task_run_summary: {
+        run_id: 1,
+        status: 'running',
+        output_ref: 'outref-public-12345678',
+        browser_binding_id: 'binding-private',
+      },
+    },
+  })
+
+  assert.equal(result.payload.review_id, 'review-1')
+  assert.equal(result.payload.heartbeat_summary.classification, 'stale')
+  assert.equal(result.payload.schedule_summary.next_run_source, 'scheduler_projection_unavailable')
+  assert.equal(result.payload.task_run_summary.output_ref, 'outref-public-12345678')
+  assertNoForbiddenPublicFields(result)
+})
+
 test('run_failed keeps only the fixed public takeover contract', () => {
   const result = normalizeAgentEventForRenderer({
     event_id: 'evt-run-failed',

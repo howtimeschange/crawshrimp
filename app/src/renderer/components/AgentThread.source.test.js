@@ -31,6 +31,17 @@ test('AgentThread imports the five inline lifecycle cards', () => {
   }
 })
 
+test('AgentThread imports and renders schedule and heartbeat cards once', () => {
+  const source = readFileSync(new URL('./AgentThread.vue', import.meta.url), 'utf8')
+
+  for (const name of ['AgentInlineScheduleCard', 'AgentInlineHeartbeatCard']) {
+    assert.equal((source.match(new RegExp(`import ${name} from`, 'g')) || []).length, 1)
+    assert.equal((source.match(new RegExp(`<${name}`, 'g')) || []).length, 1)
+  }
+  assert.match(source, /schedule-card-action/)
+  assert.match(source, /heartbeat-card-action/)
+})
+
 test('AgentThread timeline renderer preserves existing card action emits', () => {
   const source = readFileSync(new URL('./AgentThread.vue', import.meta.url), 'utf8')
 
