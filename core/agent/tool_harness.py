@@ -424,7 +424,7 @@ _TOOL_HARNESS: dict[str, dict] = {
         },
     },
     "schedules.create": {
-        "description": "Create a persisted Crawshrimp task schedule for a verified adapter/task. Requires permission.",
+        "description": "Low-level manual Task Center schedule creation for a verified adapter/task. Schedule goals must use preview and confirm. Requires permission.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -438,6 +438,75 @@ _TOOL_HARNESS: dict[str, dict] = {
                 "notify_channel": {"type": "string", "default": "none"},
             },
             "required": ["adapter_id", "task_id", "title", "frequency", "time_of_day"],
+            "additionalProperties": False,
+        },
+    },
+    "schedules.preview": {
+        "description": "Preview a schedule goal for a stable installed adapter/task capability without mutating Task Center or registering APScheduler.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "goal_id": {"type": "string"},
+                "plan_id": {"type": "string"},
+                "capability_id": {"type": "string"},
+                "title": {"type": "string"},
+                "frequency": {"type": "string", "enum": ["daily", "weekly"]},
+                "time_of_day": {"type": "string", "description": "HH:MM in Asia/Shanghai product time."},
+                "weekday": {"type": "integer", "minimum": 1, "maximum": 7},
+                "params": {"type": "object", "additionalProperties": True},
+                "notify_channel": {"type": "string", "default": "none"},
+                "heartbeat_policy": {"type": "object", "additionalProperties": True},
+            },
+            "required": ["goal_id", "plan_id", "capability_id", "title", "frequency", "time_of_day"],
+            "additionalProperties": False,
+        },
+    },
+    "schedules.confirm": {
+        "description": "Persist a previously approved schedule preview through Task Center and bind it to the agent goal. Requires allow-once permission.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "preview_id": {"type": "string"},
+                "approval_id": {"type": "string"},
+            },
+            "required": ["preview_id", "approval_id"],
+            "additionalProperties": False,
+        },
+    },
+    "schedules.patch_confirmed": {
+        "description": "Patch an existing agent-created schedule from an approved preview after capability drift checks. Requires allow-once permission.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "preview_id": {"type": "string"},
+                "approval_id": {"type": "string"},
+                "schedule_uid": {"type": "string"},
+            },
+            "required": ["preview_id", "approval_id", "schedule_uid"],
+            "additionalProperties": False,
+        },
+    },
+    "schedules.enable": {
+        "description": "Enable an agent-created schedule after rebinding and capability drift checks. Requires permission.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "schedule_uid": {"type": "string"},
+                "approval_id": {"type": "string"},
+            },
+            "required": ["schedule_uid"],
+            "additionalProperties": False,
+        },
+    },
+    "schedules.disable": {
+        "description": "Disable an agent-created schedule after rebinding and capability drift checks. Requires permission.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "schedule_uid": {"type": "string"},
+                "approval_id": {"type": "string"},
+            },
+            "required": ["schedule_uid"],
             "additionalProperties": False,
         },
     },

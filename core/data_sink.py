@@ -1888,10 +1888,11 @@ def create_task_schedule(
     notify_channel: str = "dingtalk",
     notify_template: str = "",
     enabled: bool = True,
+    schedule_uid: str = "",
 ) -> dict:
     """Insert a persisted schedule definition and return it."""
     now = _now_iso()
-    schedule_uid = uuid.uuid4().hex
+    schedule_uid = str(schedule_uid or "").strip() or uuid.uuid4().hex
     with _get_conn() as conn:
         conn.execute("""
             INSERT INTO task_schedules (

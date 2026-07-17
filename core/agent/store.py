@@ -444,6 +444,50 @@ class AgentStore:
                 CREATE INDEX IF NOT EXISTS idx_agent_capabilities_source
                     ON agent_capabilities(source, capability_id);
 
+                CREATE TABLE IF NOT EXISTS agent_schedule_previews (
+                    preview_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    goal_id TEXT NOT NULL,
+                    plan_id TEXT NOT NULL,
+                    schedule_uid TEXT NOT NULL,
+                    capability_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    params_json TEXT NOT NULL DEFAULT '{}',
+                    params_summary_json TEXT NOT NULL DEFAULT '{}',
+                    state TEXT NOT NULL DEFAULT 'previewed',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_schedule_previews_goal
+                    ON agent_schedule_previews(goal_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS agent_schedule_bindings (
+                    schedule_uid TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    goal_id TEXT NOT NULL,
+                    plan_id TEXT NOT NULL,
+                    capability_id TEXT NOT NULL,
+                    skill_id TEXT NOT NULL DEFAULT '',
+                    adapter_id TEXT NOT NULL DEFAULT '',
+                    task_id TEXT NOT NULL DEFAULT '',
+                    capability_profile_hash TEXT NOT NULL,
+                    capability_node_hash TEXT NOT NULL DEFAULT '',
+                    task_execution_fingerprint TEXT NOT NULL DEFAULT '',
+                    approval_id TEXT NOT NULL,
+                    preview_id TEXT NOT NULL,
+                    params_summary_json TEXT NOT NULL DEFAULT '{}',
+                    heartbeat_policy_json TEXT NOT NULL DEFAULT '{}',
+                    state TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_schedule_bindings_goal
+                    ON agent_schedule_bindings(goal_id);
+                CREATE INDEX IF NOT EXISTS idx_agent_schedule_bindings_capability
+                    ON agent_schedule_bindings(capability_id);
+                CREATE INDEX IF NOT EXISTS idx_agent_schedule_bindings_approval
+                    ON agent_schedule_bindings(approval_id);
+
                 CREATE TABLE IF NOT EXISTS agent_worker_tokens (
                     token_digest TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
@@ -658,6 +702,11 @@ class AgentStore:
             self._ensure_column(conn, "agent_capabilities", "execution_fingerprint", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_capabilities", "available", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(conn, "agent_capabilities", "availability_reason", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_schedule_bindings", "skill_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_schedule_bindings", "adapter_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_schedule_bindings", "task_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_schedule_bindings", "capability_node_hash", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_schedule_bindings", "task_execution_fingerprint", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_memories", "source_goal_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_memories", "source_review_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_memories", "provenance_json", "TEXT NOT NULL DEFAULT '{}'")
@@ -2371,6 +2420,156 @@ class AgentStore:
             ).fetchone()
         return self._capability_from_row(row) if row is not None else None
 
+    def create_schedule_preview(self, preview: dict) -> dict:
+        now = _now_iso()
+        payload = dict(preview or {})
+        preview_id = str(payload.get("preview_id") or "").strip()
+        if not preview_id:
+            raise ValueError("preview_id is required")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_schedule_previews(
+                    preview_id, session_id, goal_id, plan_id, schedule_uid,
+                    capability_id, payload_json, params_json, params_summary_json,
+                    state, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(preview_id) DO UPDATE SET
+                    payload_json=excluded.payload_json,
+                    params_json=excluded.params_json,
+                    params_summary_json=excluded.params_summary_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    preview_id,
+                    str(payload.get("session_id") or ""),
+                    str(payload.get("goal_id") or ""),
+                    str(payload.get("plan_id") or ""),
+                    str(payload.get("schedule_uid") or ""),
+                    str(payload.get("capability_id") or ""),
+                    json.dumps(payload.get("payload") or {}, ensure_ascii=False, sort_keys=True),
+                    json.dumps(payload.get("params") or {}, ensure_ascii=False, sort_keys=True),
+                    json.dumps(payload.get("params_summary") or {}, ensure_ascii=False, sort_keys=True),
+                    str(payload.get("state") or "previewed"),
+                    now,
+                    now,
+                ),
+            )
+        row = self.get_schedule_preview(preview_id)
+        if row is None:
+            raise KeyError(preview_id)
+        return row
+
+    def get_schedule_preview(self, preview_id: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_schedule_previews WHERE preview_id=?",
+                (str(preview_id or "").strip(),),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "preview_id": row["preview_id"],
+            "session_id": row["session_id"],
+            "goal_id": row["goal_id"],
+            "plan_id": row["plan_id"],
+            "schedule_uid": row["schedule_uid"],
+            "capability_id": row["capability_id"],
+            "payload": _json_loads(row["payload_json"]),
+            "params": _json_loads(row["params_json"]),
+            "params_summary": _json_loads(row["params_summary_json"]),
+            "state": row["state"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def find_schedule_binding_by_preview(self, preview_id: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_schedule_bindings WHERE preview_id=? ORDER BY created_at ASC LIMIT 1",
+                (str(preview_id or "").strip(),),
+            ).fetchone()
+        return self._schedule_binding_from_row(row) if row is not None else None
+
+    def get_schedule_binding(self, schedule_uid: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_schedule_bindings WHERE schedule_uid=?",
+                (str(schedule_uid or "").strip(),),
+            ).fetchone()
+        return self._schedule_binding_from_row(row) if row is not None else None
+
+    def create_schedule_binding(self, binding: dict) -> dict:
+        payload = dict(binding or {})
+        schedule_uid = str(payload.get("schedule_uid") or "").strip()
+        if not schedule_uid:
+            raise ValueError("schedule_uid is required")
+        existing = self.get_schedule_binding(schedule_uid)
+        if existing:
+            conflict_fields = [
+                "preview_id",
+                "approval_id",
+                "capability_id",
+                "capability_profile_hash",
+                "capability_node_hash",
+                "task_execution_fingerprint",
+            ]
+            for field in conflict_fields:
+                if str(existing.get(field) or "") != str(payload.get(field) or ""):
+                    raise ValueError(f"schedule binding conflict: {field}")
+            return existing
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_schedule_bindings(
+                    schedule_uid, session_id, goal_id, plan_id, capability_id,
+                    skill_id, adapter_id, task_id, capability_profile_hash,
+                    capability_node_hash, task_execution_fingerprint, approval_id,
+                    preview_id, params_summary_json, heartbeat_policy_json,
+                    state, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    schedule_uid,
+                    str(payload.get("session_id") or ""),
+                    str(payload.get("goal_id") or ""),
+                    str(payload.get("plan_id") or ""),
+                    str(payload.get("capability_id") or ""),
+                    str(payload.get("skill_id") or ""),
+                    str(payload.get("adapter_id") or ""),
+                    str(payload.get("task_id") or ""),
+                    str(payload.get("capability_profile_hash") or ""),
+                    str(payload.get("capability_node_hash") or ""),
+                    str(payload.get("task_execution_fingerprint") or ""),
+                    str(payload.get("approval_id") or ""),
+                    str(payload.get("preview_id") or ""),
+                    json.dumps(payload.get("params_summary") or {}, ensure_ascii=False, sort_keys=True),
+                    json.dumps(payload.get("heartbeat_policy") or {}, ensure_ascii=False, sort_keys=True),
+                    str(payload.get("state") or "active"),
+                    now,
+                    now,
+                ),
+            )
+        row = self.get_schedule_binding(schedule_uid)
+        if row is None:
+            raise KeyError(schedule_uid)
+        return row
+
+    def update_schedule_binding_state(self, schedule_uid: str, state: str) -> dict:
+        now = _now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE agent_schedule_bindings SET state=?, updated_at=? WHERE schedule_uid=?",
+                (str(state or ""), now, str(schedule_uid or "").strip()),
+            )
+        if cursor.rowcount == 0:
+            raise KeyError(schedule_uid)
+        row = self.get_schedule_binding(schedule_uid)
+        if row is None:
+            raise KeyError(schedule_uid)
+        return row
+
     def update_capability_reliability(self, capability_id: str, reliability_score: float) -> dict:
         score = float(reliability_score)
         if not 0.0 <= score <= 1.0:
@@ -4046,6 +4245,28 @@ class AgentStore:
             "available": bool(row["available"]),
             "availability_reason": row["availability_reason"],
             "reliability_score": float(row["reliability_score"]),
+            "updated_at": row["updated_at"],
+        }
+
+    def _schedule_binding_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "schedule_uid": row["schedule_uid"],
+            "session_id": row["session_id"],
+            "goal_id": row["goal_id"],
+            "plan_id": row["plan_id"],
+            "capability_id": row["capability_id"],
+            "skill_id": row["skill_id"],
+            "adapter_id": row["adapter_id"],
+            "task_id": row["task_id"],
+            "capability_profile_hash": row["capability_profile_hash"],
+            "capability_node_hash": row["capability_node_hash"],
+            "task_execution_fingerprint": row["task_execution_fingerprint"],
+            "approval_id": row["approval_id"],
+            "preview_id": row["preview_id"],
+            "params_summary": _json_loads(row["params_summary_json"]),
+            "heartbeat_policy": _json_loads(row["heartbeat_policy_json"]),
+            "state": row["state"],
+            "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
 

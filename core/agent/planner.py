@@ -38,6 +38,39 @@ ONBOARDING_STEPS = [
     ),
 ]
 
+SCHEDULE_STEPS = [
+    OpsPlanStep(
+        step_id="match_stable_capability",
+        label="匹配可定时的稳定能力",
+        canonical_tool="scripts.search",
+        evidence_requirements=["stable_adapter_task_capability"],
+    ),
+    OpsPlanStep(
+        step_id="preview_schedule",
+        label="生成定时预览",
+        canonical_tool="schedules.preview",
+        evidence_requirements=["schedule_preview"],
+    ),
+    OpsPlanStep(
+        step_id="approve_schedule",
+        label="等待一次性定时批准",
+        status="awaiting_approval",
+        evidence_requirements=["allow_once_schedule_approval"],
+    ),
+    OpsPlanStep(
+        step_id="persist_schedule",
+        label="批准后写入任务中心定时",
+        canonical_tool="schedules.confirm",
+        evidence_requirements=["task_schedule_row", "agent_schedule_binding"],
+    ),
+    OpsPlanStep(
+        step_id="review_schedule",
+        label="复核定时与心跳",
+        canonical_tool="schedules.review",
+        evidence_requirements=["schedule_review"],
+    ),
+]
+
 
 def build_goal(turn: dict) -> OpsGoal:
     classified = classify_goal(str(turn.get("content") or ""))
@@ -65,6 +98,17 @@ def build_plan(goal: OpsGoal, skills: list[dict]) -> OpsPlan:
             approval_points=["explore_choice", "author.install_adapter"],
             expected_outputs=["explore_review", "one_off_result_or_validated_adapter"],
             fallback_paths=["reuse_existing_capability", "one_off", "blocked_with_evidence"],
+        )
+    if goal.domain == "schedule":
+        return OpsPlan(
+            plan_id=f"plan:{goal.turn_id}",
+            goal_id=goal.goal_id,
+            status="awaiting_approval",
+            steps=[step.model_copy(deep=True) for step in SCHEDULE_STEPS],
+            required_inputs=["stable_adapter_task_capability", "frequency", "time_of_day"],
+            approval_points=["approve_schedule"],
+            expected_outputs=["schedule_preview", "task_schedule_row", "schedule_review"],
+            fallback_paths=["new_preview_required", "blocked_with_evidence"],
         )
     return OpsPlan(
         plan_id=f"plan:{goal.turn_id}",

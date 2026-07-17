@@ -9,6 +9,7 @@ import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 from core.agent.approvals import ApprovalExpired, ApprovalService
@@ -37,6 +38,7 @@ from core.agent.workspace_tools import WorkspaceTools
 from core.agent.shell_tools import ShellTools
 from core.agent.memory import OpsMemoryService
 from core.agent.persona import PersonaService
+from core.agent.schedules import ScheduleService
 from core.agent.schedule_tools import AgentScheduleTools
 from core.agent.tool_harness import orchestration_system_prompt, public_tool_definitions
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire, normalize_session_mode
@@ -590,7 +592,18 @@ class AgentService:
         })
 
     def _tool_requires_permission(self, canonical: str) -> bool:
-        return canonical in {"shell.exec", "workspace.apply_patch", "workspace.write_file", "workspace.rollback", "schedules.create", "schedules.run_now"}
+        return canonical in {
+            "shell.exec",
+            "workspace.apply_patch",
+            "workspace.write_file",
+            "workspace.rollback",
+            "schedules.create",
+            "schedules.confirm",
+            "schedules.patch_confirmed",
+            "schedules.enable",
+            "schedules.disable",
+            "schedules.run_now",
+        }
 
     def _ensure_tool_permission(self, session_id: str, turn_id: str, tool_call_id: str, canonical: str, args: dict) -> None:
         if not self._tool_requires_permission(canonical):
@@ -614,7 +627,15 @@ class AgentService:
                 destructive=(
                     canonical.startswith("workspace.")
                     or canonical.startswith("shell.")
-                    or canonical in {"schedules.create", "schedules.run_now"}
+                    or canonical
+                    in {
+                        "schedules.create",
+                        "schedules.confirm",
+                        "schedules.patch_confirmed",
+                        "schedules.enable",
+                        "schedules.disable",
+                        "schedules.run_now",
+                    }
                 ),
             )
         raise PermissionError(f"permission required before executing {canonical}: {request['permission_id']}")
@@ -1627,6 +1648,7 @@ class AgentService:
             return output
         if canonical.startswith("schedules.") or canonical == "heartbeat.check":
             schedule_tools = AgentScheduleTools(self.schedule_run_callback, data_root=self.data_root)
+            schedule_service = ScheduleService(self.store, data_root=self.data_root, schedule_run_callback=self.schedule_run_callback)
             if canonical == "schedules.list":
                 output = schedule_tools.list(
                     adapter_id=args.get("adapter_id", ""),
@@ -1636,6 +1658,46 @@ class AgentService:
                     limit=args.get("limit", 20),
                 )
                 event_type = "schedule_review"
+            elif canonical == "schedules.preview":
+                goal = SimpleNamespace(
+                    goal_id=str(args.get("goal_id") or f"goal:{turn_id}"),
+                    session_id=session_id,
+                    turn_id=turn_id,
+                )
+                plan = SimpleNamespace(plan_id=str(args.get("plan_id") or f"plan:{turn_id}"))
+                output = schedule_service.preview(
+                    session_id=session_id,
+                    goal=goal,
+                    plan=plan,
+                    capability_id=args.get("capability_id", ""),
+                    params=args.get("params") if isinstance(args.get("params"), dict) else {},
+                    frequency=args.get("frequency", ""),
+                    time_of_day=args.get("time_of_day", ""),
+                    weekday=args.get("weekday"),
+                    title=args.get("title", ""),
+                    notify_channel=args.get("notify_channel", "none"),
+                    heartbeat_policy=args.get("heartbeat_policy") if isinstance(args.get("heartbeat_policy"), dict) else {},
+                )
+                event_type = "schedule_preview"
+            elif canonical == "schedules.confirm":
+                output = schedule_service.create_from_approved_preview(
+                    args.get("preview_id", ""),
+                    args.get("approval_id", ""),
+                )
+                event_type = "schedule_summary"
+            elif canonical == "schedules.patch_confirmed":
+                output = schedule_service.patch_from_approved_preview(
+                    args.get("preview_id", ""),
+                    args.get("approval_id", ""),
+                    args.get("schedule_uid", ""),
+                )
+                event_type = "schedule_summary"
+            elif canonical == "schedules.enable":
+                output = schedule_service.enable(args.get("schedule_uid", ""), approval_id=args.get("approval_id", ""))
+                event_type = "schedule_summary"
+            elif canonical == "schedules.disable":
+                output = schedule_service.disable(args.get("schedule_uid", ""), approval_id=args.get("approval_id", ""))
+                event_type = "schedule_summary"
             elif canonical == "schedules.create":
                 output = schedule_tools.create(
                     adapter_id=args.get("adapter_id", ""),
@@ -1649,7 +1711,10 @@ class AgentService:
                 )
                 event_type = "schedule_review"
             elif canonical == "schedules.run_now":
-                output = await schedule_tools.run_now(args.get("schedule_uid", ""))
+                if self.store.get_schedule_binding(args.get("schedule_uid", "")):
+                    output = await schedule_service.run_now(args.get("schedule_uid", ""), approval_id=args.get("approval_id", ""))
+                else:
+                    output = await schedule_tools.run_now(args.get("schedule_uid", ""))
                 event_type = "schedule_review"
             elif canonical == "schedules.review":
                 output = schedule_tools.review(

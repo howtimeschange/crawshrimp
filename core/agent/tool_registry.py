@@ -46,6 +46,11 @@ EXPECTED_MEMORY_IDS = (
 )
 EXPECTED_SCHEDULE_IDS = (
     "schedules.list",
+    "schedules.preview",
+    "schedules.confirm",
+    "schedules.patch_confirmed",
+    "schedules.enable",
+    "schedules.disable",
     "schedules.create",
     "schedules.run_now",
     "schedules.review",

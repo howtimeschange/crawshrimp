@@ -4,6 +4,37 @@ from __future__ import annotations
 def classify_goal(text: str) -> dict:
     raw = str(text or "").strip()
     lowered = raw.lower()
+    recurring = (
+        any(word in raw for word in ["以后每天", "每天", "每日", "每周", "定时"])
+        or any(word in lowered for word in ["daily", "weekly", "schedule"])
+    )
+    export_like = any(word in raw for word in ["导出", "自动导出"]) or "export" in lowered
+    if recurring and export_like:
+        schedule = {"frequency": "daily", "time_of_day": ""}
+        if "每周" in raw or "weekly" in lowered:
+            schedule["frequency"] = "weekly"
+            weekday_map = {
+                "一": 1,
+                "二": 2,
+                "三": 3,
+                "四": 4,
+                "五": 5,
+                "六": 6,
+                "日": 7,
+                "天": 7,
+            }
+            for label, day in weekday_map.items():
+                if f"每周{label}" in raw or f"周{label}" in raw:
+                    schedule["weekday"] = day
+                    break
+        return {
+            "domain": "schedule",
+            "user_text": raw,
+            "target_objects": ["page", "table"],
+            "desired_outcome": "schedule_recurring_export",
+            "success_criteria": ["match_stable_capability", "preview_schedule", "approve_schedule", "persist_schedule"],
+            "schedule": schedule,
+        }
     if "自动导出" in raw or ("export" in lowered and "page" in lowered):
         return {
             "domain": "onboarding",

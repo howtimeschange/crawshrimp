@@ -46,7 +46,7 @@ class OpsGoal(BaseModel):
     session_id: str
     turn_id: str
     user_text: str
-    domain: Literal["onboarding", "workspace", "general"]
+    domain: Literal["onboarding", "workspace", "schedule", "general"]
     target_platforms: list[str] = Field(default_factory=list)
     target_objects: list[str] = Field(default_factory=list)
     desired_outcome: str
