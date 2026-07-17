@@ -319,6 +319,15 @@ _TOOL_HARNESS: dict[str, dict] = {
             "additionalProperties": False,
         },
     },
+    "workspace.rollback": {
+        "description": "Restore unchanged files from an owned workspace checkpoint after permission checks.",
+        "parameters": {
+            "type": "object",
+            "properties": {"checkpoint_id": {"type": "string"}},
+            "required": ["checkpoint_id"],
+            "additionalProperties": False,
+        },
+    },
     "workspace.diff": {
         "description": "Return the latest recorded workspace checkpoint/diff summary for the session.",
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},

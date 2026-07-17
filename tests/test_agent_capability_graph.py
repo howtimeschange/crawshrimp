@@ -141,6 +141,14 @@ class AgentCapabilityGraphTests(unittest.TestCase):
             patch_tool["input_schema"],
             harness_for_tool("workspace.apply_patch")["parameters"],
         )
+        rollback_tool = next(row for row in refreshed if row["capability_id"] == "tool:workspace.rollback")
+        self.assertEqual(rollback_tool["risk_profile"]["effect_level"], "local_write")
+        self.assertEqual(rollback_tool["risk_profile"]["egress_level"], "sensitive_forbidden")
+        self.assertTrue(rollback_tool["risk_profile"]["requires_approval"])
+        self.assertEqual(
+            rollback_tool["input_schema"],
+            harness_for_tool("workspace.rollback")["parameters"],
+        )
 
     def test_script_input_schema_preserves_param_constraints(self):
         adapter = AdapterManifest(

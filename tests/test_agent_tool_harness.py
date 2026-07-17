@@ -39,6 +39,7 @@ class AgentToolHarnessTests(unittest.TestCase):
         self.assertNotEqual(run["description"], "scripts.run")
         self.assertIn("built-in browser", run["description"])
 
+
     def test_orchestration_prompt_includes_catalog_and_forbids_fake_shell(self):
         prompt = orchestration_system_prompt("auto", include_catalog=True)
         self.assertIn("scripts_search", prompt)
@@ -100,6 +101,7 @@ class AgentToolHarnessTests(unittest.TestCase):
         self.assertIn("workspace_read_file", names)
         self.assertIn("workspace_apply_patch", names)
         self.assertIn("workspace_write_file", names)
+        self.assertIn("workspace_rollback", names)
         self.assertIn("shell_exec", names)
         self.assertIn("memory_remember", names)
         self.assertIn("memory_search", names)
@@ -107,6 +109,11 @@ class AgentToolHarnessTests(unittest.TestCase):
         self.assertIn("schedules_review", names)
         self.assertIn("heartbeat_check", names)
         self.assertGreater(len(tools), 15)
+        by_name = {tool["name"]: tool for tool in tools}
+        rollback = by_name["workspace_rollback"]
+        self.assertEqual(rollback["parameters"]["required"], ["checkpoint_id"])
+        self.assertFalse(rollback["parameters"]["additionalProperties"])
+        self.assertEqual(canonical_id_for_wire("workspace_rollback"), "workspace.rollback")
 
     def test_developer_workspace_tool_wire_names_round_trip_to_canonical_ids(self):
         profile = {"mode": "developer_workspace", "shell_policy": "allow_once"}

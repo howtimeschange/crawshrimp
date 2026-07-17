@@ -163,6 +163,10 @@ PUBLIC_PAYLOAD_KEYS = {
     "diff_stat",
     "lines_added",
     "lines_removed",
+    "rollback_available",
+    "rollback_status",
+    "restored_count",
+    "refused_count",
     "memory_id",
     "memories",
     "score",
@@ -449,12 +453,20 @@ def _sanitize_workspace_diff_files(value: Any) -> list[dict] | None:
         path = str(item.get("path") or "").strip()
         if not _is_safe_relative_workspace_path(path):
             continue
-        files.append({
+        row = {
             "path": path,
             "operation": str(item.get("operation") or "")[:40],
             "lines_added": max(0, int(item.get("lines_added") or 0)),
             "lines_removed": max(0, int(item.get("lines_removed") or 0)),
-        })
+        }
+        for hash_key in ("old_hash", "new_hash"):
+            hash_value = str(item.get(hash_key) or "")
+            if re.fullmatch(r"[0-9a-f]{64}", hash_value):
+                row[hash_key] = hash_value
+        disposition = str(item.get("rollback_disposition") or "")
+        if disposition in {"restored", "refused_diverged", "blocked"}:
+            row["rollback_disposition"] = disposition
+        files.append(row)
     return files or None
 
 
@@ -835,6 +847,17 @@ def public_agent_event(event: dict) -> dict:
             picked["files"] = files
         else:
             picked.pop("files", None)
+        if isinstance(payload.get("rollback_available"), bool):
+            picked["rollback_available"] = payload["rollback_available"]
+        else:
+            picked.pop("rollback_available", None)
+        if str(payload.get("rollback_status") or "") in {"available", "restored", "partial_refused", "blocked", "unavailable"}:
+            picked["rollback_status"] = str(payload.get("rollback_status") or "")
+        else:
+            picked.pop("rollback_status", None)
+        for count_key in ("restored_count", "refused_count"):
+            if count_key in payload:
+                picked[count_key] = max(0, int(payload.get(count_key) or 0))
         result["payload"] = picked
     elif event_type == "run_failed":
         picked = _pick_public(payload, PUBLIC_RUN_FAILURE_PAYLOAD_KEYS)

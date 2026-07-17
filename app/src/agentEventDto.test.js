@@ -479,15 +479,22 @@ test('permission shell and workspace diff events preserve card fields safely', (
       checkpoint_id: 'wcp-1',
       summary: '1 file changed',
       files: [
-        { path: 'app/src/main.js', operation: 'patched', lines_added: 1, lines_removed: 0 },
+        { path: 'app/src/main.js', operation: 'patched', old_hash: 'a'.repeat(64), new_hash: 'b'.repeat(64), rollback_disposition: 'restored', lines_added: 1, lines_removed: 0 },
         { path: '.github/workflows/ci.yml', operation: 'created', lines_added: 8, lines_removed: 0 },
         { path: 'docs.v1/spec.md', operation: 'updated', lines_added: 1, lines_removed: 1 },
+        { path: 'secret.txt', old_hash: '/tmp/private', new_hash: 'not-a-hash', rollback_disposition: 'leak' },
         { path: '/Users/me/private.js', operation: 'patched' },
         { path: '../secret.js', operation: 'patched' },
         { path: 'safe/.env.local', operation: 'patched' },
         { path: 'https://example.test/app.js', operation: 'patched' },
       ],
       diff_stat: { files_changed: 1 },
+      rollback_available: true,
+      rollback_status: 'restored',
+      restored_count: 1,
+      refused_count: 0,
+      manifest: 'private',
+      preimage_blob: 'files/0000.bin',
     },
   })
 
@@ -498,10 +505,15 @@ test('permission shell and workspace diff events preserve card fields safely', (
   assert.equal(shell.payload.token, undefined)
   assert.equal(diff.payload.checkpoint_id, 'wcp-1')
   assert.deepEqual(diff.payload.files, [
-    { path: 'app/src/main.js', operation: 'patched', lines_added: 1, lines_removed: 0 },
+    { path: 'app/src/main.js', operation: 'patched', old_hash: 'a'.repeat(64), new_hash: 'b'.repeat(64), rollback_disposition: 'restored', lines_added: 1, lines_removed: 0 },
     { path: '.github/workflows/ci.yml', operation: 'created', lines_added: 8, lines_removed: 0 },
     { path: 'docs.v1/spec.md', operation: 'updated', lines_added: 1, lines_removed: 1 },
+    { path: 'secret.txt', operation: '', lines_added: 0, lines_removed: 0 },
   ])
+  assert.equal(diff.payload.rollback_available, true)
+  assert.equal(diff.payload.rollback_status, 'restored')
+  assert.equal(diff.payload.restored_count, 1)
+  assert.equal(diff.payload.manifest, undefined)
 })
 
 test('event list normalization accepts array and envelope forms', () => {

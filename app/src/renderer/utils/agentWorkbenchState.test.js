@@ -266,7 +266,11 @@ test('reduceAgentEvents stores permission shell and diff cards', () => {
       payload: {
         checkpoint_id: 'ck-1',
         summary: '1 file changed',
-        files: [{ path: 'notes.txt', lines_added: 1, lines_removed: 0 }],
+        rollback_available: true,
+        rollback_status: 'partial_refused',
+        restored_count: 1,
+        refused_count: 1,
+        files: [{ path: 'notes.txt', operation: 'patched', old_hash: 'a'.repeat(64), new_hash: 'b'.repeat(64), rollback_disposition: 'refused_diverged', lines_added: 1, lines_removed: 0 }],
       },
     },
   ])
@@ -275,6 +279,10 @@ test('reduceAgentEvents stores permission shell and diff cards', () => {
   assert.equal(session.permissions[0].permission_id, 'perm-1')
   assert.equal(session.shellTasks[0].shell_task_id, 'shell-1')
   assert.equal(session.workspaceDiffs[0].checkpoint_id, 'ck-1')
+  assert.equal(session.workspaceDiffs[0].rollback_available, true)
+  assert.equal(session.workspaceDiffs[0].rollback_status, 'partial_refused')
+  assert.equal(session.workspaceDiffs[0].files[0].operation, 'patched')
+  assert.equal(session.workspaceDiffs[0].files[0].rollback_disposition, 'refused_diverged')
 })
 
 test('permission state defaults include project-level approval option', () => {

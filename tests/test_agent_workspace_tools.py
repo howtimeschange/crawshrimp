@@ -25,7 +25,7 @@ class AgentWorkspaceToolsTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def service(self):
-        return WorkspaceService(self.store, self.session["session_id"], self.root)
+        return WorkspaceService(self.store, self.session["session_id"], self.root, data_root=self.root / ".runtime")
 
     def test_read_list_and_grep_stay_inside_workspace(self):
         service = self.service()
@@ -51,6 +51,10 @@ class AgentWorkspaceToolsTests(unittest.TestCase):
         self.assertTrue((self.root / "adapters" / "demo" / "new_task.py").exists())
         self.assertEqual(result["operation"], "created")
         self.assertEqual(result["path"], "adapters/demo/new_task.py")
+        self.assertTrue(result["checkpoint_id"].startswith("wcp-"))
+        self.assertTrue(result["rollback_available"])
+        self.assertEqual(result["rollback_status"], "available")
+        self.assertEqual(result["files"][0]["path"], "adapters/demo/new_task.py")
         self.assertEqual(len(checkpoints), 1)
         self.assertEqual(checkpoints[0]["diff_stat"]["files_changed"], 1)
 
@@ -87,11 +91,36 @@ class AgentWorkspaceToolsTests(unittest.TestCase):
 
         self.assertIn("return 2", text)
         self.assertEqual(result["edits_applied"], 1)
+        self.assertTrue(result["rollback_available"])
 
         with self.assertRaises(ValueError):
             self.service().apply_patch([
                 {"path": "adapters/demo/task.py", "old": "return 9", "new": "return 3"},
             ])
+
+    def test_rollback_tool_dispatch_uses_data_root(self):
+        from core.agent.workspace_tools import WorkspaceTools
+
+        data_root = self.root / ".gateway-runtime"
+        tools = WorkspaceTools(self.store, self.root, data_root=data_root)
+        changed = tools.dispatch(
+            "workspace.write_file",
+            self.session["session_id"],
+            self.turn["turn_id"],
+            "call-write",
+            {"path": "adapters/demo/rollback.txt", "content": "new\n", "overwrite": False},
+        )
+        rolled = tools.dispatch(
+            "workspace.rollback",
+            self.session["session_id"],
+            self.turn["turn_id"],
+            "call-rollback",
+            {"checkpoint_id": changed["checkpoint_id"]},
+        )
+
+        self.assertEqual(rolled["rollback_status"], "restored")
+        self.assertFalse((self.root / "adapters" / "demo" / "rollback.txt").exists())
+        self.assertTrue((data_root / "agent-workspace-checkpoints").exists())
 
     def test_diff_redacts_absolute_paths(self):
         self.service().apply_patch([

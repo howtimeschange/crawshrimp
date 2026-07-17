@@ -60,6 +60,8 @@ def is_denied_path(path: str | Path, profile: dict) -> bool:
         return True
     if any(part in {".ssh", ".aws"} for part in [p.lower() for p in target.parts]):
         return True
+    if any(part == "agent-workspace-checkpoints" for part in [p.lower() for p in target.parts]):
+        return True
     lowered = text.lower()
     return any(pattern and pattern in lowered for pattern in denied)
 

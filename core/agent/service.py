@@ -558,7 +558,7 @@ class AgentService:
         })
 
     def _tool_requires_permission(self, canonical: str) -> bool:
-        return canonical in {"shell.exec", "workspace.apply_patch", "workspace.write_file", "schedules.create", "schedules.run_now"}
+        return canonical in {"shell.exec", "workspace.apply_patch", "workspace.write_file", "workspace.rollback", "schedules.create", "schedules.run_now"}
 
     def _ensure_tool_permission(self, session_id: str, turn_id: str, tool_call_id: str, canonical: str, args: dict) -> None:
         if not self._tool_requires_permission(canonical):
@@ -1493,21 +1493,30 @@ class AgentService:
                 install_mode=args.get("install_mode", "copy"),
             )
         if canonical.startswith("workspace."):
-            output = WorkspaceTools(self.store, self._workspace_root_for_session(session_id)).dispatch(
+            output = WorkspaceTools(self.store, self._workspace_root_for_session(session_id), data_root=self.data_root).dispatch(
                 canonical,
                 session_id,
                 turn_id,
                 tool_call_id,
                 args,
             )
-            if canonical in {"workspace.apply_patch", "workspace.write_file", "workspace.diff"}:
-                self.store.append_event(turn_id, "workspace_diff", {
+            if canonical in {"workspace.apply_patch", "workspace.write_file", "workspace.diff", "workspace.rollback"}:
+                if canonical == "workspace.rollback" and output.get("idempotent_replay"):
+                    return output
+                payload = {
                     "tool_call_id": tool_call_id,
                     "summary": output.get("summary") or output.get("path") or "workspace change",
                     "checkpoint_id": output.get("checkpoint_id", ""),
                     "files": output.get("files", []),
                     "diff_stat": output.get("diff_stat", {}),
-                })
+                    "rollback_available": bool(output.get("rollback_available", False)),
+                    "rollback_status": output.get("rollback_status", ""),
+                    "restored_count": int(output.get("restored_count") or 0),
+                    "refused_count": int(output.get("refused_count") or 0),
+                }
+                event = self.store.append_event(turn_id, "workspace_diff", payload)
+                if canonical == "workspace.rollback" and output.get("checkpoint_id"):
+                    self.store.bind_workspace_rollback_event(output["checkpoint_id"], event["event_id"])
             return output
         if canonical.startswith("shell."):
             output = await ShellTools(self.store, self._workspace_root_for_session(session_id)).dispatch(

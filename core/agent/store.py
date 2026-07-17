@@ -320,6 +320,13 @@ class AgentStore:
                     diff_stat_json TEXT NOT NULL DEFAULT '{}',
                     files_json TEXT NOT NULL DEFAULT '[]',
                     reason TEXT NOT NULL DEFAULT '',
+                    snapshot_version INTEGER NOT NULL DEFAULT 0,
+                    rollback_status TEXT NOT NULL DEFAULT 'unavailable',
+                    rollback_result_json TEXT NOT NULL DEFAULT '{}',
+                    rollback_tool_call_id TEXT NOT NULL DEFAULT '',
+                    rollback_claimed_at TEXT NOT NULL DEFAULT '',
+                    rolled_back_at TEXT NOT NULL DEFAULT '',
+                    rollback_event_id TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
 
@@ -612,6 +619,13 @@ class AgentStore:
             self._ensure_column(conn, "agent_approvals", "task_execution_fingerprint", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approvals", "evidence_hash", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_permissions", "consumed_at", "TEXT")
+            self._ensure_column(conn, "agent_workspace_checkpoints", "snapshot_version", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "agent_workspace_checkpoints", "rollback_status", "TEXT NOT NULL DEFAULT 'unavailable'")
+            self._ensure_column(conn, "agent_workspace_checkpoints", "rollback_result_json", "TEXT NOT NULL DEFAULT '{}'")
+            self._ensure_column(conn, "agent_workspace_checkpoints", "rollback_tool_call_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_workspace_checkpoints", "rollback_claimed_at", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_workspace_checkpoints", "rolled_back_at", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_workspace_checkpoints", "rollback_event_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approval_grants", "schema_version", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(conn, "agent_approval_grants", "adapter_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approval_grants", "task_id", "TEXT NOT NULL DEFAULT ''")
@@ -1576,8 +1590,12 @@ class AgentStore:
         diff_stat: dict,
         reason: str = "",
         tool_call_id: str = "",
+        checkpoint_id: str = "",
+        git_head: str = "",
+        snapshot_version: int = 0,
+        rollback_status: str = "unavailable",
     ) -> dict:
-        checkpoint_id = f"wcp-{uuid4().hex}"
+        checkpoint_id = str(checkpoint_id or self.new_workspace_checkpoint_id())
         now = _now_iso()
         safe_files = files if isinstance(files, list) else []
         safe_diff_stat = diff_stat if isinstance(diff_stat, dict) else {}
@@ -1587,18 +1605,20 @@ class AgentStore:
                 """
                 INSERT INTO agent_workspace_checkpoints(
                     checkpoint_id, session_id, goal_id, root, git_head, diff_stat_json,
-                    files_json, reason, created_at
-                ) VALUES(?,?,?,?,?,?,?,?,?)
+                    files_json, reason, snapshot_version, rollback_status, created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     checkpoint_id,
                     str(session_id or ""),
                     "",
                     str(root or ""),
-                    "",
+                    str(git_head or ""),
                     json.dumps(safe_diff_stat, ensure_ascii=False, sort_keys=True),
                     json.dumps(safe_files, ensure_ascii=False, sort_keys=True),
                     str(reason or ""),
+                    int(snapshot_version or 0),
+                    str(rollback_status or "unavailable"),
                     now,
                 ),
             )
@@ -1630,6 +1650,150 @@ class AgentStore:
                 "SELECT * FROM agent_workspace_checkpoints WHERE checkpoint_id=?",
                 (checkpoint_id,),
             ).fetchone()
+        return self._workspace_checkpoint_from_row(row)
+
+    def new_workspace_checkpoint_id(self) -> str:
+        return f"wcp-{uuid4().hex}"
+
+    def get_workspace_checkpoint(self, checkpoint_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_workspace_checkpoints WHERE checkpoint_id=?",
+                (str(checkpoint_id or ""),),
+            ).fetchone()
+        if row is None:
+            raise KeyError(checkpoint_id)
+        return self._workspace_checkpoint_from_row(row)
+
+    def claim_workspace_rollback(self, checkpoint_id: str, session_id: str, tool_call_id: str) -> dict:
+        now = _now_iso()
+        with self.transaction(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_workspace_checkpoints WHERE checkpoint_id=?",
+                (str(checkpoint_id or ""),),
+            ).fetchone()
+            if row is None:
+                raise KeyError(checkpoint_id)
+            checkpoint = self._workspace_checkpoint_from_row(row)
+            if checkpoint["session_id"] != str(session_id or ""):
+                return {"checkpoint": checkpoint, "should_execute": True, "result": {}}
+            status = checkpoint.get("rollback_status") or "unavailable"
+            if status in {"restored", "partial_refused", "blocked", "unavailable"}:
+                return {"checkpoint": checkpoint, "should_execute": False, "result": checkpoint.get("rollback_result") or {
+                    "checkpoint_id": checkpoint["checkpoint_id"],
+                    "summary": "Checkpoint rollback is unavailable.",
+                    "files": checkpoint.get("files", []),
+                    "diff_stat": checkpoint.get("diff_stat", {}),
+                    "rollback_available": False,
+                    "rollback_status": status,
+                    "restored_count": 0,
+                    "refused_count": len(checkpoint.get("files", [])) if status == "unavailable" else 0,
+                }}
+            cursor = conn.execute(
+                """
+                UPDATE agent_workspace_checkpoints
+                SET rollback_status='rolling_back', rollback_tool_call_id=?, rollback_claimed_at=?
+                WHERE checkpoint_id=? AND session_id=? AND rollback_status='available'
+                """,
+                (str(tool_call_id or ""), now, str(checkpoint_id or ""), str(session_id or "")),
+            )
+            if cursor.rowcount == 0:
+                row = conn.execute(
+                    "SELECT * FROM agent_workspace_checkpoints WHERE checkpoint_id=?",
+                    (str(checkpoint_id or ""),),
+                ).fetchone()
+                checkpoint = self._workspace_checkpoint_from_row(row)
+                return {"checkpoint": checkpoint, "should_execute": False, "result": checkpoint.get("rollback_result") or {}}
+            row = conn.execute(
+                "SELECT * FROM agent_workspace_checkpoints WHERE checkpoint_id=?",
+                (str(checkpoint_id or ""),),
+            ).fetchone()
+            return {"checkpoint": self._workspace_checkpoint_from_row(row), "should_execute": True, "result": {}}
+
+    def finish_workspace_rollback(
+        self,
+        checkpoint_id: str,
+        session_id: str,
+        tool_call_id: str,
+        status: str,
+        result: dict,
+        audit_turn_id: str = "",
+    ) -> dict:
+        now = _now_iso()
+        safe_status = str(status or "blocked")
+        safe_result = result if isinstance(result, dict) else {}
+        with self.transaction(immediate=True) as conn:
+            cursor = conn.execute(
+                """
+                UPDATE agent_workspace_checkpoints
+                SET rollback_status=?, rollback_result_json=?, rollback_tool_call_id=?, rolled_back_at=?
+                WHERE checkpoint_id=? AND session_id=? AND rollback_status='rolling_back'
+                """,
+                (
+                    safe_status,
+                    json.dumps(safe_result, ensure_ascii=False, sort_keys=True),
+                    str(tool_call_id or ""),
+                    now,
+                    str(checkpoint_id or ""),
+                    str(session_id or ""),
+                ),
+            )
+            if cursor.rowcount:
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO agent_audit(audit_id, session_id, turn_id, action, payload_json, created_at)
+                        VALUES(?,?,?,?,?,?)
+                        """,
+                        (
+                            f"audit-{uuid4().hex}",
+                            str(session_id or ""),
+                            str(audit_turn_id or ""),
+                            "workspace.rollback",
+                            json.dumps({
+                                "checkpoint_id": str(checkpoint_id or ""),
+                                "status": safe_status,
+                                "restored_count": int(safe_result.get("restored_count") or 0),
+                                "refused_count": int(safe_result.get("refused_count") or 0),
+                                "files": [
+                                    {
+                                        "path": item.get("path", ""),
+                                        "old_hash": item.get("old_hash", ""),
+                                        "new_hash": item.get("new_hash", ""),
+                                        "rollback_disposition": item.get("rollback_disposition", ""),
+                                    }
+                                    for item in safe_result.get("files", [])
+                                    if isinstance(item, dict)
+                                ],
+                            }, ensure_ascii=False, sort_keys=True),
+                            now,
+                        ),
+                    )
+                except sqlite3.IntegrityError:
+                    pass
+            row = conn.execute(
+                "SELECT * FROM agent_workspace_checkpoints WHERE checkpoint_id=?",
+                (str(checkpoint_id or ""),),
+            ).fetchone()
+        checkpoint = self._workspace_checkpoint_from_row(row)
+        return checkpoint.get("rollback_result") or safe_result
+
+    def bind_workspace_rollback_event(self, checkpoint_id: str, event_id: str) -> dict:
+        with self.transaction(immediate=True) as conn:
+            conn.execute(
+                """
+                UPDATE agent_workspace_checkpoints
+                SET rollback_event_id=CASE WHEN rollback_event_id='' THEN ? ELSE rollback_event_id END
+                WHERE checkpoint_id=?
+                """,
+                (str(event_id or ""), str(checkpoint_id or "")),
+            )
+            row = conn.execute(
+                "SELECT * FROM agent_workspace_checkpoints WHERE checkpoint_id=?",
+                (str(checkpoint_id or ""),),
+            ).fetchone()
+        if row is None:
+            raise KeyError(checkpoint_id)
         return self._workspace_checkpoint_from_row(row)
 
     def list_workspace_checkpoints(self, session_id: str) -> list[dict]:
@@ -3807,6 +3971,8 @@ class AgentStore:
         }
 
     def _workspace_checkpoint_from_row(self, row: sqlite3.Row) -> dict:
+        rollback_status = row["rollback_status"] if "rollback_status" in row.keys() else "unavailable"
+        rollback_result = _json_loads(row["rollback_result_json"]) if "rollback_result_json" in row.keys() else {}
         return {
             "checkpoint_id": row["checkpoint_id"],
             "session_id": row["session_id"],
@@ -3816,6 +3982,12 @@ class AgentStore:
             "diff_stat": _json_loads(row["diff_stat_json"]),
             "files": _json_list(row["files_json"]),
             "reason": row["reason"],
+            "snapshot_version": int(row["snapshot_version"] or 0) if "snapshot_version" in row.keys() else 0,
+            "rollback_status": rollback_status,
+            "rollback_available": rollback_status == "available",
+            "rollback_result": rollback_result,
+            "rollback_tool_call_id": row["rollback_tool_call_id"] if "rollback_tool_call_id" in row.keys() else "",
+            "rollback_event_id": row["rollback_event_id"] if "rollback_event_id" in row.keys() else "",
             "created_at": row["created_at"],
         }
 

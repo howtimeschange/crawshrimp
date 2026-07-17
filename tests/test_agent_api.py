@@ -274,6 +274,46 @@ class AgentWorkerApiTests(unittest.TestCase):
 
             self.assertEqual(result["output"]["path"], "notes.txt")
             self.assertTrue(any(event["type"] == "workspace_diff" for event in events))
+
+            rollback_args = {"checkpoint_id": result["output"]["checkpoint_id"]}
+            with self.assertRaises(PermissionError):
+                asyncio.run(service.execute_tool(
+                    turn["turn_id"],
+                    "call-rollback-request",
+                    "workspace_rollback",
+                    rollback_args,
+                    "idem-rollback-request",
+                ))
+            rollback_permission_id = [
+                event["payload"]["permission_id"]
+                for event in store.list_events(turn["turn_id"], 0)
+                if event["type"] == "permission_request"
+            ][-1]
+            self.assertTrue(store.get_permission_request(rollback_permission_id)["destructive"])
+            service.decide_permission(rollback_permission_id, "allow_session")
+
+            rolled = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-rollback",
+                "workspace_rollback",
+                rollback_args,
+                "idem-rollback",
+            ))
+            replay = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-rollback-replay",
+                "workspace_rollback",
+                rollback_args,
+                "idem-rollback-replay",
+            ))
+            diff_events = [event for event in store.list_events(turn["turn_id"], 0) if event["type"] == "workspace_diff"]
+
+            self.assertEqual(rolled["output"]["rollback_status"], "restored")
+            self.assertTrue(replay["output"]["idempotent_replay"])
+            self.assertEqual(
+                len([event for event in diff_events if event["payload"].get("rollback_status") == "restored"]),
+                1,
+            )
         finally:
             service.close()
 

@@ -269,6 +269,7 @@ _TOOL_RISK: dict[str, tuple[str, str, bool]] = {
     "workspace.diff": ("local_read", "sensitive_forbidden", True),
     "workspace.apply_patch": ("local_write", "sensitive_forbidden", True),
     "workspace.write_file": ("local_write", "sensitive_forbidden", True),
+    "workspace.rollback": ("local_write", "sensitive_forbidden", True),
     "shell.exec": ("local_write", "sensitive_forbidden", True),
     "shell.kill": ("local_write", "none", True),
     "shell.task_output": ("local_read", "sensitive_forbidden", True),

@@ -32,6 +32,7 @@ EXPECTED_WORKSPACE_READ_IDS = (
 EXPECTED_WORKSPACE_WRITE_IDS = (
     "workspace.apply_patch",
     "workspace.write_file",
+    "workspace.rollback",
 )
 EXPECTED_SHELL_IDS = (
     "shell.exec",

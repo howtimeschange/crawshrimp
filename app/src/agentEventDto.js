@@ -138,6 +138,10 @@ const PUBLIC_PAYLOAD_KEYS = new Set([
   'diff_stat',
   'lines_added',
   'lines_removed',
+  'rollback_available',
+  'rollback_status',
+  'restored_count',
+  'refused_count',
   'review_id',
   'choice',
   'choices',
@@ -645,12 +649,21 @@ function sanitizeWorkspaceDiffFiles(value) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue
     const filePath = String(item.path || '').trim()
     if (!isSafeRelativeWorkspacePath(filePath)) continue
-    files.push({
+    const row = {
       path: filePath,
       operation: String(item.operation || '').slice(0, 40),
       lines_added: Math.max(0, Number(item.lines_added || 0) || 0),
       lines_removed: Math.max(0, Number(item.lines_removed || 0) || 0),
-    })
+    }
+    for (const key of ['old_hash', 'new_hash']) {
+      const hash = String(item[key] || '')
+      if (/^[0-9a-f]{64}$/.test(hash)) row[key] = hash
+    }
+    const disposition = String(item.rollback_disposition || '')
+    if (['restored', 'refused_diverged', 'blocked'].includes(disposition)) {
+      row.rollback_disposition = disposition
+    }
+    files.push(row)
   }
   return files.length ? files : undefined
 }
@@ -696,6 +709,17 @@ function normalizePayloadForRenderer(type, payload = {}) {
     const files = sanitizeWorkspaceDiffFiles(safePayload.files)
     if (files) picked.files = files
     else delete picked.files
+    if (typeof safePayload.rollback_available === 'boolean') picked.rollback_available = safePayload.rollback_available
+    else delete picked.rollback_available
+    const status = String(safePayload.rollback_status || '')
+    if (['available', 'restored', 'partial_refused', 'blocked', 'unavailable'].includes(status)) {
+      picked.rollback_status = status
+    } else {
+      delete picked.rollback_status
+    }
+    for (const key of ['restored_count', 'refused_count']) {
+      if (safePayload[key] !== undefined) picked[key] = Math.max(0, Number(safePayload[key] || 0) || 0)
+    }
     return picked
   }
   if (eventType === 'run_failed') {

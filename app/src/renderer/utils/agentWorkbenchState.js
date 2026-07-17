@@ -893,12 +893,22 @@ function normalizeShellTask(payload = {}) {
 }
 
 function normalizeWorkspaceDiff(payload = {}) {
+  const status = String(payload.rollback_status || '')
+  const safeStatus = ['available', 'restored', 'partial_refused', 'blocked', 'unavailable'].includes(status) ? status : ''
   return {
     checkpoint_id: String(payload.checkpoint_id || payload.id || ''),
     summary: String(payload.summary || '').slice(0, 600),
+    rollback_available: Boolean(payload.rollback_available),
+    rollback_status: safeStatus,
+    restored_count: Math.max(0, Number(payload.restored_count || 0) || 0),
+    refused_count: Math.max(0, Number(payload.refused_count || 0) || 0),
     files: Array.isArray(payload.files)
       ? payload.files.slice(0, 20).map(file => ({
           path: String(file.path || ''),
+          operation: String(file.operation || '').slice(0, 40),
+          old_hash: /^[0-9a-f]{64}$/.test(String(file.old_hash || '')) ? String(file.old_hash) : '',
+          new_hash: /^[0-9a-f]{64}$/.test(String(file.new_hash || '')) ? String(file.new_hash) : '',
+          rollback_disposition: ['restored', 'refused_diverged', 'blocked'].includes(String(file.rollback_disposition || '')) ? String(file.rollback_disposition) : '',
           lines_added: Number(file.lines_added || 0) || 0,
           lines_removed: Number(file.lines_removed || 0) || 0,
         }))
