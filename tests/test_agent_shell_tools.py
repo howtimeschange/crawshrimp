@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 import os
+from unittest import mock
 from pathlib import Path
 
 from core.agent.models import ModelRef
@@ -129,6 +130,53 @@ class AgentShellToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "timeout")
         self.assertNotEqual(result["exit_code"], 0)
         self.assertEqual(self.store.list_shell_tasks(self.session["session_id"])[0]["status"], "timeout")
+
+    async def test_network_deny_launcher_blocks_outbound_probe(self):
+        profile = default_trust_profile("developer_workspace", self.root)
+        profile["network_policy"] = "deny"
+        self.store.upsert_trust_profile(self.session["session_id"], profile)
+
+        result = await self.service().exec(
+            "python -c \"import socket; socket.create_connection(('example.com', 80), 1)\"",
+            timeout_seconds=5,
+        )
+
+        self.assertNotEqual(result["status"], "completed")
+
+    async def test_network_deny_fails_closed_when_sandbox_unavailable(self):
+        profile = default_trust_profile("developer_workspace", self.root)
+        profile["network_policy"] = "deny"
+        self.store.upsert_trust_profile(self.session["session_id"], profile)
+
+        with mock.patch("core.agent.shell.SANDBOX_EXEC", ""):
+            with self.assertRaises(ShellDeniedCommand):
+                await self.service().exec("python -c \"print('blocked')\"")
+
+    async def test_network_allowlist_fails_closed_for_arbitrary_shell(self):
+        profile = default_trust_profile("developer_workspace", self.root)
+        profile["network_policy"] = "allowlist"
+        profile["allowed_hosts"] = ["example.com"]
+        self.store.upsert_trust_profile(self.session["session_id"], profile)
+
+        with self.assertRaises(ShellDeniedCommand):
+            await self.service().exec("python -c \"print('no host launcher')\"")
+
+    async def test_shell_task_persists_process_metadata(self):
+        result = await self.service().exec(
+            "python -u -c \"import time; print('meta', flush=True); time.sleep(0.2)\"",
+            background=True,
+            timeout_seconds=5,
+        )
+
+        task = self.store.get_shell_task(result["shell_task_id"])
+        self.assertGreater(task["process_id"], 0)
+        self.assertTrue(task["process_generation"])
+        for _ in range(20):
+            latest = await self.service().task_output(result["shell_task_id"])
+            if latest["status"] == "completed":
+                break
+            import asyncio
+            await asyncio.sleep(0.05)
 
     async def test_background_shell_lifecycle_returns_output_after_completion(self):
         result = await self.service().exec(

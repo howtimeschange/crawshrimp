@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -15,14 +16,17 @@ class ShellDeniedCommand(PermissionError):
 
 
 _BACKGROUND_TASKS: dict[str, dict[str, Any]] = {}
+SANDBOX_EXEC = shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec"
+_SHELL_PROCESS_GENERATION = f"shell-pid-{os.getpid()}"
 
 
 class ShellService:
-    def __init__(self, store, session_id: str, workspace_root: str | Path):
+    def __init__(self, store, session_id: str, workspace_root: str | Path, process_generation: str = ""):
         self.store = store
         self.session_id = str(session_id)
         self.root = Path(workspace_root).expanduser().resolve()
         self.profile = store.get_trust_profile(session_id)
+        self.process_generation = str(process_generation or _SHELL_PROCESS_GENERATION)
 
     def _resolve_cwd(self, cwd: str | Path = ".") -> Path:
         raw = Path(str(cwd or "."))
@@ -58,6 +62,24 @@ class ShellService:
                 raise ShellDeniedCommand("command references a path outside workspace root") from exc
         if re.search(r"\b(rm\s+-rf\s+/|sudo\b|security\s+find|osascript\b)", text):
             raise ShellDeniedCommand("command is blocked by P0 shell policy")
+        self._check_network_launcher_policy(text)
+
+    def _check_network_launcher_policy(self, cmd: str) -> None:
+        policy = str(self.profile.get("network_policy") or "deny")
+        if policy == "deny":
+            if not SANDBOX_EXEC or not Path(SANDBOX_EXEC).exists():
+                raise ShellDeniedCommand("network deny requires sandbox-exec")
+            return
+        if policy == "allowlist" and self.profile.get("allowed_hosts"):
+            raise ShellDeniedCommand("shell host allowlist cannot be enforced by the selected launcher")
+        if policy not in {"allowlist", "deny"}:
+            raise ShellDeniedCommand("unsupported shell network policy")
+
+    def _launch_argv(self, cmd: str) -> list[str]:
+        if str(self.profile.get("network_policy") or "deny") == "deny":
+            profile = "(version 1)\n(allow default)\n(deny network*)\n"
+            return [str(SANDBOX_EXEC), "-p", profile, "/bin/sh", "-lc", cmd]
+        return ["/bin/sh", "-lc", cmd]
 
     def _safe_env(self, env: dict | None = None) -> dict:
         allowed = {}
@@ -113,14 +135,15 @@ class ShellService:
         safe_env = self._safe_env(env)
         timeout = min(max(1, int(timeout_seconds or self.profile.get("max_runtime_seconds") or 120)), int(self.profile.get("max_runtime_seconds") or 120))
         limit = min(max(1, int(output_limit or self.profile.get("max_output_bytes") or 20000)), int(self.profile.get("max_output_bytes") or 20000))
-        task = self.store.create_shell_task(self.session_id, turn_id, tool_call_id, ".", _summary(cmd))
-        proc = await asyncio.create_subprocess_shell(
-            cmd,
+        task = self.store.create_shell_task(self.session_id, turn_id, tool_call_id, ".", _summary(cmd), process_generation=self.process_generation)
+        proc = await asyncio.create_subprocess_exec(
+            *self._launch_argv(cmd),
             cwd=str(workdir),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=safe_env,
         )
+        task = self.store.set_shell_task_process(task["shell_task_id"], int(proc.pid or 0), self.process_generation)
         if background:
             runner = asyncio.create_task(self._collect_background_task(task["shell_task_id"], proc, timeout, limit, safe_env))
             _BACKGROUND_TASKS[task["shell_task_id"]] = {

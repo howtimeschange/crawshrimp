@@ -26,6 +26,7 @@ from core.agent.planner import build_goal, build_plan
 from core.agent.policy import allows_session_grant, canonical_args_hash, task_risk
 from core.agent.providers import ProviderService
 from core.agent.event_dto import sanitize_public_browser_url
+from core.agent.hooks import HookService
 from core.agent.public_trace import project_toolchain_trace, public_capability_match_summary, public_reasoning_summary
 from core.agent.review import build_ops_review
 from core.agent.skills import public_skill_selection, select_skills
@@ -316,9 +317,30 @@ class AgentService:
             self.providers = ProviderService(store, self.data_root, resolver=resolver, environ=provider_environ)
         self.attachments = AttachmentService(store, self.data_root)
         self.attachments.cleanup_old_staged_attachments()
+        self.recover_shell_tasks()
 
     def close(self) -> None:
         self.store.close()
+
+    def recover_shell_tasks(self) -> list[dict]:
+        recovered = self.store.recover_running_shell_tasks(self.process_generation)
+        for task in recovered:
+            turn_id = str(task.get("turn_id") or "")
+            if not turn_id:
+                continue
+            try:
+                self.store.append_event(turn_id, "shell_task", {
+                    "tool_call_id": task.get("tool_call_id", ""),
+                    "shell_task_id": task.get("shell_task_id", ""),
+                    "status": "orphaned",
+                    "exit_code": task.get("exit_code", -1),
+                    "cwd": task.get("cwd", "."),
+                    "output": str(task.get("output", ""))[:4000],
+                })
+                self._ensure_ops_review(turn_id, "interrupted")
+            except Exception:
+                pass
+        return recovered
 
     async def shutdown(self) -> None:
         if self._shutting_down:
@@ -510,6 +532,16 @@ class AgentService:
             "output_refs": review["output_refs"],
         }
         self.store.append_event_once(turn_id, "evidence_chain", trace, trace["trace_id"])
+        try:
+            coro = HookService(self.store, trace["session_id"], self._workspace_root_for_session(trace["session_id"])).post_review(turn_id, review)
+            try:
+                loop = asyncio.get_running_loop()
+                task = loop.create_task(coro)
+                task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+            except RuntimeError:
+                asyncio.run(coro)
+        except Exception:
+            pass
         return review_event
 
     def get_or_create_trust_profile(self, session_id: str) -> dict:
@@ -1293,6 +1325,12 @@ class AgentService:
         if canonical in {"author.draft_adapter", "author.validate_adapter", "author.install_adapter"}:
             self._assert_author_tool_authorized(turn_id, turn["session_id"])
         self._ensure_tool_permission(turn["session_id"], turn_id, tool_call_id, canonical, args or {})
+        await HookService(self.store, turn["session_id"], self._workspace_root_for_session(turn["session_id"])).pre_tool(
+            turn_id,
+            tool_call_id,
+            canonical,
+            args or {},
+        )
 
         call, should_dispatch = self.store.begin_tool_call(
             turn_id=turn_id,
@@ -1319,8 +1357,23 @@ class AgentService:
 
         try:
             session_id = turn["session_id"]
+            if canonical == "author.install_adapter":
+                await HookService(self.store, session_id, self._workspace_root_for_session(session_id)).pre_install(
+                    turn_id,
+                    tool_call_id,
+                    str((args or {}).get("artifact_ref") or ""),
+                )
             output = await self._dispatch_c1_tool(canonical, session_id, turn_id, tool_call_id, args or {})
             stored = self.store.complete_tool_call(tool_call_id, output)
+            try:
+                await HookService(self.store, session_id, self._workspace_root_for_session(session_id)).post_tool(
+                    turn_id,
+                    tool_call_id,
+                    canonical,
+                    output if isinstance(output, dict) else {},
+                )
+            except Exception:
+                pass
             try:
                 self._record_explore_author_progress(canonical, session_id, turn_id, tool_call_id, output)
             except Exception:
@@ -1519,7 +1572,7 @@ class AgentService:
                     self.store.bind_workspace_rollback_event(output["checkpoint_id"], event["event_id"])
             return output
         if canonical.startswith("shell."):
-            output = await ShellTools(self.store, self._workspace_root_for_session(session_id)).dispatch(
+            output = await ShellTools(self.store, self._workspace_root_for_session(session_id), process_generation=self.process_generation).dispatch(
                 canonical,
                 session_id,
                 turn_id,

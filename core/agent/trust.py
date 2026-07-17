@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 SECRET_KEY_PATTERN = re.compile(r"api[_-]?key|token|authorization|password|secret|credential", re.I)
 
@@ -44,6 +45,8 @@ def default_trust_profile(mode: str, workspace_root: str | Path) -> dict:
         ],
         "shell_policy": shell_policy,
         "network_policy": network_policy,
+        "allowed_hosts": [],
+        "hooks": {},
         "destructive_policy": "approval_required",
         "max_runtime_seconds": 120,
         "max_output_bytes": 20000,
@@ -64,6 +67,24 @@ def is_denied_path(path: str | Path, profile: dict) -> bool:
         return True
     lowered = text.lower()
     return any(pattern and pattern in lowered for pattern in denied)
+
+
+def normalize_allowed_hosts(hosts: list | tuple | set | None) -> list[str]:
+    result: list[str] = []
+    for raw in hosts or []:
+        text = str(raw or "").strip().lower()
+        if not text:
+            continue
+        if "://" in text:
+            parsed = urlparse(text)
+            text = parsed.hostname or ""
+        if not text or "/" in text or "\\" in text or "@" in text:
+            continue
+        if text.startswith("[") and text.endswith("]"):
+            text = text[1:-1]
+        if text not in result:
+            result.append(text)
+    return result
 
 
 def stable_input_hash(tool_name: str, args: dict) -> str:

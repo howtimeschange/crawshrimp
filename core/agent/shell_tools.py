@@ -6,13 +6,14 @@ from core.agent.shell import ShellService
 
 
 class ShellTools:
-    def __init__(self, store, workspace_root: str | Path):
+    def __init__(self, store, workspace_root: str | Path, process_generation: str = ""):
         self.store = store
         self.workspace_root = Path(workspace_root)
+        self.process_generation = str(process_generation or "")
 
     async def dispatch(self, canonical: str, session_id: str, turn_id: str, tool_call_id: str, args: dict) -> dict:
         if canonical == "shell.exec":
-            return await ShellService(self.store, session_id, self.workspace_root).exec(
+            return await ShellService(self.store, session_id, self.workspace_root, process_generation=self.process_generation).exec(
                 cmd=args.get("cmd", ""),
                 cwd=args.get("cwd", "."),
                 timeout_seconds=args.get("timeout_seconds"),
@@ -23,9 +24,9 @@ class ShellTools:
                 turn_id=turn_id,
             )
         if canonical == "shell.kill":
-            return await ShellService(self.store, session_id, self.workspace_root).kill(args.get("shell_task_id", ""))
+            return await ShellService(self.store, session_id, self.workspace_root, process_generation=self.process_generation).kill(args.get("shell_task_id", ""))
         if canonical == "shell.task_output":
-            return await ShellService(self.store, session_id, self.workspace_root).task_output(
+            return await ShellService(self.store, session_id, self.workspace_root, process_generation=self.process_generation).task_output(
                 args.get("shell_task_id", ""),
                 output_limit=args.get("output_limit"),
             )

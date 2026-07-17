@@ -279,6 +279,8 @@ class AgentStore:
                     workspace_root TEXT NOT NULL,
                     writable_roots_json TEXT NOT NULL DEFAULT '[]',
                     denied_paths_json TEXT NOT NULL DEFAULT '[]',
+                    allowed_hosts_json TEXT NOT NULL DEFAULT '[]',
+                    hooks_json TEXT NOT NULL DEFAULT '{}',
                     shell_policy TEXT NOT NULL,
                     network_policy TEXT NOT NULL,
                     destructive_policy TEXT NOT NULL,
@@ -357,7 +359,9 @@ class AgentStore:
                     exit_code INTEGER NOT NULL DEFAULT 0,
                     output_ref TEXT NOT NULL DEFAULT '',
                     output_json TEXT NOT NULL DEFAULT '{}',
-                    truncated INTEGER NOT NULL DEFAULT 0
+                    truncated INTEGER NOT NULL DEFAULT 0,
+                    process_id INTEGER NOT NULL DEFAULT 0,
+                    process_generation TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_shell_tasks_session
                     ON agent_shell_tasks(session_id, started_at);
@@ -608,6 +612,10 @@ class AgentStore:
             self._ensure_column(conn, "agent_capability_refs", "claimed_at", "TEXT")
             self._ensure_column(conn, "agent_capability_refs", "claim_owner", "TEXT")
             self._ensure_column(conn, "agent_egress_providers", "fields_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "agent_trust_profiles", "allowed_hosts_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "agent_trust_profiles", "hooks_json", "TEXT NOT NULL DEFAULT '{}'")
+            self._ensure_column(conn, "agent_shell_tasks", "process_id", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "agent_shell_tasks", "process_generation", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_run_refs", "capability_ref", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_run_refs", "idempotency_key", "TEXT")
             self._ensure_column(conn, "agent_run_refs", "request_hash", "TEXT NOT NULL DEFAULT ''")
@@ -1382,20 +1390,24 @@ class AgentStore:
         trust_profile_id = f"trust-{uuid4().hex}"
         writable_roots = profile.get("writable_roots") if isinstance(profile.get("writable_roots"), list) else []
         denied_paths = profile.get("denied_paths") if isinstance(profile.get("denied_paths"), list) else []
+        allowed_hosts = profile.get("allowed_hosts") if isinstance(profile.get("allowed_hosts"), list) else []
+        hooks = profile.get("hooks") if isinstance(profile.get("hooks"), dict) else {}
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO agent_trust_profiles(
                     trust_profile_id, session_id, mode, workspace_root, writable_roots_json,
-                    denied_paths_json, shell_policy, network_policy, destructive_policy,
+                    denied_paths_json, allowed_hosts_json, hooks_json, shell_policy, network_policy, destructive_policy,
                     max_runtime_seconds, max_output_bytes, checkpoint_policy,
                     created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     mode=excluded.mode,
                     workspace_root=excluded.workspace_root,
                     writable_roots_json=excluded.writable_roots_json,
                     denied_paths_json=excluded.denied_paths_json,
+                    allowed_hosts_json=excluded.allowed_hosts_json,
+                    hooks_json=excluded.hooks_json,
                     shell_policy=excluded.shell_policy,
                     network_policy=excluded.network_policy,
                     destructive_policy=excluded.destructive_policy,
@@ -1411,6 +1423,8 @@ class AgentStore:
                     str(profile.get("workspace_root") or ""),
                     json.dumps(writable_roots, ensure_ascii=False, sort_keys=True),
                     json.dumps(denied_paths, ensure_ascii=False, sort_keys=True),
+                    json.dumps(allowed_hosts, ensure_ascii=False, sort_keys=True),
+                    json.dumps(hooks, ensure_ascii=False, sort_keys=True),
                     str(profile.get("shell_policy") or "deny"),
                     str(profile.get("network_policy") or "deny"),
                     str(profile.get("destructive_policy") or "approval_required"),
@@ -1422,6 +1436,33 @@ class AgentStore:
                 ),
             )
         return self.get_trust_profile(session_id)
+
+    def append_audit(self, session_id: str, turn_id: str, action: str, payload: dict) -> dict:
+        now = _now_iso()
+        audit_id = f"audit-{uuid4().hex}"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_audit(audit_id, session_id, turn_id, action, payload_json, created_at)
+                VALUES(?,?,?,?,?,?)
+                """,
+                (
+                    audit_id,
+                    str(session_id or ""),
+                    str(turn_id or ""),
+                    str(action or ""),
+                    json.dumps(payload if isinstance(payload, dict) else {}, ensure_ascii=False, sort_keys=True),
+                    now,
+                ),
+            )
+        return {
+            "audit_id": audit_id,
+            "session_id": str(session_id or ""),
+            "turn_id": str(turn_id or ""),
+            "action": str(action or ""),
+            "payload": payload if isinstance(payload, dict) else {},
+            "created_at": now,
+        }
 
     def get_trust_profile(self, session_id: str) -> dict:
         with self._connect() as conn:
@@ -1825,7 +1866,16 @@ class AgentStore:
             ).fetchall()
         return [self._workspace_checkpoint_from_row(row) for row in rows]
 
-    def create_shell_task(self, session_id: str, turn_id: str, tool_call_id: str, cwd: str, command_summary: str) -> dict:
+    def create_shell_task(
+        self,
+        session_id: str,
+        turn_id: str,
+        tool_call_id: str,
+        cwd: str,
+        command_summary: str,
+        process_id: int = 0,
+        process_generation: str = "",
+    ) -> dict:
         shell_task_id = f"sh-{uuid4().hex}"
         now = _now_iso()
         with self._connect() as conn:
@@ -1834,8 +1884,8 @@ class AgentStore:
                 INSERT INTO agent_shell_tasks(
                     shell_task_id, session_id, turn_id, tool_call_id, cwd,
                     command_summary, status, started_at, completed_at, exit_code,
-                    output_ref, output_json, truncated
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    output_ref, output_json, truncated, process_id, process_generation
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     shell_task_id,
@@ -1851,13 +1901,29 @@ class AgentStore:
                     "",
                     "{}",
                     0,
+                    int(process_id or 0),
+                    str(process_generation or ""),
                 ),
             )
         return self.get_shell_task(shell_task_id)
 
+    def set_shell_task_process(self, shell_task_id: str, process_id: int, process_generation: str) -> dict:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE agent_shell_tasks
+                SET process_id=?, process_generation=?
+                WHERE shell_task_id=?
+                """,
+                (int(process_id or 0), str(process_generation or ""), str(shell_task_id or "")),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(shell_task_id)
+        return self.get_shell_task(shell_task_id)
+
     def update_shell_task_output(self, shell_task_id: str, output: str, truncated: bool, status: str = "", exit_code: int | None = None) -> dict:
         safe_status = str(status or "").strip()
-        if safe_status and safe_status not in {"running", "completed", "failed", "timeout", "killed"}:
+        if safe_status and safe_status not in {"running", "completed", "failed", "timeout", "killed", "orphaned"}:
             raise ValueError("shell task status is invalid")
         output_payload = {"output": str(output or "")}
         assignments = ["output_json=?", "truncated=?"]
@@ -1884,8 +1950,8 @@ class AgentStore:
 
     def finish_shell_task(self, shell_task_id: str, status: str, exit_code: int, output: str, truncated: bool) -> dict:
         safe_status = str(status or "")
-        if safe_status not in {"completed", "failed", "timeout", "killed"}:
-            raise ValueError("shell task status must be completed, failed, timeout, or killed")
+        if safe_status not in {"completed", "failed", "timeout", "killed", "orphaned"}:
+            raise ValueError("shell task status must be completed, failed, timeout, killed, or orphaned")
         now = _now_iso()
         output_payload = {"output": str(output or "")}
         with self._connect() as conn:
@@ -1930,6 +1996,41 @@ class AgentStore:
                 (str(session_id or ""),),
             ).fetchall()
         return [self._shell_task_from_row(row) for row in rows]
+
+    def recover_running_shell_tasks(self, current_generation: str) -> list[dict]:
+        now = _now_iso()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM agent_shell_tasks
+                WHERE status='running'
+                  AND COALESCE(process_generation, '') != ?
+                ORDER BY started_at ASC
+                """,
+                (str(current_generation or ""),),
+            ).fetchall()
+            for row in rows:
+                output = _json_loads(row["output_json"])
+                text = str(output.get("output") or "")
+                if text:
+                    text = f"{text}\n[process orphaned after gateway restart]"
+                else:
+                    text = "[process orphaned after gateway restart]"
+                conn.execute(
+                    """
+                    UPDATE agent_shell_tasks
+                    SET status='orphaned', completed_at=?, exit_code=-1, output_json=?, truncated=?
+                    WHERE shell_task_id=?
+                    """,
+                    (
+                        now,
+                        json.dumps({"output": text}, ensure_ascii=False),
+                        int(row["truncated"] or 0),
+                        row["shell_task_id"],
+                    ),
+                )
+        return [self.get_shell_task(row["shell_task_id"]) for row in rows]
 
     def create_memory(self, session_id: str, memory: dict) -> dict:
         memory_id = str(memory.get("memory_id") or f"mem-{uuid4().hex}")
@@ -3956,6 +4057,8 @@ class AgentStore:
             "workspace_root": row["workspace_root"],
             "writable_roots": _json_list(row["writable_roots_json"]),
             "denied_paths": _json_list(row["denied_paths_json"]),
+            "allowed_hosts": _json_list(row["allowed_hosts_json"]) if "allowed_hosts_json" in row.keys() else [],
+            "hooks": _json_loads(row["hooks_json"]) if "hooks_json" in row.keys() else {},
             "shell_policy": row["shell_policy"],
             "network_policy": row["network_policy"],
             "destructive_policy": row["destructive_policy"],
@@ -4023,6 +4126,8 @@ class AgentStore:
             "output_ref": row["output_ref"],
             "output": str(output.get("output") or ""),
             "truncated": bool(row["truncated"]),
+            "process_id": int(row["process_id"] or 0) if "process_id" in row.keys() else 0,
+            "process_generation": row["process_generation"] if "process_generation" in row.keys() else "",
         }
 
     def _memory_from_row(self, row: sqlite3.Row) -> dict:
