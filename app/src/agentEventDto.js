@@ -1,10 +1,19 @@
 'use strict'
 
-const FORBIDDEN_PUBLIC_KEY_PATTERN = /(^|_)(path|token|secret|nonce)($|_)|api[-_]?key|credential|target_id|runtime_generation|target_generation|browser_generation|websocket|web_socket|browser_ws|cdp/i
+const FORBIDDEN_PUBLIC_KEY_PATTERN = /(^|_)(path|token|secret|nonce|cookie)($|_)|api[-_]?key|credential|target_id|runtime_generation|target_generation|browser_generation|websocket|web_socket|browser_ws|cdp/i
 const LOCAL_PATH_VALUE_PATTERN = /(^|[^\w/])\/(?:Users|home|private|var|tmp|Volumes|opt|etc|Library)(?:\/[^\s,;}"']+)*/gi
 const WINDOWS_PATH_VALUE_PATTERN = /(^|[^\w])(?:[A-Za-z]:\\[^\s,;}"']+)/g
-const SECRET_VALUE_PATTERN = /((?:token|api[-_]?key|authorization|password|secret)\s*[:=]\s*)([^\s,;}"']+)/gi
+const SECRET_VALUE_PATTERN = /((?:token|api[-_]?key|authorization|password|secret|cookie)\s*[:=]\s*)([^\s,;}"']+)/gi
 const POLLUTION_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
+const LIFECYCLE_EVENT_TYPES = new Set([
+  'goal_identified',
+  'plan_created',
+  'skill_selected',
+  'reasoning_summary',
+  'toolchain_trace',
+  'evidence_chain',
+  'ops_review',
+])
 const KNOWN_EVENT_TYPES = new Set([
   'message_delta',
   'message',
@@ -41,6 +50,7 @@ const KNOWN_EVENT_TYPES = new Set([
   'memory_updated',
   'schedule_review',
   'heartbeat_status',
+  ...LIFECYCLE_EVENT_TYPES,
 ])
 const PUBLIC_EVENT_KEYS = new Set([
   'event_id',
@@ -159,6 +169,64 @@ const PUBLIC_PAYLOAD_KEYS = new Set([
   'time_of_day',
   'weekday',
 ])
+const PUBLIC_LIFECYCLE_PAYLOAD_KEYS = new Set([
+  'goal_id',
+  'plan_id',
+  'review_id',
+  'trace_id',
+  'skill_id',
+  'name',
+  'version',
+  'domain',
+  'user_text',
+  'target_platforms',
+  'target_objects',
+  'desired_outcome',
+  'success_criteria',
+  'status',
+  'steps',
+  'step_id',
+  'label',
+  'canonical_tool',
+  'evidence_requirements',
+  'required_inputs',
+  'approval_points',
+  'expected_outputs',
+  'fallback_paths',
+  'procedure_steps',
+  'kind',
+  'title',
+  'summary',
+  'items',
+  'item_id',
+  'purpose',
+  'source',
+  'safe_args_summary',
+  'evidence_refs',
+  'output_refs',
+  'review_refs',
+  'approval_id',
+  'risk_summary',
+  'outcome',
+  'findings',
+  'decisions',
+  'persona_notes',
+  'skill_trace',
+  'memory_writes',
+  'next_actions',
+  'reusable_workflow_candidates',
+  'principles_checked',
+  'can_claim_success',
+])
+const LIFECYCLE_NESTED_LIST_KEYS = new Set(['steps', 'items', 'skill_trace', 'memory_writes'])
+const LIFECYCLE_PRIVATE_KEYS = new Set([
+  'providerpayload',
+  'systemprompt',
+  'hiddenreasoning',
+  'chainofthought',
+  'input',
+  'output',
+])
 const PUBLIC_APPROVAL_PAYLOAD_KEYS = new Set([
   'approval_id',
   'id',
@@ -221,6 +289,7 @@ function isForbiddenPublicKey(key) {
   if (normalized.includes('apikey') || normalized.includes('credential')) return true
   if (normalized.includes('websocket') || normalized.includes('browserws') || normalized.includes('cdp')) return true
   if (normalized.includes('secret') || normalized.includes('nonce') || normalized.includes('path')) return true
+  if (normalized.includes('cookie')) return true
   if (normalized === 'token' || normalized.endsWith('token')) return true
   return false
 }
@@ -378,6 +447,45 @@ function pickPublicEvidence(value) {
   return result
 }
 
+function sanitizeLifecycleFreeform(value) {
+  const cloned = toCloneSafeValue(value, new WeakSet())
+
+  function scrub(item) {
+    if (Array.isArray(item)) return item.map(scrub)
+    if (!item || typeof item !== 'object') return item
+    const result = {}
+    for (const key of Object.keys(item)) {
+      const normalized = key.replace(/[^A-Za-z0-9]/g, '').toLowerCase()
+      if (isForbiddenPublicKey(key) || LIFECYCLE_PRIVATE_KEYS.has(normalized)) continue
+      result[key] = scrub(item[key])
+    }
+    return result
+  }
+
+  return scrub(cloned)
+}
+
+function sanitizeLifecyclePayload(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const result = {}
+  for (const key of Object.keys(value)) {
+    if (!PUBLIC_LIFECYCLE_PAYLOAD_KEYS.has(key) || isForbiddenPublicKey(key)) continue
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    if (!descriptor || !Object.prototype.hasOwnProperty.call(descriptor, 'value')) continue
+    if (LIFECYCLE_NESTED_LIST_KEYS.has(key)) {
+      if (!Array.isArray(descriptor.value)) continue
+      result[key] = descriptor.value
+        .slice(0, 100)
+        .filter(item => item && typeof item === 'object' && !Array.isArray(item))
+        .map(item => sanitizeLifecyclePayload(item))
+      continue
+    }
+    const next = sanitizeLifecycleFreeform(descriptor.value)
+    if (next !== undefined) result[key] = next
+  }
+  return result
+}
+
 function sanitizeResultFiles(value) {
   if (!Array.isArray(value)) return undefined
   const files = []
@@ -487,6 +595,9 @@ function normalizePayloadForRenderer(type, payload = {}) {
     const summary = sanitizeToolSummary(safePayload.summary)
     if (summary) picked.summary = summary
     return picked
+  }
+  if (LIFECYCLE_EVENT_TYPES.has(eventType)) {
+    return sanitizeLifecyclePayload(safePayload)
   }
   if (KNOWN_EVENT_TYPES.has(eventType)) {
     return pickPublicKeys(safePayload, PUBLIC_PAYLOAD_KEYS)

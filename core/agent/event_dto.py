@@ -13,9 +13,18 @@ LOCAL_PATH_VALUE_RE = re.compile(
 )
 WINDOWS_PATH_VALUE_RE = re.compile(r"(?<![\w])(?:[A-Za-z]:\\[^\s,;}\"']+)")
 SECRET_VALUE_RE = re.compile(
-    r"((?:token|api[_-]?key|authorization|password|secret)\s*[:=]\s*)([^\s,;}\"']+)",
+    r"((?:token|api[_-]?key|authorization|password|secret|cookie)\s*[:=]\s*)([^\s,;}\"']+)",
     re.IGNORECASE,
 )
+LIFECYCLE_EVENT_TYPES = {
+    "goal_identified",
+    "plan_created",
+    "skill_selected",
+    "reasoning_summary",
+    "toolchain_trace",
+    "evidence_chain",
+    "ops_review",
+}
 KNOWN_EVENT_TYPES = {
     "message_delta",
     "message",
@@ -52,6 +61,7 @@ KNOWN_EVENT_TYPES = {
     "memory_updated",
     "schedule_review",
     "heartbeat_status",
+    *LIFECYCLE_EVENT_TYPES,
 }
 PUBLIC_EVENT_KEYS = {
     "event_id",
@@ -169,6 +179,64 @@ PUBLIC_PAYLOAD_KEYS = {
     "time_of_day",
     "weekday",
 }
+PUBLIC_LIFECYCLE_PAYLOAD_KEYS = {
+    "goal_id",
+    "plan_id",
+    "review_id",
+    "trace_id",
+    "skill_id",
+    "name",
+    "version",
+    "domain",
+    "user_text",
+    "target_platforms",
+    "target_objects",
+    "desired_outcome",
+    "success_criteria",
+    "status",
+    "steps",
+    "step_id",
+    "label",
+    "canonical_tool",
+    "evidence_requirements",
+    "required_inputs",
+    "approval_points",
+    "expected_outputs",
+    "fallback_paths",
+    "procedure_steps",
+    "kind",
+    "title",
+    "summary",
+    "items",
+    "item_id",
+    "purpose",
+    "source",
+    "safe_args_summary",
+    "evidence_refs",
+    "output_refs",
+    "review_refs",
+    "approval_id",
+    "risk_summary",
+    "outcome",
+    "findings",
+    "decisions",
+    "persona_notes",
+    "skill_trace",
+    "memory_writes",
+    "next_actions",
+    "reusable_workflow_candidates",
+    "principles_checked",
+    "can_claim_success",
+}
+LIFECYCLE_NESTED_LIST_KEYS = {"steps", "items", "skill_trace", "memory_writes"}
+LIFECYCLE_PRIVATE_KEYS = {
+    "providerpayload",
+    "systemprompt",
+    "hiddenreasoning",
+    "chainofthought",
+    "input",
+    "output",
+}
 PUBLIC_RUN_FAILURE_PAYLOAD_KEYS = {
     "run_ref",
     "browser_binding_id",
@@ -240,6 +308,8 @@ def is_forbidden_public_key(key: str) -> bool:
     if "websocket" in normalized or "browserws" in normalized or "cdp" in normalized:
         return True
     if "secret" in normalized or "nonce" in normalized or "path" in normalized:
+        return True
+    if "cookie" in normalized:
         return True
     if normalized == "token" or normalized.endswith("token"):
         return True
@@ -490,6 +560,51 @@ def _pick_public_evidence(value: Any) -> dict | None:
     return result
 
 
+def _sanitize_lifecycle_freeform(value: Any):
+    cloned = _clone_safe(value)
+
+    def scrub(item):
+        if isinstance(item, list):
+            return [scrub(child) for child in item]
+        if not isinstance(item, dict):
+            return item
+        result = {}
+        for key, child in item.items():
+            safe_key = str(key or "")
+            if is_forbidden_public_key(safe_key) or _canonical_key(safe_key) in LIFECYCLE_PRIVATE_KEYS:
+                continue
+            result[safe_key] = scrub(child)
+        return result
+
+    return scrub(cloned)
+
+
+def _sanitize_lifecycle_payload(value: Any) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    result = {}
+    for key, child in value.items():
+        safe_key = str(key or "")
+        if safe_key not in PUBLIC_LIFECYCLE_PAYLOAD_KEYS or is_forbidden_public_key(safe_key):
+            continue
+        if safe_key in LIFECYCLE_NESTED_LIST_KEYS:
+            if not isinstance(child, list):
+                continue
+            result[safe_key] = [
+                _sanitize_lifecycle_payload(item)
+                for item in child[:100]
+                if isinstance(item, dict)
+            ]
+            continue
+        if safe_key == "safe_args_summary":
+            safe_value = _sanitize_lifecycle_freeform(child)
+        else:
+            safe_value = _sanitize_lifecycle_freeform(child)
+        if safe_value is not None:
+            result[safe_key] = safe_value
+    return result
+
+
 def _sanitize_top_hits(value: Any) -> list[dict] | None:
     if not isinstance(value, list):
         return None
@@ -613,6 +728,8 @@ def public_agent_event(event: dict) -> dict:
         if summary:
             picked["summary"] = summary
         result["payload"] = picked
+    elif event_type in LIFECYCLE_EVENT_TYPES:
+        result["payload"] = _sanitize_lifecycle_payload(payload)
     elif event_type in KNOWN_EVENT_TYPES:
         result["payload"] = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)
     else:

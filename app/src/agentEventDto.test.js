@@ -631,3 +631,24 @@ test('message delta events preserve public stream fields while dropping worker t
     },
   })
 })
+
+test('product lifecycle events use dedicated allowlists and redact nested trace data', () => {
+  const event = normalizeAgentEventForRenderer({
+    event_id: 'event-1', turn_id: 'turn-1', sequence: 1, type: 'toolchain_trace',
+    payload: {
+      trace_id: 'trace-1', goal_id: 'goal-1', kind: 'toolchain_trace',
+      title: '工具执行轨迹', summary: '读取 /Users/alice/.env token=private',
+      items: [{
+        item_id: 'call-1', canonical_tool: 'knowledge.search', status: 'completed',
+        safe_args_summary: { query: 'cookie=private' }, provider_payload: { hidden: true },
+      }],
+      system_prompt: 'hidden',
+    },
+  })
+  const rendered = JSON.stringify(event)
+  assert.equal(event.payload.trace_id, 'trace-1')
+  assert.equal(event.payload.items[0].canonical_tool, 'knowledge.search')
+  assert.equal(event.payload.items[0].safe_args_summary.query, 'cookie=[redacted]')
+  assert.match(rendered, /toolchain_trace/)
+  assert.doesNotMatch(rendered, /\/Users\/alice|private|provider_payload|system_prompt/)
+})
