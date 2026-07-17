@@ -33,3 +33,22 @@ Completed and committed locally.
 - `core/agent/shell_tools.py` is included because it now passes the gateway process generation into shell task creation.
 - No browser, Electron, L2, push, merge, or PR actions were run.
 - The two protected docs present before work were preserved and left untracked.
+
+## Review Fix: Empty Allowlist Fail-Closed
+
+- Commit SHA: `dd0717f191d880d55ebf62b98f7448d87ac60198`
+- Fix: raw shell execution and command hooks now reject `network_policy=allowlist` whether `allowed_hosts` is empty or nonempty, because no selected launcher enforces hostname allowlists.
+- Tests added:
+  - shell empty-host allowlist fails closed.
+  - command hook empty-host allowlist fails closed.
+  - command hook nonempty-host allowlist remains fail-closed.
+- Commands:
+  - `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_hooks_sandbox_recovery tests.test_agent_shell_tools -v`
+    - Passed: 24 tests.
+  - `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_hooks_sandbox_recovery tests.test_agent_shell_tools tests.test_agent_trust tests.test_agent_author_tools tests.test_agent_turn_lifecycle -v`
+    - Passed: 97 tests.
+  - `PYTHONPATH=. venv/bin/python -m py_compile core/agent/hooks.py core/agent/shell.py tests/test_agent_hooks_sandbox_recovery.py tests/test_agent_shell_tools.py`
+    - Passed.
+  - `git diff --check`
+    - Passed.
+- Concern: no hostname-enforcing shell launcher exists in this implementation, so all shell/command-hook allowlist profiles intentionally fail closed.
