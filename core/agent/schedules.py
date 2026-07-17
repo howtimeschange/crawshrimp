@@ -242,11 +242,7 @@ class ScheduleService:
         preview = self._load_preview(preview_id)
         existing = self.store.find_schedule_binding_by_preview(preview_id)
         if existing:
-            if existing["approval_id"] != str(approval_id or ""):
-                raise ScheduleCapabilityRejected("schedule preview was already approved with a different approval")
-            with self._data_root_context():
-                row = data_sink.get_task_schedule_detail(existing["schedule_uid"])
-            return {"schedule": _safe_schedule(row), "binding": _public_binding(existing), "idempotent": True}
+            raise ScheduleCapabilityRejected("schedule approval has already been consumed")
         capability = self._revalidate_preview(preview, mutation=True)
         payload = preview["payload"]
         params = self._params_for_preview(preview)
@@ -371,6 +367,26 @@ class ScheduleService:
             "expires_at": ticket["expires_at"],
             "preview_id": preview["preview_id"],
             "schedule_uid": preview["schedule_uid"],
+            "params_summary": preview["params_summary"],
+            "risk_summary": preview["payload"].get("risk_summary") if isinstance(preview["payload"].get("risk_summary"), dict) else {},
+        }
+
+    def issue_patch_approval(self, preview_id: str, schedule_uid: str, expires_in: int = 600) -> dict:
+        preview = self._load_preview(preview_id)
+        binding = self._revalidate_binding(schedule_uid)
+        if binding["capability_id"] != preview["capability_id"]:
+            raise ScheduleCapabilityRejected("preview capability does not match schedule binding")
+        self._revalidate_preview(preview, mutation=True)
+        invocation = self._approval_invocation(preview, canonical_tool="schedules.patch", schedule_uid=schedule_uid)
+        ticket = ApprovalService(self.store).issue(invocation, expires_in=expires_in, scope="allow_once")
+        return {
+            "approval_id": ticket["approval_id"],
+            "state": ticket["state"],
+            "scope": ticket["scope"],
+            "canonical_tool": ticket["canonical_tool"],
+            "expires_at": ticket["expires_at"],
+            "preview_id": preview["preview_id"],
+            "schedule_uid": str(schedule_uid or ""),
             "params_summary": preview["params_summary"],
             "risk_summary": preview["payload"].get("risk_summary") if isinstance(preview["payload"].get("risk_summary"), dict) else {},
         }
@@ -522,7 +538,7 @@ class ScheduleService:
             ticket = self.store.get_approval(approval_id)
         except KeyError as exc:
             raise ScheduleCapabilityRejected("schedule approval not found") from exc
-        if ticket.get("scope") != "allow_once" or ticket.get("state") != "approved":
+        if ticket.get("scope") != "allow_once" or ticket.get("decision") != "allow_once" or ticket.get("state") != "approved":
             raise ScheduleCapabilityRejected("schedule approval must be approved allow_once")
         invocation = self._approval_invocation(
             preview,

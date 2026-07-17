@@ -519,13 +519,14 @@ class AgentWorkerApiTests(unittest.TestCase):
                 {"preview_id": preview_id, "approval_id": approval_id},
                 "idem-schedule-confirm",
             ))
-            replayed = asyncio.run(service.execute_tool(
-                turn["turn_id"],
-                "call-schedule-confirm-replay",
-                "schedules_confirm",
-                {"preview_id": preview_id, "approval_id": approval_id},
-                "idem-schedule-confirm-replay",
-            ))
+            with self.assertRaisesRegex(Exception, "already been consumed"):
+                asyncio.run(service.execute_tool(
+                    turn["turn_id"],
+                    "call-schedule-confirm-replay",
+                    "schedules_confirm",
+                    {"preview_id": preview_id, "approval_id": approval_id},
+                    "idem-schedule-confirm-replay",
+                ))
 
             with patch("core.runtime_paths.data_root", return_value=self.root):
                 data_sink.init_db()
@@ -533,8 +534,115 @@ class AgentWorkerApiTests(unittest.TestCase):
                 schedule_count = len(data_sink.list_task_schedules())
             self.assertEqual(detail["params"]["destination"], "workspace_export")
             self.assertEqual(store.get_approval(approval_id)["state"], "consumed")
-            self.assertEqual(replayed["output"]["schedule"]["schedule_uid"], confirmed["output"]["schedule"]["schedule_uid"])
             self.assertEqual(schedule_count, 1)
+        finally:
+            service.close()
+
+    def test_schedule_patch_confirmed_issues_patch_approval_and_uses_it(self):
+        store = AgentStore(self.root / "agent-runtime-schedule-patch-confirm.db")
+        service = AgentService(store, data_root=self.root, resolver=deterministic_provider_resolver, development_zone=True)
+        try:
+            session = service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+            store.upsert_trust_profile(session["session_id"], default_trust_profile("developer_workspace", self.root))
+            turn = service.create_turn(session["session_id"], "以后每天 9 点导出这个页面", "auto", session["model_ref"])
+            store.replace_capability_catalog([
+                {
+                    "capability_id": "script:semir-cloud-drive/batch_image_download",
+                    "source": "adapter_task",
+                    "adapter_id": "semir-cloud-drive",
+                    "task_id": "batch_image_download",
+                    "title": "Semir cloud drive export",
+                    "platform": "semir",
+                    "domains": ["export"],
+                    "actions": ["export", "read"],
+                    "input_schema": {"type": "object", "properties": {"style_code": {"type": "string"}}},
+                    "output_schema": {},
+                    "browser_required": False,
+                    "risk_profile": {"effect": "read", "egress": "business_summary"},
+                    "prerequisites": [],
+                    "profile_hash": "profile-1",
+                    "node_hash": "node-1",
+                    "execution_fingerprint": "exec-1",
+                    "available": True,
+                    "reliability_score": 0.9,
+                }
+            ])
+            create_preview = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-schedule-preview-create",
+                "schedules_preview",
+                {
+                    "goal_id": f"goal:{turn['turn_id']}",
+                    "plan_id": f"plan:{turn['turn_id']}",
+                    "capability_id": "script:semir-cloud-drive/batch_image_download",
+                    "title": "每日导出页面",
+                    "frequency": "daily",
+                    "time_of_day": "09:00",
+                    "params": {"style_code": "208326102205", "destination": "workspace_export"},
+                    "notify_channel": "none",
+                },
+                "idem-schedule-preview-create",
+            ))
+            create_approval_id = create_preview["output"]["approval_id"]
+            asyncio.run(service.decide_approval(create_approval_id, "allow_once"))
+            confirmed = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-schedule-confirm-create",
+                "schedules_confirm",
+                {"preview_id": create_preview["output"]["preview_id"], "approval_id": create_approval_id},
+                "idem-schedule-confirm-create",
+            ))
+            schedule_uid = confirmed["output"]["schedule"]["schedule_uid"]
+
+            patch_preview = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-schedule-preview-patch",
+                "schedules_preview",
+                {
+                    "goal_id": f"goal:{turn['turn_id']}",
+                    "plan_id": f"plan:{turn['turn_id']}",
+                    "capability_id": "script:semir-cloud-drive/batch_image_download",
+                    "title": "每日导出页面",
+                    "frequency": "daily",
+                    "time_of_day": "10:30",
+                    "params": {"style_code": "208326102205", "destination": "second_export"},
+                    "notify_channel": "none",
+                },
+                "idem-schedule-preview-patch",
+            ))
+            patch_request = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-schedule-patch-request",
+                "schedules_patch_confirmed",
+                {"preview_id": patch_preview["output"]["preview_id"], "schedule_uid": schedule_uid},
+                "idem-schedule-patch-request",
+            ))
+            patch_approval_id = patch_request["output"]["approval_id"]
+            patch_ticket = store.get_approval(patch_approval_id)
+
+            self.assertEqual(patch_ticket["canonical_tool"], "schedules.patch")
+            self.assertEqual(patch_ticket["scope"], "allow_once")
+            self.assertEqual(patch_request["output"]["schedule_uid"], schedule_uid)
+
+            asyncio.run(service.decide_approval(patch_approval_id, "allow_once"))
+            patched = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-schedule-patch-confirm",
+                "schedules_patch_confirmed",
+                {
+                    "preview_id": patch_preview["output"]["preview_id"],
+                    "schedule_uid": schedule_uid,
+                    "approval_id": patch_approval_id,
+                },
+                "idem-schedule-patch-confirm",
+            ))
+
+            with patch("core.runtime_paths.data_root", return_value=self.root):
+                data_sink.init_db()
+                detail = data_sink.get_task_schedule_detail(schedule_uid)
+            self.assertEqual(patched["output"]["schedule"]["time_of_day"], "10:30")
+            self.assertEqual(detail["params"]["destination"], "second_export")
+            self.assertEqual(store.get_schedule_binding(schedule_uid)["approval_id"], patch_approval_id)
         finally:
             service.close()
 

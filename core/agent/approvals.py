@@ -93,7 +93,7 @@ class ApprovalService:
             if not expired and normalized == "allow_session" and ticket["risk_effect_level"] == "irreversible":
                 raise ValueError("irreversible approvals can only be allowed once")
             if not expired:
-                updated = self.store.update_approval_state(approval_id, state, conn=conn)
+                updated = self.store.update_approval_state(approval_id, state, conn=conn, decision=normalized)
                 if normalized == "allow_session":
                     self.store.create_approval_grant(updated, conn=conn)
         if expired:

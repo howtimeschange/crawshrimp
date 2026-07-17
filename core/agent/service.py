@@ -1705,12 +1705,41 @@ class AgentService:
                 )
                 event_type = "schedule_summary"
             elif canonical == "schedules.patch_confirmed":
-                output = schedule_service.patch_from_approved_preview(
-                    args.get("preview_id", ""),
-                    args.get("approval_id", ""),
-                    args.get("schedule_uid", ""),
-                )
-                event_type = "schedule_summary"
+                approval_id = str(args.get("approval_id") or "")
+                if not approval_id:
+                    approval = schedule_service.issue_patch_approval(args.get("preview_id", ""), args.get("schedule_uid", ""))
+                    output = {
+                        "type": "schedule_patch_approval",
+                        "requires_confirmation": True,
+                        "approval_id": approval["approval_id"],
+                        "approval": approval,
+                        "preview_id": approval["preview_id"],
+                        "schedule_uid": approval["schedule_uid"],
+                        "params_summary": approval.get("params_summary") if isinstance(approval.get("params_summary"), dict) else {},
+                        "risk_summary": approval.get("risk_summary") if isinstance(approval.get("risk_summary"), dict) else {},
+                    }
+                    self.store.append_event(turn_id, "approval_required", {
+                        "approval_id": approval["approval_id"],
+                        "tool_call_id": tool_call_id,
+                        "tool_name": "schedules.patch",
+                        "canonical_tool": "schedules.patch",
+                        "scope": "allow_once",
+                        "state": "pending",
+                        "summary": "批准后将更新这个定时任务",
+                        "preview_id": approval["preview_id"],
+                        "schedule_uid": approval["schedule_uid"],
+                        "params_summary": output["params_summary"],
+                        "risk_summary": output["risk_summary"],
+                        "expires_at": approval["expires_at"],
+                    })
+                    event_type = "schedule_preview"
+                else:
+                    output = schedule_service.patch_from_approved_preview(
+                        args.get("preview_id", ""),
+                        approval_id,
+                        args.get("schedule_uid", ""),
+                    )
+                    event_type = "schedule_summary"
             elif canonical == "schedules.enable":
                 output = schedule_service.enable(args.get("schedule_uid", ""), approval_id=args.get("approval_id", ""))
                 event_type = "schedule_summary"
@@ -3198,6 +3227,14 @@ class AgentService:
         intent = self.store.get_prepared_intent_by_approval(approval_id)
         if intent is None:
             ticket = self.store.get_approval(approval_id)
+            if ticket["canonical_tool"] in {"schedules.create", "schedules.patch"}:
+                if normalized == "reject":
+                    rejected = ApprovalService(self.store).decide(approval_id, normalized)
+                    return self._public_approval_decision_payload(rejected, normalized)
+                if normalized != "allow_once":
+                    raise ValueError("schedule approvals can only be allowed once")
+                decided = ApprovalService(self.store).decide(approval_id, normalized)
+                return self._public_approval_decision_payload(decided, normalized)
             if ticket["canonical_tool"] != "author.install_adapter":
                 decided = ApprovalService(self.store).decide(approval_id, normalized)
                 return self._public_approval_decision_payload(decided, normalized)
@@ -3266,7 +3303,7 @@ class AgentService:
                     turn_mode = ""
                 if normalized == "allow_session" and not allows_session_grant(turn_mode):
                     raise ValueError("session grants are only available under auto approval preference")
-                approved = self.store.update_approval_state(approval_id, "approved", conn=conn)
+                approved = self.store.update_approval_state(approval_id, "approved", conn=conn, decision=normalized)
                 if normalized == "allow_session":
                     self.store.create_approval_grant(
                         approved,

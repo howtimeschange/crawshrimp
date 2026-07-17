@@ -257,6 +257,7 @@ class AgentStore:
                     risk_egress_level TEXT NOT NULL,
                     scope TEXT NOT NULL,
                     state TEXT NOT NULL,
+                    decision TEXT NOT NULL DEFAULT 'pending',
                     expires_at TEXT NOT NULL,
                     nonce TEXT NOT NULL,
                     browser_generation TEXT,
@@ -670,6 +671,7 @@ class AgentStore:
             self._ensure_column(conn, "agent_approvals", "target_generation", "INTEGER")
             self._ensure_column(conn, "agent_approvals", "task_execution_fingerprint", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_approvals", "evidence_hash", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_approvals", "decision", "TEXT NOT NULL DEFAULT 'pending'")
             self._ensure_column(conn, "agent_permissions", "consumed_at", "TEXT")
             self._ensure_column(conn, "agent_workspace_checkpoints", "snapshot_version", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "agent_workspace_checkpoints", "rollback_status", "TEXT NOT NULL DEFAULT 'unavailable'")
@@ -3538,10 +3540,10 @@ class AgentStore:
                     approval_id, session_id, turn_id, tool_call_id, tool_name,
                     canonical_tool, schema_version, args_hash, artifact_hash,
                     risk_effect_level, risk_egress_level, scope, state,
-                    expires_at, nonce, browser_generation, browser_binding_id,
+                    decision, expires_at, nonce, browser_generation, browser_binding_id,
                     runtime_generation, target_generation, task_execution_fingerprint, evidence_hash, consumed_at,
                     created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     approval_id,
@@ -3557,6 +3559,7 @@ class AgentStore:
                     ticket["risk_egress_level"],
                     ticket["scope"],
                     ticket["state"],
+                    ticket.get("decision") or "pending",
                     ticket["expires_at"],
                     ticket["nonce"],
                     ticket.get("browser_generation"),
@@ -4049,7 +4052,13 @@ class AgentStore:
             if owned:
                 conn.close()
 
-    def update_approval_state(self, approval_id: str, state: str, conn: sqlite3.Connection | None = None) -> dict:
+    def update_approval_state(
+        self,
+        approval_id: str,
+        state: str,
+        conn: sqlite3.Connection | None = None,
+        decision: str | None = None,
+    ) -> dict:
         owned = conn is None
         conn = conn or self._connect()
         now = _now_iso()
@@ -4057,10 +4066,10 @@ class AgentStore:
             cursor = conn.execute(
                 """
                 UPDATE agent_approvals
-                SET state=?, updated_at=?
+                SET state=?, decision=COALESCE(?, decision), updated_at=?
                 WHERE approval_id=? AND state='pending'
                 """,
-                (state, now, approval_id),
+                (state, decision, now, approval_id),
             )
             if cursor.rowcount == 0:
                 existing = conn.execute(
@@ -4530,6 +4539,7 @@ class AgentStore:
             "risk_egress_level": row["risk_egress_level"],
             "scope": row["scope"],
             "state": row["state"],
+            "decision": row["decision"] if "decision" in row.keys() else "pending",
             "expires_at": row["expires_at"],
             "nonce": row["nonce"],
             "browser_generation": row["browser_generation"],

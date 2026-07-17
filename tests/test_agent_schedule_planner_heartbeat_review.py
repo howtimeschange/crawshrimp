@@ -255,14 +255,15 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
         self.assertEqual(binding["approval_id"], approval_id)
         self.assertNotIn("output_dir", binding["params_summary"])
 
-    def test_repeated_create_for_same_preview_and_approval_is_idempotent(self):
+    def test_repeated_create_for_same_preview_and_approval_is_rejected(self):
         preview = self.preview()
         approval_id = self.approve_preview(preview)
 
         first = self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
-        second = self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
+        with self.assertRaises(ScheduleCapabilityRejected):
+            self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
 
-        self.assertEqual(first["schedule"]["schedule_uid"], second["schedule"]["schedule_uid"])
+        self.assertEqual(first["schedule"]["schedule_uid"], preview["schedule_uid"])
         self.assertEqual(len(data_sink.list_task_schedules()), 1)
 
     def test_fresh_schedule_service_confirms_persisted_preview_params(self):
@@ -340,6 +341,32 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
         ticket = self.store.get_approval(approval_id)
         self.assertEqual(ticket["state"], "consumed")
 
+    def test_schedule_create_approval_rejects_session_decision_and_replay(self):
+        preview = self.preview()
+        approval = self.schedules.issue_create_approval(preview["preview_id"])
+
+        service = self.schedules
+        agent_service = None
+        try:
+            from core.agent.service import AgentService
+
+            agent_service = AgentService(self.store, data_root=self.root)
+            with self.assertRaises(ValueError):
+                asyncio.run(agent_service.decide_approval(approval["approval_id"], "allow_session"))
+            with self.assertRaises(ScheduleCapabilityRejected):
+                service.create_from_approved_preview(preview["preview_id"], approval["approval_id"])
+
+            asyncio.run(agent_service.decide_approval(approval["approval_id"], "allow_once"))
+            created = service.create_from_approved_preview(preview["preview_id"], approval["approval_id"])
+
+            self.assertEqual(created["schedule"]["schedule_uid"], preview["schedule_uid"])
+            self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "consumed")
+            with self.assertRaises(ScheduleCapabilityRejected):
+                service.create_from_approved_preview(preview["preview_id"], approval["approval_id"])
+        finally:
+            if agent_service is not None:
+                agent_service.close()
+
     def test_expired_or_replayed_schedule_approval_is_rejected(self):
         preview = self.preview()
         expired = ApprovalService(self.store).issue(
@@ -401,6 +428,22 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
         self.assertEqual(patched["schedule"]["time_of_day"], "10:30")
         self.assertEqual(binding["preview_id"], changed["preview_id"])
         self.assertEqual(binding["approval_id"], patch_approval)
+        self.assertEqual(data_sink.get_task_schedule_detail(schedule_uid)["params"]["destination"], "second_export")
+
+    def test_issue_patch_approval_binds_existing_schedule_uid_and_changed_preview(self):
+        preview = self.preview()
+        approval_id = self.approve_preview(preview)
+        created = self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
+        schedule_uid = created["schedule"]["schedule_uid"]
+        changed = self.preview(time_of_day="10:30", params={"style_code": "208326102205", "destination": "second_export"})
+
+        approval = self.schedules.issue_patch_approval(changed["preview_id"], schedule_uid)
+        ApprovalService(self.store).decide(approval["approval_id"], "allow_once")
+        patched = self.schedules.patch_from_approved_preview(changed["preview_id"], approval["approval_id"], schedule_uid)
+
+        self.assertEqual(approval["canonical_tool"], "schedules.patch")
+        self.assertEqual(approval["schedule_uid"], schedule_uid)
+        self.assertEqual(patched["schedule"]["time_of_day"], "10:30")
         self.assertEqual(data_sink.get_task_schedule_detail(schedule_uid)["params"]["destination"], "second_export")
 
     def test_mutation_fails_closed_when_capability_refresh_is_unavailable(self):
