@@ -265,6 +265,17 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
         self.assertEqual(first["schedule"]["schedule_uid"], second["schedule"]["schedule_uid"])
         self.assertEqual(len(data_sink.list_task_schedules()), 1)
 
+    def test_fresh_schedule_service_confirms_persisted_preview_params(self):
+        preview = self.preview()
+        approval_id = self.approve_preview(preview)
+        fresh = ScheduleService(self.store, data_root=self.root)
+
+        created = fresh.create_from_approved_preview(preview["preview_id"], approval_id)
+        detail = data_sink.get_task_schedule_detail(created["schedule"]["schedule_uid"])
+
+        self.assertEqual(detail["params"]["style_code"], "208326102205")
+        self.assertEqual(detail["params"]["destination"], "workspace_export")
+
     def test_patch_enable_disable_revalidate_binding_hashes_before_mutating(self):
         preview = self.preview()
         approval_id = self.approve_preview(preview)
@@ -366,7 +377,6 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
         preview = self.preview()
         approval_id = self.approve_preview(preview)
         schedules = ScheduleService(self.store, data_root=self.root, schedule_run_callback=lambda uid: None)
-        schedules._preview_params = dict(self.schedules._preview_params)
 
         with patch.object(sched_module, "register_task_schedule", side_effect=RuntimeError("register boom")):
             with self.assertRaises(RuntimeError):

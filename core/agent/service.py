@@ -598,8 +598,6 @@ class AgentService:
             "workspace.write_file",
             "workspace.rollback",
             "schedules.create",
-            "schedules.confirm",
-            "schedules.patch_confirmed",
             "schedules.enable",
             "schedules.disable",
             "schedules.run_now",
@@ -630,8 +628,6 @@ class AgentService:
                     or canonical
                     in {
                         "schedules.create",
-                        "schedules.confirm",
-                        "schedules.patch_confirmed",
                         "schedules.enable",
                         "schedules.disable",
                         "schedules.run_now",
@@ -644,8 +640,6 @@ class AgentService:
         request = self.store.get_permission_request(permission_id)
         if request["tool_name"] in {
             "schedules.create",
-            "schedules.confirm",
-            "schedules.patch_confirmed",
             "schedules.enable",
             "schedules.disable",
             "schedules.run_now",
@@ -1687,6 +1681,22 @@ class AgentService:
                     notify_channel=args.get("notify_channel", "none"),
                     heartbeat_policy=args.get("heartbeat_policy") if isinstance(args.get("heartbeat_policy"), dict) else {},
                 )
+                approval = schedule_service.issue_create_approval(output["preview_id"])
+                output = {**output, "approval_id": approval["approval_id"], "approval": approval}
+                self.store.append_event(turn_id, "approval_required", {
+                    "approval_id": approval["approval_id"],
+                    "tool_call_id": tool_call_id,
+                    "tool_name": "schedules.create",
+                    "canonical_tool": "schedules.create",
+                    "scope": "allow_once",
+                    "state": "pending",
+                    "summary": "批准后将创建这个定时任务",
+                    "preview_id": output["preview_id"],
+                    "schedule_uid": output["schedule_uid"],
+                    "params_summary": output.get("params_summary") if isinstance(output.get("params_summary"), dict) else {},
+                    "risk_summary": output.get("risk_summary") if isinstance(output.get("risk_summary"), dict) else {},
+                    "expires_at": approval["expires_at"],
+                })
                 event_type = "schedule_preview"
             elif canonical == "schedules.confirm":
                 output = schedule_service.create_from_approved_preview(

@@ -215,7 +215,7 @@ class ScheduleService:
                 "schedule_uid": schedule_uid,
                 "capability_id": normalized["capability_id"],
                 "payload": payload,
-                "params": {},
+                "params": safe_params,
                 "params_summary": _params_summary(safe_params),
             }
         )
@@ -359,6 +359,22 @@ class ScheduleService:
             "requires_confirmation": True,
         }
 
+    def issue_create_approval(self, preview_id: str, expires_in: int = 600) -> dict:
+        preview = self._load_preview(preview_id)
+        invocation = self._approval_invocation(preview, canonical_tool="schedules.create")
+        ticket = ApprovalService(self.store).issue(invocation, expires_in=expires_in, scope="allow_once")
+        return {
+            "approval_id": ticket["approval_id"],
+            "state": ticket["state"],
+            "scope": ticket["scope"],
+            "canonical_tool": ticket["canonical_tool"],
+            "expires_at": ticket["expires_at"],
+            "preview_id": preview["preview_id"],
+            "schedule_uid": preview["schedule_uid"],
+            "params_summary": preview["params_summary"],
+            "risk_summary": preview["payload"].get("risk_summary") if isinstance(preview["payload"].get("risk_summary"), dict) else {},
+        }
+
     def _load_preview(self, preview_id: str) -> dict:
         preview = self.store.get_schedule_preview(preview_id)
         if not preview:
@@ -426,6 +442,8 @@ class ScheduleService:
 
     def _params_for_preview(self, preview: dict) -> dict:
         params = self._preview_params.get(preview["preview_id"])
+        if params is None and isinstance(preview.get("params"), dict) and preview["params"]:
+            params = preview["params"]
         if params is None:
             raise ScheduleCapabilityRejected("approved schedule preview params are no longer available")
         return dict(params)

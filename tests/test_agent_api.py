@@ -9,6 +9,8 @@ import warnings
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from core import data_sink
+
 warnings.filterwarnings(
     "ignore",
     message=r".*builtin type SwigPy(?:Packed|Object|Iterator) has no __module__ attribute.*",
@@ -16,6 +18,7 @@ warnings.filterwarnings(
 )
 
 from core.agent.models import ModelRef
+from core.agent.approvals import ApprovalService
 from core.agent.event_dto import public_agent_event
 from core.agent.providers import ProviderDisabledError
 from core.agent.service import AgentService
@@ -448,6 +451,90 @@ class AgentWorkerApiTests(unittest.TestCase):
             service.decide_permission(permission_id, "allow_once")
             created = asyncio.run(service.execute_tool(turn["turn_id"], "call-schedule-create", "schedules_create", args, "idem-schedule-once"))
             self.assertEqual(created["status"], "completed")
+        finally:
+            service.close()
+
+    def test_schedule_preview_issues_approval_and_confirm_dispatch_uses_it(self):
+        store = AgentStore(self.root / "agent-runtime-schedule-preview-confirm.db")
+        service = AgentService(store, data_root=self.root, resolver=deterministic_provider_resolver, development_zone=True)
+        try:
+            session = service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+            store.upsert_trust_profile(session["session_id"], default_trust_profile("developer_workspace", self.root))
+            turn = service.create_turn(session["session_id"], "以后每天 9 点导出这个页面", "auto", session["model_ref"])
+            store.replace_capability_catalog([
+                {
+                    "capability_id": "script:semir-cloud-drive/batch_image_download",
+                    "source": "adapter_task",
+                    "adapter_id": "semir-cloud-drive",
+                    "task_id": "batch_image_download",
+                    "title": "Semir cloud drive export",
+                    "platform": "semir",
+                    "domains": ["export"],
+                    "actions": ["export", "read"],
+                    "input_schema": {"type": "object", "properties": {"style_code": {"type": "string"}}},
+                    "output_schema": {},
+                    "browser_required": False,
+                    "risk_profile": {"effect": "read", "egress": "business_summary"},
+                    "prerequisites": [],
+                    "profile_hash": "profile-1",
+                    "node_hash": "node-1",
+                    "execution_fingerprint": "exec-1",
+                    "available": True,
+                    "reliability_score": 0.9,
+                }
+            ])
+            preview = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-schedule-preview",
+                "schedules_preview",
+                {
+                    "goal_id": f"goal:{turn['turn_id']}",
+                    "plan_id": f"plan:{turn['turn_id']}",
+                    "capability_id": "script:semir-cloud-drive/batch_image_download",
+                    "title": "每日导出页面",
+                    "frequency": "daily",
+                    "time_of_day": "09:00",
+                    "params": {"style_code": "208326102205", "destination": "workspace_export"},
+                    "notify_channel": "none",
+                },
+                "idem-schedule-preview",
+            ))
+            approval_id = preview["output"]["approval_id"]
+            preview_id = preview["output"]["preview_id"]
+            approval_event = next(event for event in store.list_events(turn["turn_id"], 0) if event["type"] == "approval_required")
+            public_approval = public_agent_event(approval_event)
+            serialized_approval = json.dumps(public_approval, ensure_ascii=False)
+
+            self.assertEqual(store.get_approval(approval_id)["scope"], "allow_once")
+            self.assertEqual(public_approval["payload"]["approval_id"], approval_id)
+            self.assertNotIn("params_hash", serialized_approval)
+            self.assertNotIn("execution_fingerprint", serialized_approval)
+            self.assertNotIn("\"params\"", serialized_approval)
+
+            ApprovalService(store).decide(approval_id, "allow_once")
+            confirmed = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-schedule-confirm",
+                "schedules_confirm",
+                {"preview_id": preview_id, "approval_id": approval_id},
+                "idem-schedule-confirm",
+            ))
+            replayed = asyncio.run(service.execute_tool(
+                turn["turn_id"],
+                "call-schedule-confirm-replay",
+                "schedules_confirm",
+                {"preview_id": preview_id, "approval_id": approval_id},
+                "idem-schedule-confirm-replay",
+            ))
+
+            with patch("core.runtime_paths.data_root", return_value=self.root):
+                data_sink.init_db()
+                detail = data_sink.get_task_schedule_detail(confirmed["output"]["schedule"]["schedule_uid"])
+                schedule_count = len(data_sink.list_task_schedules())
+            self.assertEqual(detail["params"]["destination"], "workspace_export")
+            self.assertEqual(store.get_approval(approval_id)["state"], "consumed")
+            self.assertEqual(replayed["output"]["schedule"]["schedule_uid"], confirmed["output"]["schedule"]["schedule_uid"])
+            self.assertEqual(schedule_count, 1)
         finally:
             service.close()
 

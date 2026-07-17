@@ -310,6 +310,10 @@ PUBLIC_APPROVAL_PAYLOAD_KEYS = {
     "version",
     "files",
     "content_hash",
+    "preview_id",
+    "schedule_uid",
+    "params_summary",
+    "risk_summary",
 }
 PUBLIC_EVIDENCE_KEYS = {
     "mime",
