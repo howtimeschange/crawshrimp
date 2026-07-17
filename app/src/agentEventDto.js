@@ -10,6 +10,7 @@ const LIFECYCLE_EVENT_TYPES = new Set([
   'plan_created',
   'skill_selected',
   'reasoning_summary',
+  'capability_match_summary',
   'toolchain_trace',
   'evidence_chain',
   'ops_review',
@@ -486,6 +487,77 @@ function sanitizeLifecyclePayload(value) {
   return result
 }
 
+function sanitizeCapabilityMatches(value) {
+  if (!Array.isArray(value)) return undefined
+  const allowed = new Set([
+    'capability_id',
+    'label',
+    'reason',
+    'confidence',
+    'matched_platforms',
+    'matched_actions',
+    'matched_objects',
+    'matched_outputs',
+    'risk_summary',
+    'requires_approval',
+  ])
+  const matches = []
+  for (const item of value.slice(0, 8)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const picked = {}
+    for (const key of Object.keys(item)) {
+      if (!allowed.has(key) || isForbiddenPublicKey(key)) continue
+      const descriptor = Object.getOwnPropertyDescriptor(item, key)
+      if (!descriptor || !Object.prototype.hasOwnProperty.call(descriptor, 'value')) continue
+      const next = sanitizeLifecycleFreeform(descriptor.value)
+      if (next !== undefined) picked[key] = next
+    }
+    if (picked.capability_id) matches.push(picked)
+  }
+  return matches.length ? matches : undefined
+}
+
+function sanitizeCapabilityMatchSummary(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const allowed = new Set([
+    'trace_id',
+    'session_id',
+    'turn_id',
+    'goal_id',
+    'kind',
+    'title',
+    'summary',
+    'fit',
+    'confidence',
+    'catalog_revision',
+    'missing_capabilities',
+    'requires_approval',
+    'items',
+  ])
+  const result = {}
+  for (const key of Object.keys(value)) {
+    if (key === 'matches') {
+      const matches = sanitizeCapabilityMatches(value[key])
+      if (matches) result.matches = matches
+      continue
+    }
+    if (!allowed.has(key) || isForbiddenPublicKey(key)) continue
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    if (!descriptor || !Object.prototype.hasOwnProperty.call(descriptor, 'value')) continue
+    if (key === 'items') {
+      if (!Array.isArray(descriptor.value)) continue
+      result.items = descriptor.value
+        .slice(0, 100)
+        .filter(item => item && typeof item === 'object' && !Array.isArray(item))
+        .map(item => sanitizeLifecyclePayload(item))
+      continue
+    }
+    const next = sanitizeLifecycleFreeform(descriptor.value)
+    if (next !== undefined) result[key] = next
+  }
+  return result
+}
+
 function sanitizeResultFiles(value) {
   if (!Array.isArray(value)) return undefined
   const files = []
@@ -595,6 +667,9 @@ function normalizePayloadForRenderer(type, payload = {}) {
     const summary = sanitizeToolSummary(safePayload.summary)
     if (summary) picked.summary = summary
     return picked
+  }
+  if (eventType === 'capability_match_summary') {
+    return sanitizeCapabilityMatchSummary(safePayload)
   }
   if (LIFECYCLE_EVENT_TYPES.has(eventType)) {
     return sanitizeLifecyclePayload(safePayload)

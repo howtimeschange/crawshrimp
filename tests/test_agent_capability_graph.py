@@ -8,8 +8,10 @@ from core import adapter_loader
 from core.agent.capability_graph import CapabilityGraph
 from core.agent.capabilities.script_profiles import build_script_capability_profile, profile_hash
 from core.agent.capabilities.scripts import build_task_execution_snapshot
+from core.agent.service import AgentService
 from core.agent.store import AgentStore
 from core.agent.tool_harness import harness_for_tool
+from core.agent.models import ModelRef
 from core.models import AdapterManifest, TaskDefinition
 
 
@@ -38,6 +40,7 @@ class AgentCapabilityGraphTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.store = AgentStore(Path(self.temp_dir.name) / "agent-runtime.db")
+        self.service = AgentService(self.store, data_root=Path(self.temp_dir.name))
 
     def tearDown(self):
         self.store.close()
@@ -205,6 +208,96 @@ class AgentCapabilityGraphTests(unittest.TestCase):
         self.store = reopened
 
         self.assertEqual(expected, CapabilityGraph(reopened).list_nodes(limit=len(expected)))
+
+    def test_match_uses_platform_action_object_output_then_reliability(self):
+        adapter = AdapterManifest(
+            id="semir-cloud-drive",
+            name="森马云盘",
+            version="1.0.0",
+            entry_url="https://semir.example.test/",
+            tasks=[
+                TaskDefinition(
+                    id="batch_image_download",
+                    name="批量下载商品图",
+                    description="按款号搜索并下载商品图片文件夹",
+                    script="download.js",
+                    browser_workspace=True,
+                    risk={"effect_level": "local_write", "egress_level": "business_detail"},
+                )
+            ],
+        )
+        graph = CapabilityGraph(self.store, adapters=[adapter], tool_specs=[])
+        graph.refresh()
+
+        match = graph.match({
+            "target_platforms": ["森马云盘"],
+            "target_objects": ["image_folder"],
+            "desired_outcome": "下载款号 208326102205 的模拍原图",
+            "success_criteria": ["输出图片文件夹"],
+        })
+
+        self.assertEqual(match["fit"], "fully_satisfies")
+        self.assertGreater(match["confidence"], 0)
+        self.assertEqual(match["matches"][0]["capability_id"], "script:semir-cloud-drive/batch_image_download")
+        self.assertEqual(match["matches"][0]["label"], "批量下载商品图")
+        self.assertIn("download", match["matches"][0]["matched_actions"])
+        self.assertEqual(match["matches"][0]["risk_summary"]["level"], "L2")
+        self.assertFalse(match["requires_approval"])
+        self.assertEqual(match["missing_capabilities"], [])
+
+    def test_match_never_lets_keyword_score_override_platform_mismatch(self):
+        graph = CapabilityGraph(self.store, adapters=[_adapter_with_tasks("alpha")], tool_specs=[])
+        graph.refresh()
+
+        match = graph.match({
+            "target_platforms": ["temu"],
+            "target_objects": ["product"],
+            "desired_outcome": "导出 Temu 商品数据，alpha 关键词很多也不能越过平台不匹配",
+            "success_criteria": ["导出表格"],
+        })
+
+        self.assertEqual(match["fit"], "no_match")
+        self.assertEqual(match["matches"], [])
+        self.assertIn("temu", match["missing_capabilities"])
+
+    def test_match_is_persisted_as_public_gateway_summary(self):
+        turn = self.service.create_turn(
+            self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))["session_id"],
+            "这个页面以后要能自动导出",
+            "auto",
+            ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"),
+        )
+
+        event = self.service.ensure_capability_match(turn["turn_id"])
+        second = self.service.ensure_capability_match(turn["turn_id"])
+        rendered = json.dumps(event["payload"], ensure_ascii=False)
+
+        self.assertEqual(event["event_id"], second["event_id"])
+        self.assertEqual(event["type"], "capability_match_summary")
+        self.assertEqual(event["payload"]["kind"], "capability_match_summary")
+        self.assertEqual(event["payload"]["trace_id"], f"trace:capability:{turn['turn_id']}")
+        self.assertIn(event["payload"]["fit"], {"fully_satisfies", "partially_satisfies", "no_match"})
+        self.assertNotIn("target_id", rendered)
+        self.assertNotIn("input_schema", rendered)
+        self.assertNotIn("prerequisites", rendered)
+        self.assertNotIn("execution_fingerprint", rendered)
+        self.assertNotIn("node_hash", rendered)
+
+    def test_worker_cannot_forge_capability_match_summary(self):
+        turn = self.service.create_turn(
+            self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))["session_id"],
+            "导出 Temu 数据",
+            "auto",
+            ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"),
+        )
+        token = self.service.issue_worker_token(turn["turn_id"], "test-worker")["token"]
+
+        with self.assertRaises(PermissionError):
+            self.service.append_worker_event(turn["turn_id"], token, {
+                "event_id": "forged-capability-match",
+                "type": "capability_match_summary",
+                "payload": {"kind": "capability_match_summary", "target_id": "private-target"},
+            })
 
 
 if __name__ == "__main__":

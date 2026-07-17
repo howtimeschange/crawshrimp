@@ -209,6 +209,32 @@ function pickPreferredSearchHit(result, messages) {
   return scored[0]?.hit || hits[0]
 }
 
+function normalizeGatewayCapabilityMatch(value) {
+  if (!value || typeof value !== 'object') return null
+  const matches = Array.isArray(value.matches) ? value.matches : []
+  const first = matches.find(item => item && typeof item === 'object' && item.capability_id)
+  const capabilityId = String(value.capability_id || first?.capability_id || '')
+  const fit = String(value.fit || (capabilityId ? 'fully_satisfies' : 'no_match'))
+  return {
+    fit,
+    capability_id: fit === 'no_match' ? '' : capabilityId,
+    confidence: Math.max(0, Math.min(0.99, Number(value.confidence ?? first?.confidence ?? 0) || 0)),
+    matched_atoms: {},
+    missing_inputs: [],
+    missing_capabilities: Array.isArray(value.missing_capabilities) ? value.missing_capabilities : [],
+    requires_approval: Boolean(value.requires_approval),
+    reason: String(value.reason || value.summary || first?.reason || ''),
+    next_action: fit === 'no_match'
+      ? 'enter_observe_author_mode'
+      : fit === 'partially_satisfies'
+        ? 'ask_user'
+        : 'inspect_script',
+    matches,
+    catalog_revision: String(value.catalog_revision || ''),
+    gateway_owned: true,
+  }
+}
+
 function buildSearchSummaryText(result, { executeIntent = false } = {}) {
   const payload = result && typeof result === 'object' ? result : {}
   const nested = payload.output && typeof payload.output === 'object' ? payload.output : payload
@@ -538,6 +564,7 @@ export function validateBootstrap(input = {}) {
     credentials,
     selectedCredential,
     attachments,
+    capabilityMatch: normalizeGatewayCapabilityMatch(input.capability_match || input.capabilityMatch),
   }
 }
 
@@ -558,6 +585,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     let messageDeltaSequence = 0
     let sawAssistantText = false
     const executeIntent = isExecuteIntent(messages)
+    const gatewayCapabilityMatch = safeBootstrap.capabilityMatch
     const taskIntent = parseTaskIntent(messages, {
       sessionId: safeBootstrap.session_id || safeBootstrap.sessionId || safeBootstrap.session?.session_id,
       turnId,
@@ -632,7 +660,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       const nested = result && typeof result === 'object'
         ? (result.output && typeof result.output === 'object' ? result.output : result)
         : {}
-      const capabilityFit = resolveCapabilityFit(taskIntent, result)
+      const capabilityFit = gatewayCapabilityMatch || resolveCapabilityFit(taskIntent, result)
       orchestration = reduceOrchestrationState(orchestration, {
         type: 'search_recorded',
         result,
@@ -733,9 +761,16 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         )
         return { continued: true }
       }
+      const gatewayMatchIsAuthoritative = Boolean(orchestration.lastCapabilityFit?.gateway_owned)
       const brokerPreferred = orchestration.lastCapabilityFit && orchestration.lastCapabilityFit.fit === 'fully_satisfies'
         ? pickHitFromFit(orchestration.lastSearchResult, orchestration.lastCapabilityFit)
         : null
+      if (gatewayMatchIsAuthoritative && orchestration.lastCapabilityFit.fit === 'fully_satisfies' && !brokerPreferred) {
+        await emitAssistantText(
+          `Gateway 已选择能力 \`${orchestration.lastCapabilityFit.capability_id}\`，但当前 scripts_search 结果未包含该能力。我会停止自动执行，请重新搜索或刷新能力目录后再继续。`,
+        )
+        return { continued: true }
+      }
       const preferred = brokerPreferred || pickPreferredSearchHit(orchestration.lastSearchResult, messages)
       if (!preferred) return { continued: false }
       const adapterId = String(preferred.adapter_id || '').trim()

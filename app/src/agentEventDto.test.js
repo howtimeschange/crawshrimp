@@ -652,3 +652,79 @@ test('product lifecycle events use dedicated allowlists and redact nested trace 
   assert.match(rendered, /toolchain_trace/)
   assert.doesNotMatch(rendered, /\/Users\/alice|private|provider_payload|system_prompt/)
 })
+
+test('capability match summary exposes only public match fields', () => {
+  const result = normalizeAgentEventForRenderer({
+    event_id: 'evt-capability-match',
+    sequence: 31,
+    session_id: 'session-public',
+    turn_id: 'turn-public',
+    type: 'capability_match_summary',
+    payload: {
+      trace_id: 'trace:capability:turn-public',
+      session_id: 'session-public',
+      turn_id: 'turn-public',
+      goal_id: 'goal-public',
+      kind: 'capability_match_summary',
+      title: '现有能力匹配',
+      summary: '已匹配导出能力',
+      fit: 'fully_satisfies',
+      confidence: 0.92,
+      catalog_revision: 'revision-public',
+      matches: [{
+        capability_id: 'script:temu/goods_data',
+        label: '商品数据导出',
+        reason: '平台和动作匹配',
+        confidence: 0.92,
+        matched_actions: ['export'],
+        matched_objects: ['product'],
+        risk_summary: { level: 'L2', requires_approval: false },
+        target_id: 'target-private',
+        local_path: '/Users/me/private',
+        provider_payload: { api_key: 'sk-private' },
+        input_schema: { private: true },
+        prerequisites: ['login'],
+        execution_fingerprint: 'private-fingerprint',
+        node_hash: 'private-node-hash',
+      }],
+      missing_capabilities: ['analyze'],
+      requires_approval: false,
+      items: [{
+        item_id: 'script:temu/goods_data',
+        label: '商品数据导出',
+        purpose: '平台和动作匹配',
+        source: 'capability_graph',
+        status: 'completed',
+        canonical_tool: 'scripts.run',
+        risk_summary: 'L2',
+        target_id: 'target-private',
+      }],
+      target_id: 'target-private',
+      credentials: { token: 'secret' },
+      system_prompt: 'hidden',
+    },
+  })
+
+  assert.equal(result.payload.kind, 'capability_match_summary')
+  assert.equal(result.payload.catalog_revision, 'revision-public')
+  assert.equal(result.payload.matches[0].capability_id, 'script:temu/goods_data')
+  assert.equal(result.payload.matches[0].label, '商品数据导出')
+  assert.equal(result.payload.matches[0].risk_summary.level, 'L2')
+  assert.deepEqual(result.payload.missing_capabilities, ['analyze'])
+  const serialized = JSON.stringify(result)
+  for (const poison of [
+    'target-private',
+    '/Users/me/private',
+    'sk-private',
+    'provider_payload',
+    'input_schema',
+    'prerequisites',
+    'execution_fingerprint',
+    'node_hash',
+    'system_prompt',
+    'credentials',
+  ]) {
+    assert.doesNotMatch(serialized, new RegExp(poison.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'))
+  }
+  assert.doesNotThrow(() => structuredClone(result))
+})

@@ -1485,3 +1485,75 @@ test('pending awaiting_approval routes parameter changes to update params withou
     params: { item_codes: '208326102206' },
   }])
 })
+
+test('gateway capability match is authoritative when search hits disagree', async () => {
+  const callNames = []
+  const emits = []
+  const provider = {
+    async *stream({ toolResults }) {
+      if (!toolResults.length) {
+        yield { type: 'tool_call', id: 'call-authoritative-search', name: 'scripts_search', arguments: { query: 'Temu 商品数据导出' } }
+        return
+      }
+      yield { type: 'done' }
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-gateway-match-authority',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [
+        { name: 'scripts_search', description: 'Search', parameters: { type: 'object' } },
+        { name: 'scripts_inspect', description: 'Inspect', parameters: { type: 'object' } },
+        { name: 'scripts_run', description: 'Run', parameters: { type: 'object' } },
+      ],
+      capability_match: {
+        fit: 'fully_satisfies',
+        capability_id: 'script:semir-cloud-drive/batch_image_download',
+        confidence: 0.94,
+        matches: [{
+          capability_id: 'script:semir-cloud-drive/batch_image_download',
+          label: '森马云盘图片下载',
+          reason: 'Gateway matched Semir capability',
+        }],
+        missing_capabilities: [],
+        requires_approval: false,
+      },
+      attachments: [],
+    },
+    provider,
+    gateway: {
+      emit: async event => { emits.push(event) },
+      callTool: async toolCall => {
+        callNames.push(toolCall.name)
+        if (toolCall.name === 'scripts_search') {
+          return {
+            search_token: 'tok-gateway-mismatch',
+            result_count: 1,
+            returned_count: 1,
+            top_hits: [{
+              adapter_id: 'temu',
+              task_id: 'goods_data',
+              adapter_name: 'Temu',
+              task_name: '商品数据',
+              capability_atom: temuGoodsAtom(),
+            }],
+          }
+        }
+        throw new Error(`Gateway-selected capability was not in search hits; worker must not call ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-gateway-match-authority',
+    messages: [{ role: 'user', content: '导出 Temu 近7天商品数据' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(callNames, ['scripts_search'])
+  assert.equal(emits.some(event => event.type === 'tool_call' && event.payload?.name === 'scripts_inspect'), false)
+  assert.equal(emits.some(event => event.type === 'tool_call' && event.payload?.name === 'scripts_run'), false)
+  assert.equal(emits.some(event => event.type === 'message_delta' && /重新搜索|未在搜索结果|Gateway/.test(event.delta || event.payload?.delta || '')), true)
+})

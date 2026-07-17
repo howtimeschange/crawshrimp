@@ -21,6 +21,7 @@ LIFECYCLE_EVENT_TYPES = {
     "plan_created",
     "skill_selected",
     "reasoning_summary",
+    "capability_match_summary",
     "toolchain_trace",
     "evidence_chain",
     "ops_review",
@@ -605,6 +606,81 @@ def _sanitize_lifecycle_payload(value: Any) -> dict:
     return result
 
 
+def _sanitize_capability_matches(value: Any) -> list[dict] | None:
+    if not isinstance(value, list):
+        return None
+    allowed = {
+        "capability_id",
+        "label",
+        "reason",
+        "confidence",
+        "matched_platforms",
+        "matched_actions",
+        "matched_objects",
+        "matched_outputs",
+        "risk_summary",
+        "requires_approval",
+    }
+    matches = []
+    for item in value[:8]:
+        if not isinstance(item, dict):
+            continue
+        picked = {}
+        for key, child in item.items():
+            safe_key = str(key or "")
+            if safe_key not in allowed or is_forbidden_public_key(safe_key):
+                continue
+            safe_value = _sanitize_lifecycle_freeform(child)
+            if safe_value is not None:
+                picked[safe_key] = safe_value
+        if picked.get("capability_id"):
+            matches.append(picked)
+    return matches or None
+
+
+def _sanitize_capability_match_summary(value: Any) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    allowed = {
+        "trace_id",
+        "session_id",
+        "turn_id",
+        "goal_id",
+        "kind",
+        "title",
+        "summary",
+        "fit",
+        "confidence",
+        "catalog_revision",
+        "missing_capabilities",
+        "requires_approval",
+        "items",
+    }
+    result = {}
+    for key, child in value.items():
+        safe_key = str(key or "")
+        if safe_key == "matches":
+            matches = _sanitize_capability_matches(child)
+            if matches:
+                result["matches"] = matches
+            continue
+        if safe_key not in allowed or is_forbidden_public_key(safe_key):
+            continue
+        if safe_key == "items":
+            if not isinstance(child, list):
+                continue
+            result["items"] = [
+                _sanitize_lifecycle_payload(item)
+                for item in child[:100]
+                if isinstance(item, dict)
+            ]
+            continue
+        safe_value = _sanitize_lifecycle_freeform(child)
+        if safe_value is not None:
+            result[safe_key] = safe_value
+    return result
+
+
 def _sanitize_top_hits(value: Any) -> list[dict] | None:
     if not isinstance(value, list):
         return None
@@ -728,6 +804,8 @@ def public_agent_event(event: dict) -> dict:
         if summary:
             picked["summary"] = summary
         result["payload"] = picked
+    elif event_type == "capability_match_summary":
+        result["payload"] = _sanitize_capability_match_summary(payload)
     elif event_type in LIFECYCLE_EVENT_TYPES:
         result["payload"] = _sanitize_lifecycle_payload(payload)
     elif event_type in KNOWN_EVENT_TYPES:

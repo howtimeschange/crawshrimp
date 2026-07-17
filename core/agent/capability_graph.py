@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable
 from typing import Any
 
@@ -45,6 +46,70 @@ def _unique(values: Iterable[object]) -> list[str]:
         if item and item not in result:
             result.append(item)
     return result
+
+
+def _norm(value: object) -> str:
+    return str(value or "").strip().lower()
+
+
+def _goal_text(goal: dict | str) -> str:
+    if isinstance(goal, str):
+        return goal
+    return " ".join(
+        str(goal.get(key) or "")
+        for key in ("user_text", "desired_outcome", "summary", "content", "goal")
+    )
+
+
+def _goal_list(goal: dict | str, key: str) -> list[str]:
+    if not isinstance(goal, dict):
+        return []
+    value = goal.get(key)
+    if isinstance(value, list):
+        return _unique(value)
+    return _unique([value]) if value else []
+
+
+def _infer_actions(text: str) -> list[str]:
+    rules = [
+        ("download", r"下载|download"),
+        ("export", r"导出|导表|报表|export"),
+        ("analyze", r"分析|报告|评分|汇总|analy[sz]e|report"),
+        ("generate", r"生成|创建|generate|create"),
+        ("upload", r"上传|发布|upload"),
+        ("search", r"搜索|查找|找|检索|search|find"),
+        ("write", r"修改|写入|保存|更新|write|update|patch"),
+        ("read", r"读取|查看|列表|列出|read|list"),
+    ]
+    return [name for name, pattern in rules if re.search(pattern, text, re.IGNORECASE)]
+
+
+def _infer_objects(text: str) -> list[str]:
+    rules = [
+        ("image_folder", r"图片|原图|模拍|平拍|image|photo"),
+        ("file_folder", r"文件夹|folder"),
+        ("spreadsheet", r"表格|xlsx|excel|csv|spreadsheet"),
+        ("product", r"商品|产品|product|goods"),
+        ("item_code", r"款号|款色|货号|style|item"),
+        ("web_page", r"页面|网页|page"),
+    ]
+    return [name for name, pattern in rules if re.search(pattern, text, re.IGNORECASE)]
+
+
+def _infer_outputs(text: str) -> list[str]:
+    outputs = []
+    if re.search(r"文件夹|图片|原图|folder|image|photo", text, re.IGNORECASE):
+        outputs.append("file_folder")
+    if re.search(r"表格|xlsx|excel|csv|spreadsheet|导出", text, re.IGNORECASE):
+        outputs.append("spreadsheet")
+    if re.search(r"报告|分析|report", text, re.IGNORECASE):
+        outputs.append("report")
+    return outputs
+
+
+def _intersections(left: Iterable[object], right: Iterable[object]) -> list[str]:
+    right_norm = {_norm(item) for item in right if _norm(item)}
+    return [item for item in _unique(left) if _norm(item) in right_norm]
 
 
 def _node_hash(node: dict, revision_material: str = "") -> str:
@@ -284,6 +349,142 @@ class CapabilityGraph:
         return hashlib.sha256(
             json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
+
+    def match(self, goal: dict | str, limit: int = 8) -> dict:
+        nodes = self.store.list_capabilities(limit=5000)
+        revision = self.catalog_revision()
+        text = _goal_text(goal)
+        platforms = _goal_list(goal, "target_platforms")
+        actions = _unique([*_goal_list(goal, "actions"), *_infer_actions(text)])
+        objects = _unique([*_goal_list(goal, "target_objects"), *_infer_objects(text)])
+        outputs = _infer_outputs(" ".join([text, *(_goal_list(goal, "success_criteria"))]))
+
+        ranked = []
+        missing_platforms = set(_norm(item) for item in platforms if _norm(item))
+        for node in nodes:
+            if not node.get("available", True):
+                continue
+            node_platforms = _unique([
+                node.get("platform"),
+                node.get("adapter_id"),
+                node.get("title"),
+                *(node.get("platform_aliases") or []),
+            ])
+            platform_matches = _intersections(platforms, node_platforms)
+            if platforms and not platform_matches:
+                continue
+            missing_platforms.difference_update(_norm(item) for item in platform_matches)
+
+            node_actions = node.get("actions") or []
+            action_matches = _intersections(actions, node_actions)
+            node_objects = node.get("object_types") or []
+            object_matches = _intersections(objects, node_objects)
+            raw_outputs = node.get("output_schema") or {}
+            node_outputs = raw_outputs.get("outputs") if isinstance(raw_outputs, dict) else []
+            output_types = [
+                item.get("type") if isinstance(item, dict) else item
+                for item in (node_outputs if isinstance(node_outputs, list) else [])
+            ]
+            output_matches = _intersections(outputs, output_types)
+
+            missing_actions = [
+                action for action in actions
+                if _norm(action) not in {_norm(item) for item in node_actions}
+                and action not in {"read"}
+            ]
+            score = (
+                len(platform_matches) * 100
+                + len(action_matches) * 30
+                + len(object_matches) * 12
+                + len(output_matches) * 8
+            )
+            if actions and not action_matches:
+                score -= 40
+            if not node.get("browser_required"):
+                score += 1
+            score += float(node.get("reliability_score") or 0) / 100
+            if score <= 0:
+                continue
+            risk = dict(node.get("risk_profile") or {})
+            risk_level = str(risk.get("level") or "L3").upper()
+            requires_approval = bool(risk.get("requires_approval", risk_level == "L3"))
+            fit = (
+                "fully_satisfies"
+                if not missing_actions and (not actions or action_matches)
+                else "partially_satisfies"
+                if action_matches
+                else "no_match"
+            )
+            ranked.append({
+                "sort": (
+                    1 if platform_matches or not platforms else 0,
+                    len(action_matches),
+                    len(object_matches),
+                    len(output_matches),
+                    float(node.get("reliability_score") or 0),
+                    score,
+                ),
+                "fit": fit,
+                "missing": missing_actions,
+                "public": {
+                    "capability_id": str(node["capability_id"]),
+                    "label": str(node.get("title") or node["capability_id"]),
+                    "reason": self._match_reason(node, platform_matches, action_matches, object_matches, output_matches),
+                    "confidence": min(0.99, max(0.0, score / 160)),
+                    "matched_platforms": platform_matches,
+                    "matched_actions": action_matches,
+                    "matched_objects": object_matches,
+                    "matched_outputs": output_matches,
+                    "risk_summary": {
+                        "level": risk_level,
+                        "effect_level": str(risk.get("effect_level") or ""),
+                        "requires_approval": requires_approval,
+                    },
+                    "requires_approval": requires_approval,
+                },
+            })
+        ranked.sort(key=lambda item: item["sort"], reverse=True)
+        public_matches = [item["public"] for item in ranked[: max(1, min(int(limit or 8), 8))]]
+        best = ranked[0] if ranked else None
+        fit = best["fit"] if best else "no_match"
+        confidence = public_matches[0]["confidence"] if public_matches else 0
+        missing = _unique([
+            *(best["missing"] if best else actions),
+            *sorted(item for item in missing_platforms if item),
+        ])
+        summary = (
+            public_matches[0]["reason"]
+            if public_matches
+            else "现有能力目录没有找到与目标平台和动作一致的可用能力。"
+        )
+        return {
+            "fit": fit,
+            "confidence": confidence,
+            "matches": public_matches,
+            "missing_capabilities": missing,
+            "requires_approval": any(match.get("requires_approval") for match in public_matches),
+            "summary": summary,
+            "catalog_revision": revision,
+        }
+
+    def _match_reason(
+        self,
+        node: dict,
+        platform_matches: list[str],
+        action_matches: list[str],
+        object_matches: list[str],
+        output_matches: list[str],
+    ) -> str:
+        parts = []
+        if platform_matches:
+            parts.append(f"平台匹配 {', '.join(platform_matches)}")
+        if action_matches:
+            parts.append(f"动作匹配 {', '.join(action_matches)}")
+        if object_matches:
+            parts.append(f"对象匹配 {', '.join(object_matches)}")
+        if output_matches:
+            parts.append(f"输出匹配 {', '.join(output_matches)}")
+        return "；".join(parts) or f"能力 {node.get('title') or node.get('capability_id')} 可作为候选。"
 
     def _adapter_rows(self) -> list:
         if self.adapters is None:

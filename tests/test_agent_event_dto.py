@@ -37,6 +37,71 @@ class AgentLifecycleEventDtoTests(unittest.TestCase):
         self.assertNotIn("provider_payload", rendered)
         self.assertNotIn("system_prompt", rendered)
 
+    def test_capability_match_summary_keeps_only_public_match_fields(self):
+        event = public_agent_event({
+            "event_id": "event-match",
+            "turn_id": "turn-1",
+            "sequence": 2,
+            "type": "capability_match_summary",
+            "payload": {
+                "trace_id": "trace:capability:turn-1",
+                "session_id": "session-1",
+                "turn_id": "turn-1",
+                "goal_id": "goal-1",
+                "kind": "capability_match_summary",
+                "title": "现有能力匹配",
+                "summary": "已匹配导出能力",
+                "fit": "fully_satisfies",
+                "confidence": 0.91,
+                "catalog_revision": "rev-public",
+                "matches": [{
+                    "capability_id": "script:temu/goods_data",
+                    "label": "商品数据导出",
+                    "reason": "平台和动作匹配",
+                    "confidence": 0.91,
+                    "matched_actions": ["export"],
+                    "matched_objects": ["product"],
+                    "risk_summary": {"level": "L2", "requires_approval": False},
+                    "target_id": "target-private",
+                    "local_path": "/Users/me/private",
+                    "provider_payload": {"api_key": "sk-private"},
+                    "input_schema": {"private": True},
+                    "prerequisites": ["login"],
+                    "execution_fingerprint": "private-fingerprint",
+                    "node_hash": "private-node-hash",
+                }],
+                "missing_capabilities": ["analyze"],
+                "requires_approval": False,
+                "items": [{
+                    "item_id": "script:temu/goods_data",
+                    "label": "商品数据导出",
+                    "purpose": "平台和动作匹配",
+                    "source": "capability_graph",
+                    "status": "completed",
+                    "canonical_tool": "scripts.run",
+                    "risk_summary": "L2",
+                    "target_id": "target-private",
+                }],
+                "target_id": "target-private",
+                "credentials": {"token": "secret"},
+                "system_prompt": "hidden",
+            },
+        })
+
+        rendered = json.dumps(event, ensure_ascii=False)
+        self.assertEqual(event["payload"]["kind"], "capability_match_summary")
+        self.assertEqual(event["payload"]["matches"][0]["capability_id"], "script:temu/goods_data")
+        self.assertEqual(event["payload"]["matches"][0]["label"], "商品数据导出")
+        self.assertEqual(event["payload"]["matches"][0]["risk_summary"]["level"], "L2")
+        self.assertEqual(event["payload"]["missing_capabilities"], ["analyze"])
+        self.assertNotIn("target-private", rendered)
+        self.assertNotIn("/Users/me/private", rendered)
+        self.assertNotIn("sk-private", rendered)
+        self.assertNotIn("input_schema", rendered)
+        self.assertNotIn("prerequisites", rendered)
+        self.assertNotIn("execution_fingerprint", rendered)
+        self.assertNotIn("node_hash", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

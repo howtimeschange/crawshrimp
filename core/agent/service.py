@@ -18,12 +18,13 @@ from core.agent.capabilities.data import DataCapabilities
 from core.agent.capabilities.author import AuthorCapabilities
 from core.agent.capabilities.browser import BrowserCapabilities
 from core.agent.capabilities.knowledge import KnowledgeCapabilities
+from core.agent.capability_graph import CapabilityGraph
 from core.agent.capabilities.scripts import CapabilityBindingError, ScriptCapabilities, normalize_run_status
 from core.agent.models import AgentStateConflict, ApprovalStateConflict, ModelRef, OpsGoal, ToolInvocation
 from core.agent.planner import build_goal, build_plan
 from core.agent.policy import allows_session_grant, canonical_args_hash, task_risk
 from core.agent.providers import ProviderService
-from core.agent.public_trace import project_toolchain_trace, public_reasoning_summary
+from core.agent.public_trace import project_toolchain_trace, public_capability_match_summary, public_reasoning_summary
 from core.agent.review import build_ops_review
 from core.agent.skills import public_skill_selection, select_skills
 from core.agent.soul_policy import evaluate_completion
@@ -40,6 +41,7 @@ from core.agent.turn_lifecycle import FinishTurnCommand, TERMINAL_TURN_STATUSES
 from core import runtime_paths
 
 ACTIVE_WORKER_TURN_STATUSES = {"queued", "running", "awaiting_input", "awaiting_approval"}
+GATEWAY_OWNED_WORKER_EVENT_TYPES = {"capability_match_summary"}
 PREPARED_CLEANUP_STATE = "terminal_cleanup"
 CLAIMABLE_PREPARED_STATES = {"awaiting_input", "awaiting_approval", "dispatching", "dispatched"}
 NONTERMINAL_PREPARED_STATES = CLAIMABLE_PREPARED_STATES | {PREPARED_CLEANUP_STATE}
@@ -390,6 +392,22 @@ class AgentService:
             payload["trace_id"],
         )
 
+    def ensure_capability_match(self, turn_id: str) -> dict:
+        context = self._ensure_turn_product_context(turn_id)
+        graph = CapabilityGraph(self.store)
+        if not graph.list_nodes(limit=1):
+            graph.refresh()
+        match = graph.match(context["goal"], limit=8)
+        catalog_revision = match["catalog_revision"]
+        turn = self.store.get_turn(turn_id)
+        payload = public_capability_match_summary(turn, context["goal"], match)
+        return self.store.append_event_once(
+            turn_id,
+            "capability_match_summary",
+            payload,
+            f"capability-match:{turn_id}:{catalog_revision}",
+        )
+
     def _assert_soul_policy_allows_completion(self, turn_id: str) -> None:
         goal_event = self.store.get_latest_event(turn_id, "goal_identified")
         goal = dict((goal_event or {}).get("payload") or {})
@@ -556,6 +574,7 @@ class AgentService:
         if turn["status"] not in ACTIVE_WORKER_TURN_STATUSES:
             raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
         context = self._ensure_turn_product_context(turn_id)
+        capability_match_event = self.ensure_capability_match(turn_id)
         provider_id = turn["model_ref"]["provider_id"]
         runtime_provider = self.providers.runtime_provider_for_worker(provider_id, turn["model_ref"]["model_id"])
         provider = runtime_provider["provider"]
@@ -600,6 +619,7 @@ class AgentService:
             "goal": context["goal"],
             "plan": context["plan"],
             "skills": context["skills"],
+            "capability_match": capability_match_event["payload"],
             "expires_at": binding["expires_at"],
         }
 
@@ -663,10 +683,13 @@ class AgentService:
         turn = self.store.get_turn(turn_id)
         if turn["status"] not in ACTIVE_WORKER_TURN_STATUSES:
             raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
+        event_type = str(event.get("type") or event.get("event_type") or "")
+        if event_type in GATEWAY_OWNED_WORKER_EVENT_TYPES:
+            raise PermissionError(f"{event_type} is Gateway-owned")
         return self.store.append_worker_event(
             turn_id=turn_id,
             event_id=str(event.get("event_id") or ""),
-            event_type=str(event.get("type") or event.get("event_type") or ""),
+            event_type=event_type,
             payload=event.get("payload") if isinstance(event.get("payload"), dict) else {},
             idempotency_key=str(event.get("idempotency_key") or ""),
         )
