@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 import threading
 from contextlib import contextmanager
 from hashlib import sha256
@@ -11,6 +12,15 @@ from typing import Callable
 from core import data_sink
 from core import runtime_paths
 from core import scheduler as sched_module
+from core.agent.approvals import (
+    ApprovalAlreadyConsumed,
+    ApprovalBindingMismatch,
+    ApprovalError,
+    ApprovalExpired,
+    ApprovalNotUsable,
+    ApprovalService,
+)
+from core.agent.models import Risk, ToolInvocation
 from core.agent.public_trace import redact_public
 from core.agent.schedule_tools import _safe_schedule, _validate_frequency, _validate_time_of_day
 from core.agent.store import AgentStore
@@ -25,6 +35,25 @@ class SchedulePreviewExpired(RuntimeError):
 
 
 _DATA_ROOT_CONTEXT_LOCK = threading.RLock()
+_ABSOLUTE_PATH_RE = re.compile(r"(^|[\s=:])(?:/(?:Users|home|private|var|tmp|Volumes|opt|etc|Library)(?:/|$)|[A-Za-z]:\\)")
+_SECRET_VALUE_RE = re.compile(r"\bsk-[A-Za-z0-9_-]+\b|bearer\s+[A-Za-z0-9._-]+", re.IGNORECASE)
+_FORBIDDEN_PARAM_KEY_PARTS = (
+    "path",
+    "dir",
+    "file",
+    "token",
+    "secret",
+    "credential",
+    "password",
+    "cookie",
+    "api_key",
+    "apikey",
+    "authorization",
+    "browser_ws",
+    "websocket",
+    "runtime",
+    "target_id",
+)
 
 
 def _stable_hash(payload: dict) -> str:
@@ -38,6 +67,37 @@ def _params_summary(params: dict, *, binding: bool = False) -> dict:
     if binding:
         keys = [key for key in keys if key not in {"path", "file_path", "output_path", "output_dir", "runtime_path"}]
     return {"keys": keys, "count": len(keys)}
+
+
+def _reject_unsafe_preview_params(params: dict, path: str = "params") -> None:
+    if not isinstance(params, dict):
+        return
+    for key, value in params.items():
+        text_key = str(key or "")
+        lowered = text_key.lower().replace("-", "_")
+        if any(part in lowered for part in _FORBIDDEN_PARAM_KEY_PARTS):
+            raise ScheduleCapabilityRejected(f"unsafe preview param key: {path}.{text_key}")
+        if isinstance(value, dict):
+            _reject_unsafe_preview_params(value, f"{path}.{text_key}")
+            continue
+        if isinstance(value, list):
+            for index, child in enumerate(value[:100]):
+                if isinstance(child, dict):
+                    _reject_unsafe_preview_params(child, f"{path}.{text_key}[{index}]")
+                elif isinstance(child, str):
+                    _reject_unsafe_preview_value(child, f"{path}.{text_key}[{index}]")
+            continue
+        if isinstance(value, str):
+            _reject_unsafe_preview_value(value, f"{path}.{text_key}")
+
+
+def _reject_unsafe_preview_value(value: str, path: str) -> None:
+    text = str(value or "")
+    lowered = text.lower()
+    if lowered.startswith(("ws://", "wss://", "file://")) or "devtools/browser" in lowered:
+        raise ScheduleCapabilityRejected(f"unsafe preview param value: {path}")
+    if _ABSOLUTE_PATH_RE.search(text) or _SECRET_VALUE_RE.search(text):
+        raise ScheduleCapabilityRejected(f"unsafe preview param value: {path}")
 
 
 def _risk_summary(capability: dict) -> dict:
@@ -71,11 +131,14 @@ class ScheduleService:
         data_root: str | Path | None = None,
         scheduler: object | None = None,
         schedule_run_callback: Callable | None = None,
+        capability_refresh: Callable[[str], dict | None] | None = None,
     ):
         self.store = store
         self.data_root = Path(data_root) if data_root is not None else None
         self.scheduler = scheduler
         self.schedule_run_callback = schedule_run_callback
+        self.capability_refresh = capability_refresh
+        self._preview_params: dict[str, dict] = {}
 
     @contextmanager
     def _data_root_context(self):
@@ -115,6 +178,8 @@ class ScheduleService:
     ) -> dict:
         safe_frequency, safe_weekday = _validate_frequency(frequency, weekday)
         safe_time = _validate_time_of_day(time_of_day)
+        safe_params = params if isinstance(params, dict) else {}
+        _reject_unsafe_preview_params(safe_params)
         capability = self._require_schedulable_capability(capability_id, allow_login_required=True)
         normalized = {
             "session_id": str(session_id or ""),
@@ -126,7 +191,7 @@ class ScheduleService:
             "weekday": safe_weekday,
             "title": str(title or "").strip() or "智能体定时任务",
             "notify_channel": str(notify_channel or "none").strip() or "none",
-            "params_hash": _stable_hash(params if isinstance(params, dict) else {}),
+            "params_hash": _stable_hash(safe_params),
         }
         preview_id, schedule_uid = _schedule_identity(normalized)
         payload = {
@@ -150,10 +215,11 @@ class ScheduleService:
                 "schedule_uid": schedule_uid,
                 "capability_id": normalized["capability_id"],
                 "payload": payload,
-                "params": params if isinstance(params, dict) else {},
-                "params_summary": _params_summary(params if isinstance(params, dict) else {}),
+                "params": {},
+                "params_summary": _params_summary(safe_params),
             }
         )
+        self._preview_params[preview_id] = dict(safe_params)
         return {
             "type": "schedule_preview",
             "requires_confirmation": True,
@@ -167,7 +233,7 @@ class ScheduleService:
             "time_of_day": safe_time,
             "weekday": safe_weekday,
             "time_zone": "Asia/Shanghai",
-            "params_summary": _params_summary(params if isinstance(params, dict) else {}),
+            "params_summary": _params_summary(safe_params),
             "risk_summary": _risk_summary(capability),
             "requires_login_check": bool(payload["prerequisites"]),
         }
@@ -183,6 +249,8 @@ class ScheduleService:
             return {"schedule": _safe_schedule(row), "binding": _public_binding(existing), "idempotent": True}
         capability = self._revalidate_preview(preview, mutation=True)
         payload = preview["payload"]
+        params = self._params_for_preview(preview)
+        self._consume_schedule_approval(preview, approval_id, canonical_tool="schedules.create")
         with self._data_root_context():
             row = data_sink.get_task_schedule_detail(payload["schedule_uid"])
             if not row:
@@ -193,41 +261,34 @@ class ScheduleService:
                     frequency=payload["frequency"],
                     time_of_day=payload["time_of_day"],
                     weekday=payload.get("weekday"),
-                    params=preview["params"],
+                    params=params,
                     notify_channel=payload["notify_channel"],
                     enabled=True,
                     schedule_uid=payload["schedule_uid"],
                 )
             registered = 0
             if self.schedule_run_callback is not None:
-                registered = sched_module.register_task_schedule(row, self.schedule_run_callback)
+                try:
+                    registered = sched_module.register_task_schedule(row, self.schedule_run_callback)
+                except Exception:
+                    row = data_sink.update_task_schedule(payload["schedule_uid"], enabled=False)
+                    self.store.create_schedule_binding(
+                        self._binding_payload(preview, capability, approval_id, params, state="registration_failed")
+                    )
+                    raise
         binding = self.store.create_schedule_binding(
-            {
-                "schedule_uid": payload["schedule_uid"],
-                "session_id": preview["session_id"],
-                "goal_id": preview["goal_id"],
-                "plan_id": preview["plan_id"],
-                "capability_id": preview["capability_id"],
-                "skill_id": "scheduled-data-crawl-skill",
-                "adapter_id": capability["adapter_id"],
-                "task_id": capability["task_id"],
-                "capability_profile_hash": capability["profile_hash"],
-                "capability_node_hash": capability["node_hash"],
-                "task_execution_fingerprint": capability["execution_fingerprint"],
-                "approval_id": str(approval_id or ""),
-                "preview_id": preview["preview_id"],
-                "params_summary": _params_summary(preview["params"], binding=True),
-                "heartbeat_policy": payload.get("heartbeat_policy") if isinstance(payload.get("heartbeat_policy"), dict) else {},
-            }
+            self._binding_payload(preview, capability, approval_id, params, state="active")
         )
         return {"schedule": _safe_schedule(row), "binding": _public_binding(binding), "registered": registered}
 
     def patch_from_approved_preview(self, preview_id: str, approval_id: str, schedule_uid: str) -> dict:
         preview = self._load_preview(preview_id)
         binding = self._revalidate_binding(schedule_uid)
-        if binding["preview_id"] != preview["preview_id"]:
-            raise ScheduleCapabilityRejected("preview does not match schedule binding")
-        self._revalidate_preview(preview, mutation=True)
+        if binding["capability_id"] != preview["capability_id"]:
+            raise ScheduleCapabilityRejected("preview capability does not match schedule binding")
+        capability = self._revalidate_preview(preview, mutation=True)
+        params = self._params_for_preview(preview)
+        self._consume_schedule_approval(preview, approval_id, canonical_tool="schedules.patch", schedule_uid=schedule_uid)
         payload = preview["payload"]
         with self._data_root_context():
             row = data_sink.update_task_schedule(
@@ -236,12 +297,16 @@ class ScheduleService:
                 frequency=payload["frequency"],
                 time_of_day=payload["time_of_day"],
                 weekday=payload.get("weekday"),
-                params=preview["params"],
+                params=params,
                 notify_channel=payload["notify_channel"],
             )
             if row.get("enabled") and self.schedule_run_callback is not None:
                 sched_module.register_task_schedule(row, self.schedule_run_callback)
-        return {"schedule": _safe_schedule(row), "approval_id": str(approval_id or "")}
+        updated_binding = self.store.update_schedule_binding(
+            schedule_uid,
+            self._binding_payload(preview, capability, approval_id, params, state=binding.get("state") or "active"),
+        )
+        return {"schedule": _safe_schedule(row), "binding": _public_binding(updated_binding), "approval_id": str(approval_id or "")}
 
     def enable(self, schedule_uid: str, approval_id: str | None = None) -> dict:
         self._revalidate_binding(schedule_uid)
@@ -313,7 +378,7 @@ class ScheduleService:
                 raise ScheduleCapabilityRejected(f"capability drift: {current_key}")
         if _risk_summary(capability) != payload.get("risk_summary"):
             raise ScheduleCapabilityRejected("capability risk drift")
-        if _stable_hash(preview["params"]) != payload.get("params_hash"):
+        if _stable_hash(self._params_for_preview(preview)) != payload.get("params_hash"):
             raise ScheduleCapabilityRejected("schedule params drift")
         return capability
 
@@ -331,7 +396,7 @@ class ScheduleService:
         return binding
 
     def _require_schedulable_capability(self, capability_id: str, *, allow_login_required: bool) -> dict:
-        capability = self.store.get_capability(str(capability_id or ""))
+        capability = self._refresh_installed_capability(str(capability_id or ""))
         if not capability:
             raise ScheduleCapabilityRejected("capability not found")
         expected_id = f"script:{capability.get('adapter_id')}/{capability.get('task_id')}"
@@ -350,3 +415,104 @@ class ScheduleService:
         if not allow_login_required and any(item in {"logged_in_browser_session", "browser_workspace"} for item in prerequisites):
             raise ScheduleCapabilityRejected("login prerequisite must be rechecked before scheduling")
         return capability
+
+    def _refresh_installed_capability(self, capability_id: str) -> dict | None:
+        if self.capability_refresh is not None:
+            refreshed = self.capability_refresh(str(capability_id or ""))
+            if refreshed is None:
+                return None
+            return refreshed
+        return self.store.get_capability(str(capability_id or ""))
+
+    def _params_for_preview(self, preview: dict) -> dict:
+        params = self._preview_params.get(preview["preview_id"])
+        if params is None:
+            raise ScheduleCapabilityRejected("approved schedule preview params are no longer available")
+        return dict(params)
+
+    def _binding_payload(self, preview: dict, capability: dict, approval_id: str, params: dict, *, state: str) -> dict:
+        payload = preview["payload"]
+        return {
+            "schedule_uid": payload["schedule_uid"],
+            "session_id": preview["session_id"],
+            "goal_id": preview["goal_id"],
+            "plan_id": preview["plan_id"],
+            "capability_id": preview["capability_id"],
+            "skill_id": "scheduled-data-crawl-skill",
+            "adapter_id": capability["adapter_id"],
+            "task_id": capability["task_id"],
+            "capability_profile_hash": capability["profile_hash"],
+            "capability_node_hash": capability["node_hash"],
+            "task_execution_fingerprint": capability["execution_fingerprint"],
+            "approval_id": str(approval_id or ""),
+            "preview_id": preview["preview_id"],
+            "params_summary": _params_summary(params, binding=True),
+            "heartbeat_policy": payload.get("heartbeat_policy") if isinstance(payload.get("heartbeat_policy"), dict) else {},
+            "state": state,
+        }
+
+    def _approval_invocation(
+        self,
+        preview: dict,
+        *,
+        canonical_tool: str,
+        schedule_uid: str | None = None,
+        approval_nonce: str | None = None,
+    ) -> ToolInvocation:
+        payload = preview["payload"]
+        args = {
+            "preview_id": preview["preview_id"],
+            "schedule_uid": str(schedule_uid or preview["schedule_uid"]),
+            "capability_id": preview["capability_id"],
+            "adapter_id": payload["adapter_id"],
+            "task_id": payload["task_id"],
+            "capability_profile_hash": payload["capability_profile_hash"],
+            "capability_node_hash": payload["capability_node_hash"],
+            "task_execution_fingerprint": payload["task_execution_fingerprint"],
+            "frequency": payload["frequency"],
+            "time_of_day": payload["time_of_day"],
+            "weekday": payload.get("weekday"),
+            "title": payload["title"],
+            "notify_channel": payload["notify_channel"],
+            "params_hash": payload["params_hash"],
+            "risk_summary": payload["risk_summary"],
+            "prerequisites": payload["prerequisites"],
+        }
+        return ToolInvocation(
+            session_id=preview["session_id"],
+            turn_id=str(preview["payload"].get("turn_id") or preview["plan_id"].replace("plan:", "")),
+            tool_call_id=f"{canonical_tool}:{preview['preview_id']}",
+            tool_name=canonical_tool,
+            canonical_tool=canonical_tool,
+            args=args,
+            risk=Risk(effect_level="remote_mutate", egress_level="business_detail"),
+            task_execution_fingerprint=payload["task_execution_fingerprint"],
+            approval_scope="allow_once",
+            approval_nonce=approval_nonce,
+        )
+
+    def _consume_schedule_approval(
+        self,
+        preview: dict,
+        approval_id: str,
+        *,
+        canonical_tool: str,
+        schedule_uid: str | None = None,
+    ) -> dict:
+        approval_id = str(approval_id or "")
+        try:
+            ticket = self.store.get_approval(approval_id)
+        except KeyError as exc:
+            raise ScheduleCapabilityRejected("schedule approval not found") from exc
+        if ticket.get("scope") != "allow_once" or ticket.get("state") != "approved":
+            raise ScheduleCapabilityRejected("schedule approval must be approved allow_once")
+        invocation = self._approval_invocation(
+            preview,
+            canonical_tool=canonical_tool,
+            schedule_uid=schedule_uid,
+            approval_nonce=ticket.get("nonce") or "",
+        )
+        try:
+            return ApprovalService(self.store).consume(approval_id, invocation)
+        except (ApprovalAlreadyConsumed, ApprovalBindingMismatch, ApprovalExpired, ApprovalNotUsable, ApprovalError, KeyError) as exc:
+            raise ScheduleCapabilityRejected("schedule approval is not usable for this preview") from exc

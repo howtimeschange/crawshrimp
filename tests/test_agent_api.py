@@ -261,7 +261,7 @@ class AgentWorkerApiTests(unittest.TestCase):
                 if event["type"] == "permission_request"
             )
             self.assertTrue(store.get_permission_request(permission_id)["destructive"])
-            service.decide_permission(permission_id, "allow_session")
+            service.decide_permission(permission_id, "allow_once")
 
             result = asyncio.run(service.execute_tool(
                 turn["turn_id"],
@@ -383,7 +383,7 @@ class AgentWorkerApiTests(unittest.TestCase):
                 if event["type"] == "permission_request"
             )
             self.assertTrue(store.get_permission_request(permission_id)["destructive"])
-            service.decide_permission(permission_id, "allow_session")
+            service.decide_permission(permission_id, "allow_once")
 
             created = asyncio.run(service.execute_tool(
                 turn["turn_id"],
@@ -414,6 +414,40 @@ class AgentWorkerApiTests(unittest.TestCase):
             self.assertIn("schedule_review", [event["type"] for event in events])
             self.assertIn("heartbeat_status", [event["type"] for event in events])
             self.assertNotIn(str(self.root / "private-export"), str(created))
+        finally:
+            service.close()
+
+    def test_persistent_schedule_permissions_reject_broad_scopes(self):
+        store = AgentStore(self.root / "agent-runtime-schedule-permissions.db")
+        service = AgentService(store, data_root=self.root, resolver=deterministic_provider_resolver, development_zone=True)
+        try:
+            session = service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+            store.upsert_trust_profile(session["session_id"], default_trust_profile("developer_workspace", self.root))
+            turn = service.create_turn(session["session_id"], "schedule semir export", "auto", session["model_ref"])
+            args = {
+                "adapter_id": "semir-cloud-drive",
+                "task_id": "batch_image_download",
+                "title": "每日森马云盘导出",
+                "frequency": "daily",
+                "time_of_day": "09:30",
+                "params": {"style_code": "208326102205"},
+            }
+
+            with self.assertRaises(PermissionError):
+                asyncio.run(service.execute_tool(turn["turn_id"], "call-schedule-create-request", "schedules_create", args, "idem-schedule-broad"))
+            permission_id = next(
+                event["payload"]["permission_id"]
+                for event in store.list_events(turn["turn_id"], 0)
+                if event["type"] == "permission_request"
+            )
+
+            with self.assertRaises(ValueError):
+                service.decide_permission(permission_id, "allow_session")
+            with self.assertRaises(ValueError):
+                service.decide_permission(permission_id, "allow_project")
+            service.decide_permission(permission_id, "allow_once")
+            created = asyncio.run(service.execute_tool(turn["turn_id"], "call-schedule-create", "schedules_create", args, "idem-schedule-once"))
+            self.assertEqual(created["status"], "completed")
         finally:
             service.close()
 
@@ -994,6 +1028,7 @@ class AgentWorkerApiTests(unittest.TestCase):
                     "params": {
                         "note": "Windows path C:\\Users\\alice\\secret.xlsx and api_key=sk-api-secret",
                     },
+                    "params_summary": {"keys": ["note"], "count": 1},
                 },
             },
         })
@@ -1001,7 +1036,9 @@ class AgentWorkerApiTests(unittest.TestCase):
         serialized_public = json.dumps(public_event, ensure_ascii=False)
         self.assertIn("[workspace]", serialized_public)
         self.assertIn("token=[redacted]", serialized_public)
-        self.assertIn("api_key=[redacted]", serialized_public)
+        self.assertNotIn("api_key=", serialized_public)
+        self.assertNotIn("\"params\"", serialized_public)
+        self.assertIn("params_summary", serialized_public)
         self.assertNotIn("/Users/xingyicheng/private/out.xlsx", serialized_public)
         self.assertNotIn("C:\\Users\\alice\\secret.xlsx", serialized_public)
         self.assertNotIn("sk-private-token", serialized_public)

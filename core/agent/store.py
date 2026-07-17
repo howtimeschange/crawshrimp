@@ -2570,6 +2570,45 @@ class AgentStore:
             raise KeyError(schedule_uid)
         return row
 
+    def update_schedule_binding(self, schedule_uid: str, binding: dict) -> dict:
+        payload = dict(binding or {})
+        now = _now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE agent_schedule_bindings
+                SET goal_id=?, plan_id=?, capability_id=?, skill_id=?, adapter_id=?, task_id=?,
+                    capability_profile_hash=?, capability_node_hash=?, task_execution_fingerprint=?,
+                    approval_id=?, preview_id=?, params_summary_json=?, heartbeat_policy_json=?,
+                    state=?, updated_at=?
+                WHERE schedule_uid=?
+                """,
+                (
+                    str(payload.get("goal_id") or ""),
+                    str(payload.get("plan_id") or ""),
+                    str(payload.get("capability_id") or ""),
+                    str(payload.get("skill_id") or ""),
+                    str(payload.get("adapter_id") or ""),
+                    str(payload.get("task_id") or ""),
+                    str(payload.get("capability_profile_hash") or ""),
+                    str(payload.get("capability_node_hash") or ""),
+                    str(payload.get("task_execution_fingerprint") or ""),
+                    str(payload.get("approval_id") or ""),
+                    str(payload.get("preview_id") or ""),
+                    json.dumps(payload.get("params_summary") or {}, ensure_ascii=False, sort_keys=True),
+                    json.dumps(payload.get("heartbeat_policy") or {}, ensure_ascii=False, sort_keys=True),
+                    str(payload.get("state") or "active"),
+                    now,
+                    str(schedule_uid or "").strip(),
+                ),
+            )
+        if cursor.rowcount == 0:
+            raise KeyError(schedule_uid)
+        row = self.get_schedule_binding(schedule_uid)
+        if row is None:
+            raise KeyError(schedule_uid)
+        return row
+
     def update_capability_reliability(self, capability_id: str, reliability_score: float) -> dict:
         score = float(reliability_score)
         if not 0.0 <= score <= 1.0:

@@ -134,7 +134,6 @@ PUBLIC_PAYLOAD_KEYS = {
     "kind",
     "size_bytes",
     "output_ref",
-    "params",
     "result_count",
     "returned_count",
     "truncated",
@@ -311,7 +310,6 @@ PUBLIC_APPROVAL_PAYLOAD_KEYS = {
     "version",
     "files",
     "content_hash",
-    "params",
 }
 PUBLIC_EVIDENCE_KEYS = {
     "mime",
@@ -513,6 +511,35 @@ def _sanitize_params_summary(value: Any) -> dict | None:
         elif isinstance(child, dict):
             result[safe_key] = f"[对象 {len(child)} 键]"
     return result or None
+
+
+def _sanitize_schedule_payload(payload: dict) -> dict:
+    picked = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)
+    picked.pop("params", None)
+    if isinstance(payload.get("schedule"), dict):
+        schedule = _pick_public(payload["schedule"], PUBLIC_PAYLOAD_KEYS)
+        schedule.pop("params", None)
+        summary = _sanitize_params_summary(payload["schedule"].get("params_summary"))
+        if summary:
+            schedule["params_summary"] = summary
+        picked["schedule"] = schedule
+    if isinstance(payload.get("schedules"), list):
+        schedules = []
+        for item in payload["schedules"][:100]:
+            if not isinstance(item, dict):
+                continue
+            schedule = _pick_public(item, PUBLIC_PAYLOAD_KEYS)
+            schedule.pop("params", None)
+            summary = _sanitize_params_summary(item.get("params_summary"))
+            if summary:
+                schedule["params_summary"] = summary
+            schedules.append(schedule)
+        if schedules:
+            picked["schedules"] = schedules
+    summary = _sanitize_params_summary(payload.get("params_summary"))
+    if summary:
+        picked["params_summary"] = summary
+    return picked
 
 
 def _clone_safe(value: Any, *, seen: set[int] | None = None, allow_evidence_binary: bool = False, allow_binary: bool = False) -> Any:
@@ -876,6 +903,8 @@ def public_agent_event(event: dict) -> dict:
         else:
             picked.pop("takeover_reason", None)
         result["payload"] = picked
+    elif event_type in {"schedule_preview", "schedule_summary", "schedule_review"}:
+        result["payload"] = _sanitize_schedule_payload(payload)
     elif event_type in {"tool_result", "tool_finished"}:
         picked = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)
         # Never pass raw result (may contain paths); only allowlisted summaries.

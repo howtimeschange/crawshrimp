@@ -642,6 +642,15 @@ class AgentService:
 
     def decide_permission(self, permission_id: str, decision: str) -> dict:
         request = self.store.get_permission_request(permission_id)
+        if request["tool_name"] in {
+            "schedules.create",
+            "schedules.confirm",
+            "schedules.patch_confirmed",
+            "schedules.enable",
+            "schedules.disable",
+            "schedules.run_now",
+        } and str(decision or "").strip() in {"allow_session", "allow_project"}:
+            raise ValueError("persistent schedule actions can only be allowed once")
         scope = {
             "allow_once": "once",
             "allow_session": "session",

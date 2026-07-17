@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,8 +7,9 @@ from unittest.mock import patch
 
 from core import data_sink
 from core import scheduler as sched_module
+from core.agent.approvals import ApprovalService
 from core.agent.goals import classify_goal
-from core.agent.models import OpsGoal
+from core.agent.models import ModelRef, OpsGoal, Risk, ToolInvocation
 from core.agent.planner import build_goal, build_plan
 from core.agent.schedules import ScheduleCapabilityRejected, ScheduleService
 from core.agent.skills import select_skills
@@ -24,6 +26,13 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         data_sink.init_db()
         self.store = AgentStore(self.root / "agent-runtime.db")
+        self.session = self.store.create_session("auto", ModelRef(provider_id="test", model_id="model"))
+        self.turn_row = self.store.create_turn(
+            self.session["session_id"],
+            "以后每天 9 点导出这个页面",
+            "auto",
+            self.session["model_ref"],
+        )
         self.schedules = ScheduleService(self.store, data_root=self.root)
         self.store.replace_capability_catalog([self.capability()])
 
@@ -33,7 +42,7 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
         sched_module._scheduler = None
 
     def turn(self, content: str) -> dict:
-        return {"session_id": "session-1", "turn_id": "turn-1", "content": content}
+        return {"session_id": self.session["session_id"], "turn_id": self.turn_row["turn_id"], "content": content}
 
     def goal(self) -> OpsGoal:
         return build_goal(self.turn("以后每天 9 点导出这个页面"))
@@ -74,7 +83,7 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
             "goal": goal,
             "plan": plan,
             "capability_id": "script:semir-cloud-drive/batch_image_download",
-            "params": {"style_code": "208326102205", "output_dir": "/Users/example/private/export"},
+            "params": {"style_code": "208326102205", "destination": "workspace_export"},
             "frequency": "daily",
             "time_of_day": "09:00",
             "title": "每日导出页面",
@@ -83,6 +92,62 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
         }
         args.update(overrides)
         return self.schedules.preview(**args)
+
+    def approval_invocation(
+        self,
+        preview_id: str,
+        *,
+        canonical_tool: str = "schedules.create",
+        schedule_uid: str | None = None,
+    ) -> ToolInvocation:
+        preview = self.store.get_schedule_preview(preview_id)
+        payload = preview["payload"]
+        args = {
+            "preview_id": preview["preview_id"],
+            "schedule_uid": schedule_uid or preview["schedule_uid"],
+            "capability_id": preview["capability_id"],
+            "adapter_id": payload["adapter_id"],
+            "task_id": payload["task_id"],
+            "capability_profile_hash": payload["capability_profile_hash"],
+            "capability_node_hash": payload["capability_node_hash"],
+            "task_execution_fingerprint": payload["task_execution_fingerprint"],
+            "frequency": payload["frequency"],
+            "time_of_day": payload["time_of_day"],
+            "weekday": payload.get("weekday"),
+            "title": payload["title"],
+            "notify_channel": payload["notify_channel"],
+            "params_hash": payload["params_hash"],
+            "risk_summary": payload["risk_summary"],
+            "prerequisites": payload["prerequisites"],
+        }
+        return ToolInvocation(
+            session_id=preview["session_id"],
+            turn_id=self.turn_row["turn_id"],
+            tool_call_id=f"{canonical_tool}:{preview_id}",
+            tool_name=canonical_tool,
+            canonical_tool=canonical_tool,
+            args=args,
+            risk=Risk(effect_level="remote_mutate", egress_level="business_detail"),
+            task_execution_fingerprint=payload["task_execution_fingerprint"],
+            approval_scope="allow_once",
+        )
+
+    def approve_preview(
+        self,
+        preview: dict,
+        *,
+        canonical_tool: str = "schedules.create",
+        expires_in: int = 600,
+        schedule_uid: str | None = None,
+    ) -> str:
+        service = ApprovalService(self.store)
+        ticket = service.issue(
+            self.approval_invocation(preview["preview_id"], canonical_tool=canonical_tool, schedule_uid=schedule_uid),
+            expires_in=expires_in,
+            scope="allow_once",
+        )
+        service.decide(ticket["approval_id"], "allow_once")
+        return ticket["approval_id"]
 
     def test_daily_export_language_builds_schedule_plan(self):
         goal = build_goal(self.turn("以后每天 9 点导出这个页面"))
@@ -112,7 +177,7 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
         self.assertTrue(preview["preview_id"])
         self.assertTrue(preview["schedule_uid"].startswith("agent-sched-"))
         self.assertEqual(preview["time_zone"], "Asia/Shanghai")
-        self.assertEqual(preview["params_summary"]["keys"], ["output_dir", "style_code"])
+        self.assertEqual(preview["params_summary"]["keys"], ["destination", "style_code"])
         self.assertNotIn("/Users/example/private/export", str(preview))
         self.assertNotIn("execution_fingerprint", str(preview))
         self.assertNotIn("node_hash", str(preview))
@@ -146,35 +211,40 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
 
     def test_create_rejects_profile_hash_drift(self):
         preview = self.preview()
+        approval_id = self.approve_preview(preview)
         self.store.replace_capability_catalog([self.capability(profile_hash="profile-2")])
 
         with self.assertRaises(ScheduleCapabilityRejected):
-            self.schedules.create_from_approved_preview(preview["preview_id"], "approval-1")
+            self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
 
     def test_create_rejects_execution_fingerprint_drift(self):
         preview = self.preview()
+        approval_id = self.approve_preview(preview)
         self.store.replace_capability_catalog([self.capability(execution_fingerprint="exec-2")])
 
         with self.assertRaises(ScheduleCapabilityRejected):
-            self.schedules.create_from_approved_preview(preview["preview_id"], "approval-1")
+            self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
 
     def test_create_rejects_risk_escalation_after_preview(self):
         preview = self.preview()
+        approval_id = self.approve_preview(preview)
         self.store.replace_capability_catalog([self.capability(risk_profile={"effect": "delete", "egress": "business_detail"})])
 
         with self.assertRaises(ScheduleCapabilityRejected):
-            self.schedules.create_from_approved_preview(preview["preview_id"], "approval-1")
+            self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
 
     def test_create_rejects_missing_login_prerequisite_at_mutation_time(self):
         preview = self.preview()
+        approval_id = self.approve_preview(preview)
         self.store.replace_capability_catalog([self.capability(prerequisites=["logged_in_browser_session"])])
 
         with self.assertRaises(ScheduleCapabilityRejected):
-            self.schedules.create_from_approved_preview(preview["preview_id"], "approval-1")
+            self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
 
     def test_approved_create_persists_one_schedule_and_binding(self):
         preview = self.preview()
-        created = self.schedules.create_from_approved_preview(preview["preview_id"], "approval-1")
+        approval_id = self.approve_preview(preview)
+        created = self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
 
         rows = data_sink.list_task_schedules()
         binding = self.store.get_schedule_binding(created["schedule"]["schedule_uid"])
@@ -182,21 +252,23 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
         self.assertEqual(rows[0]["schedule_uid"], preview["schedule_uid"])
         self.assertEqual(binding["goal_id"], self.goal().goal_id)
         self.assertEqual(binding["capability_profile_hash"], "profile-1")
-        self.assertEqual(binding["approval_id"], "approval-1")
+        self.assertEqual(binding["approval_id"], approval_id)
         self.assertNotIn("output_dir", binding["params_summary"])
 
     def test_repeated_create_for_same_preview_and_approval_is_idempotent(self):
         preview = self.preview()
+        approval_id = self.approve_preview(preview)
 
-        first = self.schedules.create_from_approved_preview(preview["preview_id"], "approval-1")
-        second = self.schedules.create_from_approved_preview(preview["preview_id"], "approval-1")
+        first = self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
+        second = self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
 
         self.assertEqual(first["schedule"]["schedule_uid"], second["schedule"]["schedule_uid"])
         self.assertEqual(len(data_sink.list_task_schedules()), 1)
 
     def test_patch_enable_disable_revalidate_binding_hashes_before_mutating(self):
         preview = self.preview()
-        created = self.schedules.create_from_approved_preview(preview["preview_id"], "approval-1")
+        approval_id = self.approve_preview(preview)
+        created = self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
         schedule_uid = created["schedule"]["schedule_uid"]
         self.store.replace_capability_catalog([self.capability(node_hash="node-2")])
 
@@ -218,7 +290,8 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
 
         schedules = ScheduleService(self.store, data_root=self.root, schedule_run_callback=runner)
         preview = self.preview()
-        created = schedules.create_from_approved_preview(preview["preview_id"], "approval-1")
+        approval_id = self.approve_preview(preview)
+        created = self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
         self.store.replace_capability_catalog([self.capability(execution_fingerprint="exec-2")])
 
         with self.assertRaises(ScheduleCapabilityRejected):
@@ -239,6 +312,94 @@ class AgentSchedulePlannerHeartbeatReviewTests(unittest.TestCase):
         self.assertNotIn("browser_binding", payload_text)
         self.assertNotIn("websocket", payload_text)
         self.assertNotIn("credential", payload_text)
+
+    def test_create_requires_genuine_exact_allow_once_approval(self):
+        preview = self.preview()
+
+        with self.assertRaises(ScheduleCapabilityRejected):
+            self.schedules.create_from_approved_preview(preview["preview_id"], "approval-not-real")
+
+        mismatched = self.preview(time_of_day="10:00")
+        mismatched_approval = self.approve_preview(mismatched)
+        with self.assertRaises(ScheduleCapabilityRejected):
+            self.schedules.create_from_approved_preview(preview["preview_id"], mismatched_approval)
+
+        approval_id = self.approve_preview(preview)
+        self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
+        ticket = self.store.get_approval(approval_id)
+        self.assertEqual(ticket["state"], "consumed")
+
+    def test_expired_or_replayed_schedule_approval_is_rejected(self):
+        preview = self.preview()
+        expired = ApprovalService(self.store).issue(
+            self.approval_invocation(preview["preview_id"]),
+            expires_in=1,
+            scope="allow_once",
+        )
+        with self.store.transaction(immediate=True) as conn:
+            conn.execute(
+                "UPDATE agent_approvals SET state='approved', expires_at=? WHERE approval_id=?",
+                ((datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(), expired["approval_id"]),
+            )
+        with self.assertRaises(ScheduleCapabilityRejected):
+            self.schedules.create_from_approved_preview(preview["preview_id"], expired["approval_id"])
+
+        replay_preview = self.preview(time_of_day="11:00")
+        replay_approval = self.approve_preview(replay_preview)
+        self.store.mark_approval_consumed(replay_approval)
+        with self.assertRaises(ScheduleCapabilityRejected):
+            self.schedules.create_from_approved_preview(replay_preview["preview_id"], replay_approval)
+
+    def test_preview_rejects_path_secret_or_runtime_params_before_store(self):
+        with self.assertRaises(ScheduleCapabilityRejected):
+            self.preview(params={"style_code": "208326102205", "output_dir": "/Users/example/private/export"})
+        with self.assertRaises(ScheduleCapabilityRejected):
+            self.preview(params={"style_code": "208326102205", "api_key": "sk-secret"})
+        with self.assertRaises(ScheduleCapabilityRejected):
+            self.preview(params={"style_code": "208326102205", "browser_ws_url": "ws://127.0.0.1:9222/devtools"})
+
+        with self.store._connect() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM agent_schedule_previews").fetchone()[0]
+        self.assertEqual(count, 0)
+
+    def test_registration_failure_disables_schedule_and_marks_binding_failed(self):
+        preview = self.preview()
+        approval_id = self.approve_preview(preview)
+        schedules = ScheduleService(self.store, data_root=self.root, schedule_run_callback=lambda uid: None)
+        schedules._preview_params = dict(self.schedules._preview_params)
+
+        with patch.object(sched_module, "register_task_schedule", side_effect=RuntimeError("register boom")):
+            with self.assertRaises(RuntimeError):
+                schedules.create_from_approved_preview(preview["preview_id"], approval_id)
+
+        schedule = data_sink.get_task_schedule(preview["schedule_uid"])
+        binding = self.store.get_schedule_binding(preview["schedule_uid"])
+        self.assertEqual(schedule["enabled"], 0)
+        self.assertEqual(binding["state"], "registration_failed")
+
+    def test_patch_accepts_changed_preview_with_new_exact_approval_and_updates_binding(self):
+        preview = self.preview()
+        approval_id = self.approve_preview(preview)
+        created = self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
+        schedule_uid = created["schedule"]["schedule_uid"]
+
+        changed = self.preview(time_of_day="10:30", params={"style_code": "208326102205", "destination": "second_export"})
+        patch_approval = self.approve_preview(changed, canonical_tool="schedules.patch", schedule_uid=schedule_uid)
+        patched = self.schedules.patch_from_approved_preview(changed["preview_id"], patch_approval, schedule_uid)
+        binding = self.store.get_schedule_binding(schedule_uid)
+
+        self.assertEqual(patched["schedule"]["time_of_day"], "10:30")
+        self.assertEqual(binding["preview_id"], changed["preview_id"])
+        self.assertEqual(binding["approval_id"], patch_approval)
+        self.assertEqual(data_sink.get_task_schedule_detail(schedule_uid)["params"]["destination"], "second_export")
+
+    def test_mutation_fails_closed_when_capability_refresh_is_unavailable(self):
+        preview = self.preview()
+        approval_id = self.approve_preview(preview)
+
+        with patch.object(self.schedules, "_refresh_installed_capability", return_value=None):
+            with self.assertRaises(ScheduleCapabilityRejected):
+                self.schedules.create_from_approved_preview(preview["preview_id"], approval_id)
 
 
 if __name__ == "__main__":
