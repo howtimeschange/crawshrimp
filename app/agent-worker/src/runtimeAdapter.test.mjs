@@ -1557,3 +1557,82 @@ test('gateway capability match is authoritative when search hits disagree', asyn
   assert.equal(emits.some(event => event.type === 'tool_call' && event.payload?.name === 'scripts_run'), false)
   assert.equal(emits.some(event => event.type === 'message_delta' && /重新搜索|未在搜索结果|Gateway/.test(event.delta || event.payload?.delta || '')), true)
 })
+
+test('malformed gateway capability match fails closed instead of local scorer fallback', async () => {
+  for (const scenario of [
+    {
+      name: 'unknown fit',
+      capability_match: {
+        fit: 'surprisingly_good',
+        capability_id: 'script:temu/goods_data',
+        matches: [{ capability_id: 'script:temu/goods_data' }],
+      },
+    },
+    {
+      name: 'full fit without capability id',
+      capability_match: {
+        fit: 'fully_satisfies',
+        matches: [],
+      },
+    },
+  ]) {
+    const callNames = []
+    const emits = []
+    const provider = {
+      async *stream({ toolResults }) {
+        if (!toolResults.length) {
+          yield { type: 'tool_call', id: `call-${scenario.name}`, name: 'scripts_search', arguments: { query: 'Temu 商品数据导出' } }
+          return
+        }
+        yield { type: 'done' }
+      },
+    }
+    const runtime = createWorkerRuntime({
+      bootstrap: {
+        turnId: `turn-malformed-${scenario.name.replace(/\W+/g, '-')}`,
+        provider: { id: '1xm', model: 'gpt-5.6-terra' },
+        credentials: [],
+        tools: [
+          { name: 'scripts_search', description: 'Search', parameters: { type: 'object' } },
+          { name: 'scripts_inspect', description: 'Inspect', parameters: { type: 'object' } },
+          { name: 'scripts_run', description: 'Run', parameters: { type: 'object' } },
+        ],
+        capability_match: scenario.capability_match,
+        attachments: [],
+      },
+      provider,
+      gateway: {
+        emit: async event => { emits.push(event) },
+        callTool: async toolCall => {
+          callNames.push(toolCall.name)
+          if (toolCall.name === 'scripts_search') {
+            return {
+              search_token: `tok-${scenario.name}`,
+              result_count: 1,
+              returned_count: 1,
+              top_hits: [{
+                adapter_id: 'temu',
+                task_id: 'goods_data',
+                adapter_name: 'Temu',
+                task_name: '商品数据',
+                capability_atom: temuGoodsAtom(),
+              }],
+            }
+          }
+          throw new Error(`Malformed Gateway match must not fall back to ${toolCall.name}`)
+        },
+      },
+    })
+
+    const result = await runtime.startTurn({
+      turnId: `turn-malformed-${scenario.name.replace(/\W+/g, '-')}`,
+      messages: [{ role: 'user', content: '导出 Temu 近7天商品数据' }],
+    })
+
+    assert.equal(result.status, 'completed', scenario.name)
+    assert.deepEqual(callNames, ['scripts_search'], scenario.name)
+    assert.equal(emits.some(event => event.type === 'tool_call' && event.payload?.name === 'scripts_inspect'), false, scenario.name)
+    assert.equal(emits.some(event => event.type === 'tool_call' && event.payload?.name === 'scripts_run'), false, scenario.name)
+    assert.equal(emits.some(event => event.type === 'message_delta' && /Gateway|格式|能力/.test(event.delta || event.payload?.delta || '')), true, scenario.name)
+  }
+})

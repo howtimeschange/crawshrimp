@@ -211,10 +211,13 @@ function pickPreferredSearchHit(result, messages) {
 
 function normalizeGatewayCapabilityMatch(value) {
   if (!value || typeof value !== 'object') return null
+  const allowedFits = new Set(['fully_satisfies', 'partially_satisfies', 'no_match'])
   const matches = Array.isArray(value.matches) ? value.matches : []
   const first = matches.find(item => item && typeof item === 'object' && item.capability_id)
   const capabilityId = String(value.capability_id || first?.capability_id || '')
-  const fit = String(value.fit || (capabilityId ? 'fully_satisfies' : 'no_match'))
+  const rawFit = String(value.fit || (capabilityId ? 'fully_satisfies' : 'no_match'))
+  const malformed = !allowedFits.has(rawFit) || (rawFit === 'fully_satisfies' && !capabilityId)
+  const fit = malformed ? 'no_match' : rawFit
   return {
     fit,
     capability_id: fit === 'no_match' ? '' : capabilityId,
@@ -223,7 +226,9 @@ function normalizeGatewayCapabilityMatch(value) {
     missing_inputs: [],
     missing_capabilities: Array.isArray(value.missing_capabilities) ? value.missing_capabilities : [],
     requires_approval: Boolean(value.requires_approval),
-    reason: String(value.reason || value.summary || first?.reason || ''),
+    reason: malformed
+      ? 'Gateway 能力匹配格式无效，已停止自动执行。'
+      : String(value.reason || value.summary || first?.reason || ''),
     next_action: fit === 'no_match'
       ? 'enter_observe_author_mode'
       : fit === 'partially_satisfies'
@@ -231,6 +236,7 @@ function normalizeGatewayCapabilityMatch(value) {
         : 'inspect_script',
     matches,
     catalog_revision: String(value.catalog_revision || ''),
+    malformed,
     gateway_owned: true,
   }
 }
@@ -558,13 +564,17 @@ export function validateBootstrap(input = {}) {
   const { credentials, selectedCredential } = validateCredentialSelection(input)
   const attachments = (Array.isArray(input.attachments) ? input.attachments : [])
     .map((ref) => validateAttachmentRef(ref, input.turnId || input.turn_id || input.turn?.turn_id || ''))
+  const hasGatewayMatch = Object.prototype.hasOwnProperty.call(input, 'capability_match') ||
+    Object.prototype.hasOwnProperty.call(input, 'capabilityMatch')
   return {
     ...input,
     tools,
     credentials,
     selectedCredential,
     attachments,
-    capabilityMatch: normalizeGatewayCapabilityMatch(input.capability_match || input.capabilityMatch),
+    capabilityMatch: hasGatewayMatch
+      ? normalizeGatewayCapabilityMatch(input.capability_match || input.capabilityMatch || {})
+      : null,
   }
 }
 

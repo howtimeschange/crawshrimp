@@ -358,6 +358,16 @@ class CapabilityGraph:
         actions = _unique([*_goal_list(goal, "actions"), *_infer_actions(text)])
         objects = _unique([*_goal_list(goal, "target_objects"), *_infer_objects(text)])
         outputs = _infer_outputs(" ".join([text, *(_goal_list(goal, "success_criteria"))]))
+        if not platforms and not actions and not objects and not outputs:
+            return {
+                "fit": "no_match",
+                "confidence": 0,
+                "matches": [],
+                "missing_capabilities": [],
+                "requires_approval": False,
+                "summary": "目标缺少可匹配的平台、动作、对象或输出线索，暂不选择能力。",
+                "catalog_revision": revision,
+            }
 
         ranked = []
         missing_platforms = set(_norm(item) for item in platforms if _norm(item))
@@ -390,8 +400,25 @@ class CapabilityGraph:
             missing_actions = [
                 action for action in actions
                 if _norm(action) not in {_norm(item) for item in node_actions}
-                and action not in {"read"}
             ]
+            missing_objects = [
+                item for item in objects
+                if _norm(item) not in {_norm(value) for value in node_objects}
+            ]
+            missing_outputs = [
+                item for item in outputs
+                if _norm(item) not in {_norm(value) for value in output_types}
+            ]
+            matched_dimension_count = sum(
+                1
+                for requested, matched in (
+                    (platforms, platform_matches),
+                    (actions, action_matches),
+                    (objects, object_matches),
+                    (outputs, output_matches),
+                )
+                if requested and matched
+            )
             score = (
                 len(platform_matches) * 100
                 + len(action_matches) * 30
@@ -403,17 +430,16 @@ class CapabilityGraph:
             if not node.get("browser_required"):
                 score += 1
             score += float(node.get("reliability_score") or 0) / 100
-            if score <= 0:
+            if score <= 0 or matched_dimension_count == 0:
                 continue
             risk = dict(node.get("risk_profile") or {})
             risk_level = str(risk.get("level") or "L3").upper()
             requires_approval = bool(risk.get("requires_approval", risk_level == "L3"))
+            missing_for_node = [*missing_actions, *missing_objects, *missing_outputs]
             fit = (
                 "fully_satisfies"
-                if not missing_actions and (not actions or action_matches)
+                if not missing_for_node
                 else "partially_satisfies"
-                if action_matches
-                else "no_match"
             )
             ranked.append({
                 "sort": (
@@ -425,7 +451,7 @@ class CapabilityGraph:
                     score,
                 ),
                 "fit": fit,
-                "missing": missing_actions,
+                "missing": missing_for_node,
                 "public": {
                     "capability_id": str(node["capability_id"]),
                     "label": str(node.get("title") or node["capability_id"]),

@@ -41,7 +41,16 @@ from core.agent.turn_lifecycle import FinishTurnCommand, TERMINAL_TURN_STATUSES
 from core import runtime_paths
 
 ACTIVE_WORKER_TURN_STATUSES = {"queued", "running", "awaiting_input", "awaiting_approval"}
-GATEWAY_OWNED_WORKER_EVENT_TYPES = {"capability_match_summary"}
+GATEWAY_OWNED_WORKER_EVENT_TYPES = {
+    "goal_identified",
+    "plan_created",
+    "skill_selected",
+    "reasoning_summary",
+    "toolchain_trace",
+    "capability_match_summary",
+    "evidence_chain",
+    "ops_review",
+}
 PREPARED_CLEANUP_STATE = "terminal_cleanup"
 CLAIMABLE_PREPARED_STATES = {"awaiting_input", "awaiting_approval", "dispatching", "dispatched"}
 NONTERMINAL_PREPARED_STATES = CLAIMABLE_PREPARED_STATES | {PREPARED_CLEANUP_STATE}

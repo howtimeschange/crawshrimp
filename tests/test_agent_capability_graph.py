@@ -36,6 +36,43 @@ def _adapter_with_tasks(*task_ids: str) -> AdapterManifest:
     )
 
 
+def _catalog_node(
+    capability_id: str,
+    *,
+    platform: str = "semir-cloud-drive",
+    platform_aliases: list[str] | None = None,
+    actions: list[str] | None = None,
+    object_types: list[str] | None = None,
+    outputs: list[str] | None = None,
+    reliability_score: float = 0.5,
+) -> dict:
+    return {
+        "capability_id": capability_id,
+        "source": "adapter_task",
+        "adapter_id": platform,
+        "task_id": capability_id.rsplit("/", 1)[-1],
+        "title": capability_id,
+        "platform": platform,
+        "platform_aliases": platform_aliases or [platform],
+        "domains": ["data_export"],
+        "object_types": object_types or [],
+        "actions": actions or [],
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "output_schema": {"outputs": [{"type": item} for item in (outputs or [])]},
+        "browser_required": True,
+        "risk_profile": {"level": "L2", "effect_level": "local_write", "egress_level": "business_detail"},
+        "prerequisites": [],
+        "evidence_examples": [],
+        "profile_hash": f"profile-{capability_id}",
+        "node_hash": f"node-{capability_id}",
+        "execution_fingerprint": "",
+        "available": True,
+        "availability_reason": "",
+        "reliability_score": reliability_score,
+        "updated_at": "",
+    }
+
+
 class AgentCapabilityGraphTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -260,6 +297,48 @@ class AgentCapabilityGraphTests(unittest.TestCase):
         self.assertEqual(match["matches"], [])
         self.assertIn("temu", match["missing_capabilities"])
 
+    def test_match_is_partial_when_requested_object_or_output_is_missing(self):
+        self.store.replace_capability_catalog([
+            _catalog_node(
+                "script:semir-cloud-drive/export_products",
+                platform_aliases=["森马云盘"],
+                actions=["export"],
+                object_types=["product"],
+                outputs=["spreadsheet"],
+                reliability_score=0.99,
+            )
+        ])
+
+        match = CapabilityGraph(self.store).match({
+            "target_platforms": ["森马云盘"],
+            "actions": ["export"],
+            "target_objects": ["image_folder"],
+            "desired_outcome": "导出图片文件夹",
+            "success_criteria": ["输出 file_folder"],
+        })
+
+        self.assertEqual(match["fit"], "partially_satisfies")
+        self.assertEqual(match["matches"][0]["capability_id"], "script:semir-cloud-drive/export_products")
+        self.assertIn("image_folder", match["missing_capabilities"])
+        self.assertIn("file_folder", match["missing_capabilities"])
+
+    def test_match_with_no_requested_dimension_does_not_select_by_reliability(self):
+        self.store.replace_capability_catalog([
+            _catalog_node(
+                "script:semir-cloud-drive/export_products",
+                platform_aliases=["森马云盘"],
+                actions=["export"],
+                object_types=["product"],
+                outputs=["spreadsheet"],
+                reliability_score=0.99,
+            )
+        ])
+
+        match = CapabilityGraph(self.store).match({"desired_outcome": "帮我处理一下"})
+
+        self.assertEqual(match["fit"], "no_match")
+        self.assertEqual(match["matches"], [])
+
     def test_match_is_persisted_as_public_gateway_summary(self):
         turn = self.service.create_turn(
             self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))["session_id"],
@@ -283,7 +362,7 @@ class AgentCapabilityGraphTests(unittest.TestCase):
         self.assertNotIn("execution_fingerprint", rendered)
         self.assertNotIn("node_hash", rendered)
 
-    def test_worker_cannot_forge_capability_match_summary(self):
+    def test_worker_cannot_forge_gateway_owned_lifecycle_events(self):
         turn = self.service.create_turn(
             self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))["session_id"],
             "导出 Temu 数据",
@@ -292,12 +371,30 @@ class AgentCapabilityGraphTests(unittest.TestCase):
         )
         token = self.service.issue_worker_token(turn["turn_id"], "test-worker")["token"]
 
-        with self.assertRaises(PermissionError):
-            self.service.append_worker_event(turn["turn_id"], token, {
-                "event_id": "forged-capability-match",
-                "type": "capability_match_summary",
-                "payload": {"kind": "capability_match_summary", "target_id": "private-target"},
-            })
+        for event_type in (
+            "goal_identified",
+            "plan_created",
+            "skill_selected",
+            "reasoning_summary",
+            "toolchain_trace",
+            "capability_match_summary",
+            "evidence_chain",
+            "ops_review",
+        ):
+            with self.subTest(event_type=event_type):
+                with self.assertRaises(PermissionError):
+                    self.service.append_worker_event(turn["turn_id"], token, {
+                        "event_id": f"forged-{event_type}",
+                        "type": event_type,
+                        "payload": {"kind": event_type, "target_id": "private-target"},
+                    })
+
+        legacy = self.service.append_worker_event(turn["turn_id"], token, {
+            "event_id": "legacy-capability-match-progress",
+            "type": "capability_match",
+            "payload": {"status": "running"},
+        })
+        self.assertEqual(legacy["type"], "capability_match")
 
 
 if __name__ == "__main__":
