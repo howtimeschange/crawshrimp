@@ -115,6 +115,39 @@ class AgentGoalPlanReviewTests(unittest.TestCase):
         self.assertNotIn("idempotency_key", str(review["payload"]["memory_writes"]))
         self.assertNotIn("provenance", str(review["payload"]["memory_writes"]))
 
+    def test_review_memory_distillation_rejects_unsafe_param_keys_before_candidate_creation(self):
+        turn = self.service.create_turn(
+            self.session["session_id"], "这个页面以后要能自动导出", "auto", self.session["model_ref"],
+        )
+        unsafe_keys = {
+            "field_secret": "公开字段",
+            "field_local_path": "公开字段",
+            "field_api_key": "公开字段",
+            "field_browser_binding_id": "公开字段",
+        }
+        self.store.append_event_once(
+            turn["turn_id"],
+            "explore_findings",
+            {
+                "proposed_params": {
+                    **unsafe_keys,
+                    "field_sku": "SKU 字段表示商品编码",
+                },
+            },
+            f"explore-findings:{turn['turn_id']}:unsafe-param-keys",
+        )
+
+        asyncio.run(self.service.cancel_turn(turn["turn_id"]))
+
+        memories = self.store.list_memories(self.session["session_id"], include_deleted=True)
+        review = self.store.get_latest_event(turn["turn_id"], "ops_review")
+
+        self.assertEqual([memory["content"] for memory in memories], ["SKU 字段表示商品编码"])
+        self.assertEqual(len(review["payload"]["memory_writes"]), 1)
+        for key in unsafe_keys:
+            self.assertNotIn(key, str(memories))
+            self.assertNotIn(key, str(review))
+
     def test_onboarding_with_gateway_evidence_can_complete_and_records_review(self):
         turn = self.service.create_turn(
             self.session["session_id"], "这个页面以后要能自动导出", "auto", self.session["model_ref"],

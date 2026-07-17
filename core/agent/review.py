@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from core.agent.memory import OpsMemoryService, SensitiveMemoryRejected
+from core.agent.memory import OpsMemoryService, SensitiveMemoryRejected, is_sensitive_memory_key
 from core.agent.models import OpsReview
 from core.agent.onboarding import OnboardingCoordinator
 from core.agent.soul_policy import evaluate_completion
@@ -50,7 +50,7 @@ def _review_memory_candidates(events: list[dict], review_id: str) -> list[dict]:
         if adapter_id:
             rows.append({"scope": "adapter", "kind": "workflow", "key": f"adapter-{adapter_id}", "content": f"可复用 adapter: {adapter_id}"})
         for key, value in sorted(params.items()):
-            if str(key).startswith("field_"):
+            if str(key).startswith("field_") and not is_sensitive_memory_key(str(key)):
                 text = str(value or "").strip()
                 if text:
                     rows.append({"scope": "field", "kind": "field_knowledge", "key": str(key), "content": text})

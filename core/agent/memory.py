@@ -31,6 +31,13 @@ _SENSITIVE_PATTERNS = (
     re.compile(r"\b[^\s,;]+?\.(?:xlsx|xls|csv|pdf)\b", re.IGNORECASE),
     re.compile(r"\[(?:redacted|workspace)\]", re.IGNORECASE),
 )
+_SENSITIVE_KEY_PATTERNS = (
+    re.compile(
+        r"(?:^|[_-])(?:local_)?path(?:$|[_-])|token|secret|credential|api[_-]?key|cookie|authorization|"
+        r"runtime|cdp|target|binding|run_uid|output_ref|private",
+        re.IGNORECASE,
+    ),
+)
 
 
 class SensitiveMemoryRejected(ValueError):
@@ -74,10 +81,23 @@ def _reject_sensitive(value: str, *, field: str) -> str:
     text = str(value or "").strip()
     if not text:
         return ""
-    for pattern in _SENSITIVE_PATTERNS:
-        if pattern.search(text):
-            raise SensitiveMemoryRejected(f"memory {field} contains private runtime material")
+    if is_sensitive_memory_material(text):
+        raise SensitiveMemoryRejected(f"memory {field} contains private runtime material")
     return text
+
+
+def is_sensitive_memory_material(value: str) -> bool:
+    text = str(value or "").strip()
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in _SENSITIVE_PATTERNS)
+
+
+def is_sensitive_memory_key(value: str) -> bool:
+    text = str(value or "").strip()
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in _SENSITIVE_KEY_PATTERNS) or is_sensitive_memory_material(text)
 
 
 def _assert_review_source_owned(store, session_id: str, source_goal_id: str, source_review_id: str) -> None:
