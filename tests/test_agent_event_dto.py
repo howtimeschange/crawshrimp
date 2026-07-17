@@ -6,38 +6,57 @@ from core.agent.event_dto import public_agent_event
 
 class AgentLifecycleEventDtoTests(unittest.TestCase):
     def test_explore_binding_events_keep_public_ids_and_drop_private_browser_fields(self):
-        event = public_agent_event({
-            "event_id": "event-explore-binding",
-            "turn_id": "turn-1",
-            "sequence": 4,
-            "type": "explore_binding_released",
-            "payload": {
-                "browser_binding_id": "bb_public",
-                "run_uid": "explore:turn-1",
-                "state": "released",
-                "url": "https://seller.example.test/page?token=secret&ok=1#cookie=private",
-                "title": "Seller",
-                "target_id": "target-private",
-                "owner": "turn-1",
-                "runtime_generation": "g1",
-                "webSocketDebuggerUrl": "ws://private",
-                "provider_payload": {"api_key": "sk-private"},
-            },
-        })
+        cases = [
+            ("file:///Users/alice/private.html?token=x", ""),
+            ("/Users/alice/private.html?token=x", ""),
+            ("https://user:pass@example.test/a?token=x#cookie", "https://example.test/a"),
+            ("ws://127.0.0.1/private", ""),
+            ("wss://example.test/private", ""),
+            ("cdp://target/private", ""),
+            ("data:text/html,secret", ""),
+            ("javascript:alert(1)", ""),
+            ("chrome://settings", ""),
+            ("about:blank", ""),
+            ("https://seller.example.test/page", "https://seller.example.test/page"),
+        ]
+        for raw_url, expected_url in cases:
+            with self.subTest(raw_url=raw_url):
+                event = public_agent_event({
+                    "event_id": "event-explore-binding",
+                    "turn_id": "turn-1",
+                    "sequence": 4,
+                    "type": "explore_binding_released",
+                    "payload": {
+                        "browser_binding_id": "bb_public",
+                        "run_uid": "explore:turn-1",
+                        "state": "released",
+                        "url": raw_url,
+                        "title": "Seller",
+                        "target_id": "target-private",
+                        "owner": "turn-1",
+                        "runtime_generation": "g1",
+                        "webSocketDebuggerUrl": "ws://private",
+                        "provider_payload": {"api_key": "sk-private"},
+                    },
+                })
 
-        self.assertEqual(event["payload"]["browser_binding_id"], "bb_public")
-        self.assertEqual(event["payload"]["run_uid"], "explore:turn-1")
-        self.assertEqual(event["payload"]["state"], "released")
-        self.assertEqual(event["payload"]["url"], "https://seller.example.test/page")
-        self.assertEqual(event["payload"]["title"], "Seller")
-        self.assertNotIn("target_id", event["payload"])
-        self.assertNotIn("owner", event["payload"])
-        self.assertNotIn("runtime_generation", event["payload"])
-        rendered = json.dumps(event)
-        self.assertNotIn("target-private", rendered)
-        self.assertNotIn("secret", rendered)
-        self.assertNotIn("cookie", rendered)
-        self.assertNotIn("provider_payload", rendered)
+                self.assertEqual(event["payload"]["browser_binding_id"], "bb_public")
+                self.assertEqual(event["payload"]["run_uid"], "explore:turn-1")
+                self.assertEqual(event["payload"]["state"], "released")
+                self.assertEqual(event["payload"]["title"], "Seller")
+                if expected_url:
+                    self.assertEqual(event["payload"]["url"], expected_url)
+                else:
+                    self.assertNotIn("url", event["payload"])
+                self.assertNotIn("target_id", event["payload"])
+                self.assertNotIn("owner", event["payload"])
+                self.assertNotIn("runtime_generation", event["payload"])
+                rendered = json.dumps(event)
+                self.assertNotIn("target-private", rendered)
+                self.assertNotIn("secret", rendered)
+                self.assertNotIn("token", rendered)
+                self.assertNotIn("cookie", rendered)
+                self.assertNotIn("provider_payload", rendered)
 
     def test_product_lifecycle_events_use_dedicated_public_allowlist(self):
         event = public_agent_event({

@@ -445,11 +445,11 @@ function sanitizePublicUrl(value) {
   if (!raw) return ''
   try {
     const parsed = new URL(raw)
-    parsed.search = ''
-    parsed.hash = ''
-    return parsed.toString()
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
+    if (!parsed.hostname) return ''
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname || ''}`
   } catch {
-    return raw.split('?')[0].split('#')[0]
+    return ''
   }
 }
 

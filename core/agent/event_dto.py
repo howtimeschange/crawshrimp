@@ -553,7 +553,7 @@ def _pick_public(source: dict, allowed_keys: set[str]) -> dict:
     return result
 
 
-def _sanitize_public_url(value: Any) -> str:
+def sanitize_public_browser_url(value: Any) -> str:
     raw = str(value or "").strip()
     if not raw:
         return ""
@@ -561,14 +561,20 @@ def _sanitize_public_url(value: Any) -> str:
         parts = urlsplit(raw)
     except ValueError:
         return ""
-    if parts.scheme and parts.netloc:
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
-    return raw.split("?", 1)[0].split("#", 1)[0]
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+        return ""
+    try:
+        port = parts.port
+    except ValueError:
+        return ""
+    host = parts.hostname or ""
+    netloc = f"{host}:{port}" if port is not None else host
+    return urlunsplit((parts.scheme.lower(), netloc, parts.path or "", "", ""))
 
 
 def _sanitize_explore_binding_payload(payload: dict) -> dict:
     picked = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)
-    url = _sanitize_public_url(payload.get("url"))
+    url = sanitize_public_browser_url(payload.get("url"))
     if url:
         picked["url"] = url
     return picked

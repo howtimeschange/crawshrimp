@@ -1,4 +1,5 @@
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -194,6 +195,37 @@ class AgentBrowserBindingTests(unittest.TestCase):
         for private_field in {"target_id", "owner", "runtime_generation", "target_generation", "cdp_base_url", "browser_ws_url"}:
             self.assertNotIn(private_field, first)
 
+    def test_public_explore_binding_sanitizes_url_at_source(self):
+        cases = [
+            ("file:///Users/alice/private.html?token=x", ""),
+            ("/Users/alice/private.html?token=x", ""),
+            ("https://user:pass@example.test/a?token=x#cookie", "https://example.test/a"),
+            ("ws://127.0.0.1/private", ""),
+            ("https://seller.example.test/page", "https://seller.example.test/page"),
+        ]
+        for index, (raw_url, expected_url) in enumerate(cases, start=1):
+            with self.subTest(raw_url=raw_url):
+                turn = self.agent_store.create_turn(
+                    self.session["session_id"],
+                    f"url case {index}",
+                    "auto",
+                    self.session["model_ref"],
+                )
+                binding = self.service.acquire_explore_binding(
+                    turn["turn_id"],
+                    f"target-url-{index}",
+                    url=raw_url,
+                    title="Seller",
+                )
+                if expected_url:
+                    self.assertEqual(binding["url"], expected_url)
+                else:
+                    self.assertEqual(binding["url"], "")
+                rendered = json.dumps(binding)
+                self.assertNotIn("token", rendered)
+                self.assertNotIn("cookie", rendered)
+                self.assertNotIn("/Users/alice", rendered)
+
     def test_turn_cannot_rebind_explore_binding_to_different_target(self):
         self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
 
@@ -262,6 +294,35 @@ class AgentBrowserBindingTests(unittest.TestCase):
                     run_uid="",
                     browser_binding_id=binding["browser_binding_id"],
                 )
+
+    def test_execute_observe_uses_injected_workspace_for_execution_layer(self):
+        binding = self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
+        constructed_workspaces = []
+
+        class CapturingBrowser:
+            def __init__(self, browser_workspace=None):
+                constructed_workspaces.append(browser_workspace)
+
+            async def observe_async(self, session_id, run_uid="", browser_binding_id=""):
+                return {
+                    "ok": True,
+                    "browser_binding_id": browser_binding_id,
+                    "run_uid": binding["run_uid"],
+                    "page": {},
+                    "dom": {},
+                }
+
+        with patch("core.agent.service.BrowserCapabilities", CapturingBrowser):
+            result = asyncio.run(self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-observe-injected-workspace",
+                "browser_observe",
+                {"browser_binding_id": binding["browser_binding_id"]},
+                "idem-observe-injected-workspace",
+            ))
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(constructed_workspaces, [self.browser_workspace])
 
     def test_terminal_turn_cannot_acquire_explore_binding(self):
         asyncio.run(self.service.cancel_turn(self.turn["turn_id"]))

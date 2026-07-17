@@ -24,6 +24,7 @@ from core.agent.models import AgentStateConflict, ApprovalStateConflict, ModelRe
 from core.agent.planner import build_goal, build_plan
 from core.agent.policy import allows_session_grant, canonical_args_hash, task_risk
 from core.agent.providers import ProviderService
+from core.agent.event_dto import sanitize_public_browser_url
 from core.agent.public_trace import project_toolchain_trace, public_capability_match_summary, public_reasoning_summary
 from core.agent.review import build_ops_review
 from core.agent.skills import public_skill_selection, select_skills
@@ -561,7 +562,7 @@ class AgentService:
             "browser_binding_id": binding.binding_id,
             "run_uid": binding.run_uid,
             "state": binding.state,
-            "url": binding.url,
+            "url": sanitize_public_browser_url(binding.url),
             "title": binding.title,
         }
 
@@ -1293,7 +1294,7 @@ class AgentService:
             )
         if canonical == "browser.observe":
             binding = self._resolve_observe_explore_binding(turn_id, args)
-            result = await BrowserCapabilities().observe_async(
+            result = await BrowserCapabilities(browser_workspace=self._browser_workspace()).observe_async(
                 session_id,
                 run_uid="",
                 browser_binding_id=binding["browser_binding_id"],

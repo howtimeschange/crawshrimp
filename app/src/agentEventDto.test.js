@@ -633,34 +633,49 @@ test('message delta events preserve public stream fields while dropping worker t
 })
 
 test('explore binding events keep public ids and redact private browser fields', () => {
-  const event = normalizeAgentEventForRenderer({
-    event_id: 'event-explore-binding',
-    turn_id: 'turn-1',
-    sequence: 4,
-    type: 'explore_binding_acquired',
-    payload: {
-      browser_binding_id: 'bb_public',
-      run_uid: 'explore:turn-1',
-      state: 'bound',
-      url: 'https://seller.example.test/page?token=secret&ok=1#cookie=private',
-      title: 'Seller',
-      target_id: 'target-private',
-      owner: 'turn-1',
-      runtime_generation: 'g1',
-      webSocketDebuggerUrl: 'ws://private',
-      provider_payload: { api_key: 'sk-private' },
-    },
-  })
+  const cases = [
+    ['file:///Users/alice/private.html?token=x', undefined],
+    ['/Users/alice/private.html?token=x', undefined],
+    ['https://user:pass@example.test/a?token=x#cookie', 'https://example.test/a'],
+    ['ws://127.0.0.1/private', undefined],
+    ['wss://example.test/private', undefined],
+    ['cdp://target/private', undefined],
+    ['data:text/html,secret', undefined],
+    ['javascript:alert(1)', undefined],
+    ['chrome://settings', undefined],
+    ['about:blank', undefined],
+    ['https://seller.example.test/page', 'https://seller.example.test/page'],
+  ]
+  for (const [rawUrl, expectedUrl] of cases) {
+    const event = normalizeAgentEventForRenderer({
+      event_id: 'event-explore-binding',
+      turn_id: 'turn-1',
+      sequence: 4,
+      type: 'explore_binding_acquired',
+      payload: {
+        browser_binding_id: 'bb_public',
+        run_uid: 'explore:turn-1',
+        state: 'bound',
+        url: rawUrl,
+        title: 'Seller',
+        target_id: 'target-private',
+        owner: 'turn-1',
+        runtime_generation: 'g1',
+        webSocketDebuggerUrl: 'ws://private',
+        provider_payload: { api_key: 'sk-private' },
+      },
+    })
 
-  assert.equal(event.payload.browser_binding_id, 'bb_public')
-  assert.equal(event.payload.run_uid, 'explore:turn-1')
-  assert.equal(event.payload.state, 'bound')
-  assert.equal(event.payload.url, 'https://seller.example.test/page')
-  assert.equal(event.payload.title, 'Seller')
-  assert.equal(event.payload.target_id, undefined)
-  assert.equal(event.payload.owner, undefined)
-  assert.equal(event.payload.runtime_generation, undefined)
-  assert.doesNotMatch(JSON.stringify(event), /target-private|ws:\/\/private|secret|cookie|provider_payload/)
+    assert.equal(event.payload.browser_binding_id, 'bb_public')
+    assert.equal(event.payload.run_uid, 'explore:turn-1')
+    assert.equal(event.payload.state, 'bound')
+    assert.equal(event.payload.url, expectedUrl)
+    assert.equal(event.payload.title, 'Seller')
+    assert.equal(event.payload.target_id, undefined)
+    assert.equal(event.payload.owner, undefined)
+    assert.equal(event.payload.runtime_generation, undefined)
+    assert.doesNotMatch(JSON.stringify(event), /target-private|ws:\/\/private|secret|token|cookie|provider_payload/)
+  }
 })
 
 test('product lifecycle events use dedicated allowlists and redact nested trace data', () => {
