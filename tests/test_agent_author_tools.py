@@ -733,6 +733,156 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second, first)
         self.assertEqual(len(list(self._runtime_adapter_dir("idempotent-agent").glob("manifest.yaml"))), 1)
 
+    async def test_post_copy_completion_failure_reconciles_exact_replay_and_cleanup(self):
+        draft = await self._draft_valid_adapter("completion-reconcile-agent")
+        original_complete = self.store.complete_tool_call
+        failed_once = False
+
+        def fail_install_completion_once(tool_call_id: str, output: dict):
+            nonlocal failed_once
+            if tool_call_id == "call-install-completion-reconcile" and not failed_once:
+                failed_once = True
+                raise RuntimeError("injected tool completion failure")
+            return original_complete(tool_call_id, output)
+
+        with patch.object(
+            adapter_loader,
+            "install_from_dir",
+            wraps=adapter_loader.install_from_dir,
+        ) as copy_adapter, patch.object(
+            self.store,
+            "complete_tool_call",
+            side_effect=fail_install_completion_once,
+        ):
+            task, approval = await self._start_install(
+                draft,
+                call_id="call-install-completion-reconcile",
+                idem="idem-install-completion-reconcile",
+            )
+            await self.service.decide_approval(approval["approval_id"], "allow_once")
+            with self.assertRaisesRegex(RuntimeError, "injected tool completion failure"):
+                await asyncio.wait_for(task, timeout=1)
+
+        self.assertTrue(self._runtime_adapter_dir("completion-reconcile-agent").exists())
+        self.assertEqual(
+            self.store.get_tool_call("call-install-completion-reconcile")["status"],
+            "failed",
+        )
+
+        await self.service.finish_turn(
+            FinishTurnCommand(self.turn["turn_id"], "failed", "completion_persistence_failed")
+        )
+        self.assertTrue(self._artifact_dir(draft).exists())
+
+        replay = await self.service.execute_tool(
+            self.turn["turn_id"],
+            "call-install-completion-reconcile",
+            "author_install_adapter",
+            {"artifact_ref": draft["artifact_ref"]},
+            "idem-install-completion-reconcile",
+        )
+        provenance = self.store.get_author_install_provenance(draft["artifact_ref"])
+
+        self.assertEqual(replay["status"], "completed")
+        self.assertEqual(replay["output"]["adapter_id"], "completion-reconcile-agent")
+        self.assertEqual(provenance["state"], "installed")
+        self.assertEqual(provenance["tool_call_id"], "call-install-completion-reconcile")
+        self.assertEqual(provenance["approval_id"], approval["approval_id"])
+        self.assertEqual(copy_adapter.call_count, 1)
+
+    async def test_progress_failure_keeps_completed_install_and_replay_repairs_review_event(self):
+        draft = await self._draft_valid_adapter("progress-reconcile-agent")
+
+        with patch.object(
+            adapter_loader,
+            "install_from_dir",
+            wraps=adapter_loader.install_from_dir,
+        ) as copy_adapter, patch.object(
+            self.service,
+            "_record_explore_author_progress",
+            side_effect=RuntimeError("injected progress failure"),
+        ):
+            task, approval = await self._start_install(
+                draft,
+                call_id="call-install-progress-reconcile",
+                idem="idem-install-progress-reconcile",
+            )
+            await self.service.decide_approval(approval["approval_id"], "allow_once")
+            try:
+                result = await asyncio.wait_for(task, timeout=1)
+            except RuntimeError as exc:
+                self.fail(f"durably completed install was downgraded by progress projection: {exc}")
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(
+            self.store.get_tool_call("call-install-progress-reconcile")["status"],
+            "completed",
+        )
+        self.assertEqual(
+            self.store.get_explore_review_for_turn(self.turn["turn_id"])["state"],
+            "reviewing_adapter",
+        )
+        self.assertEqual(
+            [
+                event for event in self.store.list_events(self.turn["turn_id"])
+                if event["type"] == "explore_installed"
+            ],
+            [],
+        )
+
+        first_replay = await self.service.execute_tool(
+            self.turn["turn_id"],
+            "call-install-progress-reconcile",
+            "author_install_adapter",
+            {"artifact_ref": draft["artifact_ref"]},
+            "idem-install-progress-reconcile",
+        )
+        second_replay = await self.service.execute_tool(
+            self.turn["turn_id"],
+            "call-install-progress-reconcile",
+            "author_install_adapter",
+            {"artifact_ref": draft["artifact_ref"]},
+            "idem-install-progress-reconcile",
+        )
+        installed_events = [
+            event for event in self.store.list_events(self.turn["turn_id"])
+            if event["type"] == "explore_installed"
+        ]
+
+        self.assertEqual(first_replay, result)
+        self.assertEqual(second_replay, result)
+        self.assertEqual(
+            self.store.get_explore_review_for_turn(self.turn["turn_id"])["state"],
+            "installed",
+        )
+        self.assertEqual(len(installed_events), 1)
+        self.assertEqual(copy_adapter.call_count, 1)
+
+    async def test_exact_replay_rejects_installed_destination_hash_mismatch(self):
+        draft = await self._draft_valid_adapter("destination-mismatch-agent")
+        task, approval = await self._start_install(
+            draft,
+            call_id="call-install-destination-mismatch",
+            idem="idem-install-destination-mismatch",
+        )
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        await asyncio.wait_for(task, timeout=1)
+        installed_script = self._runtime_adapter_dir("destination-mismatch-agent") / "scripts" / "export.js"
+        installed_script.write_text("tampered", encoding="utf-8")
+
+        with self.assertRaises(ArtifactHashMismatch):
+            await self.service.execute_tool(
+                self.turn["turn_id"],
+                "call-install-destination-mismatch",
+                "author_install_adapter",
+                {"artifact_ref": draft["artifact_ref"]},
+                "idem-install-destination-mismatch",
+            )
+
+        provenance = self.store.get_author_install_provenance(draft["artifact_ref"])
+        self.assertEqual(provenance["state"], "conflict")
+        self.assertEqual(installed_script.read_text(encoding="utf-8"), "tampered")
+
     async def test_install_adapter_rejects_allow_session_policy(self):
         draft = await self._draft_valid_adapter("session-policy-agent")
         task, approval = await self._start_install(draft)

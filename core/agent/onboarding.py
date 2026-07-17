@@ -37,6 +37,17 @@ class OnboardingCoordinator:
         allowed_choices = ["one_off", "solidify"] if ready_for_review and fit != "fully_satisfies" else []
         review_state = str((review or {}).get("state") or "")
         choice = str((review or {}).get("choice") or "")
+        review_findings = (review or {}).get("findings") if isinstance((review or {}).get("findings"), dict) else {}
+        if review is not None:
+            frozen_recommendation = str(review_findings.get("_recommendation") or "")
+            frozen_choices = review_findings.get("_allowed_choices")
+            if frozen_recommendation:
+                recommendation = frozen_recommendation
+            if isinstance(frozen_choices, list):
+                allowed_choices = [
+                    item for item in frozen_choices
+                    if item in {"one_off", "solidify"}
+                ]
         if review_state in TERMINAL_REVIEW_STATES or choice:
             allowed_choices = []
 

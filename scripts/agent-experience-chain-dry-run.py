@@ -134,6 +134,42 @@ def _contains_forbidden_public_text(events: list[dict]) -> bool:
     return any(item in public for item in FORBIDDEN_PUBLIC_TEXT)
 
 
+def _seed_explore_prerequisites(store: AgentStore, candidate_turn: dict, suffix: str) -> None:
+    turn_id = candidate_turn["turn_id"]
+    store.append_event_once(
+        turn_id,
+        "explore_binding_acquired",
+        {"browser_binding_id": f"ux-binding-{suffix}", "run_uid": f"explore:{turn_id}", "state": "active"},
+        f"explore-binding-acquired:{turn_id}:{suffix}",
+    )
+    for index, tool_name in enumerate(("browser.observe", "knowledge.search"), start=1):
+        tool_call_id = f"ux-{suffix}-{index}"
+        args = {
+            "browser_binding_id": f"ux-binding-{suffix}",
+            "run_uid": f"explore:{turn_id}",
+        } if tool_name == "browser.observe" else {}
+        store.begin_tool_call(turn_id, tool_call_id, tool_name, args, f"idem-{tool_call_id}")
+        store.complete_tool_call(tool_call_id, {"ok": True})
+
+
+def _author_adapter_files(adapter_id: str) -> dict[str, str]:
+    return {
+        "manifest.yaml": "\n".join([
+            f"id: {adapter_id}",
+            "name: Dry Run Agent",
+            "version: 1.0.0",
+            "entry_url: https://example.test/app",
+            "tasks:",
+            "  - id: export",
+            "    name: Export",
+            "    script: scripts/export.js",
+            "    trigger:",
+            "      type: manual",
+        ]),
+        "scripts/export.js": ";(async () => ({ success: true, data: [], meta: { has_more: false } }))()",
+    }
+
+
 async def run_existing_script_flow(service: AgentService, store: AgentStore, output_file: Path) -> dict:
     session = service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
     turn = service.create_turn(
@@ -250,25 +286,8 @@ async def run_no_match_observe_author_flow(service: AgentService, store: AgentSt
     trust_profile = default_trust_profile("developer_workspace", service.data_root)
     store.upsert_trust_profile(session["session_id"], trust_profile)
 
-    def seed_explore_prerequisites(candidate_turn: dict, suffix: str) -> None:
-        turn_id = candidate_turn["turn_id"]
-        store.append_event_once(
-            turn_id,
-            "explore_binding_acquired",
-            {"browser_binding_id": f"ux-binding-{suffix}", "run_uid": f"explore:{turn_id}", "state": "active"},
-            f"explore-binding-acquired:{turn_id}:{suffix}",
-        )
-        for index, tool_name in enumerate(("browser.observe", "knowledge.search"), start=1):
-            tool_call_id = f"ux-{suffix}-{index}"
-            args = {
-                "browser_binding_id": f"ux-binding-{suffix}",
-                "run_uid": f"explore:{turn_id}",
-            } if tool_name == "browser.observe" else {}
-            store.begin_tool_call(turn_id, tool_call_id, tool_name, args, f"idem-{tool_call_id}")
-            store.complete_tool_call(tool_call_id, {"ok": True})
-
     turn = service.create_turn(session["session_id"], "探查一个当前没有脚本的新站点自动化任务", "auto", session["model_ref"])
-    seed_explore_prerequisites(turn, "one-off")
+    _seed_explore_prerequisites(store, turn, "one-off")
     with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[]):
         search = await service.execute_tool(
             turn["turn_id"],
@@ -286,24 +305,6 @@ async def run_no_match_observe_author_flow(service: AgentService, store: AgentSt
         "one_off",
     ) if review else {}
 
-    solidify_turn = service.create_turn(session["session_id"], "把探查结果固化成抓虾脚本", "auto", session["model_ref"])
-    seed_explore_prerequisites(solidify_turn, "solidify")
-    with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[]):
-        await service.execute_tool(
-            solidify_turn["turn_id"],
-            "ux-search-solidify",
-            "scripts_search",
-            {"query": "另一个仓库里完全没有的新站点自动化任务", "limit": 5},
-            "ux-search-solidify",
-        )
-    solidify_review = store.get_explore_review_for_turn(solidify_turn["turn_id"])
-    solidify = service.choose_explore_review(
-        solidify_turn["turn_id"],
-        session["session_id"],
-        solidify_review["review_id"],
-        "solidify",
-    )
-
     skill_text = build_explore_author_skill()
     tool_names = {
         tool["name"]
@@ -318,7 +319,6 @@ async def run_no_match_observe_author_flow(service: AgentService, store: AgentSt
         "review_events_visible": "explore_binding_acquired" in explore_event_types
         and explore_event_types[-3:] == ["explore_started", "explore_findings", "explore_choice_required"],
         "one_off_choice_completes_without_install": one_off.get("state") == "one_off_completed",
-        "solidify_routes_to_author_draft": solidify.get("next_tool") == "author.draft_adapter",
         "author_tools_available": {"author_draft_adapter", "author_validate_adapter", "author_install_adapter"}.issubset(tool_names),
         "packaged_crawshrimp_skills_available": (
             "crawshrimp-probe-skill" in skill_text
@@ -333,8 +333,84 @@ async def run_no_match_observe_author_flow(service: AgentService, store: AgentSt
         "checks": checks,
         "choices": {
             "one_off_state": one_off.get("state", ""),
-            "solidify_next_tool": solidify.get("next_tool", ""),
         },
+    }
+
+
+async def run_solidify_cancel_before_install_flow(service: AgentService, store: AgentStore) -> dict:
+    adapter_id = "dry-run-solidified-agent"
+    session = service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+    store.upsert_trust_profile(
+        session["session_id"], default_trust_profile("developer_workspace", service.data_root)
+    )
+    turn = service.create_turn(
+        session["session_id"], "把新站点探查结果固化成抓虾脚本", "auto", session["model_ref"]
+    )
+    _seed_explore_prerequisites(store, turn, "solidify-cancel")
+    with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[]):
+        await service.execute_tool(
+            turn["turn_id"],
+            "ux-search-solidify-cancel",
+            "scripts_search",
+            {"query": "另一个仓库里完全没有的新站点自动化任务", "limit": 5},
+            "ux-search-solidify-cancel",
+        )
+    review = store.get_explore_review_for_turn(turn["turn_id"])
+    solidify = service.choose_explore_review(
+        turn["turn_id"], session["session_id"], review["review_id"], "solidify"
+    )
+    drafted = await service.execute_tool(
+        turn["turn_id"],
+        "ux-author-draft-solidify-cancel",
+        "author_draft_adapter",
+        {"files": _author_adapter_files(adapter_id)},
+        "ux-author-draft-solidify-cancel",
+    )
+    artifact_ref = str((drafted.get("output") or {}).get("artifact_ref") or "")
+    validated = await service.execute_tool(
+        turn["turn_id"],
+        "ux-author-validate-solidify-cancel",
+        "author_validate_adapter",
+        {"artifact_ref": artifact_ref},
+        "ux-author-validate-solidify-cancel",
+    )
+    install_task = asyncio.create_task(service.execute_tool(
+        turn["turn_id"],
+        "ux-author-install-solidify-cancel",
+        "author_install_adapter",
+        {"artifact_ref": artifact_ref},
+        "ux-author-install-solidify-cancel",
+    ))
+    approval = await _wait_for_pending_approval(store, turn["turn_id"])
+    pending_before_cancel = approval["state"] == "pending" and not install_task.done()
+    cancelled = await service.cancel_turn(turn["turn_id"])
+    install_error = ""
+    try:
+        await asyncio.wait_for(install_task, timeout=2)
+    except RuntimeError as exc:
+        install_error = str(exc)
+    approval_after = store.get_approval(approval["approval_id"])
+    installed_dir = Path(service.data_root) / "adapters" / adapter_id
+    events = store.list_events(turn["turn_id"])
+    checks = {
+        "solidify_routes_to_author_draft": solidify.get("next_tool") == "author.draft_adapter",
+        "draft_completed": drafted.get("status") == "completed" and bool(artifact_ref),
+        "validation_completed_and_valid": validated.get("status") == "completed"
+        and (validated.get("output") or {}).get("valid") is True,
+        "install_waited_for_approval": pending_before_cancel,
+        "cancellation_terminalized_turn": cancelled.get("status") == "cancelled",
+        "pending_approval_cancelled": approval_after.get("state") == "cancelled",
+        "install_waiter_received_cancel_reason": "user_cancelled" in install_error,
+        "adapter_was_not_installed": not installed_dir.exists(),
+        "no_install_provenance_before_approval": store.get_author_install_provenance(artifact_ref) is None,
+        "no_installed_progress_event": not any(_event_type(event) == "explore_installed" for event in events),
+    }
+    return {
+        "scenario": "solidify_cancel_before_install",
+        "status": "passed" if all(checks.values()) else "failed",
+        "checks": checks,
+        "approval_id": approval["approval_id"],
+        "artifact_ref_present": bool(artifact_ref),
     }
 
 
@@ -408,12 +484,13 @@ async def run_all() -> dict:
             output_ref = existing.get("public_artifact", {}).get("output_ref", "")
             session_id = existing.pop("_session_id", "")
             no_match = await run_no_match_observe_author_flow(service, store)
+            solidify_cancel = await run_solidify_cancel_before_install_flow(service, store)
             analysis = await run_data_analysis_flow(service, output_ref, session_id)
         finally:
             service.close()
             store.close()
 
-    scenarios = [existing, no_match, analysis]
+    scenarios = [existing, no_match, solidify_cancel, analysis]
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "execution_kind": "agent_gateway_fake_runtime_dry_run",
@@ -421,6 +498,7 @@ async def run_all() -> dict:
             "existing script routes through scripts.search -> inspect -> scripts.run",
             "script execution emits built-in Browser Workspace binding and result-file attachment",
             "no-match flow enters observe/author review with packaged Crawshrimp skills",
+            "solidify drafts and validates an adapter, then cancellation stops pending installation",
             "data tools consume the result output_ref for analysis context",
         ],
         "status": "passed" if all(item["status"] == "passed" for item in scenarios) else "failed",

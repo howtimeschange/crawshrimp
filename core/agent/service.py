@@ -53,6 +53,14 @@ GATEWAY_OWNED_WORKER_EVENT_TYPES = {
     "capability_match_summary",
     "evidence_chain",
     "ops_review",
+    "explore_started",
+    "explore_findings",
+    "explore_choice_required",
+    "explore_choice_resolved",
+    "explore_one_off_completed",
+    "explore_adapter_drafted",
+    "explore_adapter_validated",
+    "explore_installed",
     "explore_binding_acquired",
     "explore_binding_released",
     "explore_binding_release_blocked",
@@ -1001,6 +1009,25 @@ class AgentService:
             and (ref.get("payload") or {}).get("review_id") == review["review_id"]
         ]
         installed_refs: set[str] = set()
+        install_provenance = {
+            item["artifact_ref"]: item
+            for item in self.store.list_author_install_provenance_for_turn(turn_id)
+            if item["session_id"] == turn["session_id"] and item["review_id"] == review["review_id"]
+        }
+        for artifact_ref, provenance in install_provenance.items():
+            if artifact_ref not in refs:
+                refs.append(artifact_ref)
+            try:
+                author.reconcile_install_provenance(
+                    turn["session_id"],
+                    artifact_ref,
+                    turn_id=turn_id,
+                    review_id=review["review_id"],
+                    tool_call_id=provenance["tool_call_id"],
+                )
+            except (FileNotFoundError, KeyError, PermissionError, TimeoutError, ValueError):
+                continue
+            installed_refs.add(artifact_ref)
         for call in self.store.list_tool_calls_for_turn(turn_id):
             output = call.get("output") if isinstance(call.get("output"), dict) else {}
             ref = str(output.get("artifact_ref") or "")
@@ -1008,7 +1035,11 @@ class AgentService:
                 refs.append(ref)
             if call.get("tool_name") == "author.install_adapter" and call.get("status") == "completed":
                 input_ref = str((call.get("input") or {}).get("artifact_ref") or "")
-                if input_ref and output.get("artifact_ref") == input_ref:
+                if (
+                    input_ref
+                    and input_ref not in install_provenance
+                    and output.get("artifact_ref") == input_ref
+                ):
                     installed_refs.add(input_ref)
         for artifact_ref in dict.fromkeys(refs):
             try:
@@ -1219,6 +1250,7 @@ class AgentService:
             )
             if replayed is None:
                 raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
+            replayed = self._reconcile_replayed_author_install(canonical, turn, replayed)
             self._project_tool_trace(replayed["tool_call_id"])
             replay = {
                 "tool_call_id": replayed["tool_call_id"],
@@ -1240,6 +1272,7 @@ class AgentService:
             schema_version=1,
         )
         if replayed is not None:
+            replayed = self._reconcile_replayed_author_install(canonical, turn, replayed)
             self._project_tool_trace(replayed["tool_call_id"])
             replay = {
                 "tool_call_id": replayed["tool_call_id"],
@@ -1281,7 +1314,11 @@ class AgentService:
             session_id = turn["session_id"]
             output = await self._dispatch_c1_tool(canonical, session_id, turn_id, tool_call_id, args or {})
             stored = self.store.complete_tool_call(tool_call_id, output)
-            self._record_explore_author_progress(canonical, session_id, turn_id, tool_call_id, output)
+            try:
+                self._record_explore_author_progress(canonical, session_id, turn_id, tool_call_id, output)
+            except Exception:
+                # Durable tool completion is authoritative; exact replay repairs this projection.
+                pass
             if canonical == "scripts.search":
                 self.ensure_capability_match(turn_id, confirmed_after_tool_call_id=tool_call_id)
             elif canonical in {"browser.observe", "knowledge.search"}:
@@ -1302,6 +1339,35 @@ class AgentService:
             "status": stored["status"],
             "output": stored["output"],
         }
+
+    def _reconcile_replayed_author_install(self, canonical: str, turn: dict, replayed: dict) -> dict:
+        if canonical != "author.install_adapter":
+            return replayed
+        tool_input = replayed.get("input") if isinstance(replayed.get("input"), dict) else {}
+        artifact_ref = str(tool_input.get("artifact_ref") or "")
+        provenance = self.store.get_author_install_provenance(artifact_ref)
+        if provenance is None:
+            return replayed
+        output = self._author_capabilities().reconcile_install_provenance(
+            turn["session_id"],
+            artifact_ref,
+            turn_id=turn["turn_id"],
+            review_id=provenance["review_id"],
+            tool_call_id=replayed["tool_call_id"],
+        )
+        if replayed.get("status") != "completed" or replayed.get("output") != output:
+            replayed = self.store.complete_tool_call(replayed["tool_call_id"], output)
+        try:
+            self._record_explore_author_progress(
+                canonical,
+                turn["session_id"],
+                turn["turn_id"],
+                replayed["tool_call_id"],
+                output,
+            )
+        except Exception:
+            pass
+        return replayed
 
     async def _dispatch_c1_tool(self, canonical: str, session_id: str, turn_id: str, tool_call_id: str, args: dict) -> dict:
         scripts = ScriptCapabilities(
@@ -1734,18 +1800,23 @@ class AgentService:
         if canonical not in {"author.draft_adapter", "author.validate_adapter", "author.install_adapter"}:
             return
         review = self.store.get_explore_review_for_turn(turn_id)
-        if review is None or review["session_id"] != session_id or review["state"] != "reviewing_adapter":
+        if review is None or review["session_id"] != session_id:
             return
         if canonical == "author.install_adapter":
-            review = self.store.transition_explore_review(
-                review["review_id"],
-                session_id=session_id,
-                turn_id=turn_id,
-                expected_states={"reviewing_adapter"},
-                state="installed",
-                choice="solidify",
-            )
+            if review["state"] == "reviewing_adapter":
+                review = self.store.transition_explore_review(
+                    review["review_id"],
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    expected_states={"reviewing_adapter"},
+                    state="installed",
+                    choice="solidify",
+                )
+            elif review["state"] != "installed":
+                return
             event_type = "explore_installed"
+        elif review["state"] != "reviewing_adapter":
+            return
         elif canonical == "author.validate_adapter":
             event_type = "explore_adapter_validated"
         else:
@@ -1904,6 +1975,8 @@ class AgentService:
             descriptor,
             turn_id=turn_id,
             review_id=review_id,
+            tool_call_id=tool_call_id,
+            approval_id=approval["approval_id"],
         )
         try:
             self.store.transition_turn(

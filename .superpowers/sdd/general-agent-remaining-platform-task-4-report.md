@@ -172,3 +172,53 @@ Audit notes:
 - Independent Critical/High review found no blocker.
 - `AuthorCapabilities.install_adapter()` remains an unused low-level primitive that can install without independently querying the persisted chain. It has no non-test caller: all Worker/API author-tool execution routes through `AgentService.execute_tool()`, which checks the persisted ordered evidence before approval and again before `install_validated_adapter()`. This is a latent cleanup/API-footgun item, not a production bypass under the Gateway-owned authority boundary.
 - The two protected untracked docs remain outside the commit. No service, browser, Electron, live L2, push, merge, or PR was started/performed.
+
+---
+
+Task 4 fifth authority and install-reconciliation wave
+
+Status: DONE
+
+Findings addressed:
+- Expanded the authenticated Worker denylist to all eight Gateway-generated explore review events plus the three explore-binding events. The table-driven regression verifies every rejected event is absent from both persisted and service event streams.
+- Froze onboarding `recommendation` and `allowed_choices` from private review metadata after review creation. A late full match can no longer convert an unresolved no-match review into `reuse` or bypass the originally required terminal `one_off` / installed outcome in soul-policy completion.
+- Added private SQLite `agent_author_installs` provenance keyed by the exact `artifact_ref`, with immutable originating session, turn, review, tool call, approval, adapter, version, and content hash. Copy claims persist as `prepared` before the filesystem mutation and reconcile through `installed` or fail closed as `conflict`.
+- Exact install replay now validates the installed destination before returning cached success. It repairs a failed tool-completion record and missing explore progress without copying twice, while a destination hash mismatch raises and never overwrites the installed directory.
+- Tool failure persistence is compare-and-set for pending/running calls, and explore author progress is ancillary after durable tool completion. Replay idempotently repairs the review state and exactly-one `explore_installed` event.
+- Terminal artifact cleanup reconciles private provenance against the destination and preserves only the exact artifact refs proven installed. Completed install output remains only a legacy fallback when no provenance row exists.
+- Extended the fake-runtime report to four scenarios. The solidify scenario executes draft, validation, pending install approval, turn cancellation, approval terminalization, and the no-install assertions.
+
+RED evidence:
+- Authority and frozen-review command:
+  `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_onboarding_pipeline.AgentOnboardingCoordinatorTests.test_late_full_match_cannot_bypass_the_review_frozen_terminal_choice tests.test_agent_capability_graph.AgentCapabilityGraphTests.test_worker_cannot_forge_gateway_owned_lifecycle_events -v`
+  - Result before implementation: 2 tests, 9 expected failures. The snapshot changed to `reuse`, and all eight explore review event types were accepted from the Worker.
+- Install fault command:
+  `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_post_copy_completion_failure_reconciles_exact_replay_and_cleanup tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_progress_failure_keeps_completed_install_and_replay_repairs_review_event tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_exact_replay_rejects_installed_destination_hash_mismatch -v`
+  - Result before implementation: 3 tests, 2 expected failures and 1 expected error. Terminal cleanup deleted the copied artifact after tool-completion persistence failed, progress failure escaped after completion, and tampered-destination replay returned cached success.
+  - After converting the progress expectation to an explicit assertion, its isolated RED rerun produced 1 expected failure instead of an error.
+- Fake-runtime RED:
+  `PYTHONPATH=. venv/bin/python scripts/agent-experience-chain-dry-run.py --write-report /tmp/crawshrimp-task4-fifth-red.json`
+  - Result before extension: status `passed`, but only 3 scenarios. A separate assertion requiring four scenarios plus `solidify_cancel_before_install` failed.
+
+GREEN evidence:
+- Focused authority and frozen-review command: 2 tests, OK.
+- Focused install fault command: 3 tests, OK.
+- Full install approval class:
+  `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_author_tools.AgentAuthorInstallApprovalTests -v`
+  - Result: 21 tests in 3.357s, OK.
+- Broad Python Task 4 plus store bundle:
+  `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_onboarding_pipeline tests.test_agent_author_tools tests.test_agent_turn_lifecycle tests.test_agent_goal_plan_review tests.test_agent_api tests.test_agent_capability_graph tests.test_agent_browser_binding tests.test_agent_event_dto tests.test_agent_store -v`
+  - Result: 172 tests in 30.117s, OK.
+- Four-scenario fake runtime:
+  `PYTHONPATH=. venv/bin/python scripts/agent-experience-chain-dry-run.py --write-report /tmp/crawshrimp-task4-fifth-green.json`
+  - Result: status `passed`; 4 of 4 scenarios passed. All 10 `solidify_cancel_before_install` checks were true.
+- Worker runtime: `node --test app/agent-worker/src/runtimeAdapter.test.mjs` -> 27 tests, 27 pass.
+- Renderer/DTO: `node --test app/src/agentEventDto.test.js app/src/renderer/utils/agentWorkbenchState.test.js app/src/renderer/components/AgentExploreReviewCard.test.js` -> 49 tests, 49 pass. The existing package-type warning remains advisory-only.
+- `cd app && npm run vite:build` -> success, 7070 modules transformed; only the existing large-chunk advisory was emitted.
+- Python syntax and `git diff --check` passed for the changed source, tests, and dry-run script.
+
+Runner cleanup and review:
+- Two inherited unbounded unittest processes (`55334`, `58396`) were sleeping at 0 CPU with the shared worktree as cwd and no resumable command output. Both received `TERM` and were verified absent before new tests ran. The bounded rerun of the complete install-approval class finished in 3.357s, so this was classified as orphaned runner ownership rather than a reproducible product deadlock.
+- A read-only Critical/High review found no blocker across the Worker denylist, frozen review decision, install provenance/replay/cleanup, and four-scenario dry run.
+- The read-only review accidentally wrote the historical default dry-run report; that generated mutation was restored. All retained fifth-wave dry-run evidence is under `/tmp`.
+- The two protected untracked docs were not modified or staged. No service, browser, Electron, live L2, push, merge, or PR was started/performed.

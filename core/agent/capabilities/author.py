@@ -23,6 +23,10 @@ class ArtifactHashMismatch(ValueError):
     pass
 
 
+class InstalledAdapterProvenanceMismatch(ArtifactHashMismatch):
+    pass
+
+
 ALLOWED_EXACT_FILES = {"manifest.yaml", "manifest.yml"}
 ALLOWED_SUFFIXES = {".js", ".json", ".md", ".yaml", ".yml"}
 ALLOWED_TOP_LEVEL_DIRS = {"scripts", "notes", "assets", "templates"}
@@ -144,6 +148,8 @@ class AuthorCapabilities:
         *,
         turn_id: str,
         review_id: str,
+        tool_call_id: str,
+        approval_id: str,
     ) -> dict:
         if str((descriptor or {}).get("install_mode") or "copy").strip().lower() != "copy":
             raise AgentInstallPolicyError("Agent installation only supports copy")
@@ -157,10 +163,115 @@ class AuthorCapabilities:
             raise AgentInstallPolicyError("; ".join(report.errors))
         if report.content_hash != approved_hash:
             raise ArtifactHashMismatch(f"approved hash does not match artifact hash: {approved_hash} != {report.content_hash}")
+        manifest = adapter_loader._load_manifest(root)
+        if manifest is None:
+            raise AgentInstallPolicyError("adapter manifest is invalid")
+        adapter_id = str((descriptor or {}).get("adapter_id") or "")
+        version = str((descriptor or {}).get("version") or "")
+        if manifest.id != adapter_id or manifest.version != version:
+            raise AgentInstallPolicyError("adapter install descriptor no longer matches the artifact manifest")
+        destination = self._installed_adapter_root(adapter_id)
+        existing = self.store.get_author_install_provenance(artifact_ref)
+        if existing is None and (destination.exists() or destination.is_symlink()):
+            raise AgentInstallPolicyError(f"adapter already exists: {adapter_id}")
+        provenance, created = self.store.prepare_author_install_provenance(
+            artifact_ref=artifact_ref,
+            session_id=session_id,
+            turn_id=turn_id,
+            review_id=review_id,
+            tool_call_id=tool_call_id,
+            approval_id=approval_id,
+            adapter_id=adapter_id,
+            version=version,
+            content_hash=approved_hash,
+        )
+        if not created and (destination.exists() or destination.is_symlink()):
+            return self._reconcile_installed_destination(provenance)
+        if not created and (
+            provenance["tool_call_id"] != str(tool_call_id or "")
+            or provenance["approval_id"] != str(approval_id or "")
+        ):
+            raise AgentInstallPolicyError("an unfinished adapter copy belongs to another approved tool call")
+        if provenance["state"] != "prepared":
+            raise InstalledAdapterProvenanceMismatch(
+                f"installed adapter provenance is {provenance['state']} but its destination is missing"
+            )
         try:
             manifest = adapter_loader.install_from_dir(str(root), install_mode="copy", replace_existing=False)
         except FileExistsError as exc:
             raise AgentInstallPolicyError(str(exc)) from exc
+        return self._reconcile_installed_destination(provenance)
+
+    def reconcile_install_provenance(
+        self,
+        session_id: str,
+        artifact_ref: str,
+        *,
+        turn_id: str,
+        review_id: str,
+        tool_call_id: str | None = None,
+    ) -> dict:
+        provenance = self.store.get_author_install_provenance(str(artifact_ref or ""))
+        if provenance is None:
+            raise KeyError(artifact_ref)
+        expected = {
+            "session_id": str(session_id or ""),
+            "turn_id": str(turn_id or ""),
+            "review_id": str(review_id or ""),
+        }
+        for key, value in expected.items():
+            if provenance[key] != value:
+                raise PermissionError(f"author install provenance is not valid for this {key[:-3]}")
+        if tool_call_id is not None and provenance["tool_call_id"] != str(tool_call_id or ""):
+            raise PermissionError("author install provenance belongs to another tool call")
+        return self._reconcile_installed_destination(provenance)
+
+    def _installed_adapter_root(self, adapter_id: str) -> Path:
+        base = adapter_loader._adapters_root().resolve()
+        root = base / str(adapter_id or "")
+        if not root.is_symlink():
+            root.resolve().relative_to(base)
+        return root
+
+    def _reconcile_installed_destination(self, provenance: dict) -> dict:
+        artifact_ref = str(provenance.get("artifact_ref") or "")
+        if provenance.get("state") == "conflict":
+            raise InstalledAdapterProvenanceMismatch(
+                f"installed adapter provenance is in conflict: {artifact_ref}"
+            )
+        destination = self._installed_adapter_root(str(provenance.get("adapter_id") or ""))
+        mismatch = ""
+        report = None
+        manifest = None
+        if destination.is_symlink() or not destination.exists() or not destination.is_dir():
+            mismatch = "installed adapter destination is missing or is not a copied directory"
+        else:
+            report = validate_adapter_dir(destination)
+            manifest = adapter_loader._load_manifest(destination)
+            if not report.valid:
+                mismatch = "; ".join(report.errors) or "installed adapter validation failed"
+            elif report.content_hash != provenance.get("content_hash"):
+                mismatch = (
+                    "installed adapter hash does not match provenance: "
+                    f"{report.content_hash} != {provenance.get('content_hash')}"
+                )
+            elif manifest is None:
+                mismatch = "installed adapter manifest is invalid"
+            elif manifest.id != provenance.get("adapter_id") or manifest.version != provenance.get("version"):
+                mismatch = "installed adapter manifest does not match provenance"
+        if mismatch:
+            self.store.transition_author_install_provenance(
+                artifact_ref,
+                expected_states={"prepared", "installed", "conflict"},
+                state="conflict",
+            )
+            raise InstalledAdapterProvenanceMismatch(mismatch)
+        adapter_loader.scan_all()
+        self.store.transition_author_install_provenance(
+            artifact_ref,
+            expected_states={"prepared", "installed"},
+            state="installed",
+        )
         return {
             "adapter_id": manifest.id,
             "version": manifest.version,

@@ -380,6 +380,14 @@ class AgentCapabilityGraphTests(unittest.TestCase):
             "capability_match_summary",
             "evidence_chain",
             "ops_review",
+            "explore_started",
+            "explore_findings",
+            "explore_choice_required",
+            "explore_choice_resolved",
+            "explore_one_off_completed",
+            "explore_adapter_drafted",
+            "explore_adapter_validated",
+            "explore_installed",
             "explore_binding_acquired",
             "explore_binding_released",
             "explore_binding_release_blocked",
@@ -391,6 +399,14 @@ class AgentCapabilityGraphTests(unittest.TestCase):
                         "type": event_type,
                         "payload": {"kind": event_type, "target_id": "private-target"},
                     })
+                persisted_ids = {
+                    event["event_id"] for event in self.store.list_events(turn["turn_id"])
+                }
+                public_ids = {
+                    event["event_id"] for event in self.service.list_events(turn["turn_id"])
+                }
+                self.assertNotIn(f"forged-{event_type}", persisted_ids)
+                self.assertNotIn(f"forged-{event_type}", public_ids)
 
         legacy = self.service.append_worker_event(turn["turn_id"], token, {
             "event_id": "legacy-capability-match-progress",

@@ -505,6 +505,24 @@ class AgentStore:
                 CREATE INDEX IF NOT EXISTS idx_agent_explore_reviews_session
                     ON agent_explore_reviews(session_id, updated_at);
 
+                CREATE TABLE IF NOT EXISTS agent_author_installs (
+                    artifact_ref TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    review_id TEXT NOT NULL,
+                    tool_call_id TEXT NOT NULL UNIQUE,
+                    approval_id TEXT NOT NULL UNIQUE,
+                    adapter_id TEXT NOT NULL,
+                    version TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    installed_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_author_installs_turn
+                    ON agent_author_installs(turn_id, state, created_at);
+
                 CREATE TABLE IF NOT EXISTS agent_memories (
                     memory_id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
@@ -2491,11 +2509,142 @@ class AgentStore:
                 """
                 UPDATE agent_tool_calls
                 SET status='failed', error=?, updated_at=?
-                WHERE tool_call_id=?
+                WHERE tool_call_id=? AND status IN ('pending', 'running')
                 """,
                 (str(error or ""), now, tool_call_id),
             )
         return self.get_tool_call(tool_call_id)
+
+    def prepare_author_install_provenance(
+        self,
+        *,
+        artifact_ref: str,
+        session_id: str,
+        turn_id: str,
+        review_id: str,
+        tool_call_id: str,
+        approval_id: str,
+        adapter_id: str,
+        version: str,
+        content_hash: str,
+    ) -> tuple[dict, bool]:
+        values = {
+            "artifact_ref": str(artifact_ref or ""),
+            "session_id": str(session_id or ""),
+            "turn_id": str(turn_id or ""),
+            "review_id": str(review_id or ""),
+            "tool_call_id": str(tool_call_id or ""),
+            "approval_id": str(approval_id or ""),
+            "adapter_id": str(adapter_id or ""),
+            "version": str(version or ""),
+            "content_hash": str(content_hash or ""),
+        }
+        if not all(values.values()):
+            raise ValueError("author install provenance requires complete identity")
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM agent_author_installs WHERE artifact_ref=?",
+                (values["artifact_ref"],),
+            ).fetchone()
+            if existing is not None:
+                for key in ("session_id", "turn_id", "review_id", "adapter_id", "version", "content_hash"):
+                    if str(existing[key] or "") != values[key]:
+                        raise AgentIdempotencyConflict(
+                            f"author install artifact ref has conflicting {key} provenance"
+                        )
+                return self._author_install_from_row(existing), False
+            conn.execute(
+                """
+                INSERT INTO agent_author_installs(
+                    artifact_ref, session_id, turn_id, review_id, tool_call_id,
+                    approval_id, adapter_id, version, content_hash, state,
+                    installed_at, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,'prepared','',?,?)
+                """,
+                (
+                    values["artifact_ref"],
+                    values["session_id"],
+                    values["turn_id"],
+                    values["review_id"],
+                    values["tool_call_id"],
+                    values["approval_id"],
+                    values["adapter_id"],
+                    values["version"],
+                    values["content_hash"],
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM agent_author_installs WHERE artifact_ref=?",
+                (values["artifact_ref"],),
+            ).fetchone()
+        return self._author_install_from_row(row), True
+
+    def get_author_install_provenance(self, artifact_ref: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_author_installs WHERE artifact_ref=?",
+                (str(artifact_ref or ""),),
+            ).fetchone()
+        return self._author_install_from_row(row) if row is not None else None
+
+    def list_author_install_provenance_for_turn(self, turn_id: str) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM agent_author_installs WHERE turn_id=? ORDER BY created_at, artifact_ref",
+                (str(turn_id or ""),),
+            ).fetchall()
+        return [self._author_install_from_row(row) for row in rows]
+
+    def transition_author_install_provenance(
+        self,
+        artifact_ref: str,
+        *,
+        expected_states: set[str],
+        state: str,
+    ) -> dict:
+        allowed_states = {"prepared", "installed", "conflict"}
+        target = str(state or "")
+        expected = {str(item or "") for item in expected_states}
+        if not expected or target not in allowed_states or not expected.issubset(allowed_states):
+            raise ValueError("invalid author install provenance transition")
+        now = _now_iso()
+        placeholders = ",".join("?" for _ in expected)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM agent_author_installs WHERE artifact_ref=?",
+                (str(artifact_ref or ""),),
+            ).fetchone()
+            if row is None:
+                raise KeyError(artifact_ref)
+            if str(row["state"] or "") == target:
+                return self._author_install_from_row(row)
+            installed_at = now if target == "installed" else str(row["installed_at"] or "")
+            cursor = conn.execute(
+                f"""
+                UPDATE agent_author_installs
+                SET state=?, installed_at=?, updated_at=?
+                WHERE artifact_ref=? AND state IN ({placeholders})
+                """,
+                (
+                    target,
+                    installed_at,
+                    now,
+                    str(artifact_ref or ""),
+                    *sorted(expected),
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise AgentStateConflict(str(artifact_ref or ""), str(row["state"] or ""), expected)
+            updated = conn.execute(
+                "SELECT * FROM agent_author_installs WHERE artifact_ref=?",
+                (str(artifact_ref or ""),),
+            ).fetchone()
+        return self._author_install_from_row(updated)
 
     def get_tool_call(self, tool_call_id: str) -> dict:
         with self._connect() as conn:
@@ -3825,6 +3974,23 @@ class AgentStore:
             "state": row["state"],
             "choice": row["choice"],
             "findings": _json_loads(row["findings_json"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _author_install_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "artifact_ref": row["artifact_ref"],
+            "session_id": row["session_id"],
+            "turn_id": row["turn_id"],
+            "review_id": row["review_id"],
+            "tool_call_id": row["tool_call_id"],
+            "approval_id": row["approval_id"],
+            "adapter_id": row["adapter_id"],
+            "version": row["version"],
+            "content_hash": row["content_hash"],
+            "state": row["state"],
+            "installed_at": row["installed_at"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }

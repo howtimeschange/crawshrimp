@@ -6,6 +6,7 @@ from unittest.mock import patch
 from core import data_sink
 from core.agent.models import ModelRef
 from core.agent.service import AgentService
+from core.agent.soul_policy import evaluate_completion
 from core.agent.store import AgentStore
 from core.agent.tool_harness import harness_for_tool, public_tool_definitions
 from core.agent.trust import default_trust_profile
@@ -417,6 +418,47 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
             self.store.get_explore_review_for_turn(self.turn["turn_id"])["state"],
             "exploring",
         )
+
+    def test_late_full_match_cannot_bypass_the_review_frozen_terminal_choice(self):
+        search_call_id = self._complete_ordered_chain()
+        self.store.append_event_once(
+            self.turn["turn_id"],
+            "capability_match_summary",
+            {
+                "fit": "no_match",
+                "matches": [],
+                "confirmed_after_tool_call_id": search_call_id,
+            },
+            "capability-match:test-frozen-no-match",
+        )
+        initial = self.service.record_onboarding_progress(self.turn["turn_id"])
+        self.assertEqual(initial["recommendation"], "author_or_one_off")
+        self.assertEqual(initial["allowed_choices"], ["one_off", "solidify"])
+
+        self.store.append_event_once(
+            self.turn["turn_id"],
+            "capability_match_summary",
+            {
+                "fit": "fully_satisfies",
+                "matches": [{"capability_id": "cap-late"}],
+                "confirmed_after_tool_call_id": search_call_id,
+            },
+            "capability-match:test-late-full-match",
+        )
+
+        snapshot = self.service.onboarding_snapshot(self.turn["turn_id"])
+        policy = evaluate_completion(
+            {"domain": "onboarding"},
+            self.store.list_events(self.turn["turn_id"]),
+            self.store.list_tool_calls_for_turn(self.turn["turn_id"]),
+            snapshot,
+        )
+
+        self.assertEqual(snapshot["recommendation"], "author_or_one_off")
+        self.assertEqual(snapshot["allowed_choices"], ["one_off", "solidify"])
+        self.assertEqual(snapshot["review_state"], "exploring")
+        self.assertFalse(policy["can_claim_success"])
+        self.assertIn("missing authoritative onboarding choice outcome", policy["violations"])
 
 
 if __name__ == "__main__":
