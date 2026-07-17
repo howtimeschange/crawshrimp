@@ -572,7 +572,9 @@ class AgentService:
         return self.browser_workspace
 
     def acquire_explore_binding(self, turn_id: str, target_id: str, url: str = "", title: str = "") -> dict:
-        self.store.get_turn(turn_id)
+        turn = self.store.get_turn(turn_id)
+        if turn["status"] not in ACTIVE_WORKER_TURN_STATUSES:
+            raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
         safe_target_id = str(target_id or "").strip()
         if not safe_target_id:
             raise ValueError("target_id is required")
@@ -622,6 +624,22 @@ class AgentService:
         except BindingNotOwned as exc:
             raise PermissionError("explore binding owner mismatch") from exc
         return self._public_explore_binding(binding)
+
+    def _resolve_observe_explore_binding(self, turn_id: str, args: dict) -> dict:
+        expected_run_uid = self._explore_run_uid(turn_id)
+        supplied_run_uid = str((args or {}).get("run_uid") or "").strip()
+        supplied_binding_id = str((args or {}).get("browser_binding_id") or "").strip()
+        if supplied_run_uid and supplied_run_uid != expected_run_uid:
+            raise PermissionError("browser.observe run_uid is not owned by this turn")
+        if supplied_binding_id:
+            return self.assert_explore_binding_owner(turn_id, supplied_binding_id)
+        if supplied_run_uid:
+            try:
+                row = self._browser_workspace().get_current_private_row_for_run(expected_run_uid)
+            except BindingNotFound as exc:
+                raise PermissionError("browser.observe binding is not active for this turn") from exc
+            return self.assert_explore_binding_owner(turn_id, row["binding_id"])
+        raise PermissionError("browser.observe requires current turn explore binding")
 
     async def recover_interrupted_turns(self) -> list[dict]:
         recovered = []
@@ -923,14 +941,28 @@ class AgentService:
             row = workspace.get_current_private_row_for_run(run_uid)
         except BindingNotFound:
             return
-        binding = workspace.assert_current_owned_binding(
-            row["binding_id"],
-            owner=turn_id,
-            run_uid=run_uid,
-            adapter_id=EXPLORE_ADAPTER_ID,
-            task_id=EXPLORE_TASK_ID,
-            main=True,
-        )
+        try:
+            binding = workspace.assert_current_owned_binding(
+                row["binding_id"],
+                owner=turn_id,
+                run_uid=run_uid,
+                adapter_id=EXPLORE_ADAPTER_ID,
+                task_id=EXPLORE_TASK_ID,
+                main=True,
+            )
+        except BindingNotOwned:
+            self.store.append_event_once(
+                turn_id,
+                "explore_binding_release_blocked",
+                {
+                    "browser_binding_id": str(row.get("binding_id") or ""),
+                    "run_uid": run_uid,
+                    "state": "blocked",
+                    "reason": "ownership_mismatch",
+                },
+                f"explore-binding-release-blocked:{turn_id}:{row.get('binding_id') or ''}",
+            )
+            return
         released = workspace.release_binding(binding.binding_id, turn_id)
         payload = self._public_explore_binding(released)
         self.store.append_event_once(
@@ -1260,10 +1292,11 @@ class AgentService:
                 approval_preference=turn.get("mode") or "auto",
             )
         if canonical == "browser.observe":
+            binding = self._resolve_observe_explore_binding(turn_id, args)
             result = await BrowserCapabilities().observe_async(
                 session_id,
-                run_uid=args.get("run_uid", ""),
-                browser_binding_id=args.get("browser_binding_id", ""),
+                run_uid="",
+                browser_binding_id=binding["browser_binding_id"],
             )
             self._record_explore_observation(turn_id, tool_call_id, result)
             return result

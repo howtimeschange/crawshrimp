@@ -2,11 +2,11 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from core import data_sink
 from core.agent.capabilities.browser import BrowserBindingRequired, BrowserCapabilities
-from core.agent.models import ModelRef, ToolInvocation
+from core.agent.models import AgentStateConflict, ModelRef, ToolInvocation
 from core.agent.approvals import ApprovalBindingMismatch, ApprovalService
 from core.agent.store import AgentStore
 from core.browser_workspace.models import BrowserBindingRequest, ManagedRuntimeIdentity
@@ -209,6 +209,66 @@ class AgentBrowserBindingTests(unittest.TestCase):
                 binding["browser_binding_id"],
             )
 
+    def test_execute_observe_rejects_other_turn_binding_refs_before_observe(self):
+        foreign = self.service.acquire_explore_binding(self.other_turn["turn_id"], "target-foreign")
+        fake_browser = Mock()
+        fake_browser.observe_async = AsyncMock(return_value={"ok": True})
+
+        cases = [
+            {"browser_binding_id": foreign["browser_binding_id"]},
+            {"run_uid": f"explore:{self.other_turn['turn_id']}"},
+        ]
+        for index, args in enumerate(cases, start=1):
+            with self.subTest(args=args):
+                with patch("core.agent.service.BrowserCapabilities", return_value=fake_browser):
+                    with self.assertRaises(PermissionError):
+                        asyncio.run(self.service.execute_tool(
+                            self.turn["turn_id"],
+                            f"call-observe-foreign-{index}",
+                            "browser_observe",
+                            args,
+                            f"idem-observe-foreign-{index}",
+                        ))
+                fake_browser.observe_async.assert_not_called()
+
+    def test_execute_observe_accepts_current_turn_binding_id_and_run_uid(self):
+        binding = self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
+        fake_browser = Mock()
+        fake_browser.observe_async = AsyncMock(return_value={
+            "ok": True,
+            "browser_binding_id": binding["browser_binding_id"],
+            "run_uid": binding["run_uid"],
+            "page": {},
+            "dom": {},
+        })
+
+        for label, args in (
+            ("binding", {"browser_binding_id": binding["browser_binding_id"]}),
+            ("run", {"run_uid": binding["run_uid"]}),
+        ):
+            with self.subTest(label=label):
+                fake_browser.observe_async.reset_mock()
+                with patch("core.agent.service.BrowserCapabilities", return_value=fake_browser):
+                    result = asyncio.run(self.service.execute_tool(
+                        self.turn["turn_id"],
+                        f"call-observe-{label}",
+                        "browser_observe",
+                        args,
+                        f"idem-observe-{label}",
+                    ))
+                self.assertEqual(result["status"], "completed")
+                fake_browser.observe_async.assert_awaited_once_with(
+                    self.session["session_id"],
+                    run_uid="",
+                    browser_binding_id=binding["browser_binding_id"],
+                )
+
+    def test_terminal_turn_cannot_acquire_explore_binding(self):
+        asyncio.run(self.service.cancel_turn(self.turn["turn_id"]))
+
+        with self.assertRaises(AgentStateConflict):
+            self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
+
     def test_terminal_turn_releases_owned_explore_binding(self):
         binding = self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
 
@@ -225,6 +285,33 @@ class AgentBrowserBindingTests(unittest.TestCase):
         self.assertEqual(released_payload["run_uid"], f"explore:{self.turn['turn_id']}")
         self.assertNotIn("target_id", released_payload)
         self.assertNotIn("owner", released_payload)
+
+    def test_terminal_release_owner_mismatch_blocks_binding_but_finishes_cleanup(self):
+        binding = self.browser_workspace.allocate_binding_request(
+            run_uid=f"explore:{self.turn['turn_id']}",
+            target_id="target-mismatched-owner",
+            adapter_id="agent-explore",
+            task_id="browser.observe",
+            owner=self.other_turn["turn_id"],
+            url="https://seller.example.test/page",
+            title="Seller",
+            main=True,
+        )
+
+        result = asyncio.run(self.service.cancel_turn(self.turn["turn_id"]))
+
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(self.browser_workspace.get_current(binding.binding_id).binding_id, binding.binding_id)
+        events = self.agent_store.list_events(self.turn["turn_id"])
+        by_type = {event["type"]: event for event in events}
+        self.assertIn("explore_binding_release_blocked", by_type)
+        self.assertIn("ops_review", by_type)
+        payload = by_type["explore_binding_release_blocked"]["payload"]
+        self.assertEqual(payload["browser_binding_id"], binding.binding_id)
+        self.assertEqual(payload["run_uid"], f"explore:{self.turn['turn_id']}")
+        self.assertEqual(payload["reason"], "ownership_mismatch")
+        self.assertNotIn("target_id", payload)
+        self.assertNotIn("owner", payload)
 
     def test_terminal_cleanup_does_not_release_ordinary_script_binding(self):
         ordinary = self.bind(run_uid=f"scripts:{self.turn['turn_id']}", target_id="target-script")

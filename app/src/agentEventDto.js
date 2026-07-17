@@ -45,6 +45,7 @@ const KNOWN_EVENT_TYPES = new Set([
   'explore_installed',
   'explore_binding_acquired',
   'explore_binding_released',
+  'explore_binding_release_blocked',
   'permission_request',
   'permission_decided',
   'shell_task',
@@ -97,6 +98,7 @@ const PUBLIC_PAYLOAD_KEYS = new Set([
   'step_id',
   'code',
   'error',
+  'reason',
   'product',
   'products',
   'item',
@@ -438,6 +440,26 @@ function pickPublicKeys(source, allowedKeys) {
   return result
 }
 
+function sanitizePublicUrl(value) {
+  const raw = String(value || '').trim()
+  if (!raw) return ''
+  try {
+    const parsed = new URL(raw)
+    parsed.search = ''
+    parsed.hash = ''
+    return parsed.toString()
+  } catch {
+    return raw.split('?')[0].split('#')[0]
+  }
+}
+
+function sanitizeExploreBindingPayload(payload) {
+  const picked = pickPublicKeys(payload, PUBLIC_PAYLOAD_KEYS)
+  const url = sanitizePublicUrl(payload?.url)
+  if (url) picked.url = url
+  return picked
+}
+
 function pickPublicEvidence(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
   const result = {}
@@ -673,6 +695,9 @@ function normalizePayloadForRenderer(type, payload = {}) {
   }
   if (eventType === 'capability_match_summary') {
     return sanitizeCapabilityMatchSummary(safePayload)
+  }
+  if (eventType === 'explore_binding_acquired' || eventType === 'explore_binding_released' || eventType === 'explore_binding_release_blocked') {
+    return sanitizeExploreBindingPayload(safePayload)
   }
   if (LIFECYCLE_EVENT_TYPES.has(eventType)) {
     return sanitizeLifecyclePayload(safePayload)

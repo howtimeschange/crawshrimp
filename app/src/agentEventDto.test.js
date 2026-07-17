@@ -642,23 +642,25 @@ test('explore binding events keep public ids and redact private browser fields',
       browser_binding_id: 'bb_public',
       run_uid: 'explore:turn-1',
       state: 'bound',
-      url: 'https://seller.example.test/page',
+      url: 'https://seller.example.test/page?token=secret&ok=1#cookie=private',
       title: 'Seller',
       target_id: 'target-private',
       owner: 'turn-1',
       runtime_generation: 'g1',
       webSocketDebuggerUrl: 'ws://private',
+      provider_payload: { api_key: 'sk-private' },
     },
   })
 
   assert.equal(event.payload.browser_binding_id, 'bb_public')
   assert.equal(event.payload.run_uid, 'explore:turn-1')
   assert.equal(event.payload.state, 'bound')
-  assert.equal(event.payload.url, undefined)
+  assert.equal(event.payload.url, 'https://seller.example.test/page')
+  assert.equal(event.payload.title, 'Seller')
   assert.equal(event.payload.target_id, undefined)
   assert.equal(event.payload.owner, undefined)
   assert.equal(event.payload.runtime_generation, undefined)
-  assert.doesNotMatch(JSON.stringify(event), /target-private|ws:\/\/private/)
+  assert.doesNotMatch(JSON.stringify(event), /target-private|ws:\/\/private|secret|cookie|provider_payload/)
 })
 
 test('product lifecycle events use dedicated allowlists and redact nested trace data', () => {

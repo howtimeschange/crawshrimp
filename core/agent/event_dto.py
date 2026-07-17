@@ -4,6 +4,7 @@ import re
 from datetime import date, datetime
 from math import isfinite
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 
 POLLUTION_KEYS = {"__proto__", "prototype", "constructor"}
@@ -56,6 +57,7 @@ KNOWN_EVENT_TYPES = {
     "explore_installed",
     "explore_binding_acquired",
     "explore_binding_released",
+    "explore_binding_release_blocked",
     "permission_request",
     "permission_decided",
     "shell_task",
@@ -108,6 +110,7 @@ PUBLIC_PAYLOAD_KEYS = {
     "step_id",
     "code",
     "error",
+    "reason",
     "product",
     "products",
     "item",
@@ -550,6 +553,27 @@ def _pick_public(source: dict, allowed_keys: set[str]) -> dict:
     return result
 
 
+def _sanitize_public_url(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return ""
+    if parts.scheme and parts.netloc:
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    return raw.split("?", 1)[0].split("#", 1)[0]
+
+
+def _sanitize_explore_binding_payload(payload: dict) -> dict:
+    picked = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)
+    url = _sanitize_public_url(payload.get("url"))
+    if url:
+        picked["url"] = url
+    return picked
+
+
 def _pick_public_evidence(value: Any) -> dict | None:
     if not isinstance(value, dict):
         return None
@@ -809,6 +833,8 @@ def public_agent_event(event: dict) -> dict:
         result["payload"] = picked
     elif event_type == "capability_match_summary":
         result["payload"] = _sanitize_capability_match_summary(payload)
+    elif event_type in {"explore_binding_acquired", "explore_binding_released", "explore_binding_release_blocked"}:
+        result["payload"] = _sanitize_explore_binding_payload(payload)
     elif event_type in LIFECYCLE_EVENT_TYPES:
         result["payload"] = _sanitize_lifecycle_payload(payload)
     elif event_type in KNOWN_EVENT_TYPES:
