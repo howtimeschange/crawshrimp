@@ -107,6 +107,7 @@ const openingResultRef = ref('')
 const providersPayload = ref({ providers: [], default_model: state.model })
 const connection = reactive({ loading: true, empty: false, error: '', reconnecting: false })
 let pollTimer = null
+let replayEpoch = 0
 const turnPollCoordinator = createTurnPollCoordinator(fetchTurnEvents)
 
 const providers = computed(() => {
@@ -229,8 +230,32 @@ async function selectSession(sessionId) {
   const replayTarget = buildTerminalTurnReplayTarget(state, sessionId)
   ObjectAssign(state, selectAgentSession(state, sessionId))
   if (!replayTarget || typeof window.cs?.agent?.listEvents !== 'function') return
-  ObjectAssign(state, clearTurnProjection(state, replayTarget.turnId))
-  await fetchTurnEvents({ ...replayTarget, mode: 'replay' })
+  try {
+    await replayTerminalTurn(replayTarget)
+  } catch (error) {
+    connection.error = error?.message || '回放终端任务失败，已保留本地缓存'
+  }
+}
+
+async function replayTerminalTurn(replayTarget) {
+  const currentReplayEpoch = replayEpoch + 1
+  replayEpoch = currentReplayEpoch
+  const events = await fetchTerminalReplayEvents(replayTarget)
+  if (currentReplayEpoch !== replayEpoch) return
+  const cleared = clearTurnProjection(state, replayTarget.turnId)
+  ObjectAssign(state, reduceAgentEvents(
+    cleared,
+    routeAgentEventsForTurn(events, {
+      sessionId: replayTarget.sessionId,
+      turnId: replayTarget.turnId,
+    }),
+  ))
+}
+
+async function fetchTerminalReplayEvents(replayTarget) {
+  if (typeof window.cs?.agent?.listEvents !== 'function') return []
+  const payload = await window.cs.agent.listEvents(replayTarget.turnId, 0)
+  return Array.isArray(payload) ? payload : (payload.events || [])
 }
 
 function createSession() {
@@ -341,10 +366,14 @@ async function submitTurn(payload = {}) {
   }
 }
 
-async function fetchTurnEvents({ sessionId, turnId, after }) {
+async function fetchTurnEvents({ sessionId, turnId, after, startedReplayEpoch = replayEpoch, mode = 'active' }) {
   if (typeof window.cs?.agent?.listEvents !== 'function') return []
   const payload = await window.cs.agent.listEvents(turnId, after)
   const events = Array.isArray(payload) ? payload : (payload.events || [])
+  if (mode !== 'replay' && startedReplayEpoch !== replayEpoch) {
+    // stale active poll response after terminal replay starts; replay owns replacement.
+    return events
+  }
   ObjectAssign(state, reduceAgentEvents(
     state,
     routeAgentEventsForTurn(events, { sessionId, turnId }),
@@ -363,8 +392,9 @@ async function pollEvents(target = {}) {
           sessionId: explicitSessionId || state.selectedSessionId,
           turnId: explicitTurnId,
         }),
+        startedReplayEpoch: replayEpoch,
       }]
-    : listActiveTurnPollingTargets(state)
+    : listActiveTurnPollingTargets(state).map(target => ({ ...target, startedReplayEpoch: replayEpoch }))
   if (!targets.length || typeof window.cs?.agent?.listEvents !== 'function') return []
 
   const results = await turnPollCoordinator.poll(targets)

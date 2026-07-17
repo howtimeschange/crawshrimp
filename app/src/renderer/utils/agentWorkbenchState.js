@@ -345,6 +345,7 @@ export function applyTurnQueued(state, sessionId, turn = {}, userContent) {
         kind: 'message',
         eventType: 'user_message',
         payload: message,
+        order: timelineOrderForEvent({ event_id: id }, message, current.turnId, 0, id, 'user_message'),
       })
     }
     if (!current.title || current.title === '新会话' || /^新会话\s+\d+$/.test(current.title)) {
@@ -590,6 +591,7 @@ function appendTimelineForEvent(session, event, type, payload, turnId) {
     kind: timelineKindForEvent(type),
     eventType: type,
     payload: itemPayload,
+    order: timelineOrderForEvent(event, payload, turnId, sequence, id, type),
   })
 }
 
@@ -632,13 +634,14 @@ function upsertTimelineItem(session, item) {
     kind: String(item.kind || 'event'),
     eventType: String(item.eventType || ''),
     payload: item.payload && typeof item.payload === 'object' ? item.payload : {},
+    order: normalizeTimelineOrder(item.order, item),
   }
   if (existingIndex >= 0) {
-    source[existingIndex] = { ...source[existingIndex], ...nextItem }
+    source[existingIndex] = { ...source[existingIndex], ...nextItem, order: source[existingIndex].order || nextItem.order }
   } else {
     source.push(nextItem)
   }
-  session.timeline = source
+  session.timeline = source.sort(compareTimelineItems)
 }
 
 function normalizeTimeline(value, session = {}) {
@@ -650,17 +653,27 @@ function normalizeTimeline(value, session = {}) {
         kind: String(item.kind || 'event'),
         eventType: String(item.eventType || item.event_type || ''),
         payload: item.payload && typeof item.payload === 'object' ? item.payload : {},
+        order: normalizeTimelineOrder(item.order, item),
       } : null).filter(item => item?.id)
     : []
-  if (rows.length) return rows
+  if (rows.length) return rows.sort(compareTimelineItems)
   return buildCompatibilityTimeline(session)
 }
 
 function buildCompatibilityTimeline(session = {}) {
   const rows = []
+  let compatibilityIndex = 0
   const push = (id, sequence, turnId, kind, eventType, payload) => {
     if (!id) return
-    rows.push({ id: String(id), sequence: Number(sequence || 0) || 0, turnId: String(turnId || session.turnId || ''), kind, eventType, payload })
+    const item = { id: String(id), sequence: Number(sequence || 0) || 0, turnId: String(turnId || session.turnId || ''), kind, eventType, payload }
+    item.order = {
+      turnKey: item.turnId || session.turnId || '__session__',
+      phase: item.sequence > 0 ? 1 : 2,
+      sequence: item.sequence,
+      localKey: String(compatibilityIndex++).padStart(6, '0'),
+      tieKey: item.id,
+    }
+    rows.push(item)
   }
   for (const message of Array.isArray(session.messages) ? session.messages : []) {
     push(message.timelineId || message.id, message.sequence, message.turnId, 'message', message.role === 'user' ? 'user_message' : 'message_delta', message)
@@ -676,7 +689,61 @@ function buildCompatibilityTimeline(session = {}) {
       resultFiles: [file],
     })
   }
-  return rows
+  return rows.map(item => ({ ...item, order: normalizeTimelineOrder(item.order, item) })).sort(compareTimelineItems)
+}
+
+function timelineOrderForEvent(event = {}, payload = {}, turnId = '', sequence = 0, id = '', eventType = '') {
+  const eventPayload = payload && typeof payload === 'object' ? payload : {}
+  const rawTurnKey = event.turn_order
+    || event.turnOrder
+    || eventPayload.turn_order
+    || eventPayload.turnOrder
+    || event.turn_started_at
+    || event.turnStartedAt
+    || eventPayload.turn_started_at
+    || eventPayload.turnStartedAt
+    || turnId
+    || '__session__'
+  const gatewaySequence = Number(sequence || 0) || 0
+  const phase = gatewaySequence > 0 ? 1 : (eventType === 'user_message' ? 0 : 2)
+  const localKey = String(
+    event.created_at
+    || event.createdAt
+    || eventPayload.created_at
+    || eventPayload.createdAt
+    || event.event_id
+    || event.eventId
+    || id
+    || '',
+  )
+  return {
+    turnKey: String(rawTurnKey),
+    phase,
+    sequence: gatewaySequence > 0 ? gatewaySequence : 0,
+    localKey,
+    tieKey: String(event.event_id || event.eventId || id || ''),
+  }
+}
+
+function normalizeTimelineOrder(order, item = {}) {
+  const source = order && typeof order === 'object' ? order : {}
+  return {
+    turnKey: String(source.turnKey || item.turnId || '__session__'),
+    phase: Number.isFinite(Number(source.phase)) ? Number(source.phase) : (Number(item.sequence || 0) > 0 ? 1 : 2),
+    sequence: Math.max(0, Number(source.sequence ?? item.sequence ?? 0) || 0),
+    localKey: String(source.localKey || item.id || ''),
+    tieKey: String(source.tieKey || item.id || ''),
+  }
+}
+
+function compareTimelineItems(a = {}, b = {}) {
+  const left = normalizeTimelineOrder(a.order, a)
+  const right = normalizeTimelineOrder(b.order, b)
+  for (const key of ['turnKey', 'phase', 'sequence', 'localKey', 'tieKey']) {
+    if (left[key] < right[key]) return -1
+    if (left[key] > right[key]) return 1
+  }
+  return String(a.id || '').localeCompare(String(b.id || ''))
 }
 
 function normalizeApprovalEvidence(payload = {}) {
@@ -907,11 +974,12 @@ function appendMessage(session, event, payload, turnId = '') {
       kind: 'message',
       eventType: role === 'user' ? 'user_message' : 'message_delta',
       payload: { ...existing },
+      order: existing.timelineOrder || timelineOrderForEvent(event, payload, existing.turnId || turnId, Number(existing.sequence || event.sequence || 0) || 0, existing.timelineId || existing.id, role === 'user' ? 'user_message' : 'message_delta'),
     })
     return
   }
   const timelineId = String(event.event_id || id)
-  const message = { id, role, text, sequence: Number(event.sequence || 0) || 0, turnId, timelineId }
+  const message = withMessageTimelineMeta({ id, role, text, sequence: Number(event.sequence || 0) || 0 }, turnId, timelineId)
   if (role === 'assistant' && session.pendingAnalysisSource) {
     message.sourceFile = session.pendingAnalysisSource
     session.pendingAnalysisSource = null
@@ -924,7 +992,26 @@ function appendMessage(session, event, payload, turnId = '') {
     kind: 'message',
     eventType: role === 'user' ? 'user_message' : String(event.type || 'message'),
     payload: { ...message },
+    order: timelineOrderForEvent(event, payload, turnId, Number(event.sequence || 0) || 0, timelineId, role === 'user' ? 'user_message' : String(event.type || 'message')),
   })
+}
+
+function withMessageTimelineMeta(message, turnId = '', timelineId = '') {
+  if (turnId) {
+    Object.defineProperty(message, 'turnId', {
+      value: String(turnId),
+      enumerable: false,
+      configurable: true,
+    })
+  }
+  if (timelineId) {
+    Object.defineProperty(message, 'timelineId', {
+      value: String(timelineId),
+      enumerable: false,
+      configurable: true,
+    })
+  }
+  return message
 }
 
 function appendResultFiles(session, payload, event, turnId = '') {
@@ -962,10 +1049,9 @@ function appendResultFiles(session, payload, event, turnId = '') {
     role: 'system',
     text: `附件：${names.join('、')}${more}`,
     sequence: Number(event.sequence || 0) || 0,
-    turnId,
-    timelineId: String(event.event_id || `result-files-${batchId}`),
     resultFiles: cards,
   }
+  withMessageTimelineMeta(message, turnId, String(event.event_id || `result-files-${batchId}`))
   session.messages.push(message)
   upsertTimelineItem(session, {
     id: message.timelineId,
@@ -974,6 +1060,7 @@ function appendResultFiles(session, payload, event, turnId = '') {
     kind: 'result_files',
     eventType: 'result_files',
     payload: { ...message },
+    order: timelineOrderForEvent(event, payload, turnId, Number(event.sequence || 0) || 0, message.timelineId, 'result_files'),
   })
 }
 
@@ -1084,6 +1171,7 @@ function appendStep(session, event, payload, type) {
       kind: 'step',
       eventType: type,
       payload: { ...existing },
+      order: timelineOrderForEvent(event, payload, existing.turnId || turnId, Number(event.sequence || existing.sequence || 0) || 0, id, type),
     })
     return
   }
@@ -1106,6 +1194,7 @@ function appendStep(session, event, payload, type) {
     kind: 'step',
     eventType: type,
     payload: { ...step },
+    order: timelineOrderForEvent(event, payload, turnId, step.sequence, id, type),
   })
 }
 
@@ -1211,6 +1300,7 @@ export function serializeWorkbenchSessions(state) {
             kind: String(item.kind || 'event'),
             eventType: String(item.eventType || ''),
             payload: item.payload && typeof item.payload === 'object' ? item.payload : {},
+            order: normalizeTimelineOrder(item.order, item),
           }))
         : [],
       exploreReview: normalizeExploreReview(session.exploreReview),

@@ -61,3 +61,11 @@ test('inline lifecycle cards do not render payload with raw html or turn-control
     assert.doesNotMatch(source, /defineEmits/)
   }
 })
+
+test('AgentThread filters unsupported status rows before creating timeline wrappers', () => {
+  const source = readFileSync(new URL('./AgentThread.vue', import.meta.url), 'utf8')
+
+  assert.match(source, /isVisibleTimelineItem/)
+  assert.match(source, /props\.timeline\) \? props\.timeline\.filter\(isVisibleTimelineItem\)/)
+  assert.match(source, /function timelineItemClass/)
+})

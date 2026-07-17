@@ -16,7 +16,7 @@
       <div
         v-for="item in timelineItems"
         :key="item.id"
-        :class="item.kind === 'message' || item.kind === 'result_files' ? ['agent-message-row', item.payload?.role === 'user' ? 'user' : 'assistant'] : ['agent-timeline-card-row']"
+        :class="timelineItemClass(item)"
       >
         <template v-if="item.kind === 'message' || item.kind === 'result_files'">
           <template v-if="item.payload?.role === 'user'">
@@ -138,7 +138,7 @@ const props = defineProps({
 defineEmits(['retry-connection', 'decide', 'update-params', 'pick-attachment', 'choose-explore', 'decide-permission', 'open-result-file', 'analyze-result-file'])
 
 const timelineItems = computed(() => {
-  const explicit = Array.isArray(props.timeline) ? props.timeline.filter(item => item?.id) : []
+  const explicit = Array.isArray(props.timeline) ? props.timeline.filter(isVisibleTimelineItem) : []
   if (explicit.length) return explicit
   const rows = []
   for (const message of props.messages || []) {
@@ -179,8 +179,23 @@ const timelineItems = computed(() => {
   for (const permission of props.permissions || []) rows.push({ id: `permission-${permission.permission_id}`, sequence: 0, kind: 'permission', eventType: 'permission_request', payload: permission })
   for (const task of props.shellTasks || []) rows.push({ id: `shell-${task.shell_task_id}`, sequence: 0, kind: 'shell', eventType: 'shell_task', payload: task })
   for (const diff of props.workspaceDiffs || []) rows.push({ id: `diff-${diff.checkpoint_id}`, sequence: 0, kind: 'diff', eventType: 'workspace_diff', payload: diff })
-  return rows.filter(item => item.id)
+  return rows.filter(isVisibleTimelineItem)
 })
+
+function isVisibleTimelineItem(item) {
+  if (!item?.id) return false
+  if (item.kind === 'message' || item.kind === 'result_files') return true
+  if (item.kind === 'step') return true
+  if (item.kind === 'approval') return item.eventType === 'approval_required'
+  return ['explore', 'permission', 'shell', 'diff', 'goal', 'plan', 'trace', 'ops_review', 'memory'].includes(item.kind)
+}
+
+function timelineItemClass(item) {
+  if (item.kind === 'message' || item.kind === 'result_files') {
+    return ['agent-message-row', item.payload?.role === 'user' ? 'user' : 'assistant']
+  }
+  return ['agent-timeline-card-row']
+}
 
 // Green banner only when the turn actually produced a user-visible outcome.
 // Empty completion / search-only-with-no-text should not look like success.

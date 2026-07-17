@@ -94,6 +94,35 @@ test('timeline keeps sequence-zero local items in insertion order', () => {
   assert.deepEqual(state.sessions['session-1'].timeline.slice(-2).map(item => item.eventType), ['approval_decided', 'memory_updated'])
 })
 
+test('serialized timelines are identical across event permutations with equal sequences and local rows', () => {
+  const events = [
+    { event_id: 'turn-b-plan', sequence: 1, session_id: 'session-stable', turn_id: 'turn-b', type: 'plan_created', payload: { turn_order: '002', title: 'B plan' } },
+    { event_id: 'turn-a-ops', sequence: 2, session_id: 'session-stable', turn_id: 'turn-a', type: 'ops_review', payload: { turn_order: '001', outcome: 'A done' } },
+    { event_id: 'turn-a-goal', sequence: 1, session_id: 'session-stable', turn_id: 'turn-a', type: 'goal_identified', payload: { turn_order: '001', title: 'A goal' } },
+    { event_id: 'turn-b-local', sequence: 0, session_id: 'session-stable', turn_id: 'turn-b', type: 'memory_updated', payload: { turn_order: '002', created_at: '2026-07-17T09:00:03Z', summary: 'B memory' } },
+    { event_id: 'turn-a-local', sequence: 0, session_id: 'session-stable', turn_id: 'turn-a', type: 'memory_updated', payload: { turn_order: '001', created_at: '2026-07-17T09:00:02Z', summary: 'A memory' } },
+  ]
+  const permutations = [
+    events,
+    [...events].reverse(),
+    [events[3], events[0], events[4], events[2], events[1]],
+  ]
+
+  const snapshots = permutations.map(items => serializeWorkbenchSessions(
+    reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-stable'), items),
+  ).sessions['session-stable'].timeline)
+
+  assert.deepEqual(snapshots[1], snapshots[0])
+  assert.deepEqual(snapshots[2], snapshots[0])
+  assert.deepEqual(snapshots[0].map(item => item.id), [
+    'turn-a-goal',
+    'turn-a-ops',
+    'turn-a-local',
+    'turn-b-plan',
+    'turn-b-local',
+  ])
+})
+
 test('timeline merges message deltas into one replay item', () => {
   const state = reduceAgentEvents(emptyAgentWorkbenchState(), [
     { event_id: 'evt-msg-1', sequence: 1, session_id: 'session-1', turn_id: 'turn-1', type: 'message_delta', payload: { message_id: 'assistant-1', delta: 'Hello' } },

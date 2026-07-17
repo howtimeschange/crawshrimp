@@ -45,3 +45,30 @@ Status: DONE
 - Protected untracked docs remained unmodified and unstaged:
   - `docs/superpowers/plans/2026-07-17-crawshrimp-general-agent-authoritative-lifecycle.md`
   - `docs/superpowers/verification/2026-07-17-crawshrimp-general-agent-spec-gap-handoff.md`
+
+## Follow-up Review Fixes
+
+- Stabilized timeline replay ordering with a persisted sort tuple:
+  - `turnKey`
+  - `phase`
+  - `sequence`
+  - `localKey`
+  - `tieKey`
+- Added permutation coverage proving serialized timelines stay identical when equal-sequence, cross-turn, and local rows arrive in different orders.
+- Made terminal replay atomic: the workbench now fetches terminal turn events before clearing the cached projection. If replay fetch fails, the existing cached projection remains visible and the error states that local cache was preserved.
+- Added an epoch guard so stale active polling responses cannot commit after terminal replay starts.
+- Filtered unsupported timeline/status rows before `AgentThread` creates row wrappers, preventing blank timeline shells for non-renderable lifecycle events.
+- Preserved legacy message DTO shape by keeping `turnId` and `timelineId` available on renderer messages as non-enumerable metadata.
+
+## Follow-up RED / GREEN Evidence
+
+- RED: targeted tests failed before fixes for unsupported status row filtering, terminal replay clear-before-fetch behavior, stale active polling commits, deterministic timeline serialization, and enumerable renderer metadata.
+- GREEN: `node --test app/src/renderer/utils/agentWorkbenchState.test.js app/src/renderer/utils/agentTurnPolling.test.js app/src/renderer/components/AgentInlineGoalCard.test.js app/src/renderer/components/AgentInlinePlanCard.test.js app/src/renderer/components/AgentInlineTraceCard.test.js app/src/renderer/components/AgentInlineOpsReview.test.js app/src/renderer/components/AgentInlineMemoryNote.test.js app/src/renderer/components/AgentThread.source.test.js app/src/renderer/views/AgentWorkbench.permission.test.js tests/browser-workspace-ui.test.js`
+  - 88 tests passed.
+- GREEN: `node --test app/src/agentEventDto.test.js app/src/agentEventsMain.test.js`
+  - 18 tests passed.
+- GREEN: `python3 -m pytest tests/test_agent_event_dto.py`
+  - 4 tests passed.
+- GREEN: `npm --prefix app run vite:build`
+  - Vite build completed; existing large chunk warning only.
+- GREEN: `git diff --check`
