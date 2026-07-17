@@ -5,6 +5,22 @@ const ACTIVE_TURN_STATUSES = new Set([
   'awaiting_approval',
 ])
 
+const TERMINAL_TURN_STATUSES = new Set([
+  'completed',
+  'complete',
+  'succeeded',
+  'success',
+  'failed',
+  'failure',
+  'error',
+  'cancelled',
+  'canceled',
+  'aborted',
+  'interrupted',
+  'rejected',
+  'expired',
+])
+
 function orderedSessionIds(state = {}) {
   const sessions = state?.sessions && typeof state.sessions === 'object' ? state.sessions : {}
   const seen = new Set()
@@ -44,6 +60,16 @@ export function listActiveTurnPollingTargets(state = {}) {
   return targets
 }
 
+export function buildTerminalTurnReplayTarget(state = {}, sessionId) {
+  const safeSessionId = String(sessionId || state?.selectedSessionId || '').trim()
+  if (!safeSessionId || safeSessionId.startsWith('local-')) return null
+  const session = state?.sessions?.[safeSessionId]
+  const turnId = String(session?.turnId || session?.turn_id || '').trim()
+  const status = String(session?.runStatus || session?.status || '').trim().toLowerCase()
+  if (!turnId || !TERMINAL_TURN_STATUSES.has(status)) return null
+  return { sessionId: safeSessionId, turnId, after: 0 }
+}
+
 export function createTurnPollCoordinator(fetchTarget) {
   if (typeof fetchTarget !== 'function') {
     throw new TypeError('fetchTarget is required')
@@ -53,14 +79,15 @@ export function createTurnPollCoordinator(fetchTarget) {
   function pollOne(target) {
     const turnId = String(target?.turnId || target?.turn_id || '').trim()
     if (!turnId) return Promise.reject(new Error('turnId is required'))
-    const existing = inFlight.get(turnId)
+    const key = pollKey(target, turnId)
+    const existing = inFlight.get(key)
     if (existing) return existing
     const request = Promise.resolve()
       .then(() => fetchTarget(target))
       .finally(() => {
-        if (inFlight.get(turnId) === request) inFlight.delete(turnId)
+        if (inFlight.get(key) === request) inFlight.delete(key)
       })
-    inFlight.set(turnId, request)
+    inFlight.set(key, request)
     return request
   }
 
@@ -80,4 +107,13 @@ export function createTurnPollCoordinator(fetchTarget) {
     poll,
     inFlightCount: () => inFlight.size,
   }
+}
+
+function pollKey(target, turnId) {
+  const mode = String(target?.mode || 'active')
+  const after = Math.max(0, Number(target?.after || 0) || 0)
+  if (mode === 'replay') {
+    return `${String(target?.sessionId || target?.session_id || '')}:${turnId}:replay:${after}`
+  }
+  return turnId
 }

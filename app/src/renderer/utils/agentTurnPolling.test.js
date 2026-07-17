@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  buildTerminalTurnReplayTarget,
   createTurnPollCoordinator,
   listActiveTurnPollingTargets,
 } from './agentTurnPolling.js'
@@ -31,6 +32,48 @@ test('lists every active turn in session order with its own cursor', () => {
     { sessionId: 'session-a', turnId: 'turn-a', after: 4 },
     { sessionId: 'session-b', turnId: 'turn-b', after: 8 },
   ])
+})
+
+test('terminal session selection requests replay from after zero', () => {
+  const target = buildTerminalTurnReplayTarget({
+    selectedSessionId: 'session-a',
+    sessions: {
+      'session-a': { turnId: 'turn-a', runStatus: 'completed', turnCursors: { 'turn-a': 19 } },
+    },
+  }, 'session-a')
+
+  assert.deepEqual(target, { sessionId: 'session-a', turnId: 'turn-a', after: 0 })
+})
+
+test('active polling cursor remains unchanged for active turns', () => {
+  const state = {
+    selectedSessionId: 'session-a',
+    sessionOrder: ['session-a'],
+    sessions: {
+      'session-a': { turnId: 'turn-a', runStatus: 'running', turnCursors: { 'turn-a': 7 } },
+    },
+  }
+
+  assert.equal(buildTerminalTurnReplayTarget(state, 'session-a'), null)
+  assert.deepEqual(listActiveTurnPollingTargets(state), [
+    { sessionId: 'session-a', turnId: 'turn-a', after: 7 },
+  ])
+})
+
+test('terminal replay after zero is not coalesced with active cursor poll for same turn', async () => {
+  const calls = []
+  const coordinator = createTurnPollCoordinator(async (target) => {
+    calls.push(target.after)
+    await Promise.resolve()
+    return []
+  })
+
+  await Promise.all([
+    coordinator.poll([{ sessionId: 's', turnId: 't', after: 9, mode: 'active' }]),
+    coordinator.poll([{ sessionId: 's', turnId: 't', after: 0, mode: 'replay' }]),
+  ])
+
+  assert.deepEqual(calls.sort((a, b) => a - b), [0, 9])
 })
 
 test('excludes local/missing/duplicate turns and appends unordered active sessions', () => {

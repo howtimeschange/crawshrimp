@@ -45,6 +45,7 @@ export function createSessionState(sessionId, patch = {}) {
     runFailure: normalizeRunFailure(patch.runFailure),
     turnCursors: patch.turnCursors && typeof patch.turnCursors === 'object' ? { ...patch.turnCursors } : {},
     seenSequences: new Set(Array.isArray(patch.seenSequences) ? patch.seenSequences.map(String) : []),
+    timeline: normalizeTimeline(patch.timeline, patch),
   }
 }
 
@@ -330,11 +331,20 @@ export function applyTurnQueued(state, sessionId, turn = {}, userContent) {
   if (text && current.turnId) {
     const id = `user-${current.turnId}`
     if (!current.messages.some(message => message.id === id)) {
-      current.messages.push({
+      const message = {
         id,
         role: 'user',
         text,
         sequence: 0,
+      }
+      current.messages.push(message)
+      upsertTimelineItem(current, {
+        id,
+        sequence: 0,
+        turnId: current.turnId,
+        kind: 'message',
+        eventType: 'user_message',
+        payload: message,
       })
     }
     if (!current.title || current.title === '新会话' || /^新会话\s+\d+$/.test(current.title)) {
@@ -361,6 +371,11 @@ function reduceAgentEvent(state, event) {
   const sessions = { ...(state.sessions || {}) }
   const current = cloneSession(sessions[sessionId] || createSessionState(sessionId))
   const turnId = String(event.turn_id || event.turnId || current.turnId || '')
+  const eventId = timelineEventId(event, turnId, current)
+  if (eventId && current.timeline.some(item => item.id === eventId)) {
+    sessions[sessionId] = current
+    return { ...state, sessions }
+  }
   const sequenceKey = turnSequenceKey(turnId, sequence)
   if (sequence > 0 && current.seenSequences.has(sequenceKey)) {
     sessions[sessionId] = current
@@ -376,7 +391,7 @@ function reduceAgentEvent(state, event) {
   const type = String(event.type || event.event_type || '').trim()
   const payload = event.payload && typeof event.payload === 'object' ? event.payload : {}
   if (type === 'message_delta' || type === 'message' || type === 'assistant_message') {
-    appendMessage(current, event, payload)
+    appendMessage(current, event, payload, turnId)
   } else if (
     type === 'step_started'
     || type === 'step_completed'
@@ -400,19 +415,19 @@ function reduceAgentEvent(state, event) {
       ...(bindingId ? { browserBindingId: bindingId } : {}),
     }
   } else if (type === 'result_files') {
-    appendResultFiles(current, payload, event)
+    appendResultFiles(current, payload, event, turnId)
   } else if (type === 'analysis_source') {
     current.pendingAnalysisSource = normalizeAnalysisSource(payload)
   } else if (type.startsWith('explore_')) {
     current.exploreReview = mergeExploreReview(current.exploreReview, payload)
   } else if (type === 'permission_request') {
-    current.permissions = upsertById(current.permissions, normalizePermission(payload), 'permission_id').slice(-20)
+    current.permissions = upsertById(current.permissions, { ...normalizePermission(payload), turnId }, 'permission_id').slice(-20)
   } else if (type === 'permission_decided') {
-    current.permissions = upsertById(current.permissions, normalizePermission(payload), 'permission_id').slice(-20)
+    current.permissions = upsertById(current.permissions, { ...normalizePermission(payload), turnId }, 'permission_id').slice(-20)
   } else if (type === 'shell_task') {
-    current.shellTasks = upsertById(current.shellTasks, normalizeShellTask(payload), 'shell_task_id').slice(-20)
+    current.shellTasks = upsertById(current.shellTasks, { ...normalizeShellTask(payload), turnId }, 'shell_task_id').slice(-20)
   } else if (type === 'workspace_diff') {
-    current.workspaceDiffs = upsertById(current.workspaceDiffs, normalizeWorkspaceDiff(payload), 'checkpoint_id').slice(-20)
+    current.workspaceDiffs = upsertById(current.workspaceDiffs, { ...normalizeWorkspaceDiff(payload), turnId }, 'checkpoint_id').slice(-20)
   } else if (type === 'approval_required') {
     const evidence = normalizeApprovalEvidence(payload)
     const bindingId = normalizeBindingId(payload)
@@ -424,6 +439,7 @@ function reduceAgentEvent(state, event) {
       risk: payload.risk || payload.risk_level || 'L2',
       ...payload,
       ...(evidence ? { evidence } : {}),
+      turnId,
     }
     current.approvalStatus = 'pending'
   } else if (type === 'approval_decided' || type === 'approval_resolved') {
@@ -448,14 +464,16 @@ function reduceAgentEvent(state, event) {
       browser_binding_id: bindingId || current.browser_binding_id,
       takeover_reason: payload.takeover_reason,
     })
-    appendMessage(current, event, { text: current.runFailure?.message || '智能体运行失败', role: 'system' })
+    appendMessage(current, event, { text: current.runFailure?.message || '智能体运行失败', role: 'system' }, turnId)
   } else if (isBindingLifecycleClearEvent(type, payload)) {
     current.browser_binding_id = ''
   } else if (type === 'error') {
     current.runStatus = 'failed'
     // Do not drop browser_binding_id here — login failures still need the preview pane.
-    appendMessage(current, event, { text: payload.message || payload.error || '智能体运行失败', role: 'system' })
+    appendMessage(current, event, { text: payload.message || payload.error || '智能体运行失败', role: 'system' }, turnId)
   }
+
+  appendTimelineForEvent(current, event, type, payload, turnId)
 
   sessions[sessionId] = current
   return {
@@ -474,6 +492,7 @@ function cloneSession(session) {
     permissions: [...(session.permissions || [])],
     shellTasks: [...(session.shellTasks || [])],
     workspaceDiffs: [...(session.workspaceDiffs || [])],
+    timeline: normalizeTimeline(session.timeline, session),
     exploreReview: normalizeExploreReview(session.exploreReview),
     pendingAnalysisSource: normalizeAnalysisSource(session.pendingAnalysisSource),
     turnCursors: { ...(session.turnCursors || {}) },
@@ -481,8 +500,183 @@ function cloneSession(session) {
   }
 }
 
+export function clearTurnProjection(state, turnId) {
+  const targetTurnId = String(turnId || '').trim()
+  if (!targetTurnId) return projectSelectedState(state || emptyAgentWorkbenchState())
+  const sessions = { ...(state?.sessions || {}) }
+  for (const [sessionId, rawSession] of Object.entries(sessions)) {
+    const session = cloneSession(rawSession)
+    session.timeline = (session.timeline || []).filter(item => String(item.turnId || '') !== targetTurnId)
+    session.messages = (session.messages || []).filter(item => String(item.turnId || '') !== targetTurnId && String(item.id || '') !== `user-${targetTurnId}`)
+    session.steps = (session.steps || []).filter(item => String(item.turnId || '') !== targetTurnId)
+    session.resultFiles = (session.resultFiles || []).filter(item => String(item.turnId || '') !== targetTurnId)
+    session.permissions = (session.permissions || []).filter(item => String(item.turnId || '') !== targetTurnId)
+    session.shellTasks = (session.shellTasks || []).filter(item => String(item.turnId || '') !== targetTurnId)
+    session.workspaceDiffs = (session.workspaceDiffs || []).filter(item => String(item.turnId || '') !== targetTurnId)
+    if (String(session.turnId || '') === targetTurnId) {
+      session.pendingApproval = null
+      session.exploreReview = null
+      session.pendingAnalysisSource = null
+      session.runFailure = null
+      session.runStatus = 'idle'
+    }
+    delete session.turnCursors[targetTurnId]
+    session.seenSequences = new Set(Array.from(session.seenSequences || []).filter(key => !key.startsWith(`${targetTurnId}:`)))
+    session.lastSequence = Math.max(0, ...Array.from(session.seenSequences || []).map(key => Number(String(key).split(':').pop() || 0) || 0))
+    sessions[sessionId] = session
+  }
+  return projectSelectedState({ ...state, sessions })
+}
+
 function turnSequenceKey(turnId, sequence) {
   return `${String(turnId || '__session__')}:${Number(sequence || 0) || 0}`
+}
+
+function timelineEventId(event = {}, turnId = '', session = {}) {
+  const explicit = String(event.event_id || event.eventId || '').trim()
+  if (explicit) return explicit
+  const sequence = Number(event.sequence || 0) || 0
+  if (sequence > 0) {
+    return `${String(turnId || '__session__')}:${sequence}:${String(event.type || event.event_type || 'event')}`
+  }
+  return ''
+}
+
+function timelineKindForEvent(type = '') {
+  if (['message_delta', 'message', 'assistant_message', 'user_message', 'result_files'].includes(type)) return 'message'
+  if (['step_started', 'step_completed', 'tool_call', 'tool_result', 'tool_started', 'tool_finished', 'intent_plan', 'capability_match'].includes(type)) return 'step'
+  if (type === 'approval_required' || type === 'approval_decided' || type === 'approval_resolved') return 'approval'
+  if (type.startsWith('explore_')) return 'explore'
+  if (type.startsWith('permission_')) return 'permission'
+  if (type === 'shell_task') return 'shell'
+  if (type === 'workspace_diff') return 'diff'
+  if (['goal_identified'].includes(type)) return 'goal'
+  if (['plan_created', 'skill_selected'].includes(type)) return 'plan'
+  if (['reasoning_summary', 'capability_match_summary', 'toolchain_trace', 'evidence_chain'].includes(type)) return 'trace'
+  if (type === 'ops_review') return 'ops_review'
+  if (type === 'memory_search' || type === 'memory_updated') return 'memory'
+  if (type === 'run_status' || type === 'turn_status' || type === 'run_failed' || type === 'error') return 'status'
+  return 'event'
+}
+
+function appendTimelineForEvent(session, event, type, payload, turnId) {
+  if (!type || [
+    'message_delta',
+    'message',
+    'assistant_message',
+    'result_files',
+    'step_started',
+    'step_completed',
+    'tool_call',
+    'tool_result',
+    'tool_started',
+    'tool_finished',
+    'intent_plan',
+    'capability_match',
+  ].includes(type)) return
+  const id = timelineEventId(event, turnId, session)
+  if (!id) return
+  const sequence = Number(event.sequence || 0) || 0
+  let itemPayload = sanitizeTimelinePayload(payload, type)
+  if (type === 'permission_request' || type === 'permission_decided') itemPayload = { ...normalizePermission(payload), turnId }
+  if (type === 'shell_task') itemPayload = { ...normalizeShellTask(payload), turnId }
+  if (type === 'workspace_diff') itemPayload = { ...normalizeWorkspaceDiff(payload), turnId }
+  if (type.startsWith('explore_')) itemPayload = mergeExploreReview(null, payload) || itemPayload
+  if (type === 'approval_required') itemPayload = { ...(session.pendingApproval || itemPayload), turnId }
+  upsertTimelineItem(session, {
+    id,
+    sequence,
+    turnId,
+    kind: timelineKindForEvent(type),
+    eventType: type,
+    payload: itemPayload,
+  })
+}
+
+function sanitizeTimelinePayload(payload = {}, type = '') {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return {}
+  const result = {}
+  for (const [rawKey, rawValue] of Object.entries(payload).slice(0, 60)) {
+    const key = String(rawKey || '').trim().slice(0, 80)
+    if (!key) continue
+    if (Array.isArray(rawValue)) {
+      result[key] = rawValue.slice(0, 20).map(item => {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const row = {}
+          for (const [itemKey, itemValue] of Object.entries(item).slice(0, 12)) {
+            row[String(itemKey).slice(0, 80)] = typeof itemValue === 'string' ? itemValue.slice(0, 800) : itemValue
+          }
+          return row
+        }
+        return String(item ?? '').slice(0, 800)
+      })
+    } else if (rawValue && typeof rawValue === 'object') {
+      result[key] = sanitizeTimelinePayload(rawValue)
+    } else if (typeof rawValue === 'string') {
+      result[key] = rawValue.slice(0, 4000)
+    } else {
+      result[key] = rawValue
+    }
+  }
+  return result
+}
+
+function upsertTimelineItem(session, item) {
+  if (!item?.id) return
+  const source = Array.isArray(session.timeline) ? session.timeline : []
+  const existingIndex = source.findIndex(row => row?.id === item.id)
+  const nextItem = {
+    id: String(item.id),
+    sequence: Number(item.sequence || 0) || 0,
+    turnId: String(item.turnId || ''),
+    kind: String(item.kind || 'event'),
+    eventType: String(item.eventType || ''),
+    payload: item.payload && typeof item.payload === 'object' ? item.payload : {},
+  }
+  if (existingIndex >= 0) {
+    source[existingIndex] = { ...source[existingIndex], ...nextItem }
+  } else {
+    source.push(nextItem)
+  }
+  session.timeline = source
+}
+
+function normalizeTimeline(value, session = {}) {
+  const rows = Array.isArray(value)
+    ? value.map(item => item && typeof item === 'object' ? {
+        id: String(item.id || ''),
+        sequence: Number(item.sequence || 0) || 0,
+        turnId: String(item.turnId || item.turn_id || ''),
+        kind: String(item.kind || 'event'),
+        eventType: String(item.eventType || item.event_type || ''),
+        payload: item.payload && typeof item.payload === 'object' ? item.payload : {},
+      } : null).filter(item => item?.id)
+    : []
+  if (rows.length) return rows
+  return buildCompatibilityTimeline(session)
+}
+
+function buildCompatibilityTimeline(session = {}) {
+  const rows = []
+  const push = (id, sequence, turnId, kind, eventType, payload) => {
+    if (!id) return
+    rows.push({ id: String(id), sequence: Number(sequence || 0) || 0, turnId: String(turnId || session.turnId || ''), kind, eventType, payload })
+  }
+  for (const message of Array.isArray(session.messages) ? session.messages : []) {
+    push(message.timelineId || message.id, message.sequence, message.turnId, 'message', message.role === 'user' ? 'user_message' : 'message_delta', message)
+  }
+  for (const step of Array.isArray(session.steps) ? session.steps : []) {
+    push(step.id, step.sequence, step.turnId, 'step', step.status || 'step', step)
+  }
+  for (const file of Array.isArray(session.resultFiles) ? session.resultFiles : []) {
+    push(file.id || file.output_ref, file.sequence, file.turnId, 'result_files', 'result_files', {
+      id: `result-files-${file.id || file.output_ref}`,
+      role: 'system',
+      text: `附件：${file.filename || file.label || '结果文件'}`,
+      resultFiles: [file],
+    })
+  }
+  return rows
 }
 
 function normalizeApprovalEvidence(payload = {}) {
@@ -698,7 +892,7 @@ export function currentTurnCursor(state, target = {}) {
   return Number(session?.turnCursors?.[turnId] || 0) || 0
 }
 
-function appendMessage(session, event, payload) {
+function appendMessage(session, event, payload, turnId = '') {
   const text = readMessageText(payload)
   if (!text) return
   const id = String(payload.message_id || event.event_id || `msg-${event.sequence || session.messages.length + 1}`)
@@ -706,17 +900,34 @@ function appendMessage(session, event, payload) {
   const existing = session.messages.find(item => item.id === id)
   if (existing && String(event.type) === 'message_delta') {
     existing.text = `${existing.text || ''}${text}`
+    upsertTimelineItem(session, {
+      id: existing.timelineId || existing.id,
+      sequence: Number(existing.sequence || event.sequence || 0) || 0,
+      turnId: existing.turnId || turnId,
+      kind: 'message',
+      eventType: role === 'user' ? 'user_message' : 'message_delta',
+      payload: { ...existing },
+    })
     return
   }
-  const message = { id, role, text, sequence: Number(event.sequence || 0) || 0 }
+  const timelineId = String(event.event_id || id)
+  const message = { id, role, text, sequence: Number(event.sequence || 0) || 0, turnId, timelineId }
   if (role === 'assistant' && session.pendingAnalysisSource) {
     message.sourceFile = session.pendingAnalysisSource
     session.pendingAnalysisSource = null
   }
   session.messages.push(message)
+  upsertTimelineItem(session, {
+    id: timelineId,
+    sequence: Number(event.sequence || 0) || 0,
+    turnId,
+    kind: 'message',
+    eventType: role === 'user' ? 'user_message' : String(event.type || 'message'),
+    payload: { ...message },
+  })
 }
 
-function appendResultFiles(session, payload, event) {
+function appendResultFiles(session, payload, event, turnId = '') {
   if (!Array.isArray(session.resultFiles)) session.resultFiles = []
   const files = Array.isArray(payload.files) ? payload.files : []
   const batchId = String(payload.tool_call_id || event.event_id || `results-${event.sequence || session.resultFiles.length + 1}`)
@@ -738,6 +949,7 @@ function appendResultFiles(session, payload, event) {
       task_id: String(item.task_id || payload.task_id || ''),
       run_ref: String(payload.run_ref || ''),
       sequence: Number(event.sequence || 0) || 0,
+      turnId,
     })
   }
   if (!cards.length) return
@@ -745,12 +957,23 @@ function appendResultFiles(session, payload, event) {
   // Also surface a system line so the transcript mentions attachments.
   const names = cards.map(item => item.filename || item.label).filter(Boolean).slice(0, 5)
   const more = cards.length > names.length ? ` 等 ${cards.length} 个` : ''
-  session.messages.push({
+  const message = {
     id: `result-files-${batchId}`,
     role: 'system',
     text: `附件：${names.join('、')}${more}`,
     sequence: Number(event.sequence || 0) || 0,
+    turnId,
+    timelineId: String(event.event_id || `result-files-${batchId}`),
     resultFiles: cards,
+  }
+  session.messages.push(message)
+  upsertTimelineItem(session, {
+    id: message.timelineId,
+    sequence: Number(event.sequence || 0) || 0,
+    turnId,
+    kind: 'result_files',
+    eventType: 'result_files',
+    payload: { ...message },
   })
 }
 
@@ -817,6 +1040,7 @@ export function humanizeToolStepLabel(raw) {
 }
 
 function appendStep(session, event, payload, type) {
+  const turnId = String(event.turn_id || event.turnId || session.turnId || '')
   const toolCall = payload.toolCall && typeof payload.toolCall === 'object'
     ? payload.toolCall
     : (payload.tool_call && typeof payload.tool_call === 'object' ? payload.tool_call : {})
@@ -853,16 +1077,35 @@ function appendStep(session, event, payload, type) {
     if (code) existing.code = code
     if (payload.top_hits) existing.top_hits = payload.top_hits
     if (payload.result_count !== undefined) existing.result_count = payload.result_count
+    upsertTimelineItem(session, {
+      id,
+      sequence: Number(event.sequence || existing.sequence || 0) || 0,
+      turnId: existing.turnId || turnId,
+      kind: 'step',
+      eventType: type,
+      payload: { ...existing },
+    })
     return
   }
-  session.steps.push({
+  const step = {
     id,
     label,
     status: payload.status || type,
     detail,
     code,
+    sequence: Number(event.sequence || 0) || 0,
+    turnId,
     ...(payload.top_hits ? { top_hits: payload.top_hits } : {}),
     ...(payload.result_count !== undefined ? { result_count: payload.result_count } : {}),
+  }
+  session.steps.push(step)
+  upsertTimelineItem(session, {
+    id,
+    sequence: step.sequence,
+    turnId,
+    kind: 'step',
+    eventType: type,
+    payload: { ...step },
   })
 }
 
@@ -929,6 +1172,8 @@ export function serializeWorkbenchSessions(state) {
           role: String(message.role || 'assistant'),
           text: String(message.text || '').slice(0, 20000),
           sequence: Number(message.sequence || 0) || 0,
+          turnId: String(message.turnId || ''),
+          timelineId: String(message.timelineId || message.id || ''),
           ...(normalizeAnalysisSource(message.sourceFile) ? { sourceFile: normalizeAnalysisSource(message.sourceFile) } : {}),
         }))
       : []
@@ -955,6 +1200,17 @@ export function serializeWorkbenchSessions(state) {
             task_id: String(file.task_id || '').slice(0, 120),
             run_ref: String(file.run_ref || '').slice(0, 200),
             sequence: Number(file.sequence || 0) || 0,
+            turnId: String(file.turnId || ''),
+          }))
+        : [],
+      timeline: Array.isArray(session.timeline)
+        ? session.timeline.slice(-300).map(item => ({
+            id: String(item.id || ''),
+            sequence: Number(item.sequence || 0) || 0,
+            turnId: String(item.turnId || ''),
+            kind: String(item.kind || 'event'),
+            eventType: String(item.eventType || ''),
+            payload: item.payload && typeof item.payload === 'object' ? item.payload : {},
           }))
         : [],
       exploreReview: normalizeExploreReview(session.exploreReview),
@@ -994,6 +1250,7 @@ export function hydrateWorkbenchSessions(raw, base = emptyAgentWorkbenchState())
       messages: value.messages,
       steps: value.steps,
       resultFiles: value.resultFiles,
+      timeline: value.timeline,
       exploreReview: value.exploreReview,
       permissions: value.permissions,
       shellTasks: value.shellTasks,

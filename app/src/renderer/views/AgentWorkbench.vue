@@ -28,6 +28,7 @@
             :permissions="state.permissions"
             :shell-tasks="state.shellTasks"
             :workspace-diffs="state.workspaceDiffs"
+            :timeline="state.sessions?.[state.selectedSessionId]?.timeline || []"
             :run-status="state.runStatus"
             :opening-ref="openingResultRef"
             @retry-connection="loadProviders"
@@ -74,6 +75,7 @@ import {
   applyTurnQueued,
   buildLocalApprovalDecisionEvent,
   buildStartTurnDto,
+  clearTurnProjection,
   closeAgentSession,
   emptyAgentWorkbenchState,
   isLocalAgentSessionId,
@@ -90,6 +92,7 @@ import {
 } from '../utils/agentWorkbenchState.js'
 import { extractBrowserBindingsFromSessions } from '../utils/browserWorkspaceState.js'
 import {
+  buildTerminalTurnReplayTarget,
   createTurnPollCoordinator,
   listActiveTurnPollingTargets,
 } from '../utils/agentTurnPolling.js'
@@ -222,8 +225,12 @@ function selectProviderModel(selection = {}) {
   ObjectAssign(state, updateAgentModel(state, { provider_id: provider.id, model_id: model?.id || modelId }))
 }
 
-function selectSession(sessionId) {
+async function selectSession(sessionId) {
+  const replayTarget = buildTerminalTurnReplayTarget(state, sessionId)
   ObjectAssign(state, selectAgentSession(state, sessionId))
+  if (!replayTarget || typeof window.cs?.agent?.listEvents !== 'function') return
+  ObjectAssign(state, clearTurnProjection(state, replayTarget.turnId))
+  await fetchTurnEvents({ ...replayTarget, mode: 'replay' })
 }
 
 function createSession() {

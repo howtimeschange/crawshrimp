@@ -8,27 +8,29 @@
       <button type="button" @click="$emit('retry-connection')">重试</button>
     </div>
     <template v-else>
-      <div v-if="!messages.length" class="agent-empty">
+      <div v-if="!timelineItems.length" class="agent-empty">
         <p class="agent-assistant-copy">描述任务后发送，智能体会在受控能力边界内规划并执行。</p>
         <p class="agent-empty-hint">回车发送 · Shift+回车换行 · 底部可切换审批模式与模型</p>
       </div>
 
       <div
-        v-for="message in messages"
-        :key="message.id"
-        :class="['agent-message-row', message.role === 'user' ? 'user' : 'assistant']"
+        v-for="item in timelineItems"
+        :key="item.id"
+        :class="item.kind === 'message' || item.kind === 'result_files' ? ['agent-message-row', item.payload?.role === 'user' ? 'user' : 'assistant'] : ['agent-timeline-card-row']"
       >
+        <template v-if="item.kind === 'message' || item.kind === 'result_files'">
+          <template v-if="item.payload?.role === 'user'">
         <div
-          v-if="message.role === 'user'"
           class="agent-message user"
-        >{{ message.text }}</div>
+        >{{ item.payload.text }}</div>
+          </template>
+          <template v-else-if="item.payload?.role === 'system' || item.kind === 'result_files'">
         <div
-          v-else-if="message.role === 'system'"
           class="agent-message system"
         >
-          <p class="agent-system-text">{{ message.text }}</p>
-          <div v-if="message.resultFiles?.length" class="agent-result-files" aria-label="结果附件">
-            <div v-for="file in message.resultFiles" :key="file.id || file.output_ref" class="agent-result-file-actions">
+          <p class="agent-system-text">{{ item.payload.text }}</p>
+          <div v-if="item.payload?.resultFiles?.length" class="agent-result-files" aria-label="结果附件">
+            <div v-for="file in item.payload.resultFiles" :key="file.id || file.output_ref" class="agent-result-file-actions">
               <button
                 type="button"
                 class="agent-result-file"
@@ -43,85 +45,61 @@
             </div>
           </div>
         </div>
-        <div
-          v-else
-          class="agent-message assistant"
-        >
-          <div class="agent-md-body" v-html="renderMarkdown(message.text)"></div>
+          </template>
+          <template v-else>
+        <div class="agent-message assistant">
+          <div class="agent-md-body" v-html="renderMarkdown(item.payload?.text)"></div>
           <button
-            v-if="message.sourceFile"
+            v-if="item.payload?.sourceFile"
             type="button"
             class="agent-report-source"
-            @click="$emit('open-result-file', message.sourceFile)"
+            @click="$emit('open-result-file', item.payload.sourceFile)"
           >
             <span>分析来源</span>
-            <span>{{ message.sourceFile.filename }}</span>
+            <span>{{ item.payload.sourceFile.filename }}</span>
           </button>
         </div>
-      </div>
+          </template>
+        </template>
 
-      <ol v-if="steps.length" class="agent-steps" aria-label="执行步骤">
-        <li v-for="step in steps" :key="step.id" :class="stepClass(step)">
-          <span class="agent-step-status"></span>
-          <div class="agent-step-body">
-            <div class="agent-step-line">
-              <span>{{ step.label }}</span>
-              <code v-if="step.code">{{ step.code }}</code>
+        <ol v-else-if="item.kind === 'step'" class="agent-steps" aria-label="执行步骤">
+          <li :class="stepClass(item.payload)">
+            <span class="agent-step-status"></span>
+            <div class="agent-step-body">
+              <div class="agent-step-line">
+                <span>{{ item.payload.label }}</span>
+                <code v-if="item.payload.code">{{ item.payload.code }}</code>
+              </div>
+              <p v-if="item.payload.detail" class="agent-step-detail">{{ item.payload.detail }}</p>
             </div>
-            <p v-if="step.detail" class="agent-step-detail">{{ step.detail }}</p>
-          </div>
-        </li>
-      </ol>
+          </li>
+        </ol>
 
-      <div v-if="orphanResultFiles.length" class="agent-result-files agent-result-files-block" aria-label="结果附件">
-        <p class="agent-result-files-title">结果文件</p>
-        <div v-for="file in orphanResultFiles" :key="file.id || file.output_ref" class="agent-result-file-actions">
-          <button
-            type="button"
-            class="agent-result-file"
-            :disabled="openingRef === file.output_ref"
-            @click="$emit('open-result-file', file)"
-          >
-            <span class="agent-result-file-kind">{{ kindLabel(file.kind) }}</span>
-            <span class="agent-result-file-name">{{ file.filename || file.label }}</span>
-            <span v-if="file.size_bytes" class="agent-result-file-size">{{ formatBytes(file.size_bytes) }}</span>
-          </button>
-          <button type="button" class="agent-result-analyze" @click="$emit('analyze-result-file', file)">分析此结果</button>
-        </div>
+        <AgentApprovalCard
+          v-else-if="item.kind === 'approval' && item.eventType === 'approval_required'"
+          :approval="item.payload"
+          @decide="$emit('decide', $event)"
+          @update-params="$emit('update-params', $event)"
+          @pick-attachment="$emit('pick-attachment')"
+        />
+        <AgentExploreReviewCard
+          v-else-if="item.kind === 'explore'"
+          :review="item.payload"
+          @choose="$emit('choose-explore', $event)"
+        />
+        <AgentPermissionCard
+          v-else-if="item.kind === 'permission'"
+          :permission="item.payload"
+          @decide="$emit('decide-permission', $event)"
+        />
+        <AgentShellCard v-else-if="item.kind === 'shell'" :task="item.payload" />
+        <AgentDiffCard v-else-if="item.kind === 'diff'" :diff="item.payload" />
+        <AgentInlineGoalCard v-else-if="item.kind === 'goal'" :item="item" />
+        <AgentInlinePlanCard v-else-if="item.kind === 'plan'" :item="item" />
+        <AgentInlineTraceCard v-else-if="item.kind === 'trace'" :item="item" />
+        <AgentInlineOpsReview v-else-if="item.kind === 'ops_review'" :item="item" />
+        <AgentInlineMemoryNote v-else-if="item.kind === 'memory'" :item="item" />
       </div>
-
-      <AgentApprovalCard
-        v-if="approval"
-        :approval="approval"
-        @decide="$emit('decide', $event)"
-        @update-params="$emit('update-params', $event)"
-        @pick-attachment="$emit('pick-attachment')"
-      />
-
-      <AgentExploreReviewCard
-        v-if="exploreReview"
-        :review="exploreReview"
-        @choose="$emit('choose-explore', $event)"
-      />
-
-      <AgentPermissionCard
-        v-for="permission in permissions"
-        :key="permission.permission_id"
-        :permission="permission"
-        @decide="$emit('decide-permission', $event)"
-      />
-
-      <AgentShellCard
-        v-for="task in shellTasks"
-        :key="task.shell_task_id"
-        :task="task"
-      />
-
-      <AgentDiffCard
-        v-for="diff in workspaceDiffs"
-        :key="diff.checkpoint_id"
-        :diff="diff"
-      />
 
       <div v-if="showTaskCompleted" class="agent-state ok">任务已完成</div>
     </template>
@@ -135,6 +113,11 @@ import AgentExploreReviewCard from './AgentExploreReviewCard.vue'
 import AgentPermissionCard from './AgentPermissionCard.vue'
 import AgentShellCard from './AgentShellCard.vue'
 import AgentDiffCard from './AgentDiffCard.vue'
+import AgentInlineGoalCard from './AgentInlineGoalCard.vue'
+import AgentInlinePlanCard from './AgentInlinePlanCard.vue'
+import AgentInlineTraceCard from './AgentInlineTraceCard.vue'
+import AgentInlineOpsReview from './AgentInlineOpsReview.vue'
+import AgentInlineMemoryNote from './AgentInlineMemoryNote.vue'
 import { renderAgentMessageMarkdown } from '../utils/agentMessageMarkdown.js'
 
 const props = defineProps({
@@ -147,21 +130,56 @@ const props = defineProps({
   permissions: { type: Array, default: () => [] },
   shellTasks: { type: Array, default: () => [] },
   workspaceDiffs: { type: Array, default: () => [] },
+  timeline: { type: Array, default: () => [] },
   pendingApproval: { type: Object, default: null },
   runStatus: { type: String, default: 'idle' },
   openingRef: { type: String, default: '' },
 })
 defineEmits(['retry-connection', 'decide', 'update-params', 'pick-attachment', 'choose-explore', 'decide-permission', 'open-result-file', 'analyze-result-file'])
 
-// Files already embedded in a system message should not double-render below.
-const orphanResultFiles = computed(() => {
+const timelineItems = computed(() => {
+  const explicit = Array.isArray(props.timeline) ? props.timeline.filter(item => item?.id) : []
+  if (explicit.length) return explicit
+  const rows = []
+  for (const message of props.messages || []) {
+    rows.push({
+      id: message.timelineId || message.id,
+      sequence: Number(message.sequence || 0) || 0,
+      kind: message.resultFiles?.length ? 'result_files' : 'message',
+      eventType: message.role === 'user' ? 'user_message' : 'message_delta',
+      payload: message,
+    })
+  }
+  for (const step of props.steps || []) {
+    rows.push({ id: step.id, sequence: Number(step.sequence || 0) || 0, kind: 'step', eventType: step.status || 'step', payload: step })
+  }
   const embedded = new Set()
   for (const message of props.messages || []) {
     for (const file of message.resultFiles || []) {
       if (file?.output_ref) embedded.add(file.output_ref)
     }
   }
-  return (props.resultFiles || []).filter(file => file?.output_ref && !embedded.has(file.output_ref))
+  for (const file of props.resultFiles || []) {
+    if (!file?.output_ref || embedded.has(file.output_ref)) continue
+    rows.push({
+      id: `result-files-${file.id || file.output_ref}`,
+      sequence: Number(file.sequence || 0) || 0,
+      kind: 'result_files',
+      eventType: 'result_files',
+      payload: {
+        id: `result-files-${file.id || file.output_ref}`,
+        role: 'system',
+        text: `附件：${file.filename || file.label || '结果文件'}`,
+        resultFiles: [file],
+      },
+    })
+  }
+  if (props.approval) rows.push({ id: `approval-${props.approval.approval_id || 'pending'}`, sequence: 0, kind: 'approval', eventType: 'approval_required', payload: props.approval })
+  if (props.exploreReview) rows.push({ id: `explore-${props.exploreReview.review_id || 'review'}`, sequence: 0, kind: 'explore', eventType: 'explore_review', payload: props.exploreReview })
+  for (const permission of props.permissions || []) rows.push({ id: `permission-${permission.permission_id}`, sequence: 0, kind: 'permission', eventType: 'permission_request', payload: permission })
+  for (const task of props.shellTasks || []) rows.push({ id: `shell-${task.shell_task_id}`, sequence: 0, kind: 'shell', eventType: 'shell_task', payload: task })
+  for (const diff of props.workspaceDiffs || []) rows.push({ id: `diff-${diff.checkpoint_id}`, sequence: 0, kind: 'diff', eventType: 'workspace_diff', payload: diff })
+  return rows.filter(item => item.id)
 })
 
 // Green banner only when the turn actually produced a user-visible outcome.

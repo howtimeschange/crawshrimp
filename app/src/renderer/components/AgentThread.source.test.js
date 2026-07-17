@@ -9,3 +9,55 @@ test('AgentThread imports AgentPermissionCard exactly once', () => {
   assert.equal(matches.length, 1)
 })
 
+test('AgentThread renders exactly one timeline loop for conversation items', () => {
+  const source = readFileSync(new URL('./AgentThread.vue', import.meta.url), 'utf8')
+
+  assert.equal((source.match(/v-for="item in timelineItems"/g) || []).length, 1)
+  assert.equal((source.match(/v-for="message in messages"/g) || []).length, 0)
+  assert.equal((source.match(/v-if="steps\.length"/g) || []).length, 0)
+})
+
+test('AgentThread imports the five inline lifecycle cards', () => {
+  const source = readFileSync(new URL('./AgentThread.vue', import.meta.url), 'utf8')
+
+  for (const name of [
+    'AgentInlineGoalCard',
+    'AgentInlinePlanCard',
+    'AgentInlineTraceCard',
+    'AgentInlineOpsReview',
+    'AgentInlineMemoryNote',
+  ]) {
+    assert.equal((source.match(new RegExp(`import ${name} from`, 'g')) || []).length, 1)
+  }
+})
+
+test('AgentThread timeline renderer preserves existing card action emits', () => {
+  const source = readFileSync(new URL('./AgentThread.vue', import.meta.url), 'utf8')
+
+  for (const eventName of [
+    'open-result-file',
+    'analyze-result-file',
+    'decide',
+    'update-params',
+    'pick-attachment',
+    'choose-explore',
+    'decide-permission',
+  ]) {
+    assert.match(source, new RegExp(eventName))
+  }
+})
+
+test('inline lifecycle cards do not render payload with raw html or turn-control emits', () => {
+  for (const file of [
+    './AgentInlineGoalCard.vue',
+    './AgentInlinePlanCard.vue',
+    './AgentInlineTraceCard.vue',
+    './AgentInlineOpsReview.vue',
+    './AgentInlineMemoryNote.vue',
+  ]) {
+    const source = readFileSync(new URL(file, import.meta.url), 'utf8')
+    assert.doesNotMatch(source, /v-html/)
+    assert.doesNotMatch(source, /\$emit\('(decide|choose-explore|decide-permission|open-result-file|analyze-result-file|retry-connection)'/)
+    assert.doesNotMatch(source, /defineEmits/)
+  }
+})

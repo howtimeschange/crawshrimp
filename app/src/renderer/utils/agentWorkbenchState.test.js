@@ -7,6 +7,7 @@ import {
   buildStartTurnDto,
   closeAgentSession,
   currentTurnCursor,
+  clearTurnProjection,
   emptyAgentWorkbenchState,
   humanizeToolStepLabel,
   isLocalAgentSessionId,
@@ -21,6 +22,137 @@ import {
   selectAgentSession,
   serializeWorkbenchSessions,
 } from './agentWorkbenchState.js'
+
+function lifecycleFixture() {
+  return [
+    { event_id: 'evt-goal', sequence: 1, session_id: 'session-1', turn_id: 'turn-1', type: 'goal_identified', payload: { summary: 'Export Temu goods', selected_skills: [{ name: 'temu', version: '1.0.0' }] } },
+    { event_id: 'evt-plan', sequence: 2, session_id: 'session-1', turn_id: 'turn-1', type: 'plan_created', payload: { steps: ['Search script', 'Run export'], selected_skills: [{ name: 'browser-workspace', version: '1.1' }] } },
+    { event_id: 'evt-reason', sequence: 3, session_id: 'session-1', turn_id: 'turn-1', type: 'reasoning_summary', payload: { summary: 'Reusable script satisfies the request.' } },
+    { event_id: 'evt-trace', sequence: 4, session_id: 'session-1', turn_id: 'turn-1', type: 'toolchain_trace', payload: { tools: ['scripts.search', 'scripts.run'] } },
+    { event_id: 'evt-ops', sequence: 5, session_id: 'session-1', turn_id: 'turn-1', type: 'ops_review', payload: { outcome: 'completed', evidence_count: 2, output_count: 1 } },
+  ]
+}
+
+test('lifecycle events replay into one deterministic conversation timeline', () => {
+  const events = lifecycleFixture()
+  const once = reduceAgentEvents(emptyAgentWorkbenchState(), events)
+  const twice = reduceAgentEvents(once, events)
+
+  assert.deepEqual(twice.sessions['session-1'].timeline, once.sessions['session-1'].timeline)
+  assert.deepEqual(
+    once.sessions['session-1'].timeline.map(item => item.eventType),
+    ['goal_identified', 'plan_created', 'reasoning_summary', 'toolchain_trace', 'ops_review'],
+  )
+})
+
+test('serialize hydrate and gateway replay produce the same terminal timeline', () => {
+  const reduced = reduceAgentEvents(emptyAgentWorkbenchState(), lifecycleFixture())
+  const hydrated = hydrateWorkbenchSessions(serializeWorkbenchSessions(reduced))
+  const replayed = reduceAgentEvents(clearTurnProjection(hydrated, 'turn-1'), lifecycleFixture())
+
+  assert.deepEqual(replayed.sessions['session-1'].timeline, reduced.sessions['session-1'].timeline)
+})
+
+test('timeline deduplicates by event_id before sequence fallback', () => {
+  const state = reduceAgentEvents(emptyAgentWorkbenchState(), [
+    { event_id: 'evt-same', sequence: 1, session_id: 'session-1', turn_id: 'turn-1', type: 'goal_identified', payload: { summary: 'first' } },
+    { event_id: 'evt-same', sequence: 2, session_id: 'session-1', turn_id: 'turn-1', type: 'goal_identified', payload: { summary: 'duplicate' } },
+  ])
+
+  assert.deepEqual(state.sessions['session-1'].timeline.map(item => item.payload.summary), ['first'])
+})
+
+test('timeline keeps same backend sequence across different turns', () => {
+  const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-1'), [
+    { sequence: 1, session_id: 'session-1', turn_id: 'turn-a', type: 'message_delta', payload: { message_id: 'msg-a', text: 'A' } },
+    { sequence: 1, session_id: 'session-1', turn_id: 'turn-b', type: 'message_delta', payload: { message_id: 'msg-b', text: 'B' } },
+  ])
+
+  assert.deepEqual(state.sessions['session-1'].timeline.map(item => item.payload.text), ['A', 'B'])
+})
+
+test('timeline keeps same sequence from two turns but dedupes same event_id replay', () => {
+  const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-a'), [
+    { event_id: 'evt-a1', sequence: 1, session_id: 'session-a', turn_id: 'turn-a', type: 'goal_identified', payload: { goal_id: 'g1', title: 'A' } },
+    { event_id: 'evt-b1', sequence: 1, session_id: 'session-a', turn_id: 'turn-b', type: 'goal_identified', payload: { goal_id: 'g2', title: 'B' } },
+    { event_id: 'evt-b1', sequence: 1, session_id: 'session-a', turn_id: 'turn-b', type: 'goal_identified', payload: { goal_id: 'g2', title: 'B replay' } },
+  ])
+
+  assert.deepEqual(state.sessions['session-a'].timeline.map(item => item.id), ['evt-a1', 'evt-b1'])
+})
+
+test('timeline keeps sequence-zero local items in insertion order', () => {
+  let state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-1'), [
+    { sequence: 5, session_id: 'session-1', turn_id: 'turn-1', type: 'approval_required', payload: { approval_id: 'ap-1' } },
+  ])
+
+  state = reduceAgentEvents(state, [
+    buildLocalApprovalDecisionEvent('ap-1', 'allow_once', { sessionId: 'session-1', turnId: 'turn-1' }),
+    { sequence: 0, session_id: 'session-1', turn_id: 'turn-1', event_id: 'local-note', type: 'memory_updated', payload: { source: 'memory', confidence: 'high', summary: 'remembered' } },
+  ])
+
+  assert.deepEqual(state.sessions['session-1'].timeline.slice(-2).map(item => item.eventType), ['approval_decided', 'memory_updated'])
+})
+
+test('timeline merges message deltas into one replay item', () => {
+  const state = reduceAgentEvents(emptyAgentWorkbenchState(), [
+    { event_id: 'evt-msg-1', sequence: 1, session_id: 'session-1', turn_id: 'turn-1', type: 'message_delta', payload: { message_id: 'assistant-1', delta: 'Hello' } },
+    { event_id: 'evt-msg-2', sequence: 2, session_id: 'session-1', turn_id: 'turn-1', type: 'message_delta', payload: { message_id: 'assistant-1', delta: ' world' } },
+  ])
+
+  assert.deepEqual(state.sessions['session-1'].timeline.map(item => item.payload.text), ['Hello world'])
+})
+
+test('hydrate v1 legacy sessions produce a visible compatibility timeline', () => {
+  const restored = hydrateWorkbenchSessions({
+    version: 1,
+    selectedSessionId: 's',
+    sessionOrder: ['s'],
+    sessions: {
+      s: {
+        sessionId: 's',
+        turnId: 't',
+        messages: [{ id: 'm1', role: 'assistant', text: 'old answer', sequence: 3, turnId: 't' }],
+        steps: [{ id: 'step-1', label: '执行脚本', status: 'completed', turnId: 't' }],
+        resultFiles: [{ id: 'r1', output_ref: 'outref-abcdefgh', filename: 'a.xlsx', kind: 'sheet', turnId: 't' }],
+      },
+    },
+  })
+
+  assert.deepEqual(restored.sessions.s.timeline.map(item => item.kind), ['message', 'step', 'result_files'])
+})
+
+test('clearTurnProjection removes only one terminal turn and replay restores it', () => {
+  let state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 's'), [
+    { event_id: 'a1', sequence: 1, session_id: 's', turn_id: 'turn-a', type: 'message_delta', payload: { message_id: 'ma', text: 'A' } },
+    { event_id: 'b1', sequence: 1, session_id: 's', turn_id: 'turn-b', type: 'message_delta', payload: { message_id: 'mb', text: 'B' } },
+  ])
+  state.sessions.s.browser_binding_id = 'bb-keep'
+  const cleared = clearTurnProjection(state, 'turn-b')
+  assert.deepEqual(cleared.sessions.s.messages.map(item => item.text), ['A'])
+  assert.equal(cleared.sessions.s.browser_binding_id, 'bb-keep')
+  const replayed = reduceAgentEvents(cleared, [{ event_id: 'b1', sequence: 1, session_id: 's', turn_id: 'turn-b', type: 'message_delta', payload: { message_id: 'mb', text: 'B' } }])
+  assert.deepEqual(replayed.sessions.s.messages.map(item => item.text), ['A', 'B'])
+})
+
+test('timeline includes existing card kinds in gateway order', () => {
+  const state = reduceAgentEvents(emptyAgentWorkbenchState(), [
+    { event_id: 'm', sequence: 1, type: 'message_delta', payload: { message_id: 'm', text: 'hi' } },
+    { event_id: 'rf', sequence: 2, type: 'result_files', payload: { files: [{ output_ref: 'outref-abcdefgh', filename: 'a.xlsx' }] } },
+    { event_id: 'ap', sequence: 3, type: 'approval_required', payload: { approval_id: 'ap-1' } },
+    { event_id: 'perm', sequence: 4, type: 'permission_request', payload: { permission_id: 'p1', tool_name: 'shell.exec' } },
+    { event_id: 'sh', sequence: 5, type: 'shell_task', payload: { shell_task_id: 's1', status: 'completed' } },
+    { event_id: 'df', sequence: 6, type: 'workspace_diff', payload: { checkpoint_id: 'c1', summary: '1 file' } },
+  ])
+  assert.deepEqual(state.sessions[state.selectedSessionId].timeline.map(item => item.eventType), [
+    'message_delta',
+    'result_files',
+    'approval_required',
+    'permission_request',
+    'shell_task',
+    'workspace_diff',
+  ])
+})
 
 test('event reducer de-duplicates sequence and keeps approval pending', () => {
   const state = reduceAgentEvents(emptyAgentWorkbenchState(), [
