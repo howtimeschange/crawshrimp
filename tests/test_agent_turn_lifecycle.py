@@ -282,7 +282,7 @@ class AgentTurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(PermissionError, "revoked"):
             self.store.validate_worker_token(worker_token, turn["turn_id"])
 
-    async def test_already_terminal_turn_repairs_legacy_resources_without_new_event(self):
+    async def test_already_terminal_turn_repairs_resources_and_backfills_review(self):
         turn, attachment = self._create_turn(with_attachment=True)
         self.store.transition_turn(turn["turn_id"], {"queued"}, "completed", {"legacy": True})
         approval = self._create_approval(turn, "call-legacy", "author.install_adapter")
@@ -303,7 +303,9 @@ class AgentTurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
         ))
 
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(len(self.store.list_events(turn["turn_id"], 0)), events_before)
+        self.assertEqual(len(self.store.list_events(turn["turn_id"], 0)), events_before + 2)
+        self.assertIsNotNone(self.store.get_latest_event(turn["turn_id"], "ops_review"))
+        self.assertIsNotNone(self.store.get_latest_event(turn["turn_id"], "evidence_chain"))
         self.assertEqual(self.store.get_approval(approval["approval_id"])["state"], "failed")
         self.assertEqual(self.store.get_attachment(attachment["attachment_id"])["state"], "deleted")
         with self.assertRaisesRegex(RuntimeError, "legacy_cleanup"):
@@ -327,6 +329,10 @@ class AgentTurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(terminal["status"], "interrupted")
         self.assertEqual(terminal["checkpoint"]["recovered_from_status"], "running")
         self.assertEqual(terminal["checkpoint"]["recovery_reason"], "backend_restarted")
+        review = self.store.get_latest_event(turn["turn_id"], "ops_review")
+        self.assertIsNotNone(review)
+        self.assertEqual(review["payload"]["outcome"], "interrupted")
+        self.assertIn("backend_restarted", " ".join(review["payload"]["findings"]))
 
 
 if __name__ == "__main__":

@@ -24,7 +24,9 @@ from core.agent.planner import build_goal, build_plan
 from core.agent.policy import allows_session_grant, canonical_args_hash, task_risk
 from core.agent.providers import ProviderService
 from core.agent.public_trace import project_toolchain_trace, public_reasoning_summary
+from core.agent.review import build_ops_review
 from core.agent.skills import public_skill_selection, select_skills
+from core.agent.soul_policy import evaluate_completion
 from core.agent.store import AgentStore
 from core.agent.trust import default_trust_profile, stable_input_hash, summarize_permission_input
 from core.agent.workspace_tools import WorkspaceTools
@@ -388,6 +390,36 @@ class AgentService:
             payload["trace_id"],
         )
 
+    def _assert_soul_policy_allows_completion(self, turn_id: str) -> None:
+        goal_event = self.store.get_latest_event(turn_id, "goal_identified")
+        goal = dict((goal_event or {}).get("payload") or {})
+        policy = evaluate_completion(
+            goal,
+            self.store.list_events(turn_id),
+            self.store.list_tool_calls_for_turn(turn_id),
+        )
+        if not policy["can_claim_success"]:
+            raise AgentStateConflict(turn_id, "evidence_missing", {"gateway_evidence_complete"})
+
+    def _ensure_ops_review(self, turn_id: str, terminal_status: str) -> dict:
+        review = build_ops_review(self.store, turn_id, terminal_status).model_dump(mode="json")
+        review_event = self.store.append_event_once(turn_id, "ops_review", review, f"ops-review:{turn_id}")
+        trace = {
+            "trace_id": f"trace:evidence:{turn_id}",
+            "session_id": self.store.get_turn(turn_id)["session_id"],
+            "turn_id": turn_id,
+            "goal_id": review["goal_id"],
+            "kind": "evidence_chain",
+            "title": "任务证据链",
+            "summary": f"复盘包含 {len(review['evidence_refs'])} 条事件证据和 {len(review['output_refs'])} 个产物引用。",
+            "items": [],
+            "review_id": review["review_id"],
+            "evidence_refs": review["evidence_refs"],
+            "output_refs": review["output_refs"],
+        }
+        self.store.append_event_once(turn_id, "evidence_chain", trace, trace["trace_id"])
+        return review_event
+
     def get_or_create_trust_profile(self, session_id: str) -> dict:
         try:
             return self.store.get_trust_profile(session_id)
@@ -684,6 +716,7 @@ class AgentService:
 
     async def _finish_turn_locked(self, command: FinishTurnCommand) -> dict:
         turn = self.store.get_turn(command.turn_id)
+        self._ensure_turn_product_context(command.turn_id)
         already_terminal = turn["status"] in TERMINAL_TURN_STATUSES
 
         if not already_terminal and command.status == "completed":
@@ -708,6 +741,7 @@ class AgentService:
                     {"no_pending_approvals"},
                 )
             self._assert_turn_script_runs_terminal_success(command.turn_id)
+            self._assert_soul_policy_allows_completion(command.turn_id)
 
         cleanup_target = command.status
         if already_terminal and cleanup_target == "completed":
@@ -733,6 +767,7 @@ class AgentService:
         if already_terminal:
             self.store.revoke_worker_tokens_for_turn(command.turn_id)
             self.attachments.cleanup_terminal_turn(command.turn_id)
+            self._ensure_ops_review(command.turn_id, turn["status"])
             return self.store.get_turn(command.turn_id)
 
         checkpoint = {
@@ -764,6 +799,7 @@ class AgentService:
             self.store.revoke_worker_tokens_for_turn(command.turn_id)
             result = latest
         self.attachments.cleanup_terminal_turn(command.turn_id)
+        self._ensure_ops_review(command.turn_id, result["status"])
         return result
 
     def _terminalize_pending_adapter_install_approvals_for_turn(self, turn_id: str, target: str, reason: str) -> list[dict]:

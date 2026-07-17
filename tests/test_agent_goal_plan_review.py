@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -52,3 +53,46 @@ class AgentGoalPlanReviewTests(unittest.TestCase):
         self.assertEqual(context["goal"]["goal_id"], goal["goal_id"])
         self.assertEqual(sum(event["type"] == "goal_identified" for event in replayed), 1)
         self.assertEqual(sum(event["type"] == "plan_created" for event in replayed), 1)
+
+    def test_onboarding_cannot_claim_completed_without_gateway_evidence(self):
+        turn = self.service.create_turn(
+            self.session["session_id"], "这个页面以后要能自动导出", "auto", self.session["model_ref"],
+        )
+
+        with self.assertRaisesRegex(Exception, "evidence"):
+            asyncio.run(self.service.settle_turn(turn["turn_id"], "completed"))
+
+        self.assertNotEqual(self.store.get_turn(turn["turn_id"])["status"], "completed")
+
+    def test_cancel_creates_exactly_one_ops_review_and_repeated_finish_replays_it(self):
+        turn = self.service.create_turn(
+            self.session["session_id"], "这个页面以后要能自动导出", "auto", self.session["model_ref"],
+        )
+        asyncio.run(self.service.cancel_turn(turn["turn_id"]))
+        asyncio.run(self.service.cancel_turn(turn["turn_id"]))
+
+        reviews = [event for event in self.store.list_events(turn["turn_id"]) if event["type"] == "ops_review"]
+        evidence = [event for event in self.store.list_events(turn["turn_id"]) if event["type"] == "evidence_chain"]
+        self.assertEqual(len(reviews), 1)
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(reviews[0]["payload"]["outcome"], "cancelled")
+        self.assertEqual(reviews[0]["payload"]["goal_id"], f"goal:{turn['turn_id']}")
+
+    def test_onboarding_with_gateway_evidence_can_complete_and_records_review(self):
+        turn = self.service.create_turn(
+            self.session["session_id"], "这个页面以后要能自动导出", "auto", self.session["model_ref"],
+        )
+        for index, tool_name in enumerate(("browser.observe", "knowledge.search", "scripts.search"), start=1):
+            tool_call_id = f"call-evidence-{index}"
+            self.store.begin_tool_call(
+                turn["turn_id"], tool_call_id, tool_name, {}, f"idem-evidence-{index}",
+            )
+            self.store.complete_tool_call(tool_call_id, {"status": "completed"})
+        self.store.append_event(turn["turn_id"], "explore_findings", {"review_id": "review-explore"})
+
+        result = asyncio.run(self.service.settle_turn(turn["turn_id"], "completed"))
+
+        self.assertEqual(result["status"], "completed")
+        review = self.store.get_latest_event(turn["turn_id"], "ops_review")
+        self.assertIsNotNone(review)
+        self.assertEqual(review["payload"]["outcome"], "completed")
