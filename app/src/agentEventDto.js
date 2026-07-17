@@ -276,6 +276,17 @@ const PUBLIC_RUN_FAILURE_PAYLOAD_KEYS = new Set([
   'takeover_reason',
 ])
 const PUBLIC_TAKEOVER_REASONS = new Set(['file_chooser', 'os_permission', 'captcha', 'complex_ime', 'site_blocked'])
+const EXPLORE_REVIEW_EVENT_TYPES = new Set([
+  'explore_started',
+  'explore_findings',
+  'explore_choice_required',
+  'explore_choice_resolved',
+  'explore_one_off_completed',
+  'explore_adapter_drafted',
+  'explore_adapter_validated',
+  'explore_installed',
+])
+const PUBLIC_EXPLORE_CHOICES = new Set(['one_off', 'solidify'])
 const PUBLIC_EVIDENCE_KEYS = new Set([
   'mime',
   'bytes',
@@ -583,6 +594,24 @@ function sanitizeCapabilityMatchSummary(value) {
   return result
 }
 
+function sanitizeExploreReviewPayload(value) {
+  const safePayload = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  const picked = pickPublicKeys(safePayload, PUBLIC_PAYLOAD_KEYS)
+  if (Array.isArray(safePayload.choices)) {
+    picked.choices = safePayload.choices
+      .map(item => String(item || '').trim())
+      .filter(choice => PUBLIC_EXPLORE_CHOICES.has(choice))
+  } else {
+    delete picked.choices
+  }
+  if (typeof safePayload.solidify_available === 'boolean') {
+    picked.solidify_available = safePayload.solidify_available
+  } else {
+    delete picked.solidify_available
+  }
+  return picked
+}
+
 function sanitizeResultFiles(value) {
   if (!Array.isArray(value)) return undefined
   const files = []
@@ -698,6 +727,9 @@ function normalizePayloadForRenderer(type, payload = {}) {
   }
   if (eventType === 'explore_binding_acquired' || eventType === 'explore_binding_released' || eventType === 'explore_binding_release_blocked') {
     return sanitizeExploreBindingPayload(safePayload)
+  }
+  if (EXPLORE_REVIEW_EVENT_TYPES.has(eventType)) {
+    return sanitizeExploreReviewPayload(safePayload)
   }
   if (LIFECYCLE_EVENT_TYPES.has(eventType)) {
     return sanitizeLifecyclePayload(safePayload)

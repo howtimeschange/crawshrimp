@@ -13,8 +13,9 @@ class OnboardingCoordinator:
         events = self.store.list_events(turn_id)
         tool_calls = self.store.list_tool_calls_for_turn(turn_id)
         review = self.store.get_explore_review_for_turn(turn_id)
-        binding = self._active_explore_binding(events)
-        ordered_tools, tool_missing = self._ordered_tools(tool_calls)
+        binding_event = self._active_explore_binding_event(events)
+        binding = dict((binding_event or {}).get("payload") or {}) if binding_event else None
+        ordered_tools, tool_missing = self._ordered_tools(tool_calls, binding_event)
         search_tool_call_id = str((ordered_tools[-1] if not tool_missing and ordered_tools else {}).get("tool_call_id") or "")
         match_event = self._latest_confirmed_match(events, search_tool_call_id)
         match = dict((match_event or {}).get("payload") or {})
@@ -79,7 +80,7 @@ class OnboardingCoordinator:
                 return event
         return None
 
-    def _active_explore_binding(self, events: list[dict]) -> dict | None:
+    def _active_explore_binding_event(self, events: list[dict]) -> dict | None:
         acquired = self._latest_event(events, "explore_binding_acquired")
         if acquired is None:
             return None
@@ -93,19 +94,33 @@ class OnboardingCoordinator:
             payload = event.get("payload") or {}
             if str(payload.get("browser_binding_id") or "") == binding_id:
                 return None
-        return dict(acquired.get("payload") or {})
+        return acquired
 
     @staticmethod
-    def _ordered_tools(tool_calls: list[dict]) -> tuple[list[dict], list[str]]:
+    def _ordered_tools(tool_calls: list[dict], binding_event: dict | None) -> tuple[list[dict], list[str]]:
+        binding = dict((binding_event or {}).get("payload") or {})
+        binding_id = str(binding.get("browser_binding_id") or "")
+        run_uid = str(binding.get("run_uid") or "")
+        acquired_at = str((binding_event or {}).get("created_at") or "")
         completed = [
             call for call in tool_calls
             if str(call.get("status") or "") == "completed"
             and str(call.get("tool_name") or "") in REQUIRED_TOOL_ORDER
+            and (not acquired_at or str(call.get("created_at") or "") >= acquired_at)
         ]
         position = 0
         evidence: list[dict] = []
         for call in completed:
             name = str(call.get("tool_name") or "")
+            if name == "browser.observe":
+                args = call.get("input") if isinstance(call.get("input"), dict) else {}
+                matches_binding = (
+                    bool(binding_id) and str(args.get("browser_binding_id") or "") == binding_id
+                ) or (
+                    bool(run_uid) and str(args.get("run_uid") or "") == run_uid
+                )
+                if not matches_binding:
+                    continue
             if name == REQUIRED_TOOL_ORDER[position]:
                 evidence.append({
                     "tool_call_id": str(call.get("tool_call_id") or ""),

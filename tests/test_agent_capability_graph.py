@@ -380,6 +380,9 @@ class AgentCapabilityGraphTests(unittest.TestCase):
             "capability_match_summary",
             "evidence_chain",
             "ops_review",
+            "explore_binding_acquired",
+            "explore_binding_released",
+            "explore_binding_release_blocked",
         ):
             with self.subTest(event_type=event_type):
                 with self.assertRaises(PermissionError):

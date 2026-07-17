@@ -26,11 +26,12 @@
       </div>
     </dl>
 
-    <div v-if="review.state === 'exploring'" class="agent-explore-actions">
-      <button type="button" class="agent-secondary" @click="emit('choose', 'one_off')">本次任务结束</button>
-      <button type="button" class="agent-primary" :disabled="review.solidify_available === false" @click="emit('choose', 'solidify')">固化为抓虾脚本</button>
+    <p v-if="review.recommendation === 'reuse'" class="agent-explore-state">已有能力可直接复用，无需创建新脚本。</p>
+    <div v-if="review.state === 'exploring' && allowedChoices.length" class="agent-explore-actions">
+      <button v-if="allowedChoices.includes('one_off')" type="button" class="agent-secondary" @click="emit('choose', 'one_off')">本次任务结束</button>
+      <button v-if="canChooseSolidify" type="button" class="agent-primary" @click="emit('choose', 'solidify')">固化为抓虾脚本</button>
     </div>
-    <p v-else class="agent-explore-state">{{ stateCopy }}</p>
+    <p v-else-if="review.state !== 'exploring'" class="agent-explore-state">{{ stateCopy }}</p>
   </article>
 </template>
 
@@ -45,6 +46,9 @@ const emit = defineEmits(['choose'])
 const constraints = computed(() => safeList(props.review?.observed_constraints))
 const risks = computed(() => safeList(props.review?.risks))
 const evidence = computed(() => safeList(props.review?.test_evidence))
+const allowedChoices = computed(() => safeList(props.review?.choices)
+  .filter(choice => choice === 'one_off' || choice === 'solidify'))
+const canChooseSolidify = computed(() => allowedChoices.value.includes('solidify') && props.review?.solidify_available === true)
 const paramEntries = computed(() => Object.entries(props.review?.proposed_params || {})
   .map(([key, value]) => ({ key: String(key), value: String(value ?? '') }))
   .filter(item => item.key && item.value)
@@ -87,6 +91,5 @@ function safeList(value) {
 .agent-primary, .agent-secondary { min-height: 32px; padding: 0 12px; border-radius: 8px; font-size: 13px; }
 .agent-primary { border: 1px solid var(--purple, #7c5cff); background: var(--purple, #7c5cff); color: white; }
 .agent-secondary { border: 1px solid var(--border); background: transparent; color: var(--text); }
-.agent-primary:disabled { cursor: not-allowed; opacity: 0.5; }
 .agent-explore-state { margin: 14px 0 0; color: var(--text2); font-size: 13px; }
 </style>

@@ -739,6 +739,22 @@ test('explore review events keep findings and the explicit user choice in sessio
   assert.equal(state.sessions['session-explore'].exploreReview.next_tool, 'author.draft_adapter')
 })
 
+test('full-match explore review preserves an explicit empty choice allowlist and reuse recommendation', () => {
+  const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-reuse'), [
+    { sequence: 1, session_id: 'session-reuse', turn_id: 'turn-reuse', type: 'explore_started', payload: { review_id: 'review-reuse', state: 'exploring', target_summary: '已有可复用能力' } },
+    { sequence: 2, session_id: 'session-reuse', turn_id: 'turn-reuse', type: 'explore_choice_required', payload: { review_id: 'review-reuse', choices: [], solidify_available: false, recommendation: 'reuse' } },
+  ])
+
+  assert.deepEqual(state.sessions['session-reuse'].exploreReview, {
+    review_id: 'review-reuse',
+    state: 'exploring',
+    target_summary: '已有可复用能力',
+    choices: [],
+    solidify_available: false,
+    recommendation: 'reuse',
+  })
+})
+
 test('analysis source event attaches an opaque source file chip to the next assistant report', () => {
   const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-analysis'), [
     { sequence: 1, session_id: 'session-analysis', turn_id: 'turn-analysis', type: 'analysis_source', payload: { output_ref: 'outref-source-12345678', filename: 'goods.xlsx', kind: 'sheet' } },

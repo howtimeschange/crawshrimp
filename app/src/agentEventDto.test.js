@@ -588,8 +588,9 @@ test('explore review events preserve public review fields safely', () => {
       },
       risks: ['token=sk-private-token'],
       test_evidence: ['browser.observe ok'],
-      choices: ['one_off', 'solidify'],
+      choices: ['one_off', 'reuse', 'solidify', '../private'],
       solidify_available: true,
+      trust_mode: 'developer_workspace',
       next_tool: 'author.draft_adapter',
       artifact_ref: 'artifact-public-ref',
       valid: true,
@@ -601,12 +602,23 @@ test('explore review events preserve public review fields safely', () => {
   assert.equal(event.payload.review_id, 'review-1')
   assert.deepEqual(event.payload.choices, ['one_off', 'solidify'])
   assert.equal(event.payload.solidify_available, true)
+  assert.equal(event.payload.trust_mode, undefined)
   assert.equal(event.payload.local_path, undefined)
   assert.match(event.payload.observed_constraints[1], /\[workspace\]/)
   assert.equal(event.payload.proposed_params.output_path, undefined)
   assert.equal(event.payload.proposed_params.date_range, '近7日')
   assert.match(event.payload.risks[0], /token=\[redacted\]/)
   assert.doesNotMatch(JSON.stringify(event), /\/Users\/me\/private|sk-private-token/)
+
+  const malformedAvailability = normalizeAgentEventForRenderer({
+    type: 'explore_choice_required',
+    payload: {
+      review_id: 'review-malformed',
+      choices: ['solidify'],
+      solidify_available: 'true',
+    },
+  })
+  assert.equal(malformedAvailability.payload.solidify_available, undefined)
 })
 
 test('message delta events preserve public stream fields while dropping worker token', () => {

@@ -90,8 +90,12 @@ class AgentGoalPlanReviewTests(unittest.TestCase):
         )
         for index, tool_name in enumerate(("browser.observe", "knowledge.search", "scripts.search"), start=1):
             tool_call_id = f"call-evidence-{index}"
+            args = {
+                "browser_binding_id": "bb-complete",
+                "run_uid": f"explore:{turn['turn_id']}",
+            } if tool_name == "browser.observe" else {}
             self.store.begin_tool_call(
-                turn["turn_id"], tool_call_id, tool_name, {}, f"idem-evidence-{index}",
+                turn["turn_id"], tool_call_id, tool_name, args, f"idem-evidence-{index}",
             )
             self.store.complete_tool_call(tool_call_id, {"status": "completed"})
         self.store.append_event_once(

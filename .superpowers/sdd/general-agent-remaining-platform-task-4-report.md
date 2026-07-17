@@ -120,3 +120,55 @@ Self-review:
 - Author authorization is checked before a new tool call begins and again at the actual approved install side effect; completed idempotent replays remain replayable after the review reaches `installed`.
 - The post-search confirmation is Gateway-generated and bound to a completed `scripts.search` call on the same turn. Worker bootstrap still receives its early match summary.
 - Protected untracked docs were not modified or staged. No service, browser, Electron, live L2, push, merge, or PR was started/performed.
+
+---
+
+Task 4 fourth hardening and audit wave
+
+Status: DONE
+
+Findings addressed:
+- Bound every author artifact ref to its private `turn_id` and `review_id`; later turns in the same session cannot validate or install an earlier turn's draft.
+- Required persisted, ordered, same-ref `author.draft_adapter -> author.validate_adapter(valid=true) -> author.install_adapter` evidence before approval and rechecked it immediately before the copy side effect.
+- Journaled artifact refs independently of tool output persistence, tolerated expired public refs during terminal cleanup, and preserved only the exact ref from a completed install call whose output confirms the same ref.
+- Persisted `artifact_ref` in install output and stopped treating equal content hashes as install identity.
+- Removed author artifact directories if capability-ref persistence fails.
+- Froze trust-filtered review choices in private review metadata; operator-safe and restricted-prod reviews cannot offer `solidify`.
+- Rejected Worker-forged explore-binding lifecycle events and required the ordered `browser.observe` evidence to be newer than and bound to the active acquisition.
+- Made Python/JS DTOs and renderer state accept only backend-declared `one_off` / `solidify` choices, require `solidify_available === true`, preserve explicit empty choices plus `recommendation=reuse`, and render reuse as non-action copy.
+
+RED evidence:
+- Primary 10-test Python regression command:
+  `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_author_tools.AgentAuthorToolServiceTests.test_draft_ref_persists_turn_and_review_provenance tests.test_agent_author_tools.AgentAuthorToolServiceTests.test_later_turn_in_same_session_cannot_validate_prior_turn_draft tests.test_agent_author_tools.AgentAuthorToolServiceTests.test_later_turn_in_same_session_cannot_install_prior_turn_draft tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_install_requires_completed_validate_for_same_artifact tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_install_rejects_validate_evidence_for_different_artifact tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_install_rejects_out_of_order_draft_and_validate_evidence tests.test_agent_author_tools.AgentAuthorInstallApprovalTests.test_terminal_cleanup_preserves_only_exact_installed_artifact_ref tests.test_agent_onboarding_pipeline.AgentOnboardingCoordinatorTests.test_operator_safe_review_does_not_offer_solidify tests.test_agent_onboarding_pipeline.AgentOnboardingCoordinatorTests.test_restricted_prod_review_does_not_offer_solidify tests.test_agent_event_dto.AgentLifecycleEventDtoTests.test_explore_choices_keep_only_safe_backend_decisions_and_boolean_availability -v`
+  - Result before implementation: 10 tests, 5 failures and 5 errors; all were expected gaps.
+- Renderer/DTO command:
+  `node --test app/src/renderer/components/AgentExploreReviewCard.test.js app/src/renderer/utils/agentWorkbenchState.test.js app/src/agentEventDto.test.js`
+  - Result before implementation: 49 tests, 46 pass and 3 expected failures.
+- Additional lifecycle audit command:
+  `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_capability_graph.AgentCapabilityGraphTests.test_worker_cannot_forge_gateway_owned_lifecycle_events tests.test_agent_onboarding_pipeline.AgentOnboardingCoordinatorTests.test_reacquired_binding_requires_a_fresh_ordered_tool_chain tests.test_agent_onboarding_pipeline.AgentOnboardingCoordinatorTests.test_review_choices_are_frozen_when_match_changes_after_review_creation tests.test_agent_author_tools.AgentAuthorToolServiceTests.test_terminal_cleanup_uses_artifact_journal_when_draft_output_persistence_fails tests.test_agent_author_tools.AgentAuthorToolServiceTests.test_terminal_cleanup_removes_owned_artifact_after_public_ref_expiry -v`
+  - Result before implementation: 5 tests produced 7 expected failures, including the binding-lifecycle subtests.
+- Final stale-fixture RED:
+  `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_goal_plan_review.AgentGoalPlanReviewTests.test_onboarding_with_gateway_evidence_can_complete_and_records_review -v`
+  - Result: 1 error because its manually seeded `browser.observe` input did not identify the active binding. After adding the fixture's existing `browser_binding_id` and `run_uid`, the same command passed.
+
+GREEN evidence:
+- Broad Python bundle:
+  `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_onboarding_pipeline tests.test_agent_author_tools tests.test_agent_turn_lifecycle tests.test_agent_goal_plan_review tests.test_agent_api tests.test_agent_capability_graph tests.test_agent_browser_binding tests.test_agent_event_dto -v`
+  - Result: 154 tests, OK.
+- Fake-runtime dry run:
+  `PYTHONPATH=. venv/bin/python scripts/agent-experience-chain-dry-run.py --write-report /tmp/crawshrimp-task4-dry-run.json`
+  - Result: status `passed`; 3 of 3 scenarios passed.
+- Worker runtime:
+  `node --test app/agent-worker/src/runtimeAdapter.test.mjs`
+  - Result: 27 tests, 27 pass.
+- Renderer/DTO:
+  `node --test app/src/agentEventDto.test.js app/src/renderer/utils/agentWorkbenchState.test.js app/src/renderer/components/AgentExploreReviewCard.test.js`
+  - Result: 49 tests, 49 pass.
+- Python/JS syntax checks passed for every changed Python production/test file plus `app/src/agentEventDto.js` and `app/src/renderer/utils/agentWorkbenchState.js`.
+- `cd app && npm run vite:build` completed successfully: 7070 modules transformed; only the existing large-chunk advisory was emitted.
+- `git diff --check` passed.
+
+Audit notes:
+- Independent Critical/High review found no blocker.
+- `AuthorCapabilities.install_adapter()` remains an unused low-level primitive that can install without independently querying the persisted chain. It has no non-test caller: all Worker/API author-tool execution routes through `AgentService.execute_tool()`, which checks the persisted ordered evidence before approval and again before `install_validated_adapter()`. This is a latent cleanup/API-footgun item, not a production bypass under the Gateway-owned authority boundary.
+- The two protected untracked docs remain outside the commit. No service, browser, Electron, live L2, push, merge, or PR was started/performed.

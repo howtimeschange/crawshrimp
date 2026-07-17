@@ -79,11 +79,19 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
 
     def _complete_tool(self, tool_name: str, index: int, output: dict | None = None):
         tool_call_id = f"call-{index}-{tool_name.replace('.', '-')}"
+        args = {}
+        if tool_name == "browser.observe":
+            acquired = self.store.get_latest_event(self.turn["turn_id"], "explore_binding_acquired")
+            binding = (acquired or {}).get("payload") or {}
+            args = {
+                "browser_binding_id": binding.get("browser_binding_id", ""),
+                "run_uid": binding.get("run_uid", ""),
+            }
         self.store.begin_tool_call(
             self.turn["turn_id"],
             tool_call_id,
             tool_name,
-            {},
+            args,
             f"idem-{index}-{tool_name}",
         )
         self.store.complete_tool_call(tool_call_id, output or {"ok": True})
@@ -135,6 +143,35 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
         self.assertTrue(snapshot["ready_for_review"])
         self.assertIsNotNone(review)
         self.assertEqual(snapshot["allowed_choices"], ["one_off", "solidify"])
+
+    def _assert_untrusted_review_choices(self, trust_mode: str) -> None:
+        search_call_id = self._complete_ordered_chain()
+        self.store.upsert_trust_profile(
+            self.session["session_id"], default_trust_profile(trust_mode, self.root)
+        )
+        self.store.append_event_once(
+            self.turn["turn_id"],
+            "capability_match_summary",
+            {
+                "fit": "no_match",
+                "matches": [],
+                "summary": "没有匹配能力",
+                "confirmed_after_tool_call_id": search_call_id,
+            },
+            f"capability-match:test-{trust_mode}",
+        )
+
+        self.service.record_onboarding_progress(self.turn["turn_id"])
+        event = self.store.get_latest_event(self.turn["turn_id"], "explore_choice_required")
+
+        self.assertEqual(event["payload"]["choices"], ["one_off"])
+        self.assertFalse(event["payload"]["solidify_available"])
+
+    def test_operator_safe_review_does_not_offer_solidify(self):
+        self._assert_untrusted_review_choices("operator_safe")
+
+    def test_restricted_prod_review_does_not_offer_solidify(self):
+        self._assert_untrusted_review_choices("restricted_prod")
 
     def test_full_match_recommends_reuse_and_rejects_author_choices(self):
         search_call_id = self._complete_ordered_chain()
@@ -312,6 +349,74 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
 
         self.assertIsNotNone(snapshot["evidence"]["explore_binding"])
         self.assertNotIn("explore_binding", snapshot["missing_steps"])
+
+    def test_reacquired_binding_requires_a_fresh_ordered_tool_chain(self):
+        search_call_id = self._complete_ordered_chain()
+        binding = self.store.get_latest_event(self.turn["turn_id"], "explore_binding_acquired")["payload"]
+        self.store.append_event(
+            self.turn["turn_id"],
+            "explore_binding_released",
+            {**binding, "state": "released"},
+        )
+        self.store.append_event(
+            self.turn["turn_id"],
+            "explore_binding_acquired",
+            {**binding, "state": "active"},
+        )
+        self.store.append_event_once(
+            self.turn["turn_id"],
+            "capability_match_summary",
+            {
+                "fit": "no_match",
+                "matches": [],
+                "confirmed_after_tool_call_id": search_call_id,
+            },
+            "capability-match:test-stale-binding-chain",
+        )
+
+        snapshot = self.service.record_onboarding_progress(self.turn["turn_id"])
+
+        self.assertFalse(snapshot["ready_for_review"])
+        self.assertIn("browser.observe", snapshot["missing_steps"])
+        self.assertIsNone(self.store.get_explore_review_for_turn(self.turn["turn_id"]))
+
+    def test_review_choices_are_frozen_when_match_changes_after_review_creation(self):
+        search_call_id = self._complete_ordered_chain()
+        self.store.append_event_once(
+            self.turn["turn_id"],
+            "capability_match_summary",
+            {
+                "fit": "fully_satisfies",
+                "matches": [{"capability_id": "cap-existing"}],
+                "confirmed_after_tool_call_id": search_call_id,
+            },
+            "capability-match:test-frozen-full-match",
+        )
+        self.service.record_onboarding_progress(self.turn["turn_id"])
+        review = self.store.get_explore_review_for_turn(self.turn["turn_id"])
+        self.store.append_event_once(
+            self.turn["turn_id"],
+            "capability_match_summary",
+            {
+                "fit": "no_match",
+                "matches": [],
+                "confirmed_after_tool_call_id": search_call_id,
+            },
+            "capability-match:test-frozen-late-no-match",
+        )
+
+        with self.assertRaises(PermissionError):
+            self.service.choose_explore_review(
+                self.turn["turn_id"],
+                self.session["session_id"],
+                review["review_id"],
+                "solidify",
+            )
+
+        self.assertEqual(
+            self.store.get_explore_review_for_turn(self.turn["turn_id"])["state"],
+            "exploring",
+        )
 
 
 if __name__ == "__main__":

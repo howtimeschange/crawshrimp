@@ -2242,7 +2242,14 @@ class AgentStore:
                 "expires_at": row["expires_at"],
             }
 
-    def resolve_capability_ref(self, capability_ref: str, session_id: str, kind: str | None = None) -> dict:
+    def resolve_capability_ref(
+        self,
+        capability_ref: str,
+        session_id: str,
+        kind: str | None = None,
+        *,
+        allow_expired: bool = False,
+    ) -> dict:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM agent_capability_refs WHERE capability_ref=?",
@@ -2256,7 +2263,7 @@ class AgentStore:
             raise PermissionError("capability ref binding mismatch")
         if row["consumed_at"]:
             raise PermissionError("capability ref already consumed")
-        if _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
+        if not allow_expired and _parse_iso(row["expires_at"]) < datetime.now(timezone.utc):
             raise TimeoutError("capability ref expired")
         return {
             "capability_ref": row["capability_ref"],
@@ -2266,6 +2273,28 @@ class AgentStore:
             "payload": _json_loads(row["payload_json"]),
             "expires_at": row["expires_at"],
         }
+
+    def list_capability_refs(self, session_id: str, *, kind: str | None = None) -> list[dict]:
+        query = "SELECT * FROM agent_capability_refs WHERE session_id=?"
+        params: list[str] = [str(session_id or "")]
+        if kind is not None:
+            query += " AND kind=?"
+            params.append(str(kind or ""))
+        query += " ORDER BY created_at, capability_ref"
+        with self._connect() as conn:
+            rows = conn.execute(query, tuple(params)).fetchall()
+        return [
+            {
+                "capability_ref": row["capability_ref"],
+                "session_id": row["session_id"],
+                "kind": row["kind"],
+                "catalog_revision": row["catalog_revision"],
+                "payload": _json_loads(row["payload_json"]),
+                "consumed_at": row["consumed_at"],
+                "expires_at": row["expires_at"],
+            }
+            for row in rows
+        ]
 
     def save_output_ref(
         self,

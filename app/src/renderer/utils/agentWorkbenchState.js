@@ -557,11 +557,11 @@ function normalizeExploreReview(value) {
   const reviewId = String(value.review_id || value.reviewId || '').trim()
   if (!reviewId) return null
   const result = { review_id: reviewId }
-  for (const key of ['state', 'choice', 'target_summary', 'site_summary', 'next_tool']) {
+  for (const key of ['state', 'choice', 'target_summary', 'site_summary', 'next_tool', 'recommendation']) {
     const text = String(value[key] || '').trim()
     if (text) result[key] = text.slice(0, 600)
   }
-  for (const key of ['observed_constraints', 'risks', 'test_evidence', 'choices']) {
+  for (const key of ['observed_constraints', 'risks', 'test_evidence']) {
     if (!Array.isArray(value[key])) continue
     const rows = value[key]
       .map(item => String(item || '').trim())
@@ -569,6 +569,12 @@ function normalizeExploreReview(value) {
       .slice(0, 20)
       .map(item => item.slice(0, 600))
     if (rows.length) result[key] = rows
+  }
+  if (Array.isArray(value.choices)) {
+    result.choices = value.choices
+      .map(item => String(item || '').trim())
+      .filter(choice => choice === 'one_off' || choice === 'solidify')
+      .slice(0, 2)
   }
   if (value.proposed_params && typeof value.proposed_params === 'object' && !Array.isArray(value.proposed_params)) {
     const params = {}

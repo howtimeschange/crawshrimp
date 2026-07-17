@@ -5,7 +5,7 @@ const test = require('node:test')
 
 const componentPath = path.join(__dirname, 'AgentExploreReviewCard.vue')
 
-test('explore review card presents evidence and mutually exclusive one-off or solidify actions', () => {
+test('explore review card renders only backend-declared safe actions', () => {
   const source = readFileSync(componentPath, 'utf8')
 
   assert.match(source, /目标与站点/)
@@ -16,4 +16,11 @@ test('explore review card presents evidence and mutually exclusive one-off or so
   assert.match(source, /emit\('choose', 'one_off'\)/)
   assert.match(source, /emit\('choose', 'solidify'\)/)
   assert.match(source, /review\.state === 'exploring'/)
+  assert.match(source, /allowedChoices/)
+  assert.match(source, /allowedChoices\.includes\('one_off'\)/)
+  assert.match(source, /allowedChoices\.value\.includes\('solidify'\)/)
+  assert.match(source, /solidify_available === true/)
+  assert.match(source, /review\.recommendation === 'reuse'/)
+  assert.doesNotMatch(source, /solidify_available === false/)
+  assert.doesNotMatch(source, /:disabled=/)
 })

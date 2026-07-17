@@ -253,6 +253,17 @@ PUBLIC_RUN_FAILURE_PAYLOAD_KEYS = {
     "takeover_reason",
 }
 PUBLIC_TAKEOVER_REASONS = {"file_chooser", "os_permission", "captcha", "complex_ime", "site_blocked"}
+EXPLORE_REVIEW_EVENT_TYPES = {
+    "explore_started",
+    "explore_findings",
+    "explore_choice_required",
+    "explore_choice_resolved",
+    "explore_one_off_completed",
+    "explore_adapter_drafted",
+    "explore_adapter_validated",
+    "explore_installed",
+}
+PUBLIC_EXPLORE_CHOICES = {"one_off", "solidify"}
 PUBLIC_APPROVAL_PAYLOAD_KEYS = {
     "approval_id",
     "id",
@@ -580,6 +591,23 @@ def _sanitize_explore_binding_payload(payload: dict) -> dict:
     return picked
 
 
+def _sanitize_explore_review_payload(payload: dict) -> dict:
+    picked = _pick_public(payload, PUBLIC_PAYLOAD_KEYS)
+    if isinstance(payload.get("choices"), list):
+        picked["choices"] = [
+            choice
+            for choice in (str(item or "").strip() for item in payload["choices"])
+            if choice in PUBLIC_EXPLORE_CHOICES
+        ]
+    else:
+        picked.pop("choices", None)
+    if isinstance(payload.get("solidify_available"), bool):
+        picked["solidify_available"] = payload["solidify_available"]
+    else:
+        picked.pop("solidify_available", None)
+    return picked
+
+
 def _pick_public_evidence(value: Any) -> dict | None:
     if not isinstance(value, dict):
         return None
@@ -841,6 +869,8 @@ def public_agent_event(event: dict) -> dict:
         result["payload"] = _sanitize_capability_match_summary(payload)
     elif event_type in {"explore_binding_acquired", "explore_binding_released", "explore_binding_release_blocked"}:
         result["payload"] = _sanitize_explore_binding_payload(payload)
+    elif event_type in EXPLORE_REVIEW_EVENT_TYPES:
+        result["payload"] = _sanitize_explore_review_payload(payload)
     elif event_type in LIFECYCLE_EVENT_TYPES:
         result["payload"] = _sanitize_lifecycle_payload(payload)
     elif event_type in KNOWN_EVENT_TYPES:

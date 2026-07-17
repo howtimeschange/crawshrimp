@@ -300,12 +300,23 @@ class AgentTurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_terminal_cleanup_discards_uninstalled_author_artifacts(self):
         turn, _ = self._create_turn()
         author = AuthorCapabilities(self.store, self.root)
+        review = self.store.create_explore_review({
+            "review_id": f"review-{turn['turn_id']}",
+            "session_id": turn["session_id"],
+            "turn_id": turn["turn_id"],
+            "tool_call_id": "call-search-ready",
+            "state": "reviewing_adapter",
+            "choice": "solidify",
+            "findings": {"_allowed_choices": ["solidify"]},
+        })
         draft = author.draft_adapter(
             turn["session_id"],
             {
                 "manifest.yaml": self._manifest("terminal-discard-agent"),
                 "scripts/export.js": "ok",
             },
+            turn_id=turn["turn_id"],
+            review_id=review["review_id"],
         )
         artifact_dir = self.root / "agent-artifacts" / turn["session_id"] / draft["artifact_id"]
         self.store.begin_tool_call(

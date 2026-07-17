@@ -54,9 +54,17 @@ class AuthorCapabilities:
         self.store = store
         self.data_root = Path(data_root) if data_root is not None else runtime_paths.data_root()
 
-    def draft_adapter(self, session_id: str, files: dict[str, str]) -> dict:
+    def draft_adapter(
+        self,
+        session_id: str,
+        files: dict[str, str],
+        *,
+        turn_id: str,
+        review_id: str,
+    ) -> dict:
         if not isinstance(files, dict) or not files:
             raise ValueError("author.draft_adapter requires files")
+        owner = self._artifact_owner(turn_id, review_id)
         artifact_id = secrets.token_urlsafe(18)
         root = self._artifact_root(session_id, artifact_id)
         tmp_parent = root.parent
@@ -72,24 +80,47 @@ class AuthorCapabilities:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
         ref = secrets.token_urlsafe(32)
-        self.store.save_capability_ref(
-            ref,
-            session_id=session_id,
-            kind="author_artifact",
-            catalog_revision="",
-            payload={"artifact_id": artifact_id},
-            expires_in=3600,
-        )
+        try:
+            self.store.save_capability_ref(
+                ref,
+                session_id=session_id,
+                kind="author_artifact",
+                catalog_revision="",
+                payload={"artifact_id": artifact_id, **owner},
+                expires_in=3600,
+            )
+        except Exception:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
         return {"artifact_ref": ref, "artifact_id": artifact_id}
 
-    def validate_adapter(self, session_id: str, artifact_ref: str) -> dict:
-        root = self._resolve_artifact_ref(session_id, artifact_ref)
+    def validate_adapter(
+        self,
+        session_id: str,
+        artifact_ref: str,
+        *,
+        turn_id: str,
+        review_id: str,
+    ) -> dict:
+        root = self._resolve_artifact_ref(
+            session_id, artifact_ref, turn_id=turn_id, review_id=review_id,
+        )
         return validate_adapter_dir(root).as_dict()
 
-    def prepare_adapter_install_descriptor(self, session_id: str, artifact_ref: str, install_mode: str = "copy") -> dict:
+    def prepare_adapter_install_descriptor(
+        self,
+        session_id: str,
+        artifact_ref: str,
+        *,
+        turn_id: str,
+        review_id: str,
+        install_mode: str = "copy",
+    ) -> dict:
         if str(install_mode or "copy").strip().lower() != "copy":
             raise AgentInstallPolicyError("Agent installation only supports copy")
-        root = self._resolve_artifact_ref(session_id, artifact_ref)
+        root = self._resolve_artifact_ref(
+            session_id, artifact_ref, turn_id=turn_id, review_id=review_id,
+        )
         report = validate_adapter_dir(root)
         if not report.valid:
             raise AgentInstallPolicyError("; ".join(report.errors))
@@ -106,12 +137,21 @@ class AuthorCapabilities:
             "errors": list(report.errors),
         }
 
-    def install_validated_adapter(self, session_id: str, descriptor: dict) -> dict:
+    def install_validated_adapter(
+        self,
+        session_id: str,
+        descriptor: dict,
+        *,
+        turn_id: str,
+        review_id: str,
+    ) -> dict:
         if str((descriptor or {}).get("install_mode") or "copy").strip().lower() != "copy":
             raise AgentInstallPolicyError("Agent installation only supports copy")
         artifact_ref = str((descriptor or {}).get("artifact_ref") or "")
         approved_hash = str((descriptor or {}).get("content_hash") or "")
-        root = self._resolve_artifact_ref(session_id, artifact_ref)
+        root = self._resolve_artifact_ref(
+            session_id, artifact_ref, turn_id=turn_id, review_id=review_id,
+        )
         report = validate_adapter_dir(root)
         if not report.valid:
             raise AgentInstallPolicyError("; ".join(report.errors))
@@ -121,12 +161,28 @@ class AuthorCapabilities:
             manifest = adapter_loader.install_from_dir(str(root), install_mode="copy", replace_existing=False)
         except FileExistsError as exc:
             raise AgentInstallPolicyError(str(exc)) from exc
-        return {"adapter_id": manifest.id, "version": manifest.version, "content_hash": report.content_hash}
+        return {
+            "adapter_id": manifest.id,
+            "version": manifest.version,
+            "content_hash": report.content_hash,
+            "artifact_ref": artifact_ref,
+        }
 
-    def install_adapter(self, session_id: str, artifact_ref: str, approved_hash: str, install_mode: str = "copy") -> dict:
+    def install_adapter(
+        self,
+        session_id: str,
+        artifact_ref: str,
+        approved_hash: str,
+        *,
+        turn_id: str,
+        review_id: str,
+        install_mode: str = "copy",
+    ) -> dict:
         if str(install_mode or "copy").strip().lower() != "copy":
             raise AgentInstallPolicyError("Agent installation only supports copy")
-        root = self._resolve_artifact_ref(session_id, artifact_ref)
+        root = self._resolve_artifact_ref(
+            session_id, artifact_ref, turn_id=turn_id, review_id=review_id,
+        )
         report = validate_adapter_dir(root)
         if not report.valid:
             raise AgentInstallPolicyError("; ".join(report.errors))
@@ -136,27 +192,38 @@ class AuthorCapabilities:
             manifest = adapter_loader.install_from_dir(str(root), install_mode="copy", replace_existing=False)
         except FileExistsError as exc:
             raise AgentInstallPolicyError(str(exc)) from exc
-        return {"adapter_id": manifest.id, "version": manifest.version, "content_hash": report.content_hash}
+        return {
+            "adapter_id": manifest.id,
+            "version": manifest.version,
+            "content_hash": report.content_hash,
+            "artifact_ref": str(artifact_ref or ""),
+        }
 
-    def discard_artifact(self, session_id: str, artifact_ref: str) -> bool:
-        ref = self.store.resolve_capability_ref(str(artifact_ref or ""), session_id, kind="author_artifact")
+    def discard_artifact(
+        self,
+        session_id: str,
+        artifact_ref: str,
+        *,
+        turn_id: str,
+        review_id: str,
+        installed_artifact_refs: set[str] | None = None,
+    ) -> bool:
+        safe_ref = str(artifact_ref or "")
+        ref = self._resolve_artifact_metadata(
+            session_id,
+            safe_ref,
+            turn_id=turn_id,
+            review_id=review_id,
+            allow_expired=True,
+        )
         artifact_id = str((ref.get("payload") or {}).get("artifact_id") or "")
         root = self._artifact_root(session_id, artifact_id)
         if root.is_symlink():
             raise PermissionError("author artifact root cannot be a symlink")
         if not root.exists():
             return False
-        report = validate_adapter_dir(root)
-        adapter_id = ""
-        if report.valid:
-            manifest = adapter_loader._load_manifest(root)
-            adapter_id = str(getattr(manifest, "id", "") or "") if manifest is not None else ""
-        if adapter_id:
-            installed_root = self.data_root / "adapters" / adapter_id
-            if installed_root.exists():
-                installed_report = validate_adapter_dir(installed_root)
-                if installed_report.valid and installed_report.content_hash == report.content_hash:
-                    return False
+        if safe_ref in set(installed_artifact_refs or set()):
+            return False
         shutil.rmtree(root)
         return True
 
@@ -166,11 +233,51 @@ class AuthorCapabilities:
         root.relative_to(expected_parent)
         return root
 
-    def _resolve_artifact_ref(self, session_id: str, artifact_ref: str) -> Path:
+    @staticmethod
+    def _artifact_owner(turn_id: str, review_id: str) -> dict[str, str]:
+        owner = {
+            "turn_id": str(turn_id or "").strip(),
+            "review_id": str(review_id or "").strip(),
+        }
+        if not owner["turn_id"] or not owner["review_id"]:
+            raise PermissionError("author artifact requires turn and review ownership")
+        return owner
+
+    def _resolve_artifact_metadata(
+        self,
+        session_id: str,
+        artifact_ref: str,
+        *,
+        turn_id: str,
+        review_id: str,
+        allow_expired: bool = False,
+    ) -> dict:
+        owner = self._artifact_owner(turn_id, review_id)
         try:
-            ref = self.store.resolve_capability_ref(str(artifact_ref or ""), session_id, kind="author_artifact")
+            ref = self.store.resolve_capability_ref(
+                str(artifact_ref or ""),
+                session_id,
+                kind="author_artifact",
+                allow_expired=allow_expired,
+            )
         except (KeyError, PermissionError, TimeoutError) as exc:
             raise PermissionError("author artifact ref is not valid for this session") from exc
+        payload = ref.get("payload") if isinstance(ref.get("payload"), dict) else {}
+        if payload.get("turn_id") != owner["turn_id"] or payload.get("review_id") != owner["review_id"]:
+            raise PermissionError("author artifact ref is not valid for this turn and review")
+        return ref
+
+    def _resolve_artifact_ref(
+        self,
+        session_id: str,
+        artifact_ref: str,
+        *,
+        turn_id: str,
+        review_id: str,
+    ) -> Path:
+        ref = self._resolve_artifact_metadata(
+            session_id, artifact_ref, turn_id=turn_id, review_id=review_id,
+        )
         artifact_id = str((ref.get("payload") or {}).get("artifact_id") or "")
         root = self._artifact_root(session_id, artifact_id)
         if root.is_symlink():

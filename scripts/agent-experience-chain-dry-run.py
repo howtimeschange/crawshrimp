@@ -260,7 +260,11 @@ async def run_no_match_observe_author_flow(service: AgentService, store: AgentSt
         )
         for index, tool_name in enumerate(("browser.observe", "knowledge.search"), start=1):
             tool_call_id = f"ux-{suffix}-{index}"
-            store.begin_tool_call(turn_id, tool_call_id, tool_name, {}, f"idem-{tool_call_id}")
+            args = {
+                "browser_binding_id": f"ux-binding-{suffix}",
+                "run_uid": f"explore:{turn_id}",
+            } if tool_name == "browser.observe" else {}
+            store.begin_tool_call(turn_id, tool_call_id, tool_name, args, f"idem-{tool_call_id}")
             store.complete_tool_call(tool_call_id, {"ok": True})
 
     turn = service.create_turn(session["session_id"], "探查一个当前没有脚本的新站点自动化任务", "auto", session["model_ref"])

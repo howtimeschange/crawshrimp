@@ -5,6 +5,33 @@ from core.agent.event_dto import public_agent_event
 
 
 class AgentLifecycleEventDtoTests(unittest.TestCase):
+    def test_explore_choices_keep_only_safe_backend_decisions_and_boolean_availability(self):
+        event = public_agent_event({
+            "event_id": "event-explore-choice",
+            "turn_id": "turn-1",
+            "type": "explore_choice_required",
+            "payload": {
+                "review_id": "review-1",
+                "choices": ["one_off", "reuse", "solidify", "../private"],
+                "solidify_available": True,
+                "trust_mode": "developer_workspace",
+            },
+        })
+
+        self.assertEqual(event["payload"]["choices"], ["one_off", "solidify"])
+        self.assertIs(event["payload"]["solidify_available"], True)
+        self.assertNotIn("trust_mode", event["payload"])
+
+        malformed = public_agent_event({
+            "type": "explore_choice_required",
+            "payload": {
+                "review_id": "review-malformed",
+                "choices": ["solidify"],
+                "solidify_available": "true",
+            },
+        })
+        self.assertNotIn("solidify_available", malformed["payload"])
+
     def test_explore_binding_events_keep_public_ids_and_drop_private_browser_fields(self):
         cases = [
             ("file:///Users/alice/private.html?token=x", ""),

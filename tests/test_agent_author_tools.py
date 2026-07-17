@@ -4,6 +4,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from core.agent.service import AgentService
 from core.agent.store import AgentStore
 from core.agent.tool_registry import build_tool_specs
 from core.agent.trust import default_trust_profile
+from core.agent.turn_lifecycle import FinishTurnCommand
 
 
 def _manifest(adapter_id: str = "agent-demo") -> str:
@@ -58,7 +60,11 @@ def _authorize_solidify(service: AgentService, store: AgentStore, session: dict,
     search_call_id = f"call-author-ready-3-{suffix}"
     for index, tool_name in enumerate(("browser.observe", "knowledge.search", "scripts.search"), start=1):
         tool_call_id = f"call-author-ready-{index}-{suffix}"
-        store.begin_tool_call(turn["turn_id"], tool_call_id, tool_name, {}, f"idem-author-ready-{index}-{suffix}")
+        args = {
+            "browser_binding_id": f"bb-{suffix}",
+            "run_uid": f"explore:{suffix}",
+        } if tool_name == "browser.observe" else {}
+        store.begin_tool_call(turn["turn_id"], tool_call_id, tool_name, args, f"idem-author-ready-{index}-{suffix}")
         store.complete_tool_call(tool_call_id, {"ok": True, "result_count": 0})
     store.append_event_once(
         turn["turn_id"],
@@ -112,6 +118,8 @@ class AgentAuthorToolTests(unittest.TestCase):
         self._clear_loader_state()
         self.session = self.store.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         self.author = AuthorCapabilities(self.store, data_root=self.root)
+        self.turn_id = "turn-direct-author"
+        self.review_id = "review-direct-author"
 
     def _clear_loader_state(self):
         adapter_loader._adapters.clear()
@@ -121,12 +129,44 @@ class AgentAuthorToolTests(unittest.TestCase):
         runtime_paths.reset_runtime_data_root_cache()
 
     def _draft_valid_adapter(self, adapter_id: str = "agent-demo") -> dict:
-        return self.author.draft_adapter(
-            self.session["session_id"],
-            files={
+        return self._draft_adapter({
                 "manifest.yaml": _manifest(adapter_id),
                 "scripts/export.js": ";(async () => ({ success: true, data: [], meta: { has_more: false } }))()",
-            },
+        })
+
+    def _draft_adapter(self, files: dict[str, str]) -> dict:
+        return self.author.draft_adapter(
+            self.session["session_id"],
+            files,
+            turn_id=self.turn_id,
+            review_id=self.review_id,
+        )
+
+    def _validate_adapter(self, artifact_ref: str, *, session_id: str = "") -> dict:
+        return self.author.validate_adapter(
+            session_id or self.session["session_id"],
+            artifact_ref,
+            turn_id=self.turn_id,
+            review_id=self.review_id,
+        )
+
+    def _install_adapter(self, artifact_ref: str, approved_hash: str, install_mode: str = "copy") -> dict:
+        return self.author.install_adapter(
+            self.session["session_id"],
+            artifact_ref,
+            approved_hash=approved_hash,
+            turn_id=self.turn_id,
+            review_id=self.review_id,
+            install_mode=install_mode,
+        )
+
+    def _discard_artifact(self, artifact_ref: str, *, session_id: str = "", installed: bool = False) -> bool:
+        return self.author.discard_artifact(
+            session_id or self.session["session_id"],
+            artifact_ref,
+            turn_id=self.turn_id,
+            review_id=self.review_id,
+            installed_artifact_refs={artifact_ref} if installed else set(),
         )
 
     def test_author_tools_exist_only_in_development_zone(self):
@@ -153,27 +193,24 @@ class AgentAuthorToolTests(unittest.TestCase):
 
         other_session = self.store.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         with self.assertRaises(PermissionError):
-            self.author.validate_adapter(other_session["session_id"], result["artifact_ref"])
+            self._validate_adapter(result["artifact_ref"], session_id=other_session["session_id"])
 
     def test_draft_adapter_rejects_absolute_traversal_and_disallowed_files(self):
         for bad_path in ("/tmp/manifest.yaml", "../manifest.yaml", "scripts/../../evil.js", "README.txt"):
             with self.subTest(bad_path=bad_path):
                 with self.assertRaises(ArtifactPathError):
-                    self.author.draft_adapter(self.session["session_id"], files={bad_path: "bad"})
+                    self._draft_adapter({bad_path: "bad"})
 
     def test_validate_adapter_is_static_and_rejects_forbidden_apis(self):
-        result = self.author.draft_adapter(
-            self.session["session_id"],
-            files={
+        result = self._draft_adapter({
                 "manifest.yaml": _manifest("bad-agent"),
                 "scripts/export.js": "const cp = require('child_process'); module.exports = cp.execSync('date')",
-            },
-        )
+        })
 
         self.assertIsNotNone(subprocess.run)
         with patch("importlib.import_module", side_effect=AssertionError("validation must not import generated code")):
             with patch.object(subprocess, "run", side_effect=AssertionError("validation must not spawn child processes")):
-                report = self.author.validate_adapter(self.session["session_id"], result["artifact_ref"])
+                report = self._validate_adapter(result["artifact_ref"])
 
         self.assertFalse(report["valid"])
         self.assertTrue(any("child_process" in error for error in report["errors"]))
@@ -193,23 +230,20 @@ class AgentAuthorToolTests(unittest.TestCase):
         }
         for name, source in samples.items():
             with self.subTest(name=name):
-                draft = self.author.draft_adapter(
-                    self.session["session_id"],
-                    files={
+                draft = self._draft_adapter({
                         "manifest.yaml": _manifest(f"bad-{name.replace('_', '-')}"),
                         "scripts/export.js": source,
-                    },
-                )
+                })
 
-                report = self.author.validate_adapter(self.session["session_id"], draft["artifact_ref"])
+                report = self._validate_adapter(draft["artifact_ref"])
 
                 self.assertFalse(report["valid"])
                 self.assertTrue(any("scripts/export.js" in error for error in report["errors"]))
 
     def test_validate_adapter_hash_is_deterministic_and_file_order_is_canonical(self):
         first = self._draft_valid_adapter("stable-agent")
-        first_report = self.author.validate_adapter(self.session["session_id"], first["artifact_ref"])
-        second_report = self.author.validate_adapter(self.session["session_id"], first["artifact_ref"])
+        first_report = self._validate_adapter(first["artifact_ref"])
+        second_report = self._validate_adapter(first["artifact_ref"])
 
         self.assertTrue(first_report["valid"])
         self.assertEqual(first_report["content_hash"], second_report["content_hash"])
@@ -217,14 +251,14 @@ class AgentAuthorToolTests(unittest.TestCase):
 
     def test_agent_install_requires_exact_hash_and_copy_mode(self):
         draft = self._draft_valid_adapter("install-agent")
-        report = self.author.validate_adapter(self.session["session_id"], draft["artifact_ref"])
+        report = self._validate_adapter(draft["artifact_ref"])
 
         with self.assertRaises(AgentInstallPolicyError):
-            self.author.install_adapter(self.session["session_id"], draft["artifact_ref"], approved_hash=report["content_hash"], install_mode="link")
+            self._install_adapter(draft["artifact_ref"], report["content_hash"], install_mode="link")
         with self.assertRaises(ArtifactHashMismatch):
-            self.author.install_adapter(self.session["session_id"], draft["artifact_ref"], approved_hash="0" * 64)
+            self._install_adapter(draft["artifact_ref"], "0" * 64)
 
-        installed = self.author.install_adapter(self.session["session_id"], draft["artifact_ref"], approved_hash=report["content_hash"])
+        installed = self._install_adapter(draft["artifact_ref"], report["content_hash"])
         runtime_dir = self.root / "adapters" / "install-agent"
         artifact_dir = self.root / "agent-artifacts" / self.session["session_id"] / draft["artifact_id"]
 
@@ -245,14 +279,11 @@ class AgentAuthorToolTests(unittest.TestCase):
         adapter_loader.install_from_dir(str(old_dir), install_mode="copy")
         runtime_script = self.root / "adapters" / "existing-agent" / "scripts" / "export.js"
         self.assertEqual(runtime_script.read_text(encoding="utf-8"), "old")
-        draft = self.author.draft_adapter(
-            self.session["session_id"],
-            files={"manifest.yaml": _manifest("existing-agent"), "scripts/export.js": "new"},
-        )
-        report = self.author.validate_adapter(self.session["session_id"], draft["artifact_ref"])
+        draft = self._draft_adapter({"manifest.yaml": _manifest("existing-agent"), "scripts/export.js": "new"})
+        report = self._validate_adapter(draft["artifact_ref"])
 
         with self.assertRaises(AgentInstallPolicyError):
-            self.author.install_adapter(self.session["session_id"], draft["artifact_ref"], approved_hash=report["content_hash"])
+            self._install_adapter(draft["artifact_ref"], report["content_hash"])
 
         self.assertEqual(runtime_script.read_text(encoding="utf-8"), "old")
 
@@ -262,43 +293,32 @@ class AgentAuthorToolTests(unittest.TestCase):
         other_session = self.store.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
 
         with self.assertRaises(PermissionError):
-            self.author.discard_artifact(other_session["session_id"], draft["artifact_ref"])
+            self._discard_artifact(draft["artifact_ref"], session_id=other_session["session_id"])
 
-        self.assertTrue(self.author.discard_artifact(self.session["session_id"], draft["artifact_ref"]))
+        self.assertTrue(self._discard_artifact(draft["artifact_ref"]))
         self.assertFalse(artifact_dir.exists())
-        self.assertFalse(self.author.discard_artifact(self.session["session_id"], draft["artifact_ref"]))
+        self.assertFalse(self._discard_artifact(draft["artifact_ref"]))
 
     def test_discard_artifact_never_deletes_installed_adapter(self):
         draft = self._draft_valid_adapter("discard-installed-agent")
-        report = self.author.validate_adapter(self.session["session_id"], draft["artifact_ref"])
-        installed = self.author.install_adapter(
-            self.session["session_id"],
-            draft["artifact_ref"],
-            approved_hash=report["content_hash"],
-        )
+        report = self._validate_adapter(draft["artifact_ref"])
+        installed = self._install_adapter(draft["artifact_ref"], report["content_hash"])
         runtime_dir = self.root / "adapters" / installed["adapter_id"]
 
-        self.assertFalse(self.author.discard_artifact(self.session["session_id"], draft["artifact_ref"]))
+        self.assertFalse(self._discard_artifact(draft["artifact_ref"], installed=True))
         self.assertTrue((runtime_dir / "manifest.yaml").exists())
 
     def test_discard_artifact_removes_new_hash_when_older_same_id_is_installed(self):
         installed = self._draft_valid_adapter("shared-adapter-id")
-        installed_report = self.author.validate_adapter(self.session["session_id"], installed["artifact_ref"])
-        self.author.install_adapter(
-            self.session["session_id"],
-            installed["artifact_ref"],
-            approved_hash=installed_report["content_hash"],
-        )
-        newer = self.author.draft_adapter(
-            self.session["session_id"],
-            files={
+        installed_report = self._validate_adapter(installed["artifact_ref"])
+        self._install_adapter(installed["artifact_ref"], installed_report["content_hash"])
+        newer = self._draft_adapter({
                 "manifest.yaml": _manifest("shared-adapter-id"),
                 "scripts/export.js": "newer artifact content",
-            },
-        )
+        })
         newer_root = self.root / "agent-artifacts" / self.session["session_id"] / newer["artifact_id"]
 
-        self.assertTrue(self.author.discard_artifact(self.session["session_id"], newer["artifact_ref"]))
+        self.assertTrue(self._discard_artifact(newer["artifact_ref"]))
         self.assertFalse(newer_root.exists())
         self.assertTrue((self.root / "adapters" / "shared-adapter-id").exists())
 
@@ -434,10 +454,17 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
         adapter_loader._install_meta.clear()
         runtime_paths.reset_runtime_data_root_cache()
 
-    async def _draft_valid_adapter(self, adapter_id: str = "approved-agent") -> dict:
+    async def _draft_valid_adapter(
+        self,
+        adapter_id: str = "approved-agent",
+        *,
+        validate: bool = True,
+        call_suffix: str = "",
+    ) -> dict:
+        suffix = call_suffix or adapter_id
         drafted = await self.service.execute_tool(
             self.turn["turn_id"],
-            f"call-draft-{adapter_id}",
+            f"call-draft-{suffix}",
             "author_draft_adapter",
             {
                 "files": {
@@ -445,9 +472,42 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
                     "scripts/export.js": ";(async () => ({ success: true, data: [], meta: { has_more: false } }))()",
                 }
             },
-            f"idem-draft-{adapter_id}",
+            f"idem-draft-{suffix}",
         )
+        if validate:
+            await self.service.execute_tool(
+                self.turn["turn_id"],
+                f"call-validate-{suffix}",
+                "author_validate_adapter",
+                {"artifact_ref": drafted["output"]["artifact_ref"]},
+                f"idem-validate-{suffix}",
+            )
         return drafted["output"]
+
+    async def _assert_install_rejected_before_approval(
+        self,
+        draft: dict,
+        *,
+        call_id: str,
+        idem: str,
+    ) -> None:
+        task = asyncio.create_task(self.service.execute_tool(
+            self.turn["turn_id"],
+            call_id,
+            "author_install_adapter",
+            {"artifact_ref": draft["artifact_ref"]},
+            idem,
+        ))
+        await asyncio.sleep(0.05)
+        rejected = task.done()
+        if not rejected:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        self.assertTrue(rejected, "install without matching author evidence must fail before approval")
+        with self.assertRaisesRegex(PermissionError, "completed author draft and validate evidence"):
+            await task
+        self.assertEqual(self.store.list_approvals_for_turn(self.turn["turn_id"]), [])
 
     async def _wait_for_pending_approval(self) -> dict:
         for _ in range(50):
@@ -512,6 +572,89 @@ class AgentAuthorInstallApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["output"]["adapter_id"], "approval-agent")
         self.assertEqual(result["output"]["content_hash"], approval["artifact_hash"])
         self.assertTrue(self._runtime_adapter_dir("approval-agent").exists())
+
+    async def test_install_requires_completed_validate_for_same_artifact(self):
+        draft = await self._draft_valid_adapter("missing-validate-agent", validate=False)
+
+        await self._assert_install_rejected_before_approval(
+            draft,
+            call_id="call-install-missing-validate",
+            idem="idem-install-missing-validate",
+        )
+
+    async def test_install_rejects_validate_evidence_for_different_artifact(self):
+        unvalidated = await self._draft_valid_adapter(
+            "unvalidated-agent",
+            validate=False,
+            call_suffix="unvalidated",
+        )
+        await self._draft_valid_adapter(
+            "validated-other-agent",
+            validate=True,
+            call_suffix="validated-other",
+        )
+
+        await self._assert_install_rejected_before_approval(
+            unvalidated,
+            call_id="call-install-mismatched-validate",
+            idem="idem-install-mismatched-validate",
+        )
+
+    async def test_install_rejects_out_of_order_draft_and_validate_evidence(self):
+        draft = await self._draft_valid_adapter(
+            "out-of-order-agent",
+            call_suffix="out-of-order",
+        )
+        drafted_call = self.store.get_tool_call("call-draft-out-of-order")
+        validated_call = self.store.get_tool_call("call-validate-out-of-order")
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE agent_tool_calls SET sequence=-1 WHERE tool_call_id=?",
+                (drafted_call["tool_call_id"],),
+            )
+            conn.execute(
+                "UPDATE agent_tool_calls SET sequence=? WHERE tool_call_id=?",
+                (drafted_call["sequence"], validated_call["tool_call_id"]),
+            )
+            conn.execute(
+                "UPDATE agent_tool_calls SET sequence=? WHERE tool_call_id=?",
+                (validated_call["sequence"], drafted_call["tool_call_id"]),
+            )
+
+        await self._assert_install_rejected_before_approval(
+            draft,
+            call_id="call-install-out-of-order",
+            idem="idem-install-out-of-order",
+        )
+
+    async def test_terminal_cleanup_preserves_only_exact_installed_artifact_ref(self):
+        installed_draft = await self._draft_valid_adapter(
+            "identical-provenance-agent",
+            call_suffix="identical-a",
+        )
+        duplicate_draft = await self._draft_valid_adapter(
+            "identical-provenance-agent",
+            validate=False,
+            call_suffix="identical-b",
+        )
+        installed_root = self._artifact_dir(installed_draft)
+        duplicate_root = self._artifact_dir(duplicate_draft)
+
+        task, approval = await self._start_install(
+            installed_draft,
+            call_id="call-install-identical-a",
+            idem="idem-install-identical-a",
+        )
+        await self.service.decide_approval(approval["approval_id"], "allow_once")
+        await asyncio.wait_for(task, timeout=1)
+
+        await self.service.finish_turn(
+            FinishTurnCommand(self.turn["turn_id"], "failed", "cleanup_after_install")
+        )
+
+        self.assertTrue(installed_root.exists())
+        self.assertFalse(duplicate_root.exists())
+        self.assertTrue(self._runtime_adapter_dir("identical-provenance-agent").exists())
 
     async def test_install_revalidates_trust_after_pending_approval(self):
         draft = await self._draft_valid_adapter("trust-race-agent")
@@ -782,6 +925,118 @@ class AgentAuthorToolServiceTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertIn("artifact_ref", result["output"])
 
+    def _draft_from_current_turn(self, suffix: str) -> dict:
+        return asyncio.run(
+            self.service.execute_tool(
+                self.turn["turn_id"],
+                f"call-draft-{suffix}",
+                "author_draft_adapter",
+                {"files": {"manifest.yaml": _manifest(f"{suffix}-agent"), "scripts/export.js": "ok"}},
+                f"idem-draft-{suffix}",
+            )
+        )["output"]
+
+    def _new_authorized_turn(self, content: str) -> dict:
+        turn = self.service.create_turn(
+            self.session["session_id"], content, "编写", self.session["model_ref"],
+        )
+        _authorize_solidify(self.service, self.store, self.session, turn, self.root)
+        return turn
+
+    def test_draft_ref_persists_turn_and_review_provenance(self):
+        draft = self._draft_from_current_turn("provenance")
+        review = self.store.get_explore_review_for_turn(self.turn["turn_id"])
+
+        ref = self.store.resolve_capability_ref(
+            draft["artifact_ref"], self.session["session_id"], kind="author_artifact",
+        )
+
+        self.assertEqual(ref["payload"].get("turn_id"), self.turn["turn_id"])
+        self.assertEqual(ref["payload"].get("review_id"), review["review_id"])
+
+    def test_later_turn_in_same_session_cannot_validate_prior_turn_draft(self):
+        draft = self._draft_from_current_turn("cross-turn-validate")
+        later = self._new_authorized_turn("later validate")
+
+        with self.assertRaisesRegex(PermissionError, "turn and review"):
+            asyncio.run(
+                self.service.execute_tool(
+                    later["turn_id"],
+                    "call-cross-turn-validate",
+                    "author_validate_adapter",
+                    {"artifact_ref": draft["artifact_ref"]},
+                    "idem-cross-turn-validate",
+                )
+            )
+
+    def test_later_turn_in_same_session_cannot_install_prior_turn_draft(self):
+        draft = self._draft_from_current_turn("cross-turn-install")
+        later = self._new_authorized_turn("later install")
+
+        async def attempt_install():
+            task = asyncio.create_task(self.service.execute_tool(
+                later["turn_id"],
+                "call-cross-turn-install",
+                "author_install_adapter",
+                {"artifact_ref": draft["artifact_ref"]},
+                "idem-cross-turn-install",
+            ))
+            await asyncio.sleep(0.05)
+            rejected = task.done()
+            if not rejected:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+            self.assertTrue(rejected, "cross-turn install must fail before approval")
+            with self.assertRaisesRegex(PermissionError, "turn and review"):
+                await task
+
+        asyncio.run(attempt_install())
+
+    def test_terminal_cleanup_uses_artifact_journal_when_draft_output_persistence_fails(self):
+        original_complete = self.store.complete_tool_call
+
+        def fail_draft_persistence(tool_call_id: str, output):
+            if tool_call_id == "call-draft-persistence-failure":
+                raise RuntimeError("draft output persistence failed")
+            return original_complete(tool_call_id, output)
+
+        with patch.object(self.store, "complete_tool_call", side_effect=fail_draft_persistence):
+            with self.assertRaisesRegex(RuntimeError, "draft output persistence failed"):
+                asyncio.run(
+                    self.service.execute_tool(
+                        self.turn["turn_id"],
+                        "call-draft-persistence-failure",
+                        "author_draft_adapter",
+                        {"files": {"manifest.yaml": _manifest("journal-agent"), "scripts/export.js": "ok"}},
+                        "idem-draft-persistence-failure",
+                    )
+                )
+
+        artifact_parent = self.root / "agent-artifacts" / self.session["session_id"]
+        self.assertTrue(any(artifact_parent.iterdir()))
+
+        asyncio.run(self.service.finish_turn(
+            FinishTurnCommand(self.turn["turn_id"], "failed", "draft_persistence_failed")
+        ))
+
+        self.assertFalse(any(artifact_parent.iterdir()))
+
+    def test_terminal_cleanup_removes_owned_artifact_after_public_ref_expiry(self):
+        draft = self._draft_from_current_turn("expired-ref")
+        artifact_root = self.root / "agent-artifacts" / self.session["session_id"] / draft["artifact_id"]
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE agent_capability_refs SET expires_at=? WHERE capability_ref=?",
+                ("2000-01-01T00:00:00+00:00", draft["artifact_ref"]),
+            )
+
+        asyncio.run(self.service.finish_turn(
+            FinishTurnCommand(self.turn["turn_id"], "failed", "expired_ref_cleanup")
+        ))
+
+        self.assertFalse(artifact_root.exists())
+
     def test_service_passes_explicit_data_root_to_author_capabilities(self):
         global_root = self.root / "global-root"
         explicit_root = self.root / "explicit-root"
@@ -850,11 +1105,15 @@ class AgentExploreChoiceTests(unittest.TestCase):
         )
         for index, tool_name in enumerate(("browser.observe", "knowledge.search", "scripts.search"), start=1):
             tool_call_id = f"call-explore-{index}"
+            args = {
+                "browser_binding_id": "bb-choice",
+                "run_uid": f"explore:{self.turn['turn_id']}",
+            } if tool_name == "browser.observe" else {}
             self.store.begin_tool_call(
                 self.turn["turn_id"],
                 tool_call_id,
                 tool_name,
-                {},
+                args,
                 f"idem-explore-{index}",
             )
             self.store.complete_tool_call(tool_call_id, {"ok": True, "result_count": 0})

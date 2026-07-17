@@ -53,6 +53,9 @@ GATEWAY_OWNED_WORKER_EVENT_TYPES = {
     "capability_match_summary",
     "evidence_chain",
     "ops_review",
+    "explore_binding_acquired",
+    "explore_binding_released",
+    "explore_binding_release_blocked",
 }
 PREPARED_CLEANUP_STATE = "terminal_cleanup"
 CLAIMABLE_PREPARED_STATES = {"awaiting_input", "awaiting_approval", "dispatching", "dispatched"}
@@ -987,16 +990,35 @@ class AgentService:
 
     def _discard_uninstalled_author_artifacts_for_turn(self, turn_id: str) -> None:
         turn = self.store.get_turn(turn_id)
+        review = self.store.get_explore_review_for_turn(turn_id)
+        if review is None or review["session_id"] != turn["session_id"]:
+            return
         author = self._author_capabilities()
-        refs: list[str] = []
+        refs = [
+            ref["capability_ref"]
+            for ref in self.store.list_capability_refs(turn["session_id"], kind="author_artifact")
+            if (ref.get("payload") or {}).get("turn_id") == turn_id
+            and (ref.get("payload") or {}).get("review_id") == review["review_id"]
+        ]
+        installed_refs: set[str] = set()
         for call in self.store.list_tool_calls_for_turn(turn_id):
             output = call.get("output") if isinstance(call.get("output"), dict) else {}
             ref = str(output.get("artifact_ref") or "")
-            if ref and call.get("tool_name") == "author.draft_adapter":
+            if ref and call.get("tool_name") == "author.draft_adapter" and ref not in refs:
                 refs.append(ref)
+            if call.get("tool_name") == "author.install_adapter" and call.get("status") == "completed":
+                input_ref = str((call.get("input") or {}).get("artifact_ref") or "")
+                if input_ref and output.get("artifact_ref") == input_ref:
+                    installed_refs.add(input_ref)
         for artifact_ref in dict.fromkeys(refs):
             try:
-                author.discard_artifact(turn["session_id"], artifact_ref)
+                author.discard_artifact(
+                    turn["session_id"],
+                    artifact_ref,
+                    turn_id=turn_id,
+                    review_id=review["review_id"],
+                    installed_artifact_refs=installed_refs,
+                )
             except (FileNotFoundError, KeyError, PermissionError, TimeoutError, ValueError):
                 continue
 
@@ -1372,15 +1394,29 @@ class AgentService:
                 limit=args.get("limit", 8),
             )
         if canonical == "author.draft_adapter":
-            return self._author_capabilities().draft_adapter(session_id, args.get("files") or {})
+            review = self._assert_author_tool_authorized(turn_id, session_id)
+            return self._author_capabilities().draft_adapter(
+                session_id,
+                args.get("files") or {},
+                turn_id=turn_id,
+                review_id=review["review_id"],
+            )
         if canonical == "author.validate_adapter":
-            return self._author_capabilities().validate_adapter(session_id, args.get("artifact_ref", ""))
+            review = self._assert_author_tool_authorized(turn_id, session_id)
+            return self._author_capabilities().validate_adapter(
+                session_id,
+                args.get("artifact_ref", ""),
+                turn_id=turn_id,
+                review_id=review["review_id"],
+            )
         if canonical == "author.install_adapter":
+            review = self._assert_author_tool_authorized(turn_id, session_id)
             return await self._install_adapter_with_approval(
                 session_id,
                 turn_id,
                 tool_call_id,
                 args.get("artifact_ref", ""),
+                review_id=review["review_id"],
                 install_mode=args.get("install_mode", "copy"),
             )
         if canonical.startswith("workspace."):
@@ -1520,6 +1556,11 @@ class AgentService:
         existing = self.store.get_explore_review_for_turn(turn_id)
         if existing is not None:
             return self._public_explore_review(existing)
+        choices = list(snapshot["allowed_choices"])
+        trust_mode = str(self.get_or_create_trust_profile(turn["session_id"]).get("mode") or "")
+        solidify_allowed = self.development_zone and trust_mode in {"developer_workspace", "trusted_project"}
+        if not solidify_allowed:
+            choices = [choice for choice in choices if choice != "solidify"]
         now = datetime.now(timezone.utc).isoformat()
         review = self.store.create_explore_review(
             {
@@ -1528,7 +1569,11 @@ class AgentService:
                 "turn_id": turn_id,
                 "tool_call_id": str(tool_call_id or ""),
                 "state": "exploring",
-                "findings": _public_explore_findings(findings),
+                "findings": {
+                    **_public_explore_findings(findings),
+                    "_allowed_choices": choices,
+                    "_recommendation": snapshot["recommendation"],
+                },
                 "created_at": now,
                 "updated_at": now,
             }
@@ -1540,19 +1585,18 @@ class AgentService:
             **{key: payload[key] for key in ("target_summary", "site_summary") if key in payload},
         })
         self._append_explore_event(turn_id, review["review_id"], "explore_findings", payload)
-        choices = list(snapshot["allowed_choices"])
         choice_payload = {
             "review_id": review["review_id"],
             "state": review["state"],
             "choices": choices,
-            "solidify_available": bool(self.development_zone and "solidify" in choices),
+            "solidify_available": bool(solidify_allowed and "solidify" in choices),
         }
         if snapshot["recommendation"] == "reuse":
             choice_payload["recommendation"] = "reuse"
         self._append_explore_event(turn_id, review["review_id"], "explore_choice_required", choice_payload)
         return payload
 
-    def _assert_author_tool_authorized(self, turn_id: str, session_id: str) -> None:
+    def _assert_author_tool_authorized(self, turn_id: str, session_id: str) -> dict:
         if not self.development_zone:
             raise PermissionError("adapter authoring is available only in the development zone")
         trust_mode = str(self.get_or_create_trust_profile(session_id).get("mode") or "")
@@ -1566,6 +1610,54 @@ class AgentService:
             or review.get("state") != "reviewing_adapter"
         ):
             raise PermissionError("adapter authoring requires a persisted solidify choice in reviewing_adapter state")
+        return review
+
+    def _assert_author_install_evidence(
+        self,
+        turn_id: str,
+        review_id: str,
+        artifact_ref: str,
+        install_tool_call_id: str,
+    ) -> None:
+        review = self.store.get_explore_review_for_turn(turn_id)
+        if review is None or review["review_id"] != review_id or review.get("choice") != "solidify":
+            raise PermissionError("adapter install requires the same persisted solidify review")
+        calls = sorted(self.store.list_tool_calls_for_turn(turn_id), key=lambda item: int(item.get("sequence") or 0))
+        install_call = next(
+            (call for call in calls if call.get("tool_call_id") == install_tool_call_id),
+            None,
+        )
+        safe_ref = str(artifact_ref or "")
+        if (
+            install_call is None
+            or install_call.get("tool_name") != "author.install_adapter"
+            or str((install_call.get("input") or {}).get("artifact_ref") or "") != safe_ref
+        ):
+            raise PermissionError("adapter install requires a persisted current install call")
+        install_sequence = int(install_call.get("sequence") or 0)
+        draft_sequences = [
+            int(call.get("sequence") or 0)
+            for call in calls
+            if call.get("tool_name") == "author.draft_adapter"
+            and call.get("status") == "completed"
+            and str((call.get("output") or {}).get("artifact_ref") or "") == safe_ref
+            and int(call.get("sequence") or 0) < install_sequence
+        ]
+        validated = any(
+            call.get("tool_name") == "author.validate_adapter"
+            and call.get("status") == "completed"
+            and str((call.get("input") or {}).get("artifact_ref") or "") == safe_ref
+            and (call.get("output") or {}).get("valid") is True
+            and any(
+                draft_sequence < int(call.get("sequence") or 0) < install_sequence
+                for draft_sequence in draft_sequences
+            )
+            for call in calls
+        )
+        if not draft_sequences or not validated:
+            raise PermissionError(
+                "adapter install requires completed author draft and validate evidence for the same artifact"
+            )
 
     def choose_explore_review(self, turn_id: str, session_id: str, review_id: str, choice: str) -> dict:
         safe_choice = str(choice or "").strip()
@@ -1576,7 +1668,8 @@ class AgentService:
             raise PermissionError("explore review ownership mismatch")
         if existing is not None and existing["review_id"] == review_id and existing.get("choice") == safe_choice:
             return self._public_explore_review(existing)
-        if not self.onboarding.choice_allowed(turn_id, safe_choice):
+        frozen_choices = existing.get("findings", {}).get("_allowed_choices")
+        if not isinstance(frozen_choices, list) or safe_choice not in frozen_choices:
             raise PermissionError("explore choice is not available for current onboarding evidence")
         if safe_choice == "solidify" and not self.development_zone:
             raise PermissionError("adapter solidification is available only in the development zone")
@@ -1736,10 +1829,18 @@ class AgentService:
         turn_id: str,
         tool_call_id: str,
         artifact_ref: str,
+        review_id: str,
         install_mode: str = "copy",
     ) -> dict:
         author = self._author_capabilities()
-        descriptor = author.prepare_adapter_install_descriptor(session_id, artifact_ref, install_mode=install_mode)
+        descriptor = author.prepare_adapter_install_descriptor(
+            session_id,
+            artifact_ref,
+            turn_id=turn_id,
+            review_id=review_id,
+            install_mode=install_mode,
+        )
+        self._assert_author_install_evidence(turn_id, review_id, artifact_ref, tool_call_id)
         invocation = self._adapter_install_invocation(
             session_id=session_id,
             turn_id=turn_id,
@@ -1794,8 +1895,16 @@ class AgentService:
         if consumed["state"] != "consumed" or decided.get("state") not in {"approved", "consumed"}:
             raise RuntimeError("approval_not_usable")
         self._raise_if_turn_terminal_before_adapter_install(turn_id)
-        self._assert_author_tool_authorized(turn_id, session_id)
-        result = author.install_validated_adapter(session_id, descriptor)
+        current_review = self._assert_author_tool_authorized(turn_id, session_id)
+        if current_review["review_id"] != review_id:
+            raise PermissionError("adapter install review changed while approval was pending")
+        self._assert_author_install_evidence(turn_id, review_id, artifact_ref, tool_call_id)
+        result = author.install_validated_adapter(
+            session_id,
+            descriptor,
+            turn_id=turn_id,
+            review_id=review_id,
+        )
         try:
             self.store.transition_turn(
                 turn_id,
