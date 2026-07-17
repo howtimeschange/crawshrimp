@@ -114,6 +114,32 @@ class OpsReview(BaseModel):
     reusable_workflow_candidates: list[str] = Field(default_factory=list)
 
 
+class CapabilityNode(BaseModel):
+    capability_id: str
+    source: str
+    adapter_id: str = ""
+    task_id: str = ""
+    title: str
+    platform: str = ""
+    platform_aliases: list[str] = Field(default_factory=list)
+    domains: list[str] = Field(default_factory=list)
+    object_types: list[str] = Field(default_factory=list)
+    actions: list[str] = Field(default_factory=list)
+    input_schema: dict[str, Any] = Field(default_factory=dict)
+    output_schema: dict[str, Any] = Field(default_factory=dict)
+    browser_required: bool = False
+    risk_profile: dict[str, Any] = Field(default_factory=dict)
+    prerequisites: list[str] = Field(default_factory=list)
+    evidence_examples: list[str] = Field(default_factory=list)
+    profile_hash: str
+    node_hash: str
+    execution_fingerprint: str = ""
+    available: bool = True
+    availability_reason: str = ""
+    reliability_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    updated_at: str = ""
+
+
 class Risk(BaseModel):
     effect_level: str
     egress_level: str

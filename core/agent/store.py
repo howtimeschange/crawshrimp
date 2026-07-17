@@ -381,6 +381,35 @@ class AgentStore:
                     expires_at TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS agent_capabilities (
+                    capability_id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    adapter_id TEXT NOT NULL DEFAULT '',
+                    task_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    platform TEXT NOT NULL DEFAULT '',
+                    platform_aliases_json TEXT NOT NULL DEFAULT '[]',
+                    domains_json TEXT NOT NULL DEFAULT '[]',
+                    object_types_json TEXT NOT NULL DEFAULT '[]',
+                    actions_json TEXT NOT NULL DEFAULT '[]',
+                    input_schema_json TEXT NOT NULL DEFAULT '{}',
+                    output_schema_json TEXT NOT NULL DEFAULT '{}',
+                    browser_required INTEGER NOT NULL DEFAULT 0,
+                    risk_json TEXT NOT NULL DEFAULT '{}',
+                    prerequisites_json TEXT NOT NULL DEFAULT '[]',
+                    evidence_examples_json TEXT NOT NULL DEFAULT '[]',
+                    profile_hash TEXT NOT NULL,
+                    node_hash TEXT NOT NULL DEFAULT '',
+                    execution_fingerprint TEXT NOT NULL DEFAULT '',
+                    available INTEGER NOT NULL DEFAULT 1,
+                    availability_reason TEXT NOT NULL DEFAULT '',
+                    reliability_score REAL NOT NULL DEFAULT 0.5,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_capabilities_source
+                    ON agent_capabilities(source, capability_id);
+
                 CREATE TABLE IF NOT EXISTS agent_worker_tokens (
                     token_digest TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
@@ -557,6 +586,11 @@ class AgentStore:
             self._ensure_column(conn, "agent_prepared_intents", "input_schema_json", "TEXT NOT NULL DEFAULT '[]'")
             self._ensure_column(conn, "agent_prepared_intents", "input_schema_hash", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "agent_prepared_intents", "permitted_attachment_ids_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "agent_capabilities", "platform_aliases_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "agent_capabilities", "node_hash", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_capabilities", "execution_fingerprint", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "agent_capabilities", "available", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(conn, "agent_capabilities", "availability_reason", "TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tool_calls_idempotency
@@ -1852,6 +1886,150 @@ class AgentStore:
                 """
             ).fetchall()
         return [self._turn_from_row(row) for row in rows]
+
+    def replace_capability_catalog(self, nodes: list[dict]) -> list[dict]:
+        now = _now_iso()
+        prepared: list[dict] = []
+        seen: set[str] = set()
+        for raw_node in nodes or []:
+            node = raw_node.model_dump(mode="json") if hasattr(raw_node, "model_dump") else dict(raw_node)
+            capability_id = str(node.get("capability_id") or "").strip()
+            if not capability_id:
+                raise ValueError("capability_id is required")
+            if capability_id in seen:
+                raise ValueError(f"duplicate capability_id: {capability_id}")
+            seen.add(capability_id)
+            node["capability_id"] = capability_id
+            node["updated_at"] = now
+            prepared.append(node)
+
+        with self.transaction(immediate=True) as conn:
+            conn.execute(
+                "CREATE TEMP TABLE capability_refresh_ids(capability_id TEXT PRIMARY KEY)"
+            )
+            conn.executemany(
+                "INSERT INTO capability_refresh_ids(capability_id) VALUES(?)",
+                [(node["capability_id"],) for node in prepared],
+            )
+            conn.executemany(
+                """
+                INSERT INTO agent_capabilities(
+                    capability_id, source, adapter_id, task_id, title, platform,
+                    platform_aliases_json, domains_json, object_types_json, actions_json,
+                    input_schema_json, output_schema_json, browser_required,
+                    risk_json, prerequisites_json, evidence_examples_json,
+                    profile_hash, node_hash, execution_fingerprint,
+                    available, availability_reason, reliability_score, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(capability_id) DO UPDATE SET
+                    source=excluded.source,
+                    adapter_id=excluded.adapter_id,
+                    task_id=excluded.task_id,
+                    title=excluded.title,
+                    platform=excluded.platform,
+                    platform_aliases_json=excluded.platform_aliases_json,
+                    domains_json=excluded.domains_json,
+                    object_types_json=excluded.object_types_json,
+                    actions_json=excluded.actions_json,
+                    input_schema_json=excluded.input_schema_json,
+                    output_schema_json=excluded.output_schema_json,
+                    browser_required=excluded.browser_required,
+                    risk_json=excluded.risk_json,
+                    prerequisites_json=excluded.prerequisites_json,
+                    evidence_examples_json=excluded.evidence_examples_json,
+                    profile_hash=excluded.profile_hash,
+                    node_hash=excluded.node_hash,
+                    execution_fingerprint=excluded.execution_fingerprint,
+                    available=excluded.available,
+                    availability_reason=excluded.availability_reason,
+                    reliability_score=CASE
+                        WHEN agent_capabilities.profile_hash=excluded.profile_hash
+                        THEN agent_capabilities.reliability_score
+                        ELSE excluded.reliability_score
+                    END,
+                    updated_at=CASE
+                        WHEN agent_capabilities.profile_hash=excluded.profile_hash
+                         AND agent_capabilities.node_hash=excluded.node_hash
+                        THEN agent_capabilities.updated_at
+                        ELSE excluded.updated_at
+                    END
+                """,
+                [
+                    (
+                        node["capability_id"],
+                        str(node.get("source") or ""),
+                        str(node.get("adapter_id") or ""),
+                        str(node.get("task_id") or ""),
+                        str(node.get("title") or node["capability_id"]),
+                        str(node.get("platform") or ""),
+                        json.dumps(node.get("platform_aliases") or [], ensure_ascii=False, sort_keys=True),
+                        json.dumps(node.get("domains") or [], ensure_ascii=False, sort_keys=True),
+                        json.dumps(node.get("object_types") or [], ensure_ascii=False, sort_keys=True),
+                        json.dumps(node.get("actions") or [], ensure_ascii=False, sort_keys=True),
+                        json.dumps(node.get("input_schema") or {}, ensure_ascii=False, sort_keys=True),
+                        json.dumps(node.get("output_schema") or {}, ensure_ascii=False, sort_keys=True),
+                        int(bool(node.get("browser_required"))),
+                        json.dumps(node.get("risk_profile") or {}, ensure_ascii=False, sort_keys=True),
+                        json.dumps(node.get("prerequisites") or [], ensure_ascii=False, sort_keys=True),
+                        json.dumps(node.get("evidence_examples") or [], ensure_ascii=False, sort_keys=True),
+                        str(node.get("profile_hash") or ""),
+                        str(node.get("node_hash") or ""),
+                        str(node.get("execution_fingerprint") or ""),
+                        int(bool(node.get("available", True))),
+                        str(node.get("availability_reason") or ""),
+                        float(node.get("reliability_score") if node.get("reliability_score") is not None else 0.5),
+                        now,
+                    )
+                    for node in prepared
+                ],
+            )
+            conn.execute(
+                """
+                DELETE FROM agent_capabilities
+                WHERE capability_id NOT IN (
+                    SELECT capability_id FROM capability_refresh_ids
+                )
+                """
+            )
+        return self.list_capabilities(limit=max(1, len(prepared))) if prepared else []
+
+    def list_capabilities(self, source: str = "", limit: int = 500) -> list[dict]:
+        bounded_limit = max(1, min(int(limit or 500), 5000))
+        source_filter = str(source or "").strip()
+        sql = "SELECT * FROM agent_capabilities"
+        params: list[object] = []
+        if source_filter:
+            sql += " WHERE source=?"
+            params.append(source_filter)
+        sql += " ORDER BY capability_id ASC LIMIT ?"
+        params.append(bounded_limit)
+        with self._connect() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        return [self._capability_from_row(row) for row in rows]
+
+    def get_capability(self, capability_id: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_capabilities WHERE capability_id=?",
+                (str(capability_id or ""),),
+            ).fetchone()
+        return self._capability_from_row(row) if row is not None else None
+
+    def update_capability_reliability(self, capability_id: str, reliability_score: float) -> dict:
+        score = float(reliability_score)
+        if not 0.0 <= score <= 1.0:
+            raise ValueError("reliability_score must be between 0 and 1")
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE agent_capabilities SET reliability_score=? WHERE capability_id=?",
+                (score, str(capability_id or "")),
+            )
+        if cursor.rowcount == 0:
+            raise KeyError(capability_id)
+        row = self.get_capability(capability_id)
+        if row is None:
+            raise KeyError(capability_id)
+        return row
 
     def save_capability_token(
         self,
@@ -3327,6 +3505,33 @@ class AgentStore:
         finally:
             if owned:
                 conn.close()
+
+    def _capability_from_row(self, row: sqlite3.Row) -> dict:
+        return {
+            "capability_id": row["capability_id"],
+            "source": row["source"],
+            "adapter_id": row["adapter_id"],
+            "task_id": row["task_id"],
+            "title": row["title"],
+            "platform": row["platform"],
+            "platform_aliases": _json_list(row["platform_aliases_json"]),
+            "domains": _json_list(row["domains_json"]),
+            "object_types": _json_list(row["object_types_json"]),
+            "actions": _json_list(row["actions_json"]),
+            "input_schema": _json_loads(row["input_schema_json"]),
+            "output_schema": _json_loads(row["output_schema_json"]),
+            "browser_required": bool(row["browser_required"]),
+            "risk_profile": _json_loads(row["risk_json"]),
+            "prerequisites": _json_list(row["prerequisites_json"]),
+            "evidence_examples": _json_list(row["evidence_examples_json"]),
+            "profile_hash": row["profile_hash"],
+            "node_hash": row["node_hash"],
+            "execution_fingerprint": row["execution_fingerprint"],
+            "available": bool(row["available"]),
+            "availability_reason": row["availability_reason"],
+            "reliability_score": float(row["reliability_score"]),
+            "updated_at": row["updated_at"],
+        }
 
     def _trust_profile_from_row(self, row: sqlite3.Row) -> dict:
         return {
