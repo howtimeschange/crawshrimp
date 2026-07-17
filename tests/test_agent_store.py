@@ -47,6 +47,43 @@ class AgentStoreTests(unittest.TestCase):
         self.assertEqual([e["sequence"] for e in reopened.list_events(first["turn_id"], 1)], [2, 3])
         self.assertEqual([e["sequence"] for e in reopened.list_events(second["turn_id"], 0)], [1])
 
+    def test_append_event_once_replays_the_same_lifecycle_event(self):
+        store = AgentStore(self.db_path)
+        self.addCleanup(store.close)
+        session = store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        turn = store.create_turn(session["session_id"], "这个页面以后要能自动导出", "auto", session["model_ref"])
+
+        first = store.append_event_once(
+            turn["turn_id"],
+            "goal_identified",
+            {"goal_id": f"goal:{turn['turn_id']}", "domain": "onboarding"},
+            f"goal:{turn['turn_id']}",
+        )
+        second = store.append_event_once(
+            turn["turn_id"],
+            "goal_identified",
+            {"goal_id": f"goal:{turn['turn_id']}", "domain": "onboarding"},
+            f"goal:{turn['turn_id']}",
+        )
+
+        self.assertEqual(first["event_id"], second["event_id"])
+        matching = [event for event in store.list_events(turn["turn_id"]) if event["type"] == "goal_identified"]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(store.get_latest_event(turn["turn_id"], "goal_identified")["event_id"], first["event_id"])
+
+    def test_list_tool_calls_for_turn_is_sequence_ordered(self):
+        store = AgentStore(self.db_path)
+        self.addCleanup(store.close)
+        session = store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        turn = store.create_turn(session["session_id"], "inspect", "auto", session["model_ref"])
+        store.begin_tool_call(turn["turn_id"], "call-b", "knowledge.search", {"query": "B"}, "idem-b")
+        store.begin_tool_call(turn["turn_id"], "call-a", "browser.observe", {"run_uid": "run-a"}, "idem-a")
+
+        rows = store.list_tool_calls_for_turn(turn["turn_id"])
+
+        self.assertEqual([row["tool_call_id"] for row in rows], ["call-b", "call-a"])
+        self.assertEqual([row["sequence"] for row in rows], [1, 2])
+
     def test_state_conflict_does_not_write_checkpoint_or_event(self):
         store = AgentStore(self.db_path)
         session = store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))

@@ -1008,6 +1008,39 @@ class AgentStore:
             if owned:
                 conn.close()
 
+    def append_event_once(self, turn_id: str, event_type: str, payload: dict, idempotency_key: str) -> dict:
+        key = str(idempotency_key or "").strip()
+        if not key:
+            raise ValueError("event idempotency_key is required")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM agent_events WHERE idempotency_key=?",
+                (key,),
+            ).fetchone()
+            if existing is not None:
+                if existing["turn_id"] != turn_id or existing["event_type"] != event_type:
+                    raise AgentIdempotencyConflict("event idempotency key belongs to another lifecycle event")
+                return self._event_from_row(existing)
+            turn_exists = conn.execute("SELECT 1 FROM agent_turns WHERE turn_id=?", (turn_id,)).fetchone()
+            if turn_exists is None:
+                raise KeyError(turn_id)
+            sequence = conn.execute(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM agent_events WHERE turn_id=?",
+                (turn_id,),
+            ).fetchone()[0]
+            event_id = f"event-{uuid4().hex}"
+            created_at = _now_iso()
+            conn.execute(
+                """
+                INSERT INTO agent_events(event_id, turn_id, sequence, event_type, payload_json, idempotency_key, created_at)
+                VALUES(?,?,?,?,?,?,?)
+                """,
+                (event_id, turn_id, sequence, event_type, json.dumps(payload or {}, ensure_ascii=False), key, created_at),
+            )
+            row = conn.execute("SELECT * FROM agent_events WHERE event_id=?", (event_id,)).fetchone()
+        return self._event_from_row(row)
+
     def transition_turn(self, turn_id: str, expected: set[str], target: str, checkpoint: dict, revoke_worker_tokens: bool = False) -> dict:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1226,6 +1259,19 @@ class AgentStore:
                 (turn_id, int(after_sequence or 0)),
             ).fetchall()
         return [self._event_from_row(row) for row in rows]
+
+    def get_latest_event(self, turn_id: str, event_type: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM agent_events
+                WHERE turn_id=? AND event_type=?
+                ORDER BY sequence DESC
+                LIMIT 1
+                """,
+                (turn_id, event_type),
+            ).fetchone()
+        return self._event_from_row(row) if row is not None else None
 
     def upsert_trust_profile(self, session_id: str, profile: dict) -> dict:
         now = _now_iso()
@@ -2253,6 +2299,14 @@ class AgentStore:
         if row is None:
             raise KeyError(tool_call_id)
         return self._tool_call_from_row(row)
+
+    def list_tool_calls_for_turn(self, turn_id: str) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM agent_tool_calls WHERE turn_id=? ORDER BY sequence ASC",
+                (turn_id,),
+            ).fetchall()
+        return [self._tool_call_from_row(row) for row in rows]
 
     def upsert_agent_provider_config(self, provider_id: str, config: dict) -> dict:
         now = _now_iso()

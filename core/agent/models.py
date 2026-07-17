@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -39,6 +39,79 @@ class PermissionRequest(BaseModel):
     destructive: bool = False
     decision: PermissionDecision = "pending"
     scope: str = "once"
+
+
+class OpsGoal(BaseModel):
+    goal_id: str
+    session_id: str
+    turn_id: str
+    user_text: str
+    domain: Literal["onboarding", "workspace", "general"]
+    target_platforms: list[str] = Field(default_factory=list)
+    target_objects: list[str] = Field(default_factory=list)
+    desired_outcome: str
+    success_criteria: list[str] = Field(default_factory=list)
+
+
+class OpsPlanStep(BaseModel):
+    step_id: str
+    label: str
+    canonical_tool: str = ""
+    status: Literal["planned", "running", "completed", "blocked", "failed", "skipped", "awaiting_approval"] = "planned"
+    evidence_requirements: list[str] = Field(default_factory=list)
+
+
+class OpsPlan(BaseModel):
+    plan_id: str
+    goal_id: str
+    status: Literal["draft", "awaiting_input", "awaiting_approval", "running", "completed", "blocked", "failed"] = "draft"
+    steps: list[OpsPlanStep] = Field(default_factory=list)
+    required_inputs: list[str] = Field(default_factory=list)
+    approval_points: list[str] = Field(default_factory=list)
+    expected_outputs: list[str] = Field(default_factory=list)
+    fallback_paths: list[str] = Field(default_factory=list)
+
+
+class AgentPublicTraceItem(BaseModel):
+    item_id: str
+    label: str
+    purpose: str
+    source: Literal["planner", "skill", "capability_graph", "gateway_event", "tool_call", "review"]
+    status: Literal["planned", "running", "completed", "blocked", "failed", "skipped", "awaiting_approval"]
+    canonical_tool: str = ""
+    safe_args_summary: dict[str, Any] = Field(default_factory=dict)
+    evidence_refs: list[str] = Field(default_factory=list)
+    output_refs: list[str] = Field(default_factory=list)
+    review_refs: list[str] = Field(default_factory=list)
+    approval_id: str = ""
+    risk_summary: str = ""
+
+
+class AgentPublicTrace(BaseModel):
+    trace_id: str
+    session_id: str
+    turn_id: str
+    goal_id: str
+    kind: Literal["reasoning_summary", "toolchain_trace", "capability_match_summary", "evidence_chain"]
+    title: str
+    summary: str
+    items: list[AgentPublicTraceItem] = Field(default_factory=list)
+
+
+class OpsReview(BaseModel):
+    review_id: str
+    goal_id: str
+    plan_id: str
+    outcome: Literal["completed", "blocked", "failed", "cancelled", "interrupted", "one_off_completed", "solidified"]
+    evidence_refs: list[str] = Field(default_factory=list)
+    output_refs: list[str] = Field(default_factory=list)
+    findings: list[str] = Field(default_factory=list)
+    decisions: list[str] = Field(default_factory=list)
+    persona_notes: list[str] = Field(default_factory=list)
+    skill_trace: list[dict[str, str]] = Field(default_factory=list)
+    memory_writes: list[dict[str, Any]] = Field(default_factory=list)
+    next_actions: list[str] = Field(default_factory=list)
+    reusable_workflow_candidates: list[str] = Field(default_factory=list)
 
 
 class Risk(BaseModel):
