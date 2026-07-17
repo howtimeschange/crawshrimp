@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+
+REQUIRED_TOOL_ORDER = ("browser.observe", "knowledge.search", "scripts.search")
+TERMINAL_REVIEW_STATES = {"one_off_completed", "installed"}
+
+
+class OnboardingCoordinator:
+    def __init__(self, store):
+        self.store = store
+
+    def snapshot(self, turn_id: str) -> dict:
+        events = self.store.list_events(turn_id)
+        tool_calls = self.store.list_tool_calls_for_turn(turn_id)
+        review = self.store.get_explore_review_for_turn(turn_id)
+        binding = self._active_explore_binding(events)
+        ordered_tools, tool_missing = self._ordered_tools(tool_calls)
+        match_event = self._latest_event(events, "capability_match_summary")
+        match = dict((match_event or {}).get("payload") or {})
+        fit = str(match.get("fit") or "")
+
+        missing_steps: list[str] = []
+        if binding is None:
+            missing_steps.append("explore_binding")
+        missing_steps.extend(tool_missing)
+        if match_event is None:
+            missing_steps.append("capability_match_summary")
+
+        ready_for_review = not missing_steps
+        recommendation = "reuse" if fit == "fully_satisfies" else ("author_or_one_off" if ready_for_review else "")
+        allowed_choices = ["one_off", "solidify"] if ready_for_review and fit != "fully_satisfies" else []
+        review_state = str((review or {}).get("state") or "")
+        choice = str((review or {}).get("choice") or "")
+        if review_state in TERMINAL_REVIEW_STATES or choice:
+            allowed_choices = []
+
+        return {
+            "turn_id": turn_id,
+            "evidence": {
+                "explore_binding": binding,
+                "tools": ordered_tools,
+                "capability_match_summary": match if match_event else None,
+                "review": review,
+            },
+            "missing_steps": missing_steps,
+            "ready_for_review": ready_for_review,
+            "fit": fit,
+            "recommendation": recommendation,
+            "allowed_choices": allowed_choices,
+            "review_state": review_state,
+            "choice": choice,
+        }
+
+    def choice_allowed(self, turn_id: str, choice: str) -> bool:
+        snapshot = self.snapshot(turn_id)
+        return str(choice or "") in set(snapshot.get("allowed_choices") or [])
+
+    @staticmethod
+    def _latest_event(events: list[dict], event_type: str) -> dict | None:
+        for event in reversed(events):
+            if event.get("type") == event_type:
+                return event
+        return None
+
+    def _active_explore_binding(self, events: list[dict]) -> dict | None:
+        acquired = self._latest_event(events, "explore_binding_acquired")
+        if acquired is None:
+            return None
+        binding_id = str((acquired.get("payload") or {}).get("browser_binding_id") or "")
+        for event in events:
+            if event.get("type") not in {"explore_binding_released", "explore_binding_release_blocked"}:
+                continue
+            payload = event.get("payload") or {}
+            if str(payload.get("browser_binding_id") or "") == binding_id:
+                return None
+        return dict(acquired.get("payload") or {})
+
+    @staticmethod
+    def _ordered_tools(tool_calls: list[dict]) -> tuple[list[dict], list[str]]:
+        completed = [
+            call for call in tool_calls
+            if str(call.get("status") or "") == "completed"
+            and str(call.get("tool_name") or "") in REQUIRED_TOOL_ORDER
+        ]
+        position = 0
+        evidence: list[dict] = []
+        for call in completed:
+            name = str(call.get("tool_name") or "")
+            if name == REQUIRED_TOOL_ORDER[position]:
+                evidence.append({
+                    "tool_call_id": str(call.get("tool_call_id") or ""),
+                    "tool_name": name,
+                    "sequence": int(call.get("sequence") or 0),
+                })
+                position += 1
+                if position == len(REQUIRED_TOOL_ORDER):
+                    break
+        return evidence, list(REQUIRED_TOOL_ORDER[position:])

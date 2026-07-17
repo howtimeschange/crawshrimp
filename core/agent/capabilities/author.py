@@ -138,6 +138,24 @@ class AuthorCapabilities:
             raise AgentInstallPolicyError(str(exc)) from exc
         return {"adapter_id": manifest.id, "version": manifest.version, "content_hash": report.content_hash}
 
+    def discard_artifact(self, session_id: str, artifact_ref: str) -> bool:
+        ref = self.store.resolve_capability_ref(str(artifact_ref or ""), session_id, kind="author_artifact")
+        artifact_id = str((ref.get("payload") or {}).get("artifact_id") or "")
+        root = self._artifact_root(session_id, artifact_id)
+        if root.is_symlink():
+            raise PermissionError("author artifact root cannot be a symlink")
+        if not root.exists():
+            return False
+        report = validate_adapter_dir(root)
+        adapter_id = ""
+        if report.valid:
+            manifest = adapter_loader._load_manifest(root)
+            adapter_id = str(getattr(manifest, "id", "") or "") if manifest is not None else ""
+        if adapter_id and (self.data_root / "adapters" / adapter_id).exists():
+            return False
+        shutil.rmtree(root)
+        return True
+
     def _artifact_root(self, session_id: str, artifact_id: str) -> Path:
         root = (self.data_root / "agent-artifacts" / str(session_id) / str(artifact_id)).resolve()
         expected_parent = (self.data_root / "agent-artifacts" / str(session_id)).resolve()

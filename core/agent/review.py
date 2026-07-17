@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from core.agent.models import OpsReview
+from core.agent.onboarding import OnboardingCoordinator
 from core.agent.soul_policy import evaluate_completion
 
 
@@ -29,7 +30,10 @@ def build_ops_review(store, turn_id: str, terminal_status: str) -> OpsReview:
     plan_event = store.get_latest_event(turn_id, "plan_created")
     goal = dict((goal_event or {}).get("payload") or {})
     plan = dict((plan_event or {}).get("payload") or {})
-    policy = evaluate_completion(goal, events, tool_calls)
+    onboarding_snapshot = None
+    if str(goal.get("domain") or "") == "onboarding":
+        onboarding_snapshot = OnboardingCoordinator(store).snapshot(turn_id)
+    policy = evaluate_completion(goal, events, tool_calls, onboarding_snapshot)
     explore = store.get_explore_review_for_turn(turn_id)
     outcome = "failed" if str(terminal_status or "") == "expired" else str(terminal_status or "failed")
     if outcome == "completed" and explore and explore.get("state") == "one_off_completed":

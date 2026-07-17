@@ -1,6 +1,17 @@
 import unittest
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
+from core import data_sink
+from core.agent.models import ModelRef
+from core.agent.service import AgentService
+from core.agent.store import AgentStore
 from core.agent.tool_harness import harness_for_tool, public_tool_definitions
+from core.agent.trust import default_trust_profile
+from core.browser_workspace.models import ManagedRuntimeIdentity
+from core.browser_workspace.service import BrowserRuntimeService
+from core.browser_workspace.store import BrowserBindingStore
 
 
 class AgentOnboardingPipelineTests(unittest.TestCase):
@@ -22,6 +33,154 @@ class AgentOnboardingPipelineTests(unittest.TestCase):
         self.assertIn("run_uid", properties)
         self.assertNotIn("current_tab_id", properties)
         self.assertNotIn("focused_binding_id", properties)
+
+
+class AgentOnboardingCoordinatorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.profile = self.root / "chrome-profile"
+        self.profile.mkdir()
+        self.profile.chmod(0o700)
+        self.runtime_patcher = patch("core.runtime_paths.data_root", return_value=self.root)
+        self.runtime_patcher.start()
+        self.addCleanup(self.runtime_patcher.stop)
+        data_sink.init_db()
+        self.browser_workspace = BrowserRuntimeService(BrowserBindingStore(), process_verifier=lambda _identity: None)
+        self.browser_workspace.ensure_runtime(ManagedRuntimeIdentity(
+            runtime_id="managed-chrome-9222",
+            profile_id="default",
+            runtime_generation="g1",
+            pid=4321,
+            profile_path=str(self.profile),
+            port=9222,
+            cdp_base_url="http://127.0.0.1:9222",
+            browser_ws_url="ws://127.0.0.1:9222/devtools/browser/browser-1",
+            managed=True,
+        ))
+        self.store = AgentStore(self.root / "agent-runtime.db")
+        self.addCleanup(self.store.close)
+        self.service = AgentService(
+            self.store,
+            data_root=self.root,
+            development_zone=True,
+            browser_workspace=self.browser_workspace,
+        )
+        self.addCleanup(self.service.close)
+        self.session = self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        self.store.upsert_trust_profile(self.session["session_id"], default_trust_profile("developer_workspace", self.root))
+        self.turn = self.service.create_turn(
+            self.session["session_id"],
+            "这个页面以后要能自动导出",
+            "auto",
+            self.session["model_ref"],
+        )
+
+    def _complete_tool(self, tool_name: str, index: int, output: dict | None = None):
+        tool_call_id = f"call-{index}-{tool_name.replace('.', '-')}"
+        self.store.begin_tool_call(
+            self.turn["turn_id"],
+            tool_call_id,
+            tool_name,
+            {},
+            f"idem-{index}-{tool_name}",
+        )
+        self.store.complete_tool_call(tool_call_id, output or {"ok": True})
+        self.service.record_onboarding_progress(self.turn["turn_id"])
+
+    def _complete_ordered_chain(self):
+        self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
+        self._complete_tool("browser.observe", 1)
+        self._complete_tool("knowledge.search", 2)
+        self._complete_tool("scripts.search", 3, {"result_count": 0})
+
+    def test_observe_alone_does_not_start_explore_review(self):
+        self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
+        self._complete_tool("browser.observe", 1)
+
+        snapshot = self.service.onboarding_snapshot(self.turn["turn_id"])
+
+        self.assertFalse(snapshot["ready_for_review"])
+        self.assertIn("knowledge.search", snapshot["missing_steps"])
+        self.assertIsNone(self.store.get_explore_review_for_turn(self.turn["turn_id"]))
+
+    def test_full_ordered_chain_without_gateway_match_does_not_start_review(self):
+        self._complete_ordered_chain()
+
+        snapshot = self.service.onboarding_snapshot(self.turn["turn_id"])
+
+        self.assertFalse(snapshot["ready_for_review"])
+        self.assertIn("capability_match_summary", snapshot["missing_steps"])
+        self.assertIsNone(self.store.get_explore_review_for_turn(self.turn["turn_id"]))
+
+    def test_no_match_starts_review_after_ordered_evidence_and_gateway_match(self):
+        self._complete_ordered_chain()
+        self.store.append_event_once(
+            self.turn["turn_id"],
+            "capability_match_summary",
+            {"fit": "no_match", "matches": [], "summary": "没有匹配能力"},
+            "capability-match:test-no-match",
+        )
+
+        snapshot = self.service.record_onboarding_progress(self.turn["turn_id"])
+        review = self.store.get_explore_review_for_turn(self.turn["turn_id"])
+
+        self.assertTrue(snapshot["ready_for_review"])
+        self.assertIsNotNone(review)
+        self.assertEqual(snapshot["allowed_choices"], ["one_off", "solidify"])
+
+    def test_full_match_recommends_reuse_and_rejects_author_choices(self):
+        self._complete_ordered_chain()
+        self.store.append_event_once(
+            self.turn["turn_id"],
+            "capability_match_summary",
+            {
+                "fit": "fully_satisfies",
+                "matches": [{"capability_id": "cap-existing", "label": "可复用脚本"}],
+                "summary": "已有能力可复用",
+            },
+            "capability-match:test-full",
+        )
+
+        snapshot = self.service.record_onboarding_progress(self.turn["turn_id"])
+        review = self.store.get_explore_review_for_turn(self.turn["turn_id"])
+
+        self.assertEqual(snapshot["recommendation"], "reuse")
+        self.assertEqual(snapshot["allowed_choices"], [])
+        self.assertIsNotNone(review)
+        with self.assertRaises(PermissionError):
+            self.service.choose_explore_review(
+                self.turn["turn_id"],
+                self.session["session_id"],
+                review["review_id"],
+                "solidify",
+            )
+
+    def test_duplicate_one_off_choice_is_idempotent(self):
+        self._complete_ordered_chain()
+        self.store.append_event_once(
+            self.turn["turn_id"],
+            "capability_match_summary",
+            {"fit": "no_match", "matches": []},
+            "capability-match:test-idem",
+        )
+        self.service.record_onboarding_progress(self.turn["turn_id"])
+        review = self.store.get_explore_review_for_turn(self.turn["turn_id"])
+
+        first = self.service.choose_explore_review(
+            self.turn["turn_id"], self.session["session_id"], review["review_id"], "one_off",
+        )
+        second = self.service.choose_explore_review(
+            self.turn["turn_id"], self.session["session_id"], review["review_id"], "one_off",
+        )
+
+        self.assertEqual(second, first)
+        completed_events = [
+            event for event in self.store.list_events(self.turn["turn_id"])
+            if event["type"] == "explore_one_off_completed"
+        ]
+        self.assertEqual(len(completed_events), 1)
 
 
 if __name__ == "__main__":

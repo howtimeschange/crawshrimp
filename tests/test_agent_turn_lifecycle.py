@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from core.agent.capabilities.author import AuthorCapabilities
 from core.agent.models import AgentStateConflict, ModelRef
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
@@ -52,6 +53,20 @@ class AgentTurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
             ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"),
         )
         self.sequence = 0
+
+    def _manifest(self, adapter_id: str) -> str:
+        return "\n".join([
+            f"id: {adapter_id}",
+            "name: Terminal Cleanup",
+            "version: 1.0.0",
+            "entry_url: https://example.com/app",
+            "tasks:",
+            "  - id: export",
+            "    name: Export",
+            "    script: scripts/export.js",
+            "    trigger:",
+            "      type: manual",
+        ])
 
     def _create_turn(self, *, with_attachment: bool = False) -> tuple[dict, dict | None]:
         self.sequence += 1
@@ -281,6 +296,30 @@ class AgentTurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await waiter
         with self.assertRaisesRegex(PermissionError, "revoked"):
             self.store.validate_worker_token(worker_token, turn["turn_id"])
+
+    async def test_terminal_cleanup_discards_uninstalled_author_artifacts(self):
+        turn, _ = self._create_turn()
+        author = AuthorCapabilities(self.store, self.root)
+        draft = author.draft_adapter(
+            turn["session_id"],
+            {
+                "manifest.yaml": self._manifest("terminal-discard-agent"),
+                "scripts/export.js": "ok",
+            },
+        )
+        artifact_dir = self.root / "agent-artifacts" / turn["session_id"] / draft["artifact_id"]
+        self.store.begin_tool_call(
+            turn["turn_id"],
+            "call-author-draft",
+            "author.draft_adapter",
+            {"files": {}},
+            "idem-author-draft",
+        )
+        self.store.complete_tool_call("call-author-draft", draft)
+
+        await self.service.finish_turn(FinishTurnCommand(turn["turn_id"], "failed", "provider_failed"))
+
+        self.assertFalse(artifact_dir.exists())
 
     async def test_already_terminal_turn_repairs_resources_and_backfills_review(self):
         turn, attachment = self._create_turn(with_attachment=True)

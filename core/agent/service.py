@@ -21,6 +21,7 @@ from core.agent.capabilities.knowledge import KnowledgeCapabilities
 from core.agent.capability_graph import CapabilityGraph
 from core.agent.capabilities.scripts import CapabilityBindingError, ScriptCapabilities, normalize_run_status
 from core.agent.models import AgentStateConflict, ApprovalStateConflict, ModelRef, OpsGoal, ToolInvocation
+from core.agent.onboarding import OnboardingCoordinator
 from core.agent.planner import build_goal, build_plan
 from core.agent.policy import allows_session_grant, canonical_args_hash, task_risk
 from core.agent.providers import ProviderService
@@ -296,6 +297,7 @@ class AgentService:
         self._approval_waiters: dict[str, asyncio.Future] = {}
         self._turn_finish_locks: dict[str, asyncio.Lock] = {}
         self._prepared_cleanup_locks: dict[str, asyncio.Lock] = {}
+        self.onboarding = OnboardingCoordinator(self.store)
         self.store.recover_stale_tool_calls(self.process_generation)
         if resolver is None:
             self.providers = ProviderService(store, self.data_root, environ=provider_environ)
@@ -423,6 +425,42 @@ class AgentService:
             f"capability-match:{turn_id}:{catalog_revision}",
         )
 
+    def onboarding_snapshot(self, turn_id: str) -> dict:
+        return self.onboarding.snapshot(turn_id)
+
+    def record_onboarding_progress(self, turn_id: str) -> dict:
+        snapshot = self.onboarding.snapshot(turn_id)
+        if not snapshot["ready_for_review"]:
+            return snapshot
+        if self.store.get_explore_review_for_turn(turn_id) is not None:
+            return self.onboarding.snapshot(turn_id)
+        match = snapshot["evidence"].get("capability_match_summary") or {}
+        fit = str(match.get("fit") or "")
+        evidence = [f"{name}: completed" for name in ("browser.observe", "knowledge.search", "scripts.search")]
+        if fit == "fully_satisfies":
+            findings = {
+                "target_summary": "已有可复用能力匹配当前任务。",
+                "site_summary": str(match.get("summary") or ""),
+                "test_evidence": evidence,
+            }
+            recommendation = "reuse"
+        else:
+            findings = {
+                "target_summary": str(match.get("summary") or "未找到完整可复用能力。"),
+                "observed_constraints": ["当前任务需要一次性执行或沉淀新适配器。"],
+                "test_evidence": evidence,
+            }
+            recommendation = ""
+        tool_evidence = snapshot["evidence"].get("tools") or []
+        self.start_explore_review(
+            turn_id,
+            (tool_evidence[-1] if tool_evidence else {}).get("tool_call_id", ""),
+            findings,
+            allowed_choices=snapshot["allowed_choices"],
+            recommendation=recommendation,
+        )
+        return self.onboarding.snapshot(turn_id)
+
     def _assert_soul_policy_allows_completion(self, turn_id: str) -> None:
         goal_event = self.store.get_latest_event(turn_id, "goal_identified")
         goal = dict((goal_event or {}).get("payload") or {})
@@ -430,6 +468,7 @@ class AgentService:
             goal,
             self.store.list_events(turn_id),
             self.store.list_tool_calls_for_turn(turn_id),
+            self.onboarding.snapshot(turn_id),
         )
         if not policy["can_claim_success"]:
             raise AgentStateConflict(turn_id, "evidence_missing", {"gateway_evidence_complete"})
@@ -893,6 +932,7 @@ class AgentService:
             )
 
         if already_terminal:
+            self._discard_uninstalled_author_artifacts_for_turn(command.turn_id)
             self._release_explore_binding_for_turn(command.turn_id)
             self.store.revoke_worker_tokens_for_turn(command.turn_id)
             self.attachments.cleanup_terminal_turn(command.turn_id)
@@ -919,19 +959,37 @@ class AgentService:
                 ACTIVE_WORKER_TURN_STATUSES,
                 command.status,
                 _redact_secret(checkpoint, known_secrets),
-                revoke_worker_tokens=True,
+                revoke_worker_tokens=False,
             )
         except AgentStateConflict:
             latest = self.store.get_turn(command.turn_id)
             if latest["status"] not in TERMINAL_TURN_STATUSES:
                 raise
+            self._discard_uninstalled_author_artifacts_for_turn(command.turn_id)
             self._release_explore_binding_for_turn(command.turn_id)
             self.store.revoke_worker_tokens_for_turn(command.turn_id)
             result = latest
+        self._discard_uninstalled_author_artifacts_for_turn(command.turn_id)
         self._release_explore_binding_for_turn(command.turn_id)
+        self.store.revoke_worker_tokens_for_turn(command.turn_id)
         self.attachments.cleanup_terminal_turn(command.turn_id)
         self._ensure_ops_review(command.turn_id, result["status"])
         return result
+
+    def _discard_uninstalled_author_artifacts_for_turn(self, turn_id: str) -> None:
+        turn = self.store.get_turn(turn_id)
+        author = self._author_capabilities()
+        refs: list[str] = []
+        for call in self.store.list_tool_calls_for_turn(turn_id):
+            output = call.get("output") if isinstance(call.get("output"), dict) else {}
+            ref = str(output.get("artifact_ref") or "")
+            if ref and call.get("tool_name") == "author.draft_adapter":
+                refs.append(ref)
+        for artifact_ref in dict.fromkeys(refs):
+            try:
+                author.discard_artifact(turn["session_id"], artifact_ref)
+            except (FileNotFoundError, KeyError, PermissionError, TimeoutError, ValueError):
+                continue
 
     def _release_explore_binding_for_turn(self, turn_id: str) -> None:
         if self.browser_workspace is None:
@@ -1189,8 +1247,10 @@ class AgentService:
         try:
             session_id = turn["session_id"]
             output = await self._dispatch_c1_tool(canonical, session_id, turn_id, tool_call_id, args or {})
-            self._record_explore_author_progress(canonical, session_id, turn_id, tool_call_id, output)
             stored = self.store.complete_tool_call(tool_call_id, output)
+            self._record_explore_author_progress(canonical, session_id, turn_id, tool_call_id, output)
+            if canonical in {"browser.observe", "knowledge.search", "scripts.search"}:
+                self.record_onboarding_progress(turn_id)
             self._project_tool_trace(tool_call_id)
         except asyncio.CancelledError:
             raise
@@ -1220,16 +1280,6 @@ class AgentService:
                 args.get("query", ""),
                 limit=args.get("limit", 10),
             )
-            if int(result.get("result_count") or 0) == 0:
-                self.start_explore_review(
-                    turn_id,
-                    tool_call_id,
-                    {
-                        "target_summary": f"未找到可复用脚本：{args.get('query', '')}",
-                        "observed_constraints": ["当前脚本目录没有匹配项，需要先观察目标页面。"],
-                        "test_evidence": ["scripts.search: 0 matches"],
-                    },
-                )
             return result
         if canonical == "scripts.inspect":
             return scripts.inspect(
@@ -1299,7 +1349,6 @@ class AgentService:
                 run_uid="",
                 browser_binding_id=binding["browser_binding_id"],
             )
-            self._record_explore_observation(turn_id, tool_call_id, result)
             return result
         if canonical == "knowledge.search":
             return KnowledgeCapabilities().search(
@@ -1438,7 +1487,15 @@ class AgentService:
             return output
         raise CapabilityBindingError(f"unimplemented C1 tool: {canonical}")
 
-    def start_explore_review(self, turn_id: str, tool_call_id: str, findings: dict | None) -> dict:
+    def start_explore_review(
+        self,
+        turn_id: str,
+        tool_call_id: str,
+        findings: dict | None,
+        *,
+        allowed_choices: list[str] | None = None,
+        recommendation: str = "",
+    ) -> dict:
         """Persist a no-match exploration review before a user chooses its outcome."""
         turn = self.store.get_turn(turn_id)
         if turn["status"] in TERMINAL_TURN_STATUSES:
@@ -1466,20 +1523,33 @@ class AgentService:
             **{key: payload[key] for key in ("target_summary", "site_summary") if key in payload},
         })
         self._append_explore_event(turn_id, review["review_id"], "explore_findings", payload)
-        self._append_explore_event(turn_id, review["review_id"], "explore_choice_required", {
+        choices = list(_EXPLORE_CHOICES if allowed_choices is None else allowed_choices)
+        choice_payload = {
             "review_id": review["review_id"],
             "state": review["state"],
-            "choices": list(_EXPLORE_CHOICES),
-            "solidify_available": bool(self.development_zone),
-        })
+            "choices": choices,
+            "solidify_available": bool(self.development_zone and "solidify" in choices),
+        }
+        if recommendation:
+            choice_payload["recommendation"] = recommendation
+        self._append_explore_event(turn_id, review["review_id"], "explore_choice_required", choice_payload)
         return payload
 
     def choose_explore_review(self, turn_id: str, session_id: str, review_id: str, choice: str) -> dict:
         safe_choice = str(choice or "").strip()
         if safe_choice not in _EXPLORE_CHOICES:
             raise ValueError("explore choice must be one_off or solidify")
+        existing = self.store.get_explore_review_for_turn(turn_id)
+        if existing is not None and existing["review_id"] == review_id and existing.get("choice") == safe_choice:
+            return self._public_explore_review(existing)
+        if not self.onboarding.choice_allowed(turn_id, safe_choice):
+            raise PermissionError("explore choice is not available for current onboarding evidence")
         if safe_choice == "solidify" and not self.development_zone:
             raise PermissionError("adapter solidification is available only in the development zone")
+        if safe_choice == "solidify":
+            trust_mode = str(self.get_or_create_trust_profile(session_id).get("mode") or "")
+            if trust_mode not in {"developer_workspace", "trusted_project"}:
+                raise PermissionError("adapter solidification requires developer workspace trust")
         if safe_choice == "one_off":
             reviewing = self.store.transition_explore_review(
                 review_id,

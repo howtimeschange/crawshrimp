@@ -26,6 +26,7 @@ from core.agent.models import ApprovalStateConflict, ModelRef
 from core.agent.service import AgentService
 from core.agent.store import AgentStore
 from core.agent.tool_registry import build_tool_specs
+from core.agent.trust import default_trust_profile
 
 
 def _manifest(adapter_id: str = "agent-demo") -> str:
@@ -223,6 +224,31 @@ class AgentAuthorToolTests(unittest.TestCase):
             self.author.install_adapter(self.session["session_id"], draft["artifact_ref"], approved_hash=report["content_hash"])
 
         self.assertEqual(runtime_script.read_text(encoding="utf-8"), "old")
+
+    def test_discard_artifact_removes_only_session_owned_uninstalled_artifact(self):
+        draft = self._draft_valid_adapter("discard-agent")
+        artifact_dir = self.root / "agent-artifacts" / self.session["session_id"] / draft["artifact_id"]
+        other_session = self.store.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+
+        with self.assertRaises(PermissionError):
+            self.author.discard_artifact(other_session["session_id"], draft["artifact_ref"])
+
+        self.assertTrue(self.author.discard_artifact(self.session["session_id"], draft["artifact_ref"]))
+        self.assertFalse(artifact_dir.exists())
+        self.assertFalse(self.author.discard_artifact(self.session["session_id"], draft["artifact_ref"]))
+
+    def test_discard_artifact_never_deletes_installed_adapter(self):
+        draft = self._draft_valid_adapter("discard-installed-agent")
+        report = self.author.validate_adapter(self.session["session_id"], draft["artifact_ref"])
+        installed = self.author.install_adapter(
+            self.session["session_id"],
+            draft["artifact_ref"],
+            approved_hash=report["content_hash"],
+        )
+        runtime_dir = self.root / "adapters" / installed["adapter_id"]
+
+        self.assertFalse(self.author.discard_artifact(self.session["session_id"], draft["artifact_ref"]))
+        self.assertTrue((runtime_dir / "manifest.yaml").exists())
 
     def test_browser_observe_uses_restricted_snapshot_runner_without_eval_args(self):
         runner = Mock()
@@ -733,21 +759,34 @@ class AgentExploreChoiceTests(unittest.TestCase):
         self.service = AgentService(self.store, data_root=self.root, development_zone=True)
         self.addCleanup(self.service.close)
         self.session = self.service.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        self.store.upsert_trust_profile(self.session["session_id"], default_trust_profile("developer_workspace", self.root))
         self.turn = self.service.create_turn(self.session["session_id"], "找不到现有脚本，探查页面", "编写", self.session["model_ref"])
 
     def _start_review(self):
-        return self.service.start_explore_review(
+        self.store.append_event_once(
             self.turn["turn_id"],
-            "call-explore",
-            {
-                "target_summary": "Temu 商品工作台",
-                "site_summary": "商品数据页面",
-                "observed_constraints": ["需要登录", "导出前需要选择时间范围"],
-                "proposed_params": {"time_range": "近7日"},
-                "risks": ["页面结构可能变化"],
-                "test_evidence": ["scripts.search: 0 matches", "browser.observe: 页面标题已读取"],
-            },
+            "explore_binding_acquired",
+            {"browser_binding_id": "bb-choice", "run_uid": f"explore:{self.turn['turn_id']}", "state": "active"},
+            f"explore-binding-acquired:{self.turn['turn_id']}:bb-choice",
         )
+        for index, tool_name in enumerate(("browser.observe", "knowledge.search", "scripts.search"), start=1):
+            tool_call_id = f"call-explore-{index}"
+            self.store.begin_tool_call(
+                self.turn["turn_id"],
+                tool_call_id,
+                tool_name,
+                {},
+                f"idem-explore-{index}",
+            )
+            self.store.complete_tool_call(tool_call_id, {"ok": True, "result_count": 0})
+        self.store.append_event_once(
+            self.turn["turn_id"],
+            "capability_match_summary",
+            {"fit": "no_match", "matches": [], "summary": "未找到可复用脚本"},
+            f"capability-match:{self.turn['turn_id']}:no-match",
+        )
+        self.service.record_onboarding_progress(self.turn["turn_id"])
+        return self.store.get_explore_review_for_turn(self.turn["turn_id"])
 
     def test_no_match_emits_durable_review_then_one_off_completion_without_writing_files(self):
         review = self._start_review()
@@ -756,7 +795,8 @@ class AgentExploreChoiceTests(unittest.TestCase):
             for event in self.store.list_events(self.turn["turn_id"])
             if event["type"].startswith("explore_")
         ]
-        self.assertEqual(event_types, ["explore_started", "explore_findings", "explore_choice_required"])
+        self.assertIn("explore_binding_acquired", event_types)
+        self.assertEqual(event_types[-3:], ["explore_started", "explore_findings", "explore_choice_required"])
         self.assertEqual(review["state"], "exploring")
 
         choice = self.service.choose_explore_review(
@@ -827,7 +867,7 @@ class AgentExploreNoMatchToolTests(unittest.IsolatedAsyncioTestCase):
             self.session["model_ref"],
         )
 
-    async def test_scripts_search_no_match_creates_durable_explore_review(self):
+    async def test_scripts_search_no_match_waits_for_authoritative_ordered_evidence(self):
         with patch("core.agent.capabilities.scripts.adapter_loader.scan_all", return_value=[]):
             result = await self.service.execute_tool(
                 self.turn["turn_id"],
@@ -839,22 +879,13 @@ class AgentExploreNoMatchToolTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["output"]["result_count"], 0)
         review = self.store.get_explore_review_for_turn(self.turn["turn_id"])
-        self.assertIsNotNone(review)
-        self.assertEqual(review["state"], "exploring")
-        events = [
-            event
-            for event in self.store.list_events(self.turn["turn_id"])
-            if event["type"].startswith("explore_")
-        ]
-        self.assertEqual([event["type"] for event in events], [
-            "explore_started",
-            "explore_findings",
-            "explore_choice_required",
-        ])
-        public_text = json.dumps([event["payload"] for event in events], ensure_ascii=False)
-        self.assertIn("未找到可复用脚本", public_text)
-        self.assertIn("solidify", public_text)
-        self.assertNotRegex(public_text, r"ws://|/Users/|C:\\Users")
+        snapshot = self.service.onboarding_snapshot(self.turn["turn_id"])
+
+        self.assertIsNone(review)
+        self.assertFalse(snapshot["ready_for_review"])
+        self.assertIn("explore_binding", snapshot["missing_steps"])
+        self.assertIn("browser.observe", snapshot["missing_steps"])
+        self.assertIn("knowledge.search", snapshot["missing_steps"])
 
 
 if __name__ == "__main__":

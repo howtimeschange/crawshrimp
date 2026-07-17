@@ -82,17 +82,36 @@ class AgentGoalPlanReviewTests(unittest.TestCase):
         turn = self.service.create_turn(
             self.session["session_id"], "这个页面以后要能自动导出", "auto", self.session["model_ref"],
         )
+        self.store.append_event_once(
+            turn["turn_id"],
+            "explore_binding_acquired",
+            {"browser_binding_id": "bb-complete", "run_uid": f"explore:{turn['turn_id']}", "state": "active"},
+            f"explore-binding-acquired:{turn['turn_id']}:bb-complete",
+        )
         for index, tool_name in enumerate(("browser.observe", "knowledge.search", "scripts.search"), start=1):
             tool_call_id = f"call-evidence-{index}"
             self.store.begin_tool_call(
                 turn["turn_id"], tool_call_id, tool_name, {}, f"idem-evidence-{index}",
             )
             self.store.complete_tool_call(tool_call_id, {"status": "completed"})
-        self.store.append_event(turn["turn_id"], "explore_findings", {"review_id": "review-explore"})
+        self.store.append_event_once(
+            turn["turn_id"],
+            "capability_match_summary",
+            {"fit": "no_match", "matches": [], "summary": "没有完整匹配"},
+            f"capability-match:{turn['turn_id']}:test",
+        )
+        self.service.record_onboarding_progress(turn["turn_id"])
+        review = self.store.get_explore_review_for_turn(turn["turn_id"])
+        self.service.choose_explore_review(
+            turn["turn_id"],
+            self.session["session_id"],
+            review["review_id"],
+            "one_off",
+        )
 
         result = asyncio.run(self.service.settle_turn(turn["turn_id"], "completed"))
 
         self.assertEqual(result["status"], "completed")
         review = self.store.get_latest_event(turn["turn_id"], "ops_review")
         self.assertIsNotNone(review)
-        self.assertEqual(review["payload"]["outcome"], "completed")
+        self.assertEqual(review["payload"]["outcome"], "one_off_completed")
