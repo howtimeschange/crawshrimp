@@ -822,9 +822,8 @@ class AgentExploreChoiceTests(unittest.TestCase):
         self.addCleanup(locked.close)
         locked_session = locked.create_session("编写", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
         locked_turn = locked.create_turn(locked_session["session_id"], "探查", "编写", locked_session["model_ref"])
-        locked_review = locked.start_explore_review(locked_turn["turn_id"], "call-locked-explore", {})
         with self.assertRaises(PermissionError):
-            locked.choose_explore_review(locked_turn["turn_id"], locked_session["session_id"], locked_review["review_id"], "solidify")
+            locked.start_explore_review(locked_turn["turn_id"], "call-locked-explore", {})
 
     def test_explore_findings_redact_websocket_and_local_file_locations(self):
         review = self.service.start_explore_review(
@@ -838,6 +837,8 @@ class AgentExploreChoiceTests(unittest.TestCase):
                     "配置位于 /Users/alice/.crawshrimp-dev/chrome-profile",
                 ],
             },
+            allowed_choices=[],
+            _coordinator_ready=True,
         )
 
         rendered = json.dumps(review, ensure_ascii=False)

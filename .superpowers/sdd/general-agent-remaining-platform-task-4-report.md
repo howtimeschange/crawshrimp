@@ -44,3 +44,39 @@ Pre-commit checks:
 
 Concerns:
 - Active explore binding readiness is inferred from persisted Task 3 binding events (`explore_binding_acquired` without matching release/block), consistent with the preflight's persisted-state boundary. No live browser runtime was queried.
+
+---
+
+Task 4 review fixes
+
+Status: DONE
+
+Findings addressed:
+- Reordered `choose_explore_review` validation so persisted review/session/turn ownership is checked before duplicate same-choice idempotent replay.
+- Sealed direct review-start bypasses: `start_explore_review` now requires an internal coordinator-ready proof, and legacy `_record_explore_observation` no longer creates a review when no authoritative review exists.
+- `ensure_capability_match()` now calls `record_onboarding_progress()` after idempotently appending the Gateway-owned match summary, so a late match converges an already-complete tool chain exactly once.
+- Minor addressed: explore binding release/block checks are sequence-aware and only consider release/block events after the latest acquisition event.
+
+RED:
+- `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_onboarding_pipeline -v`
+  - Result: 11 tests run, 4 failures.
+  - Expected failing tests:
+    - `test_duplicate_choice_revalidates_session_ownership_before_idempotent_return`
+    - `test_direct_start_explore_review_cannot_bypass_onboarding_readiness`
+    - `test_late_capability_match_converges_onboarding_once`
+    - `test_latest_acquisition_after_release_is_active_for_readiness`
+
+GREEN:
+- `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_onboarding_pipeline -v`
+  - Result: 11 tests run, OK.
+- `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_onboarding_pipeline tests.test_agent_author_tools tests.test_agent_turn_lifecycle -v`
+  - Result: 58 tests run, OK.
+- `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_goal_plan_review tests.test_agent_api tests.test_agent_browser_binding tests.test_agent_capability_graph -v`
+  - Result: 70 tests run, OK.
+- `node --test app/agent-worker/src/runtimeAdapter.test.mjs`
+  - Result: 27 tests, 27 pass.
+
+Self-review:
+- Protected untracked docs remained unstaged.
+- No services, browser, Electron, L2, push, merge, or PR were started/performed.
+- The only test-only internal proof use is the sanitizer unit case for `start_explore_review(..., _coordinator_ready=True)`; public/default direct calls are covered as rejected.

@@ -67,7 +67,10 @@ class OnboardingCoordinator:
         if acquired is None:
             return None
         binding_id = str((acquired.get("payload") or {}).get("browser_binding_id") or "")
+        acquired_sequence = int(acquired.get("sequence") or 0)
         for event in events:
+            if int(event.get("sequence") or 0) <= acquired_sequence:
+                continue
             if event.get("type") not in {"explore_binding_released", "explore_binding_release_blocked"}:
                 continue
             payload = event.get("payload") or {}

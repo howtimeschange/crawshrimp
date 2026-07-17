@@ -418,12 +418,14 @@ class AgentService:
         catalog_revision = match["catalog_revision"]
         turn = self.store.get_turn(turn_id)
         payload = public_capability_match_summary(turn, context["goal"], match)
-        return self.store.append_event_once(
+        event = self.store.append_event_once(
             turn_id,
             "capability_match_summary",
             payload,
             f"capability-match:{turn_id}:{catalog_revision}",
         )
+        self.record_onboarding_progress(turn_id)
+        return event
 
     def onboarding_snapshot(self, turn_id: str) -> dict:
         return self.onboarding.snapshot(turn_id)
@@ -458,6 +460,7 @@ class AgentService:
             findings,
             allowed_choices=snapshot["allowed_choices"],
             recommendation=recommendation,
+            _coordinator_ready=True,
         )
         return self.onboarding.snapshot(turn_id)
 
@@ -1495,8 +1498,11 @@ class AgentService:
         *,
         allowed_choices: list[str] | None = None,
         recommendation: str = "",
+        _coordinator_ready: bool = False,
     ) -> dict:
         """Persist a no-match exploration review before a user chooses its outcome."""
+        if not _coordinator_ready:
+            raise PermissionError("explore review requires authoritative onboarding readiness")
         turn = self.store.get_turn(turn_id)
         if turn["status"] in TERMINAL_TURN_STATUSES:
             raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
@@ -1540,6 +1546,8 @@ class AgentService:
         if safe_choice not in _EXPLORE_CHOICES:
             raise ValueError("explore choice must be one_off or solidify")
         existing = self.store.get_explore_review_for_turn(turn_id)
+        if existing is None or existing["review_id"] != review_id or existing["session_id"] != session_id:
+            raise PermissionError("explore review ownership mismatch")
         if existing is not None and existing["review_id"] == review_id and existing.get("choice") == safe_choice:
             return self._public_explore_review(existing)
         if not self.onboarding.choice_allowed(turn_id, safe_choice):
@@ -1594,7 +1602,6 @@ class AgentService:
         }
         review = self.store.get_explore_review_for_turn(turn_id)
         if review is None:
-            self.start_explore_review(turn_id, tool_call_id, finding_patch)
             return
         if review["state"] != "exploring":
             return

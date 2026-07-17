@@ -182,6 +182,73 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
         ]
         self.assertEqual(len(completed_events), 1)
 
+    def test_duplicate_choice_revalidates_session_ownership_before_idempotent_return(self):
+        self._complete_ordered_chain()
+        self.store.append_event_once(
+            self.turn["turn_id"],
+            "capability_match_summary",
+            {"fit": "no_match", "matches": []},
+            "capability-match:test-cross-session",
+        )
+        self.service.record_onboarding_progress(self.turn["turn_id"])
+        review = self.store.get_explore_review_for_turn(self.turn["turn_id"])
+        self.service.choose_explore_review(
+            self.turn["turn_id"], self.session["session_id"], review["review_id"], "one_off",
+        )
+        other = self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+
+        with self.assertRaises(PermissionError):
+            self.service.choose_explore_review(
+                self.turn["turn_id"], other["session_id"], review["review_id"], "one_off",
+            )
+
+    def test_direct_start_explore_review_cannot_bypass_onboarding_readiness(self):
+        with self.assertRaises(PermissionError):
+            self.service.start_explore_review(
+                self.turn["turn_id"],
+                "call-direct-bypass",
+                {"target_summary": "manual bypass"},
+            )
+
+        self.assertIsNone(self.store.get_explore_review_for_turn(self.turn["turn_id"]))
+
+    def test_late_capability_match_converges_onboarding_once(self):
+        self._complete_ordered_chain()
+        self.assertIsNone(self.store.get_explore_review_for_turn(self.turn["turn_id"]))
+
+        self.service.ensure_capability_match(self.turn["turn_id"])
+        self.service.ensure_capability_match(self.turn["turn_id"])
+
+        review = self.store.get_explore_review_for_turn(self.turn["turn_id"])
+        choice_required = [
+            event for event in self.store.list_events(self.turn["turn_id"])
+            if event["type"] == "explore_choice_required"
+        ]
+        self.assertIsNotNone(review)
+        self.assertEqual(len(choice_required), 1)
+
+    def test_latest_acquisition_after_release_is_active_for_readiness(self):
+        self.store.append_event(
+            self.turn["turn_id"],
+            "explore_binding_acquired",
+            {"browser_binding_id": "bb-reused", "run_uid": f"explore:{self.turn['turn_id']}", "state": "active"},
+        )
+        self.store.append_event(
+            self.turn["turn_id"],
+            "explore_binding_released",
+            {"browser_binding_id": "bb-reused", "run_uid": f"explore:{self.turn['turn_id']}", "state": "released"},
+        )
+        self.store.append_event(
+            self.turn["turn_id"],
+            "explore_binding_acquired",
+            {"browser_binding_id": "bb-reused", "run_uid": f"explore:{self.turn['turn_id']}", "state": "active"},
+        )
+
+        snapshot = self.service.onboarding_snapshot(self.turn["turn_id"])
+
+        self.assertIsNotNone(snapshot["evidence"]["explore_binding"])
+        self.assertNotIn("explore_binding", snapshot["missing_steps"])
+
 
 if __name__ == "__main__":
     unittest.main()
