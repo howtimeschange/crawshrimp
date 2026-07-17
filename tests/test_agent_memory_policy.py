@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -88,12 +89,17 @@ class AgentMemoryPolicyTests(unittest.TestCase):
         )
 
         matches = self.memory.search("森马 semir-cloud-drive", limit=5)
+        stored = self.store.get_memory(created["memory_id"])
 
         self.assertEqual(repeated["memory_id"], created["memory_id"])
         self.assertEqual(len(self.store.list_memories(self.session["session_id"], include_deleted=True)), 1)
         self.assertEqual(matches[0]["source_goal_id"], source_goal_id)
         self.assertEqual(matches[0]["source_review_id"], source_review_id)
-        self.assertEqual(matches[0]["provenance"], {"source": "ops_review", "key": "semir-cloud-drive"})
+        self.assertEqual(stored["provenance"], {"source": "ops_review", "key": "semir-cloud-drive"})
+        self.assertNotIn("provenance", created)
+        self.assertNotIn("provenance", repeated)
+        self.assertNotIn("provenance", matches[0])
+        self.assertNotIn("idempotency_key", matches[0])
         self.assertFalse(matches[0]["trusted_for_side_effects"])
 
         with self.assertRaises(AgentIdempotencyConflict):
@@ -142,8 +148,6 @@ class AgentMemoryPolicyTests(unittest.TestCase):
         self.store.upsert_trust_profile(self.session["session_id"], default_trust_profile("developer_workspace", self.root))
 
         with self.assertRaises(PermissionError):
-            import asyncio
-
             asyncio.run(self.service.execute_tool(
                 turn["turn_id"],
                 "call-spoof-memory",
@@ -156,6 +160,28 @@ class AgentMemoryPolicyTests(unittest.TestCase):
                 },
                 "idem-spoof-memory",
             ))
+
+    def test_remember_allows_public_runtime_and_binding_words(self):
+        rows = [
+            self.memory.remember("Agent Runtime Gateway 使用 SQLite 作为权威状态。", scope="workflow", kind="workflow"),
+            self.memory.remember("adapter binding model 只描述适配器绑定关系。", scope="workflow", kind="workflow"),
+            self.memory.remember("运行时策略说明可以公开沉淀。", scope="workflow", kind="workflow"),
+        ]
+
+        self.assertEqual(len(rows), 3)
+
+    def test_remember_rejects_concrete_runtime_handles(self):
+        for content in (
+            "target_id=page-123",
+            "runtime_generation=gen-456",
+            "browser_binding_id=bb-private",
+            "run_uid=explore-private",
+            "output_ref=out-private",
+            "raw target handle target:CDP-123",
+        ):
+            with self.subTest(content=content):
+                with self.assertRaises(SensitiveMemoryRejected):
+                    self.memory.remember(content, scope="workflow", kind="workflow")
 
 
 if __name__ == "__main__":

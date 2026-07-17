@@ -303,6 +303,10 @@ class AgentWorkerApiTests(unittest.TestCase):
 
             self.assertEqual(remembered["status"], "completed")
             self.assertTrue(searched["output"]["memories"])
+            self.assertNotIn("provenance", str(remembered["output"]))
+            self.assertNotIn("provenance", str(searched["output"]))
+            self.assertNotIn("idempotency_key", str(remembered["output"]))
+            self.assertNotIn("idempotency_key", str(searched["output"]))
             self.assertNotIn(str(self.root), str(searched))
             self.assertIn("memory_updated", [event["type"] for event in events])
             self.assertIn("memory_search", [event["type"] for event in events])
