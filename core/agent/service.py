@@ -19,9 +19,12 @@ from core.agent.capabilities.author import AuthorCapabilities
 from core.agent.capabilities.browser import BrowserCapabilities
 from core.agent.capabilities.knowledge import KnowledgeCapabilities
 from core.agent.capabilities.scripts import CapabilityBindingError, ScriptCapabilities, normalize_run_status
-from core.agent.models import AgentStateConflict, ApprovalStateConflict, ModelRef, ToolInvocation
+from core.agent.models import AgentStateConflict, ApprovalStateConflict, ModelRef, OpsGoal, ToolInvocation
+from core.agent.planner import build_goal, build_plan
 from core.agent.policy import allows_session_grant, canonical_args_hash, task_risk
 from core.agent.providers import ProviderService
+from core.agent.public_trace import public_reasoning_summary
+from core.agent.skills import public_skill_selection, select_skills
 from core.agent.store import AgentStore
 from core.agent.trust import default_trust_profile, stable_input_hash, summarize_permission_input
 from core.agent.workspace_tools import WorkspaceTools
@@ -332,7 +335,49 @@ class AgentService:
         else:
             turn = self.store.create_turn(session_id, content, mode, model_ref)
             turn["attachment_refs"] = []
+        self._ensure_turn_product_context(turn["turn_id"])
         return turn
+
+    def _ensure_turn_product_context(self, turn_id: str) -> dict:
+        turn = self.store.get_turn(turn_id)
+        goal_event = self.store.get_latest_event(turn_id, "goal_identified")
+        if goal_event is None:
+            goal = build_goal(turn).model_dump(mode="json")
+            goal_event = self.store.append_event_once(turn_id, "goal_identified", goal, f"goal:{turn_id}")
+        goal = dict(goal_event["payload"])
+
+        selected = select_skills(goal)
+        plan_event = self.store.get_latest_event(turn_id, "plan_created")
+        if plan_event is None:
+            plan = build_plan(OpsGoal.model_validate(goal), selected).model_dump(mode="json")
+            plan_event = self.store.append_event_once(turn_id, "plan_created", plan, f"plan:{turn_id}")
+        plan = dict(plan_event["payload"])
+
+        skills = []
+        for skill in selected:
+            payload = public_skill_selection(skill, goal["goal_id"], plan["plan_id"])
+            event = self.store.append_event_once(
+                turn_id,
+                "skill_selected",
+                payload,
+                f"skill:{turn_id}:{payload['skill_id']}:{payload['version']}",
+            )
+            skills.append(dict(event["payload"]))
+
+        trace = public_reasoning_summary(goal, skills, plan)
+        trace.update({
+            "trace_id": f"trace:reasoning:{turn_id}",
+            "session_id": turn["session_id"],
+            "turn_id": turn_id,
+            "goal_id": goal["goal_id"],
+        })
+        trace_event = self.store.append_event_once(
+            turn_id,
+            "reasoning_summary",
+            trace,
+            f"trace:reasoning:{turn_id}",
+        )
+        return {"goal": goal, "plan": plan, "skills": skills, "reasoning_summary": trace_event["payload"]}
 
     def get_or_create_trust_profile(self, session_id: str) -> dict:
         try:
@@ -469,6 +514,7 @@ class AgentService:
         turn = self.store.get_turn(turn_id)
         if turn["status"] not in ACTIVE_WORKER_TURN_STATUSES:
             raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
+        context = self._ensure_turn_product_context(turn_id)
         provider_id = turn["model_ref"]["provider_id"]
         runtime_provider = self.providers.runtime_provider_for_worker(provider_id, turn["model_ref"]["model_id"])
         provider = runtime_provider["provider"]
@@ -510,6 +556,9 @@ class AgentService:
             "persona": persona,
             "soul_policy": soul_policy,
             "memories": memories,
+            "goal": context["goal"],
+            "plan": context["plan"],
+            "skills": context["skills"],
             "expires_at": binding["expires_at"],
         }
 

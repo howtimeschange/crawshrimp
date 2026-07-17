@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from core.agent.models import ModelRef
+from core.agent.service import AgentService
+from core.agent.store import AgentStore
+
+
+class AgentGoalPlanReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.store = AgentStore(self.root / "agent-runtime.db")
+        self.service = AgentService(self.store, data_root=self.root, development_zone=True)
+        self.addCleanup(self.service.close)
+        self.session = self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+
+    def test_create_turn_persists_one_goal_plan_skill_set_and_bootstrap_reuses_it(self):
+        turn = self.service.create_turn(
+            self.session["session_id"],
+            "这个页面以后要能自动导出",
+            "auto",
+            self.session["model_ref"],
+        )
+        events = self.store.list_events(turn["turn_id"])
+        lifecycle = [event for event in events if event["type"] in {
+            "goal_identified", "plan_created", "skill_selected", "reasoning_summary",
+        }]
+
+        self.assertEqual([event["type"] for event in lifecycle[:2]], ["goal_identified", "plan_created"])
+        self.assertEqual(sum(event["type"] == "goal_identified" for event in lifecycle), 1)
+        self.assertEqual(sum(event["type"] == "plan_created" for event in lifecycle), 1)
+        self.assertEqual(
+            [event["payload"]["name"] for event in lifecycle if event["type"] == "skill_selected"],
+            ["general-agent-skill", "web-onboarding-skill", "crawshrimp-adapter-skill", "web-automation-skill"],
+        )
+        goal = next(event["payload"] for event in lifecycle if event["type"] == "goal_identified")
+        plan = next(event["payload"] for event in lifecycle if event["type"] == "plan_created")
+        self.assertEqual(goal["goal_id"], f"goal:{turn['turn_id']}")
+        self.assertEqual(plan["goal_id"], goal["goal_id"])
+        self.assertEqual(
+            [step["canonical_tool"] for step in plan["steps"][:3]],
+            ["browser.observe", "knowledge.search", "scripts.search"],
+        )
+
+        context = self.service._ensure_turn_product_context(turn["turn_id"])
+        replayed = self.store.list_events(turn["turn_id"])
+        self.assertEqual(context["goal"]["goal_id"], goal["goal_id"])
+        self.assertEqual(sum(event["type"] == "goal_identified" for event in replayed), 1)
+        self.assertEqual(sum(event["type"] == "plan_created" for event in replayed), 1)

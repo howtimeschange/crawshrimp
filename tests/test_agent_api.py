@@ -231,6 +231,9 @@ class AgentWorkerApiTests(unittest.TestCase):
             self.assertIn("persona", bootstrap)
             self.assertIn("soul_policy", bootstrap)
             self.assertIn("memories", bootstrap)
+            self.assertEqual(bootstrap["goal"]["goal_id"], f"goal:{turn['turn_id']}")
+            self.assertEqual(bootstrap["plan"]["goal_id"], bootstrap["goal"]["goal_id"])
+            self.assertEqual([skill["name"] for skill in bootstrap["skills"]], ["general-agent-skill"])
             self.assertGreater(len(bootstrap["tools"]), 15)
         finally:
             service.close()
