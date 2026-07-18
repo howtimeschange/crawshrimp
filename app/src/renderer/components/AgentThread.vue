@@ -104,9 +104,7 @@
           :card="item.payload"
           @heartbeat-card-action="$emit('heartbeat-card-action', $event)"
         />
-        <AgentInlineGoalCard v-else-if="item.kind === 'goal'" :item="item" />
-        <AgentInlinePlanCard v-else-if="item.kind === 'plan'" :item="item" />
-        <AgentInlineTraceCard v-else-if="item.kind === 'trace'" :item="item" />
+        <AgentProgressSummary v-else-if="item.kind === 'progress'" :items="item.payload.items" :active="isRunActive" />
         <AgentInlineOpsReview v-else-if="item.kind === 'ops_review'" :item="item" />
         <AgentInlineMemoryNote v-else-if="item.kind === 'memory'" :item="item" />
       </div>
@@ -125,9 +123,7 @@ import AgentShellCard from './AgentShellCard.vue'
 import AgentDiffCard from './AgentDiffCard.vue'
 import AgentInlineScheduleCard from './AgentInlineScheduleCard.vue'
 import AgentInlineHeartbeatCard from './AgentInlineHeartbeatCard.vue'
-import AgentInlineGoalCard from './AgentInlineGoalCard.vue'
-import AgentInlinePlanCard from './AgentInlinePlanCard.vue'
-import AgentInlineTraceCard from './AgentInlineTraceCard.vue'
+import AgentProgressSummary from './AgentProgressSummary.vue'
 import AgentInlineOpsReview from './AgentInlineOpsReview.vue'
 import AgentInlineMemoryNote from './AgentInlineMemoryNote.vue'
 import { renderAgentMessageMarkdown } from '../utils/agentMessageMarkdown.js'
@@ -149,7 +145,9 @@ const props = defineProps({
 })
 defineEmits(['retry-connection', 'decide', 'update-params', 'pick-attachment', 'choose-explore', 'decide-permission', 'open-result-file', 'analyze-result-file', 'schedule-card-action', 'heartbeat-card-action'])
 
-const timelineItems = computed(() => {
+const timelineItems = computed(() => groupTimelineItems(rawTimelineItems.value))
+
+const rawTimelineItems = computed(() => {
   const explicit = Array.isArray(props.timeline) ? props.timeline.filter(isVisibleTimelineItem) : []
   if (explicit.length) return explicit
   const rows = []
@@ -194,6 +192,35 @@ const timelineItems = computed(() => {
   return rows.filter(isVisibleTimelineItem)
 })
 
+function groupTimelineItems(items) {
+  const rows = []
+  let progressItems = []
+  const flushProgress = () => {
+    if (!progressItems.length) return
+    const first = progressItems[0]
+    const last = progressItems.at(-1)
+    rows.push({
+      id: `progress-${first.id}`,
+      sequence: last.sequence,
+      kind: 'progress',
+      eventType: 'progress',
+      payload: { items: progressItems },
+    })
+    progressItems = []
+  }
+
+  for (const item of items) {
+    if (['goal', 'plan', 'trace'].includes(item.kind)) {
+      progressItems.push(item)
+      continue
+    }
+    flushProgress()
+    rows.push(item)
+  }
+  flushProgress()
+  return rows
+}
+
 function isVisibleTimelineItem(item) {
   if (!item?.id) return false
   if (item.kind === 'message' || item.kind === 'result_files') return true
@@ -208,6 +235,8 @@ function timelineItemClass(item) {
   }
   return ['agent-timeline-card-row']
 }
+
+const isRunActive = computed(() => !['idle', 'completed', 'failed', 'cancelled', 'interrupted'].includes(String(props.runStatus || 'idle')))
 
 // Green banner only when the turn actually produced a user-visible outcome.
 // Empty completion / search-only-with-no-text should not look like success.

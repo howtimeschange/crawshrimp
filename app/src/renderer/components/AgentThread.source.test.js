@@ -17,18 +17,25 @@ test('AgentThread renders exactly one timeline loop for conversation items', () 
   assert.equal((source.match(/v-if="steps\.length"/g) || []).length, 0)
 })
 
-test('AgentThread imports the five inline lifecycle cards', () => {
+test('AgentThread uses one compact progress summary for low-signal lifecycle events', () => {
   const source = readFileSync(new URL('./AgentThread.vue', import.meta.url), 'utf8')
 
-  for (const name of [
-    'AgentInlineGoalCard',
-    'AgentInlinePlanCard',
-    'AgentInlineTraceCard',
-    'AgentInlineOpsReview',
-    'AgentInlineMemoryNote',
-  ]) {
+  assert.equal((source.match(/import AgentProgressSummary from/g) || []).length, 1)
+  assert.equal((source.match(/<AgentProgressSummary/g) || []).length, 1)
+  assert.match(source, /groupTimelineItems/)
+  assert.match(source, /\['goal', 'plan', 'trace'\]/)
+  assert.doesNotMatch(source, /import AgentInlineGoalCard from/)
+  assert.doesNotMatch(source, /import AgentInlinePlanCard from/)
+  assert.doesNotMatch(source, /import AgentInlineTraceCard from/)
+})
+
+test('AgentThread keeps action-required rows out of progress summaries', () => {
+  const source = readFileSync(new URL('./AgentThread.vue', import.meta.url), 'utf8')
+
+  for (const name of ['AgentApprovalCard', 'AgentInlineScheduleCard', 'AgentInlineHeartbeatCard']) {
     assert.equal((source.match(new RegExp(`import ${name} from`, 'g')) || []).length, 1)
   }
+  assert.match(source, /approval_required/)
 })
 
 test('AgentThread imports and renders schedule and heartbeat cards once', () => {
@@ -70,11 +77,9 @@ test('AgentThread timeline renderer preserves existing card action emits', () =>
   }
 })
 
-test('inline lifecycle cards do not render payload with raw html or turn-control emits', () => {
+test('non-interactive lifecycle cards do not render payload with raw html or turn-control emits', () => {
   for (const file of [
-    './AgentInlineGoalCard.vue',
-    './AgentInlinePlanCard.vue',
-    './AgentInlineTraceCard.vue',
+    './AgentProgressSummary.vue',
     './AgentInlineOpsReview.vue',
     './AgentInlineMemoryNote.vue',
   ]) {
