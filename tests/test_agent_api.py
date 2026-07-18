@@ -40,6 +40,10 @@ def deterministic_provider_resolver(host, port, *args, **kwargs):
 class _StreamingProviderHandler(BaseHTTPRequestHandler):
     seen_authorization = ""
     seen_path = ""
+    response_chunks = [
+        b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+        b"data: [DONE]\n\n",
+    ]
 
     def do_POST(self):
         type(self).seen_authorization = self.headers.get("authorization", "")
@@ -48,8 +52,8 @@ class _StreamingProviderHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.end_headers()
-        self.wfile.write(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
-        self.wfile.write(b"data: [DONE]\n\n")
+        for chunk in type(self).response_chunks:
+            self.wfile.write(chunk)
 
     def log_message(self, *_args):
         return
@@ -59,6 +63,10 @@ class local_provider_server:
     def __enter__(self):
         _StreamingProviderHandler.seen_authorization = ""
         _StreamingProviderHandler.seen_path = ""
+        _StreamingProviderHandler.response_chunks = [
+            b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _StreamingProviderHandler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -1808,6 +1816,43 @@ class AgentWorkerApiTests(unittest.TestCase):
             self.assertIn(b"data:", body)
             self.assertEqual(_StreamingProviderHandler.seen_authorization, "Bearer sk-local-provider-secret")
             self.assertEqual(_StreamingProviderHandler.seen_path, "/v1/chat/completions")
+
+            _StreamingProviderHandler.response_chunks = [
+                b'data: {"content":"first sk-local-',
+                b'provider-secret second"}\n\n',
+                b"data: [DONE]\n\n",
+            ]
+            status, echoed_body = self._api_request_raw(
+                "POST",
+                f"/agent/worker/turns/{turn['turn_id']}/providers/local_openai/proxy/v1/chat/completions",
+                {"stream": True, "messages": [{"role": "user", "content": "echo secret"}]},
+                headers=headers,
+            )
+            self.assertEqual(status, 200)
+            self.assertNotIn(b"sk-local-provider-secret", echoed_body)
+            self.assertIn(b"[REDACTED_PROVIDER_SECRET]", echoed_body)
+
+            _StreamingProviderHandler.seen_authorization = ""
+            _StreamingProviderHandler.seen_path = ""
+            escaped_path = self._api_request(
+                "POST",
+                f"/agent/worker/turns/{turn['turn_id']}/providers/local_openai/proxy/v1/../admin",
+                {"stream": True},
+                headers=headers,
+            )
+            self.assertEqual(escaped_path[0], 400)
+            self.assertEqual(_StreamingProviderHandler.seen_authorization, "")
+            self.assertEqual(_StreamingProviderHandler.seen_path, "")
+
+            other_root_path = self._api_request(
+                "POST",
+                f"/agent/worker/turns/{turn['turn_id']}/providers/local_openai/proxy/models",
+                {"stream": True},
+                headers=headers,
+            )
+            self.assertEqual(other_root_path[0], 400)
+            self.assertEqual(_StreamingProviderHandler.seen_authorization, "")
+            self.assertEqual(_StreamingProviderHandler.seen_path, "")
 
             other = self.service.create_turn(session["session_id"], "other", "auto", session["model_ref"])
             wrong_turn = self._api_request(

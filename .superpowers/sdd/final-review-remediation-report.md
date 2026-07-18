@@ -57,3 +57,22 @@ Known residual:
   - `docs/superpowers/plans/2026-07-17-crawshrimp-general-agent-authoritative-lifecycle.md`
   - `docs/superpowers/verification/2026-07-17-crawshrimp-general-agent-spec-gap-handoff.md`
 - Process ownership check found no other active process operating inside this worktree.
+
+## Follow-Up Security Remediation
+
+Date: 2026-07-18
+
+Final proxy review found two additional issues and both were remediated:
+
+- Upstream streaming provider responses are now filtered through a bounded cross-chunk redactor before bytes are returned to the worker. The regression sends `sk-local-provider-secret` split across two chunks and verifies the raw key is absent while `[REDACTED_PROVIDER_SECRET]` remains in the stream.
+- Credentialed proxy egress is now constrained to the configured provider base URL path. For a provider configured at `/v1`, `/v1/chat/completions` remains valid while `/v1/../admin` and `/models` are rejected before upstream egress or credential injection.
+
+Validation:
+
+- RED: `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_api.AgentWorkerApiTests.test_worker_provider_proxy_validates_token_turn_expiry_and_streams_without_secret_handoff -v` failed because the split streamed secret was visible in the worker response.
+- GREEN: the same proxy regression passed after the fix.
+- Focused provider/API suite passed: `PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_providers tests.test_agent_provider_network tests.test_agent_credentials tests.test_agent_api -v` (`92` tests).
+
+Not run:
+
+- L2/browser/Electron/live account/schedule/shell-workspace flows.

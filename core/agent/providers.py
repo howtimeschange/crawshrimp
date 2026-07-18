@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import http.client
 import json
+import posixpath
 import socket
 import ssl
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 from core.agent.credential_store import AgentCredentialStore, CredentialOriginMismatch, normalize_origin
 from core.agent.provider_network import ProviderNetworkError, is_forbidden_internet_ip, resolve_provider_route
@@ -65,6 +66,46 @@ def _request_path(parsed) -> str:
     if parsed.query:
         path = f"{path}?{parsed.query}"
     return path
+
+
+def _normalized_url_path(path: str) -> str:
+    decoded = unquote(str(path or ""))
+    if not decoded.startswith("/"):
+        decoded = f"/{decoded}"
+    normalized = posixpath.normpath(decoded)
+    return "/" if normalized == "." else normalized
+
+
+def _provider_proxy_path(base_path: str, provider_path: str) -> str:
+    base = _normalized_url_path(base_path or "/")
+    requested = _normalized_url_path(provider_path)
+    if base != "/" and requested != base and not requested.startswith(f"{base}/"):
+        raise ValueError("provider proxy path escapes configured base URL path")
+    return requested
+
+
+def _redact_streaming_bytes(chunks, secrets: list[bytes]):
+    needles = [secret for secret in secrets if secret]
+    if not needles:
+        yield from chunks
+        return
+    max_len = max(len(secret) for secret in needles)
+    pending = b""
+    for chunk in chunks:
+        pending += chunk
+        emit_len = max(0, len(pending) - max_len + 1)
+        if emit_len <= 0:
+            continue
+        output = pending[:emit_len]
+        pending = pending[emit_len:]
+        for secret in needles:
+            output = output.replace(secret, b"[REDACTED_PROVIDER_SECRET]")
+        if output:
+            yield output
+    for secret in needles:
+        pending = pending.replace(secret, b"[REDACTED_PROVIDER_SECRET]")
+    if pending:
+        yield pending
 
 
 def _host_header(host: str, port: int, scheme: str) -> str:
@@ -255,7 +296,7 @@ class ProviderService:
         self._ensure_provider_enabled(provider)
         self._validate_provider_config(provider)
         base_origin = normalize_origin(provider["base_url"])
-        safe_path = "/" + str(provider_path or "").lstrip("/")
+        safe_path = _provider_proxy_path(urlparse(provider["base_url"]).path or "/", provider_path)
         target_url = base_origin + safe_path
         if query_string:
             target_url = f"{target_url}?{query_string}"
@@ -306,7 +347,7 @@ class ProviderService:
             return {
                 "status": response.status,
                 "headers": dict(response.getheaders()),
-                "body": chunks(),
+                "body": _redact_streaming_bytes(chunks(), [credential.encode("utf-8")]),
             }
         except Exception:
             if conn is not None:
