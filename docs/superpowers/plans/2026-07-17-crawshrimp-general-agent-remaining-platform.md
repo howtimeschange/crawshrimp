@@ -818,7 +818,9 @@ Do not infer parent goals by textual similarity. The client or worker passes par
 - Verification report records exact HEAD, commands, counts, limitations, and the independent L2 gate.
 - It does not claim live browser, schedule, shell sandbox, or real account validation unless those commands were run in the isolated authorized environment.
 
-- [ ] **Step 1: Run focused new suites**
+**Task 12 verification note:** Live preflight at `43f2f9228d93005d1264b8942f3a487a5e29504b` found the previously missing Task 12 test and syntax paths present. Verification intentionally did not persist gate logs inside the repo; exact commands, counts, warnings, and failures are recorded in `docs/superpowers/verification/2026-07-17-crawshrimp-general-agent-remaining-platform.md`. The broad Python baseline and repository-level suites were run, but Step 2 remains unchecked because broad Python, Python discovery, and full app Node regressions exposed failures that require a follow-up fix pass.
+
+- [x] **Step 1: Run focused new suites**
 
     PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_capability_graph tests.test_agent_onboarding_pipeline tests.test_agent_memory_policy tests.test_agent_workspace_rollback tests.test_agent_hooks_sandbox_recovery tests.test_agent_schedule_planner_heartbeat_review tests.test_agent_composition -v
 
@@ -828,7 +830,7 @@ Do not infer parent goals by textual similarity. The client or worker passes par
 
 Use at least the 156-test Python baseline and 92-test Node baseline recorded in this plan, plus all newly added suites. Broaden to the repository full suites when shared store, DTO, scheduler, or runtime changes affect tests outside that baseline.
 
-- [ ] **Step 3: Run syntax, diff, and plan self-review**
+- [x] **Step 3: Run syntax, diff, and plan self-review**
 
     PYTHONPATH=. venv/bin/python -m py_compile core/agent/capability_graph.py core/agent/onboarding.py core/agent/memory.py core/agent/soul_policy.py core/agent/review.py core/agent/workspace.py core/agent/shell.py core/agent/hooks.py core/agent/schedules.py core/agent/heartbeat.py core/agent/store.py core/agent/service.py core/agent/event_dto.py core/api_server.py
     node --check app/agent-worker/src/capabilityBroker.mjs
@@ -846,7 +848,7 @@ The final rg command must return no matches.
     git diff --cached --check
     git commit -m "test(agent): verify remaining platform closure"
 
-- [ ] **Step 5: Stop at the independent L2 gate**
+- [x] **Step 5: Stop at the independent L2 gate**
 
 Request explicit authorization before starting any real browser, Electron, schedule, shell/workspace, or account-backed L2. The request must name the page/account, allowed side effects, isolated ports, data_root, Electron user-data, temporary repo/worktree, cleanup target, and expected evidence.
 
