@@ -39,6 +39,7 @@
             @choose-explore="chooseExploreReview"
             @open-result-file="openResultFile"
             @analyze-result-file="analyzeResultFile"
+            @schedule-card-action="handleScheduleCardAction"
           />
         </div>
       </div>
@@ -98,7 +99,7 @@ import {
 } from '../utils/agentTurnPolling.js'
 
 const state = reactive(loadWorkbenchSessions() || emptyAgentWorkbenchState())
-const emit = defineEmits(['browser-bindings-change', 'browser-panel-request'])
+const emit = defineEmits(['browser-bindings-change', 'browser-panel-request', 'task-center-request'])
 const workbenchDefaults = { mode: 'auto' }
 const draft = ref('')
 const composerRef = ref(null)
@@ -199,6 +200,11 @@ async function analyzeResultFile(file = {}) {
     content: `分析此结果（output_ref: ${outputRef}）。请先读取此文件的可用数据，再给出分析；没有表格预览时不要编造行级结论。`,
     attachmentIds: [],
   })
+}
+
+function handleScheduleCardAction(payload = {}) {
+  if (String(payload.action || '') !== 'open_task_center') return
+  emit('task-center-request', { schedule_uid: String(payload.schedule_uid || '') })
 }
 
 function ObjectAssign(target, source) {

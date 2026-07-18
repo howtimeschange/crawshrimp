@@ -9,6 +9,7 @@ from typing import Any
 
 from core import data_sink
 from core import runtime_paths
+from core import scheduler as sched_module
 from core.agent.public_trace import redact_public
 
 
@@ -17,6 +18,7 @@ HeartbeatReviewConflictError = data_sink.HeartbeatReviewConflictError
 ACTIVE_STATUSES = {"running", "pausing", "paused", "stopping", "awaiting_approval"}
 FAILED_STATUSES = {"error", "rejected", "expired", "cancelled", "stopped"}
 LOGIN_MARKERS = ("captcha", "login", "auth", "verification", "verify", "takeover")
+BLOCKED_MARKERS = ("site_blocked", "manual", "manual_intervention", "blocked")
 OUTPUT_REF_RE = re.compile(r"^outref-[A-Za-z0-9_-]{8,200}$")
 
 
@@ -240,10 +242,29 @@ class HeartbeatService:
                 return rows[0]
         return None
 
+    def _next_run_for(self, schedule: dict | None) -> tuple[str, str]:
+        uid = str((schedule or {}).get("schedule_uid") or "").strip()
+        if not uid:
+            return "", "scheduler_projection_unavailable"
+        try:
+            for job in sched_module.list_jobs():
+                if str(job.get("kind") or "") != "task_schedule":
+                    continue
+                if str(job.get("schedule_uid") or "") != uid:
+                    continue
+                next_run = str(job.get("next_run") or "")
+                if next_run:
+                    return next_run, "apscheduler"
+                return "", "scheduler_projection_unavailable"
+        except Exception:
+            return "", "scheduler_projection_unavailable"
+        return "", "scheduler_projection_unavailable"
+
     def _review_source_for_run(self, run: dict, *, schedule_uid: str = "", stale_after_seconds: int = 900) -> dict:
         status = str(run.get("status") or "")
         phase = str(run.get("phase") or "")
         error = str(run.get("error") or "")
+        marker_text = f"{phase} {error}".lower()
         age = _age_seconds(str(run.get("last_seen_at") or ""))
         classification = "healthy"
         severity = "info"
@@ -258,11 +279,16 @@ class HeartbeatService:
             severity = "error"
             action = "review"
             reason = "最近一次运行未成功；需要查看任务日志或页面登录状态。"
-        elif any(marker in f"{phase} {error}".lower() for marker in LOGIN_MARKERS):
+        elif any(marker in marker_text for marker in LOGIN_MARKERS):
             classification = "require_login"
             severity = "warning"
             action = "login_required"
             reason = "页面需要登录、验证码或人工接管。"
+        elif any(marker in marker_text for marker in BLOCKED_MARKERS):
+            classification = "blocked"
+            severity = "warning"
+            action = "blocked"
+            reason = "运行需要人工介入或站点已阻断。"
         elif status in ACTIVE_STATUSES and age is not None and age > stale_after_seconds:
             classification = "stale"
             severity = "warning"
@@ -336,7 +362,8 @@ class HeartbeatService:
                 "output_files": refs,
                 "error": str(redact_public(run.get("error") or ""))[:500],
             }
-        schedule_summary = _public_schedule(schedule)
+        next_run, next_run_source = self._next_run_for(schedule)
+        schedule_summary = _public_schedule(schedule, next_run=next_run, next_run_source=next_run_source)
         return {
             "review_id": heartbeat["review_id"],
             "classification": heartbeat["classification"],

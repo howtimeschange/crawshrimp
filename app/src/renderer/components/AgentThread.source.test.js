@@ -42,6 +42,18 @@ test('AgentThread imports and renders schedule and heartbeat cards once', () => 
   assert.match(source, /heartbeat-card-action/)
 })
 
+test('schedule card action is surfaced to the app route handler', () => {
+  const thread = readFileSync(new URL('./AgentThread.vue', import.meta.url), 'utf8')
+  const workbench = readFileSync(new URL('../views/AgentWorkbench.vue', import.meta.url), 'utf8')
+  const app = readFileSync(new URL('../App.vue', import.meta.url), 'utf8')
+
+  assert.match(thread, /@schedule-card-action="\$emit\('schedule-card-action', \$event\)"/)
+  assert.match(workbench, /@schedule-card-action="handleScheduleCardAction"/)
+  assert.match(workbench, /task-center-request/)
+  assert.match(app, /'task-center-request': openTaskCenterFromAgent/)
+  assert.match(app, /currentView\.value = 'task_center'/)
+})
+
 test('AgentThread timeline renderer preserves existing card action emits', () => {
   const source = readFileSync(new URL('./AgentThread.vue', import.meta.url), 'utf8')
 

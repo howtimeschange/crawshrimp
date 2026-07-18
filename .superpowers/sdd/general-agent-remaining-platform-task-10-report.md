@@ -65,3 +65,54 @@ Node emitted existing module-type warnings for ESM test files under `app/`; test
 Committed with subject: `feat(agent): review scheduled run health`.
 
 Final commit SHA is intentionally reported from `git rev-parse HEAD` in the handoff because amending this report changes the SHA.
+
+## Review Fixes
+
+Addressed four follow-up findings:
+
+- Exact idempotency now compares every persisted semantic review field, including reason, heartbeat age, stale threshold, output ref, and output refs JSON.
+- Explicit `blocked` classification now covers `site_blocked` and manual intervention markers before the normal healthy/slow path. This remains review-only and does not mutate `task_runs` terminal state.
+- Schedule card Task Center navigation now routes through `AgentThread.vue` -> `AgentWorkbench.vue` -> `App.vue`, where `currentView` is set to the existing `task_center` view. The card no longer calls nonexistent `window.cs.openTaskCenter`; run-now and enable/disable still use existing schedule APIs.
+- Schedule summaries now read APScheduler projection through `core.scheduler.list_jobs()` and only use `scheduler_projection_unavailable` when the projection is absent or unavailable. No `next_run_at` was persisted.
+
+Review-fix RED checks:
+
+```bash
+PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_schedule_planner_heartbeat_review.HeartbeatReviewPersistenceTests -v
+```
+
+Initial review-fix result: failed on semantic idempotency conflicts, blocked/manual markers, and missing APScheduler projection hook.
+
+```bash
+node --test app/src/renderer/components/AgentInlineScheduleCard.test.js app/src/renderer/components/AgentThread.source.test.js
+```
+
+Initial review-fix result: failed on nonexistent `openTaskCenter` usage and missing parent Task Center route handler.
+
+Review-fix GREEN checks:
+
+```bash
+PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_schedule_planner_heartbeat_review.HeartbeatReviewPersistenceTests -v
+```
+
+Result: 10 tests passed.
+
+```bash
+node --test app/src/renderer/components/AgentInlineScheduleCard.test.js app/src/renderer/components/AgentThread.source.test.js
+```
+
+Result: 10 tests passed.
+
+Full Task 10 matrix after review fixes:
+
+```bash
+PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_schedule_planner_heartbeat_review tests.test_task_schedules_data_sink tests.test_task_schedules_scheduler -v
+```
+
+Result: 45 tests passed.
+
+```bash
+node --test app/src/agentEventDto.test.js app/src/renderer/components/AgentInlineScheduleCard.test.js app/src/renderer/components/AgentInlineHeartbeatCard.test.js app/src/renderer/utils/agentWorkbenchState.test.js app/src/renderer/components/AgentThread.source.test.js
+```
+
+Result: 73 tests passed.

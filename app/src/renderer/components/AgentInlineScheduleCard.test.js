@@ -11,8 +11,9 @@ test('schedule card renders preview confirmed enabled disabled and next run stat
 })
 
 test('schedule card uses existing Task Center APIs for actions', () => {
-  for (const token of ['updateTaskSchedule', 'runTaskScheduleNow', 'openTaskCenter']) {
+  for (const token of ['updateTaskSchedule', 'runTaskScheduleNow', 'schedule-card-action']) {
     assert.match(source, new RegExp(token))
   }
+  assert.doesNotMatch(source, /openTaskCenter/)
   assert.doesNotMatch(source, /params_json|browser_binding_id|credential|token/i)
 })

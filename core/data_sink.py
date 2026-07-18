@@ -2120,10 +2120,28 @@ def _normalize_review_output_files(value: Any) -> list[str]:
 
 def _heartbeat_review_conflict_fields(row: Mapping[str, Any], source: Mapping[str, Any]) -> list[str]:
     changed: list[str] = []
-    for key in ("schedule_uid", "run_id", "run_uid", "instance_uid", "adapter_id", "task_id", "status", "classification", "severity", "action", "source_status", "source_phase"):
+    for key in (
+        "schedule_uid",
+        "run_id",
+        "run_uid",
+        "instance_uid",
+        "adapter_id",
+        "task_id",
+        "status",
+        "classification",
+        "severity",
+        "action",
+        "reason",
+        "heartbeat_age_seconds",
+        "stale_after_seconds",
+        "output_ref",
+        "output_files_json",
+        "source_status",
+        "source_phase",
+    ):
         left = row.get(key)
         right = source.get(key)
-        if key == "run_id":
+        if key in {"run_id", "heartbeat_age_seconds", "stale_after_seconds"}:
             left = int(left or 0)
             right = int(right or 0)
         else:

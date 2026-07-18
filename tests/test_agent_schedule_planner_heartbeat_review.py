@@ -586,12 +586,81 @@ class HeartbeatReviewPersistenceTests(unittest.TestCase):
                 "idempotency_key": "heartbeat-review:test:1",
             })
 
+    def test_idempotency_conflicts_on_changed_reason_age_threshold_or_output_refs(self):
+        data_sink.record_agent_heartbeat_review({
+            "review_id": "review-fixed",
+            "run_id": 2,
+            "status": "running",
+            "classification": "stale",
+            "severity": "warning",
+            "action": "blocked",
+            "reason": "first reason",
+            "heartbeat_age_seconds": 901,
+            "stale_after_seconds": 900,
+            "output_ref": "outref-public-12345678",
+            "output_files": ["outref-public-12345678"],
+            "idempotency_key": "heartbeat-review:test:semantic",
+        })
+
+        for field, value in [
+            ("reason", "changed reason"),
+            ("heartbeat_age_seconds", 902),
+            ("stale_after_seconds", 1200),
+            ("output_ref", "outref-public-87654321"),
+            ("output_files", ["outref-public-87654321"]),
+        ]:
+            payload = {
+                "review_id": "review-fixed",
+                "run_id": 2,
+                "status": "running",
+                "classification": "stale",
+                "severity": "warning",
+                "action": "blocked",
+                "reason": "first reason",
+                "heartbeat_age_seconds": 901,
+                "stale_after_seconds": 900,
+                "output_ref": "outref-public-12345678",
+                "output_files": ["outref-public-12345678"],
+                "idempotency_key": "heartbeat-review:test:semantic",
+            }
+            payload[field] = value
+            with self.subTest(field=field):
+                with self.assertRaises(HeartbeatReviewConflictError):
+                    data_sink.record_agent_heartbeat_review(payload)
+
+    def test_manual_or_site_blocked_markers_classify_blocked_without_terminal_mutation(self):
+        for phase in ("site_blocked", "manual_intervention_required"):
+            with self.subTest(phase=phase):
+                run_id = data_sink.begin_run("tmall-ops-assistant", "daily-export", run_uid=f"run-{phase}")
+                data_sink.heartbeat_run(run_id, phase=phase, current_row=1)
+
+                result = HeartbeatService().review_run(run_id=run_id)
+
+                self.assertEqual(result["heartbeat_summary"]["classification"], "blocked")
+                self.assertEqual(result["heartbeat_summary"]["action"], "blocked")
+                self.assertEqual(data_sink.get_run(run_id)["status"], "running")
+
+    def test_schedule_summary_uses_apscheduler_next_run_projection_when_available(self):
+        schedule = self._schedule()
+        next_run = "2026-07-18T09:00:00+08:00"
+
+        with patch("core.agent.heartbeat.sched_module.list_jobs", return_value=[{
+            "kind": "task_schedule",
+            "schedule_uid": schedule["schedule_uid"],
+            "next_run": next_run,
+        }]):
+            result = AgentScheduleTools().review(schedule["schedule_uid"])
+
+        self.assertEqual(result["schedule_summary"]["next_run"], next_run)
+        self.assertEqual(result["schedule_summary"]["next_run_source"], "apscheduler")
+
     def test_schedule_and_heartbeat_tools_return_same_persisted_public_summary(self):
         schedule = self._schedule()
         run_id = data_sink.begin_run(schedule["adapter_id"], schedule["task_id"], run_uid="run-tool")
         data_sink.record_task_schedule_run(schedule["schedule_uid"], run_id=run_id, instance_uid="inst-tool", status="running")
 
-        review = AgentScheduleTools().review(schedule["schedule_uid"])
+        with patch("core.agent.heartbeat.sched_module.list_jobs", return_value=[]):
+            review = AgentScheduleTools().review(schedule["schedule_uid"])
         heartbeat = AgentScheduleTools().heartbeat_check(adapter_id=schedule["adapter_id"], task_id=schedule["task_id"])
 
         self.assertEqual(review["heartbeat_summary"]["review_id"], heartbeat["heartbeat_summary"]["review_id"])

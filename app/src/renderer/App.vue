@@ -359,6 +359,7 @@ const browserWorkspaceBindings = computed(() => {
 const agentWorkbenchListeners = computed(() => ({
   'browser-bindings-change': onAgentBrowserBindingsChange,
   'browser-panel-request': onAgentBrowserPanelRequest,
+  'task-center-request': openTaskCenterFromAgent,
 }))
 
 function selectNav(item) {
@@ -515,6 +516,11 @@ function exitScript() {
 
 function openTaskInstance(instanceUid) {
   activeInstanceUid.value = instanceUid || ''
+}
+
+function openTaskCenterFromAgent() {
+  currentView.value = 'task_center'
+  activeInstanceUid.value = ''
 }
 
 function openTaskFromRunner(request = {}) {

@@ -29,7 +29,7 @@
     <footer class="agent-inline-actions">
       <button type="button" @click="runNow">立即运行</button>
       <button type="button" @click="toggleSchedule">{{ card.enabled ? '停用' : '启用' }}</button>
-      <button type="button" @click="openTaskCenter">任务中心</button>
+      <button type="button" @click="requestTaskCenter">任务中心</button>
     </footer>
   </article>
 </template>
@@ -59,8 +59,7 @@ function toggleSchedule() {
   emit('schedule-card-action', { action: card.value.enabled ? 'disable' : 'enable', schedule_uid: card.value.schedule_uid })
 }
 
-function openTaskCenter() {
-  window.cs?.openTaskCenter?.({ schedule_uid: card.value.schedule_uid })
+function requestTaskCenter() {
   emit('schedule-card-action', { action: 'open_task_center', schedule_uid: card.value.schedule_uid })
 }
 </script>
