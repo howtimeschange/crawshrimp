@@ -84,3 +84,39 @@ No service, Electron, browser, L2, push, merge, or PR steps were run.
 ## Commit
 
 Planned commit message: `feat(agent): compose goal linked capabilities`.
+
+## Review Gap Follow-Up
+
+An Important review finding identified that blocked-resume continuation still exposed `scripts_search`, `scripts_inspect`, and `scripts_run` to the provider after hydrating a completed `scripts.run`.
+
+Fix:
+
+- Provider-visible tools are filtered when continuation state has a completed script run.
+- Provider-emitted `scripts_*` lifecycle calls are rejected before Gateway dispatch.
+- The existing data evidence path remains available through `data.list_outputs` plus `data.preview_table` / `data.summarize_output`.
+- Rerun is not implicit in `继续`; rerun requires a separate new-run path with Gateway validation.
+
+RED command:
+
+```bash
+node --test app/agent-worker/src/runtimeAdapter.test.mjs
+```
+
+Expected failures observed:
+
+- Blocked resume still offered `scripts_search`, `scripts_inspect`, and `scripts_run` to the provider.
+- A provider-emitted `scripts_run` dispatched to Gateway under blocked resume.
+
+GREEN commands:
+
+```bash
+node --test app/agent-worker/src/orchestrationState.test.mjs app/agent-worker/src/runtimeAdapter.test.mjs
+PYTHONPATH=. venv/bin/python -m unittest tests.test_agent_composition tests.test_agent_goal_plan_review tests.test_agent_public_trace_projection tests.test_agent_api -v
+```
+
+Results:
+
+- Node continuation/runtime matrix: 37 tests passed.
+- Python Task 11 matrix: 56 tests passed.
+
+Follow-up commit message: `fix(agent): block script reruns on resumed outputs`.

@@ -99,6 +99,10 @@ function isScriptsRunToolName(name) {
   return raw === 'scripts_run' || raw === 'scripts.run'
 }
 
+function isScriptsLifecycleToolName(name) {
+  return isScriptsSearchToolName(name) || isScriptsInspectToolName(name) || isScriptsRunToolName(name)
+}
+
 function collectUserText(messages) {
   return (Array.isArray(messages) ? messages : [])
     .filter((message) => String(message?.role || '').toLowerCase() === 'user')
@@ -651,6 +655,14 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         // best-effort for UI visibility
       }
     }
+    const scriptsLockedByContinuation = () => Boolean(orchestration.blockedResume && didRun(orchestration))
+    const rejectBlockedResumeScriptTool = async (name) => {
+      await emitTurnError(
+        `Blocked resume cannot rerun ${String(name || 'scripts tool')}. 请重新发起独立新运行，并通过 Gateway 验证新运行参数后再执行。`,
+        'blocked_resume_requires_new_run',
+      )
+      return { turnId, status: 'error', toolRounds: orchestration.toolRounds, error: 'blocked_resume_requires_new_run' }
+    }
     const emitIntentPlan = async () => {
       if (!taskIntent.goal || state.aborted) return
       await gateway.emit?.({
@@ -693,6 +705,9 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       }, { signal: controller.signal })
     }
     const runGatewayTool = async (name, args = {}) => {
+      if (scriptsLockedByContinuation() && isScriptsLifecycleToolName(name)) {
+        return rejectBlockedResumeScriptTool(name)
+      }
       if (!isToolAllowedByBootstrap(name, safeBootstrap.tools)) {
         throw new Error(`Tool not in Gateway bootstrap: ${name}`)
       }
@@ -975,13 +990,15 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       const systemPrompt = String(safeBootstrap.system_prompt || safeBootstrap.systemPrompt || '').trim()
       let messagesForProvider = (Array.isArray(materializedMessages) ? materializedMessages : [])
         .filter((message) => String(message?.role || '').toLowerCase() !== 'system')
-      const piTools = (Array.isArray(safeBootstrap.tools) ? safeBootstrap.tools : []).map((tool) => ({
-        name: tool.name,
-        description: String(tool.description || tool.canonical_id || tool.name || ''),
-        parameters: tool.parameters && typeof tool.parameters === 'object'
-          ? tool.parameters
-          : { type: 'object', properties: {} },
-      }))
+      const piTools = (Array.isArray(safeBootstrap.tools) ? safeBootstrap.tools : [])
+        .filter(tool => !(scriptsLockedByContinuation() && isScriptsLifecycleToolName(tool.name)))
+        .map((tool) => ({
+          name: tool.name,
+          description: String(tool.description || tool.canonical_id || tool.name || ''),
+          parameters: tool.parameters && typeof tool.parameters === 'object'
+            ? tool.parameters
+            : { type: 'object', properties: {} },
+        }))
       const analysis = await prepareAnalysisEvidence()
       if (analysis.handled && !analysis.ready) {
         return { turnId, status: 'completed', toolRounds: orchestration.toolRounds }
@@ -1018,6 +1035,9 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           const toolCall = normalizeToolCallEvent(event)
           if (!toolCall) continue
           sawToolCall = true
+          if (scriptsLockedByContinuation() && isScriptsLifecycleToolName(toolCall.name)) {
+            return rejectBlockedResumeScriptTool(toolCall.name)
+          }
           if (!isToolAllowedByBootstrap(toolCall.name, safeBootstrap.tools)) {
             throw new Error(`Tool not in Gateway bootstrap: ${toolCall.name}`)
           }

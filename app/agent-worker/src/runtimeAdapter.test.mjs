@@ -1225,6 +1225,117 @@ test('blocked continuation hydrates completed script and analyzes persisted outp
   assert.deepEqual(toolCalls.map(call => call.name), ['data_list_outputs', 'data_preview_table'])
 })
 
+test('blocked continuation does not offer scripts tools to provider while preserving data analysis', async () => {
+  const offeredToolNames = []
+  const toolCalls = []
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-continuation-filter-tools',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [
+        { name: 'scripts_search', description: 'Search', parameters: { type: 'object' } },
+        { name: 'scripts_inspect', description: 'Inspect', parameters: { type: 'object' } },
+        { name: 'scripts_run', description: 'Run', parameters: { type: 'object' } },
+        { name: 'data_list_outputs', description: 'List', parameters: { type: 'object' } },
+        { name: 'data_preview_table', description: 'Preview', parameters: { type: 'object' } },
+      ],
+      continuation_state: {
+        parent_goal_id: 'goal:parent',
+        completed_steps: ['scripts.run'],
+        output_refs: ['outref-filter-result'],
+      },
+    },
+    provider: {
+      async *stream({ tools, toolResults }) {
+        offeredToolNames.push(...tools.map(tool => tool.name))
+        assert.equal(toolResults.length, 2)
+        yield { type: 'message', content: 'done' }
+      },
+    },
+    gateway: {
+      emit: async () => {},
+      callTool: async toolCall => {
+        toolCalls.push(toolCall)
+        if (toolCall.name === 'data_list_outputs') {
+          return { output: { outputs: [{ output_ref: 'outref-filter-result', filename: 'goods.json', kind: 'json' }] } }
+        }
+        if (toolCall.name === 'data_preview_table') {
+          return { output: { fields: ['sku'], rows: [{ sku: 'A' }], row_count: 1 } }
+        }
+        throw new Error(`unexpected tool: ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-continuation-filter-tools',
+    messages: [{ role: 'user', content: '继续' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(toolCalls.map(call => call.name), ['data_list_outputs', 'data_preview_table'])
+  assert.equal(offeredToolNames.includes('scripts_search'), false)
+  assert.equal(offeredToolNames.includes('scripts_inspect'), false)
+  assert.equal(offeredToolNames.includes('scripts_run'), false)
+  assert.equal(offeredToolNames.includes('data_preview_table'), true)
+})
+
+test('blocked continuation rejects provider-emitted scripts tool calls without dispatch', async () => {
+  const toolCalls = []
+  const emitted = []
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-continuation-reject-script',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [
+        { name: 'scripts_search', description: 'Search', parameters: { type: 'object' } },
+        { name: 'scripts_inspect', description: 'Inspect', parameters: { type: 'object' } },
+        { name: 'scripts_run', description: 'Run', parameters: { type: 'object' } },
+        { name: 'data_list_outputs', description: 'List', parameters: { type: 'object' } },
+        { name: 'data_preview_table', description: 'Preview', parameters: { type: 'object' } },
+      ],
+      continuation_state: {
+        parent_goal_id: 'goal:parent',
+        completed_steps: ['scripts.run'],
+        output_refs: ['outref-reject-result'],
+      },
+    },
+    provider: {
+      async *stream({ toolResults }) {
+        if (toolResults.length === 2) {
+          yield { type: 'tool_call', id: 'malicious-rerun', name: 'scripts_run', arguments: { capability_ref: 'cap', params: {} } }
+          return
+        }
+        yield { type: 'message', content: 'unexpected' }
+      },
+    },
+    gateway: {
+      emit: async event => emitted.push(event),
+      callTool: async toolCall => {
+        toolCalls.push(toolCall)
+        if (toolCall.name === 'data_list_outputs') {
+          return { output: { outputs: [{ output_ref: 'outref-reject-result', filename: 'goods.json', kind: 'json' }] } }
+        }
+        if (toolCall.name === 'data_preview_table') {
+          return { output: { fields: ['sku'], rows: [{ sku: 'A' }], row_count: 1 } }
+        }
+        throw new Error(`scripts tool must not dispatch: ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-continuation-reject-script',
+    messages: [{ role: 'user', content: '继续' }],
+  })
+
+  assert.equal(result.status, 'error')
+  assert.deepEqual(toolCalls.map(call => call.name), ['data_list_outputs', 'data_preview_table'])
+  assert.match(emitted.map(event => event.payload?.message || event.payload?.delta || '').join(''), /new run|重新发起|独立/)
+})
+
 test('blocked continuation without output ref blocks and does not execute scripts', async () => {
   const toolCalls = []
   const emitted = []
