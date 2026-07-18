@@ -101,3 +101,37 @@ test('unknown orchestration actions are rejected', () => {
     /unknown orchestration action/,
   )
 })
+
+test('hydrated continuation state marks completed run and blocks implicit rerun', () => {
+  const state = createOrchestrationState({
+    parent_goal_id: 'goal:parent',
+    completed_steps: ['scripts.run'],
+    output_refs: ['outref-parent'],
+  })
+
+  assert.equal(didRun(state), true)
+  assert.equal(canAutoContinueExecute(state, { executeIntent: true }), false)
+  assert.deepEqual(state.outputRefs, ['outref-parent'])
+
+  const reduced = reduceOrchestrationState(state, {
+    type: 'search_recorded',
+    result: { search_token: 'later' },
+    searchToken: 'later',
+    capabilityFit: null,
+  })
+  assert.equal(reduced.phase, 'ran')
+  assert.equal(didRun(reduced), true)
+})
+
+test('malformed continuation state fails closed for auto execution', () => {
+  const state = createOrchestrationState({
+    parent_goal_id: 'goal:parent',
+    completed_steps: 'scripts.run',
+    output_refs: ['/Users/alice/export.xlsx'],
+  })
+
+  assert.equal(state.blockedResume, true)
+  assert.equal(didRun(state), true)
+  assert.deepEqual(state.outputRefs, [])
+  assert.equal(canAutoContinueExecute(state, { executeIntent: true }), false)
+})

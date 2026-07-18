@@ -102,6 +102,7 @@ def build_ops_review(store, turn_id: str, terminal_status: str) -> OpsReview:
     plan_event = store.get_latest_event(turn_id, "plan_created")
     goal = dict((goal_event or {}).get("payload") or {})
     plan = dict((plan_event or {}).get("payload") or {})
+    reduced_plan = store.reduce_plan_steps(turn_id) if hasattr(store, "reduce_plan_steps") else {}
     onboarding_snapshot = None
     if str(goal.get("domain") or "") == "onboarding":
         onboarding_snapshot = OnboardingCoordinator(store).snapshot(turn_id)
@@ -118,12 +119,17 @@ def build_ops_review(store, turn_id: str, terminal_status: str) -> OpsReview:
         if event["type"] in {
             "toolchain_trace", "explore_findings", "explore_choice_required",
             "explore_one_off_completed", "result_files", "workspace_diff", "shell_task",
+            "plan_step_updated", "analysis_source",
         }
     ])
     output_refs = _unique([
         ref
         for call in tool_calls
         for ref in _output_refs(call.get("output") or {})
+    ] + [
+        ref
+        for step in reduced_plan.values()
+        for ref in (step.get("output_refs") or [])
     ])
     skills = [
         dict(event["payload"])
@@ -142,6 +148,11 @@ def build_ops_review(store, turn_id: str, terminal_status: str) -> OpsReview:
     if reason:
         findings.append(reason)
     findings.extend(str(item) for item in policy["violations"])
+    if reduced_plan:
+        findings.append(
+            "reduced plan: "
+            + ", ".join(f"{item['step_id']}={item['status']}" for item in reduced_plan.values())
+        )
     review_id = f"review:{turn_id}"
     goal_id = str(goal.get("goal_id") or f"goal:{turn_id}")
     memory_writes = _persist_review_memories(store, turn, events, review_id, goal_id)

@@ -67,6 +67,10 @@ def _json_list(raw: str | None) -> list:
     return data if isinstance(data, list) else []
 
 
+def _unique_list(values: list) -> list:
+    return list(dict.fromkeys(item for item in values if item))
+
+
 def _parse_iso(value: str) -> datetime:
     text = str(value or "")
     if text.endswith("Z"):
@@ -1435,6 +1439,65 @@ class AgentStore:
                 (turn_id, event_type),
             ).fetchone()
         return self._event_from_row(row) if row is not None else None
+
+    def reduce_plan_steps(self, turn_id: str) -> dict[str, dict]:
+        status_rank = {
+            "planned": 0,
+            "awaiting_approval": 1,
+            "running": 2,
+            "blocked": 3,
+            "failed": 3,
+            "skipped": 3,
+            "completed": 4,
+        }
+        reduced: dict[str, dict] = {}
+        plan_event = self.get_latest_event(turn_id, "plan_created")
+        plan = dict((plan_event or {}).get("payload") or {})
+        for step in plan.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            step_id = str(step.get("step_id") or step.get("canonical_tool") or "").strip()
+            if not step_id:
+                continue
+            reduced[step_id] = {
+                "step_id": step_id,
+                "canonical_tool": str(step.get("canonical_tool") or ""),
+                "status": str(step.get("status") or "planned"),
+                "evidence_refs": list(step.get("evidence_refs") or []),
+                "output_refs": list(step.get("output_refs") or []),
+                "tool_call_id": str(step.get("tool_call_id") or ""),
+            }
+        for event in self.list_events(turn_id):
+            if event["type"] != "plan_step_updated":
+                continue
+            payload = dict(event.get("payload") or {})
+            step_id = str(payload.get("step_id") or payload.get("canonical_tool") or "").strip()
+            if not step_id:
+                continue
+            current = reduced.get(step_id, {
+                "step_id": step_id,
+                "canonical_tool": str(payload.get("canonical_tool") or ""),
+                "status": "planned",
+                "evidence_refs": [],
+                "output_refs": [],
+                "tool_call_id": "",
+            })
+            current_status = str(current.get("status") or "planned")
+            next_status = str(payload.get("to_status") or payload.get("status") or "planned")
+            if status_rank.get(next_status, 0) >= status_rank.get(current_status, 0):
+                current["status"] = next_status
+                current["canonical_tool"] = str(payload.get("canonical_tool") or current.get("canonical_tool") or "")
+                current["tool_call_id"] = str(payload.get("tool_call_id") or current.get("tool_call_id") or "")
+            current["evidence_refs"] = _unique_list([
+                *(current.get("evidence_refs") or []),
+                *(payload.get("evidence_refs") or []),
+            ])
+            current["output_refs"] = _unique_list([
+                *(current.get("output_refs") or []),
+                *(payload.get("output_refs") or []),
+            ])
+            reduced[step_id] = current
+        return reduced
 
     def upsert_trust_profile(self, session_id: str, profile: dict) -> dict:
         now = _now_iso()

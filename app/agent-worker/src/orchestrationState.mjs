@@ -23,14 +23,49 @@ function advancePhase(current, candidate) {
   return PHASE_RANK[safeCandidate] > PHASE_RANK[safeCurrent] ? safeCandidate : safeCurrent
 }
 
-export function createOrchestrationState() {
+function normalizeContinuationState(input = {}) {
+  const source = input && typeof input === 'object' ? input : {}
+  const parentGoalId = String(source.parent_goal_id || source.parentGoalId || '').trim()
+  const completedSteps = Array.isArray(source.completed_steps || source.completedSteps)
+    ? (source.completed_steps || source.completedSteps)
+      .map(item => String(item || '').trim())
+      .filter(Boolean)
+    : []
+  const outputRefs = Array.isArray(source.output_refs || source.outputRefs)
+    ? (source.output_refs || source.outputRefs)
+      .map(item => String(item || '').trim())
+      .filter(item => /^outref-[A-Za-z0-9_-]{1,200}$/.test(item))
+    : []
+  const malformed = Boolean(parentGoalId) && (
+    !Array.isArray(source.completed_steps || source.completedSteps || [])
+    || !Array.isArray(source.output_refs || source.outputRefs || [])
+  )
   return {
-    phase: 'idle',
+    parentGoalId,
+    completedSteps,
+    outputRefs,
+    malformed,
+    blockedResume: Boolean(parentGoalId),
+  }
+}
+
+export function createOrchestrationState(continuationState = {}) {
+  const continuation = normalizeContinuationState(continuationState)
+  const completedRun = continuation.completedSteps.includes('scripts.run') ||
+    continuation.completedSteps.includes('scripts_run') ||
+    continuation.malformed
+  return {
+    phase: completedRun ? 'ran' : 'idle',
     toolRounds: 0,
     toolResults: [],
     lastSearchResult: null,
     lastSearchToken: '',
     lastCapabilityFit: null,
+    parentGoalId: continuation.parentGoalId,
+    completedSteps: continuation.completedSteps,
+    outputRefs: continuation.outputRefs,
+    blockedResume: continuation.blockedResume,
+    malformedContinuation: continuation.malformed,
   }
 }
 
@@ -83,6 +118,7 @@ export function canAutoContinueExecute(state, {
   return Boolean(
     executeIntent
     && !aborted
+    && !state?.blockedResume
     && hasSearchResult(state)
     && !didRun(state)
     && (Number(state?.toolRounds || 0) || 0) < Math.max(0, Number(limit || 0) || 0)

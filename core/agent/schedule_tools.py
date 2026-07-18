@@ -241,4 +241,5 @@ class AgentScheduleTools:
             stale_after_seconds=max(1, int(stale_after_seconds or 900)),
         )
         result["heartbeat"] = result.get("heartbeat_summary") or {}
+        result["heartbeat"]["health"] = result["heartbeat"].get("classification") or result.get("classification") or ""
         return result

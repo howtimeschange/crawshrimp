@@ -572,6 +572,7 @@ export function validateBootstrap(input = {}) {
     credentials,
     selectedCredential,
     attachments,
+    continuationState: input.continuation_state || input.continuationState || null,
     capabilityMatch: hasGatewayMatch
       ? normalizeGatewayCapabilityMatch(input.capability_match || input.capabilityMatch || {})
       : null,
@@ -591,7 +592,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     const state = { aborted: false, controller }
     activeTurns.set(turnId, state)
 
-    let orchestration = createOrchestrationState()
+    let orchestration = createOrchestrationState(safeBootstrap.continuationState || {})
     let messageDeltaSequence = 0
     let sawAssistantText = false
     const executeIntent = isExecuteIntent(messages)
@@ -865,9 +866,17 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     }
 
     const prepareAnalysisEvidence = async () => {
-      if (!analysisIntent.requested) return { handled: false, ready: false }
-      if (!analysisIntent.outputRef) {
-        await emitAssistantText('无法读取所选结果：请从当前会话的“分析此结果”按钮发起。')
+      const continuationOutputRef = orchestration.blockedResume && didRun(orchestration)
+        ? String(orchestration.outputRefs?.[0] || '')
+        : ''
+      const requested = analysisIntent.requested || Boolean(continuationOutputRef) || Boolean(orchestration.blockedResume && didRun(orchestration))
+      const outputRef = analysisIntent.outputRef || continuationOutputRef
+      if (!requested) return { handled: false, ready: false }
+      if (!outputRef) {
+        const message = orchestration.blockedResume
+          ? '无法继续分析：父任务没有可复用的当前会话结果引用。'
+          : '无法读取所选结果：请从当前会话的“分析此结果”按钮发起。'
+        await emitAssistantText(message)
         return { handled: true, ready: false }
       }
       if (!suppliedToolNames.has('data_list_outputs')) {
@@ -876,7 +885,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       }
       const listed = await runGatewayTool('data_list_outputs', { limit: 50 })
       if (listed?.limited) return { handled: true, ready: false }
-      const selected = findListedAnalysisOutput(listed?.result, analysisIntent.outputRef)
+      const selected = findListedAnalysisOutput(listed?.result, outputRef)
       if (!selected) {
         await emitAssistantText('无法读取所选结果：它不属于当前会话，或已过期。')
         return { handled: true, ready: false }
@@ -890,8 +899,8 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         return { handled: true, ready: false }
       }
       const args = evidenceTool === 'data_preview_table'
-        ? { output_ref: analysisIntent.outputRef, max_rows: 20 }
-        : { output_ref: analysisIntent.outputRef }
+        ? { output_ref: outputRef, max_rows: 20 }
+        : { output_ref: outputRef }
       const evidence = await runGatewayTool(evidenceTool, args)
       if (evidence?.limited) return { handled: true, ready: false }
       const body = unwrapToolOutput(evidence?.result)
@@ -904,11 +913,11 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         return { handled: true, ready: false }
       }
       const source = {
-        output_ref: analysisIntent.outputRef,
+        output_ref: outputRef,
         filename: String(selected.filename || selected.label || 'result').split(/[\\/]/).pop().slice(0, 240) || 'result',
         kind: String(selected.kind || 'file').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40) || 'file',
       }
-      const sourceEventId = `analysis-source-${String(turnId).slice(-12)}-${analysisIntent.outputRef.slice(-32)}`
+      const sourceEventId = `analysis-source-${String(turnId).slice(-12)}-${outputRef.slice(-32)}`
       await gateway.emit?.({
         type: 'analysis_source',
         turnId,

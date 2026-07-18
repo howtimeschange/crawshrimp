@@ -72,12 +72,13 @@ SCHEDULE_STEPS = [
 ]
 
 
-def build_goal(turn: dict) -> OpsGoal:
+def build_goal(turn: dict, parent_goal_id: str = "") -> OpsGoal:
     classified = classify_goal(str(turn.get("content") or ""))
     return OpsGoal(
         goal_id=f"goal:{turn['turn_id']}",
         session_id=str(turn["session_id"]),
         turn_id=str(turn["turn_id"]),
+        parent_goal_id=str(parent_goal_id or ""),
         user_text=str(classified.get("user_text") or turn.get("content") or ""),
         domain=str(classified.get("domain") or "general"),
         target_platforms=list(classified.get("target_platforms") or []),

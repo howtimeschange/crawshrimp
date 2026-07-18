@@ -1173,6 +1173,102 @@ test('analysis intent rejects raw paths or absent previews before a model can in
   assert.doesNotMatch(text, /Users|export\.xlsx|虚构/)
 })
 
+test('blocked continuation hydrates completed script and analyzes persisted output without rerun', async () => {
+  const toolCalls = []
+  const provider = {
+    async *stream({ toolResults }) {
+      assert.equal(toolResults.length, 2)
+      yield { type: 'message', content: '已基于现有结果完成分析。' }
+    },
+  }
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-continuation',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [
+        { name: 'scripts_search', description: 'Search', parameters: { type: 'object' } },
+        { name: 'scripts_inspect', description: 'Inspect', parameters: { type: 'object' } },
+        { name: 'scripts_run', description: 'Run', parameters: { type: 'object' } },
+        { name: 'data_list_outputs', description: 'List', parameters: { type: 'object' } },
+        { name: 'data_preview_table', description: 'Preview', parameters: { type: 'object' } },
+        { name: 'data_summarize_output', description: 'Summarize', parameters: { type: 'object' } },
+      ],
+      continuation_state: {
+        parent_goal_id: 'goal:parent',
+        completed_steps: ['scripts.run'],
+        output_refs: ['outref-parent-result'],
+      },
+    },
+    provider,
+    gateway: {
+      emit: async () => {},
+      callTool: async toolCall => {
+        toolCalls.push(toolCall)
+        if (toolCall.name === 'data_list_outputs') {
+          return { output: { outputs: [{ output_ref: 'outref-parent-result', filename: 'goods.json', kind: 'json' }] } }
+        }
+        if (toolCall.name === 'data_preview_table') {
+          return { output: { fields: ['sku'], rows: [{ sku: 'A' }], row_count: 1 } }
+        }
+        throw new Error(`unexpected tool on continuation: ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-continuation',
+    messages: [{ role: 'user', content: '继续' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(toolCalls.map(call => call.name), ['data_list_outputs', 'data_preview_table'])
+})
+
+test('blocked continuation without output ref blocks and does not execute scripts', async () => {
+  const toolCalls = []
+  const emitted = []
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-continuation-missing-output',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [
+        { name: 'scripts_search', description: 'Search', parameters: { type: 'object' } },
+        { name: 'scripts_inspect', description: 'Inspect', parameters: { type: 'object' } },
+        { name: 'scripts_run', description: 'Run', parameters: { type: 'object' } },
+        { name: 'data_list_outputs', description: 'List', parameters: { type: 'object' } },
+      ],
+      continuation_state: {
+        parent_goal_id: 'goal:parent',
+        completed_steps: ['scripts.run'],
+        output_refs: [],
+      },
+    },
+    provider: {
+      async *stream() {
+        throw new Error('provider should not be called without continuation output')
+      },
+    },
+    gateway: {
+      emit: async event => emitted.push(event),
+      callTool: async toolCall => {
+        toolCalls.push(toolCall)
+        throw new Error(`unexpected tool: ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-continuation-missing-output',
+    messages: [{ role: 'user', content: '继续' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(toolCalls, [])
+  assert.match(emitted.map(event => event.payload?.delta || '').join(''), /无法继续分析/)
+})
+
 test('plan-first broker selects Semir download hit over higher keyword-score upload hit', async () => {
   const emits = []
   const callNames = []

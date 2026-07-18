@@ -50,6 +50,7 @@ ACTIVE_WORKER_TURN_STATUSES = {"queued", "running", "awaiting_input", "awaiting_
 GATEWAY_OWNED_WORKER_EVENT_TYPES = {
     "goal_identified",
     "plan_created",
+    "plan_step_updated",
     "skill_selected",
     "reasoning_summary",
     "toolchain_trace",
@@ -68,6 +69,20 @@ GATEWAY_OWNED_WORKER_EVENT_TYPES = {
     "explore_binding_released",
     "explore_binding_release_blocked",
 }
+
+
+def _collect_output_refs(value) -> list[str]:
+    refs: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "output_ref" and isinstance(item, str) and item.startswith("outref-"):
+                refs.append(item)
+            else:
+                refs.extend(_collect_output_refs(item))
+    elif isinstance(value, list):
+        for item in value:
+            refs.extend(_collect_output_refs(item))
+    return list(dict.fromkeys(refs))
 PREPARED_CLEANUP_STATE = "terminal_cleanup"
 CLAIMABLE_PREPARED_STATES = {"awaiting_input", "awaiting_approval", "dispatching", "dispatched"}
 NONTERMINAL_PREPARED_STATES = CLAIMABLE_PREPARED_STATES | {PREPARED_CLEANUP_STATE}
@@ -370,7 +385,9 @@ class AgentService:
         mode: str,
         model_ref: ModelRef | dict,
         attachment_ids: list[str] | None = None,
+        parent_goal_id: str = "",
     ) -> dict:
+        parent_goal_id = self._validate_parent_goal_id(session_id, parent_goal_id)
         if attachment_ids:
             try:
                 turn, records = self.store.create_turn_with_attachments(
@@ -391,14 +408,54 @@ class AgentService:
         else:
             turn = self.store.create_turn(session_id, content, mode, model_ref)
             turn["attachment_refs"] = []
-        self._ensure_turn_product_context(turn["turn_id"])
+        self._ensure_turn_product_context(turn["turn_id"], parent_goal_id=parent_goal_id)
+        if parent_goal_id:
+            turn["parent_goal_id"] = parent_goal_id
+            turn["continuation_state"] = self._build_continuation_state(parent_goal_id, session_id)
         return turn
 
-    def _ensure_turn_product_context(self, turn_id: str) -> dict:
+    def _validate_parent_goal_id(self, session_id: str, parent_goal_id: str = "") -> str:
+        parent = str(parent_goal_id or "").strip()
+        if not parent:
+            return ""
+        if not parent.startswith("goal:turn-"):
+            raise ValueError("parent_goal_id must name an existing goal explicitly")
+        parent_turn_id = parent.removeprefix("goal:")
+        parent_turn = self.store.get_turn(parent_turn_id)
+        if parent_turn["session_id"] != session_id:
+            raise PermissionError("parent goal must belong to the same session")
+        event = self.store.get_latest_event(parent_turn_id, "goal_identified")
+        if not event or str((event.get("payload") or {}).get("goal_id") or "") != parent:
+            raise ValueError("parent_goal_id does not resolve to an existing goal")
+        return parent
+
+    def _build_continuation_state(self, parent_goal_id: str, session_id: str) -> dict:
+        parent = self._validate_parent_goal_id(session_id, parent_goal_id)
+        if not parent:
+            return {}
+        parent_turn_id = parent.removeprefix("goal:")
+        reduced = self.store.reduce_plan_steps(parent_turn_id)
+        output_refs = []
+        completed_steps = []
+        for step in reduced.values():
+            if step.get("status") == "completed":
+                completed_steps.append(step["step_id"])
+            output_refs.extend(step.get("output_refs") or [])
+        review = self.store.get_latest_event(parent_turn_id, "ops_review")
+        if review:
+            output_refs.extend((review.get("payload") or {}).get("output_refs") or [])
+        return {
+            "parent_goal_id": parent,
+            "parent_turn_id": parent_turn_id,
+            "completed_steps": list(dict.fromkeys(completed_steps)),
+            "output_refs": [ref for ref in dict.fromkeys(output_refs) if str(ref).startswith("outref-")],
+        }
+
+    def _ensure_turn_product_context(self, turn_id: str, parent_goal_id: str = "") -> dict:
         turn = self.store.get_turn(turn_id)
         goal_event = self.store.get_latest_event(turn_id, "goal_identified")
         if goal_event is None:
-            goal = build_goal(turn).model_dump(mode="json")
+            goal = build_goal(turn, parent_goal_id=parent_goal_id).model_dump(mode="json")
             goal_event = self.store.append_event_once(turn_id, "goal_identified", goal, f"goal:{turn_id}")
         goal = dict(goal_event["payload"])
 
@@ -434,6 +491,37 @@ class AgentService:
             f"trace:reasoning:{turn_id}",
         )
         return {"goal": goal, "plan": plan, "skills": skills, "reasoning_summary": trace_event["payload"]}
+
+    def record_plan_step_update(
+        self,
+        turn_id: str,
+        step_id: str,
+        canonical_tool: str,
+        status: str,
+        *,
+        tool_call_id: str = "",
+        evidence_refs: list[str] | None = None,
+        output_refs: list[str] | None = None,
+    ) -> dict:
+        context = self._ensure_turn_product_context(turn_id)
+        reduced = self.store.reduce_plan_steps(turn_id)
+        previous = (reduced.get(step_id) or {}).get("status") or "planned"
+        payload = {
+            "plan_id": context["plan"]["plan_id"],
+            "goal_id": context["goal"]["goal_id"],
+            "step_id": str(step_id or canonical_tool or ""),
+            "canonical_tool": str(canonical_tool or ""),
+            "from_status": str(previous),
+            "to_status": str(status or "planned"),
+            "tool_call_id": str(tool_call_id or ""),
+            "evidence_refs": list(evidence_refs or []),
+            "output_refs": [str(ref) for ref in (output_refs or []) if str(ref).startswith("outref-")],
+        }
+        key = (
+            f"plan-step:{turn_id}:{payload['step_id']}:{payload['to_status']}:"
+            f"{payload['tool_call_id']}:{','.join(payload['output_refs'])}:{','.join(payload['evidence_refs'])}"
+        )
+        return self.store.append_event_once(turn_id, "plan_step_updated", payload, key)
 
     def _project_tool_trace(self, tool_call_id: str) -> dict:
         payload = project_toolchain_trace(self.store, tool_call_id)
@@ -839,6 +927,10 @@ class AgentService:
             "selected_credential": selected_credential,
             "attachments": self.attachments.list_turn_refs(turn_id, worker_token_ref="turn_worker_token"),
             "pending_intent": self._worker_pending_intent_summary(turn_id),
+            "continuation_state": self._build_continuation_state(
+                str(context["goal"].get("parent_goal_id") or ""),
+                turn["session_id"],
+            ) if context["goal"].get("parent_goal_id") else None,
             "persona": persona,
             "soul_policy": soul_policy,
             "memories": memories,
@@ -1378,6 +1470,13 @@ class AgentService:
             return replay
 
         self._project_tool_trace(tool_call_id)
+        self.record_plan_step_update(
+            turn_id,
+            canonical,
+            canonical,
+            "running",
+            tool_call_id=tool_call_id,
+        )
 
         try:
             session_id = turn["session_id"]
@@ -1389,6 +1488,15 @@ class AgentService:
                 )
             output = await self._dispatch_c1_tool(canonical, session_id, turn_id, tool_call_id, args or {})
             stored = self.store.complete_tool_call(tool_call_id, output)
+            result_output_refs = _collect_output_refs(output if isinstance(output, dict) else {})
+            self.record_plan_step_update(
+                turn_id,
+                canonical,
+                canonical,
+                "completed",
+                tool_call_id=tool_call_id,
+                output_refs=result_output_refs,
+            )
             try:
                 await HookService(self.store, session_id, self._workspace_root_for_session(session_id)).post_tool(
                     turn_id,
@@ -1413,6 +1521,13 @@ class AgentService:
         except Exception as exc:
             try:
                 self.store.fail_tool_call(tool_call_id, str(exc))
+                self.record_plan_step_update(
+                    turn_id,
+                    canonical,
+                    canonical,
+                    "failed",
+                    tool_call_id=tool_call_id,
+                )
                 self._project_tool_trace(tool_call_id)
             except Exception as cleanup_exc:
                 if hasattr(exc, "add_note"):
