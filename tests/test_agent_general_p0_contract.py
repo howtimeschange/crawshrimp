@@ -16,7 +16,9 @@ class AgentGeneralP0ContractTests(unittest.IsolatedAsyncioTestCase):
         self.store = AgentStore(self.root / "agent-runtime.db")
         self.service = AgentService(self.store, data_root=self.root, development_zone=True)
         self.session = self.service.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
-        self.store.upsert_trust_profile(self.session["session_id"], default_trust_profile("developer_workspace", self.root))
+        profile = default_trust_profile("developer_workspace", self.root)
+        profile["network_policy"] = "deny"
+        self.store.upsert_trust_profile(self.session["session_id"], profile)
         self.turn = self.service.create_turn(
             self.session["session_id"],
             "这个页面以后要能自动导出",

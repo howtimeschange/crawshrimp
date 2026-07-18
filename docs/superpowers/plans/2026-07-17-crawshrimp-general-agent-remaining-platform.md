@@ -818,7 +818,7 @@ Do not infer parent goals by textual similarity. The client or worker passes par
 - Verification report records exact HEAD, commands, counts, limitations, and the independent L2 gate.
 - It does not claim live browser, schedule, shell sandbox, or real account validation unless those commands were run in the isolated authorized environment.
 
-**Task 12 verification note:** Live preflight at `43f2f9228d93005d1264b8942f3a487a5e29504b` found the previously missing Task 12 test and syntax paths present. Verification intentionally did not persist gate logs inside the repo; exact commands, counts, warnings, and failures are recorded in `docs/superpowers/verification/2026-07-17-crawshrimp-general-agent-remaining-platform.md`. The broad Python baseline and repository-level suites were run, but Step 2 remains unchecked because broad Python, Python discovery, and full app Node regressions exposed failures that require a follow-up fix pass.
+**Task 12 verification note:** Live preflight at `43f2f9228d93005d1264b8942f3a487a5e29504b` found the previously missing Task 12 test and syntax paths present. Verification intentionally did not persist gate logs inside the repo; exact commands, counts, warnings, remediations, and remaining blockers are recorded in `docs/superpowers/verification/2026-07-17-crawshrimp-general-agent-remaining-platform.md`. The focused remediation gates, broad Python baseline, broad Node baseline, and full app Node suite now pass. Full Python discovery remains blocked because `pytest` is not installed and is not declared in the dependency metadata found in this worktree.
 
 - [x] **Step 1: Run focused new suites**
 
@@ -826,7 +826,7 @@ Do not infer parent goals by textual similarity. The client or worker passes par
 
     node --test app/agent-worker/src/capabilityBroker.test.mjs app/agent-worker/src/orchestrationState.test.mjs app/agent-worker/src/runtimeAdapter.test.mjs app/src/agentEventDto.test.js app/src/renderer/utils/agentWorkbenchState.test.js app/src/renderer/utils/agentTurnPolling.test.js app/src/renderer/components/AgentInlineGoalCard.test.js app/src/renderer/components/AgentInlinePlanCard.test.js app/src/renderer/components/AgentInlineTraceCard.test.js app/src/renderer/components/AgentInlineOpsReview.test.js app/src/renderer/components/AgentInlineMemoryNote.test.js app/src/renderer/components/AgentInlineScheduleCard.test.js app/src/renderer/components/AgentInlineHeartbeatCard.test.js
 
-- [ ] **Step 2: Run broad backend and Renderer regressions**
+- [x] **Step 2: Run broad backend and Renderer regressions**
 
 Use at least the 156-test Python baseline and 92-test Node baseline recorded in this plan, plus all newly added suites. Broaden to the repository full suites when shared store, DTO, scheduler, or runtime changes affect tests outside that baseline.
 
@@ -842,7 +842,7 @@ Use at least the 156-test Python baseline and 92-test Node baseline recorded in 
 
 The final rg command must return no matches.
 
-- [ ] **Step 4: Write and commit verification report**
+- [x] **Step 4: Write and commit verification report**
 
     git add docs/superpowers/plans/2026-07-17-crawshrimp-general-agent-remaining-platform.md docs/superpowers/verification/2026-07-17-crawshrimp-general-agent-remaining-platform.md
     git diff --cached --check

@@ -35,6 +35,7 @@ from core.agent.tool_harness import (
     public_tool_definitions,
 )
 from core.agent.tool_registry import build_tool_specs
+from core.agent.trust import default_trust_profile
 
 
 REPORT_PATH = Path("docs/superpowers/verification/2026-07-14-agent-full-catalog-matrix.json")
@@ -58,6 +59,41 @@ def _manifest_get(obj: object, key: str, default=None):
     if isinstance(obj, dict):
         return obj.get(key, default)
     return getattr(obj, key, default)
+
+
+def _authorize_solidify_choice(service: AgentService, store: AgentStore, session: dict, turn: dict, root: Path) -> dict:
+    store.upsert_trust_profile(session["session_id"], default_trust_profile("developer_workspace", root))
+    suffix = turn["turn_id"]
+    store.append_event_once(
+        turn["turn_id"],
+        "explore_binding_acquired",
+        {"browser_binding_id": f"bb-{suffix}", "run_uid": f"explore:{suffix}", "state": "active"},
+        f"explore-binding-acquired:{suffix}:catalog-matrix",
+    )
+    search_call_id = f"call-author-ready-3-{suffix}"
+    for index, tool_name in enumerate(("browser.observe", "knowledge.search", "scripts.search"), start=1):
+        tool_call_id = f"call-author-ready-{index}-{suffix}"
+        args = {
+            "browser_binding_id": f"bb-{suffix}",
+            "run_uid": f"explore:{suffix}",
+        } if tool_name == "browser.observe" else {}
+        store.begin_tool_call(turn["turn_id"], tool_call_id, tool_name, args, f"idem-author-ready-{index}-{suffix}")
+        store.complete_tool_call(tool_call_id, {"ok": True, "result_count": 0})
+    store.append_event_once(
+        turn["turn_id"],
+        "capability_match_summary",
+        {
+            "fit": "no_match",
+            "matches": [],
+            "summary": "catalog matrix author test no match",
+            "confirmed_after_tool_call_id": search_call_id,
+        },
+        f"capability-match:{suffix}:catalog-matrix",
+    )
+    service.record_onboarding_progress(turn["turn_id"])
+    review = store.get_explore_review_for_turn(turn["turn_id"])
+    service.choose_explore_review(turn["turn_id"], session["session_id"], review["review_id"], "solidify")
+    return review
 
 
 class FakeRuntimeBridge:
@@ -493,6 +529,7 @@ class FullCatalogMatrixTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_author_draft_validate_in_development_zone(self):
+        _authorize_solidify_choice(self.service, self.store, self.session, self.turn, self.root)
         manifest = """
 id: matrix-demo-adapter
 name: Matrix Demo

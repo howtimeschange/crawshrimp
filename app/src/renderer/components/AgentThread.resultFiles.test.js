@@ -12,5 +12,6 @@ test('result file cards expose a separate grounded-analysis action', () => {
   assert.match(source, /analyze-result-file/)
   assert.match(source, /@click="\$emit\('analyze-result-file', file\)"/)
   assert.match(source, /分析来源/)
-  assert.match(source, /message\.sourceFile/)
+  assert.match(source, /item\.payload\?\.sourceFile/)
+  assert.match(source, /item\.payload\.sourceFile/)
 })

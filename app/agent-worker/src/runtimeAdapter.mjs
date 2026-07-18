@@ -12,10 +12,14 @@ import {
 
 const FORBIDDEN_TOOL_NAMES = new Set([
   'sh',
+  'bash',
   'powershell',
   'read-file',
+  'read_file',
   'write-file',
+  'write_file',
   'edit-file',
+  'edit_file',
   'readfile',
   'writefile',
   'editfile',
@@ -560,6 +564,7 @@ export function adaptProviderPayload(provider, payload) {
 
 export function validateBootstrap(input = {}) {
   const tools = Array.isArray(input.tools) ? input.tools : []
+  if (tools.length > 15) throw new Error('Too many tools supplied by bootstrap')
   for (const tool of tools) {
     if (!tool?.name) throw new Error('Bootstrap tool name is required')
     validateToolName(tool.name)
