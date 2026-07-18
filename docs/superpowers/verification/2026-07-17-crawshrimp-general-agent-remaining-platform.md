@@ -42,20 +42,21 @@ The previous verification pass found six local automated failures. This remediat
 | Python syntax | `PYTHONPATH=. venv/bin/python -m py_compile core/agent/capability_graph.py core/agent/onboarding.py core/agent/memory.py core/agent/soul_policy.py core/agent/review.py core/agent/workspace.py core/agent/shell.py core/agent/hooks.py core/agent/schedules.py core/agent/heartbeat.py core/agent/store.py core/agent/service.py core/agent/event_dto.py core/api_server.py` | PASS | exit 0 |
 | Node syntax | `node --check app/agent-worker/src/capabilityBroker.mjs && node --check app/agent-worker/src/orchestrationState.mjs && node --check app/agent-worker/src/runtimeAdapter.mjs && node --check app/src/agentEventDto.js` | PASS | exit 0 |
 | Diff whitespace | `git diff --check` | PASS | exit 0 |
-| Pytest dependency metadata | `rg --files -g 'requirements*.txt' -g 'pyproject.toml' -g 'setup.cfg' -g 'tox.ini' -g 'Pipfile' -g 'poetry.lock' -g 'uv.lock' && rg -n "pytest" core/requirements.txt skills/crawshrimp-skill/requirements.txt pyproject.toml setup.cfg tox.ini Pipfile poetry.lock uv.lock 2>/dev/null || true` | BLOCKED | only `core/requirements.txt` and `skills/crawshrimp-skill/requirements.txt` exist; neither declares `pytest` |
-| Full Python discovery | `PYTHONPATH=. venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v` | NOT RERUN | blocked by undeclared missing `pytest` dependency for `test_bala_ai_video_review` |
+| Pytest dependency metadata | `rg --files -g 'requirements*.txt' -g 'pyproject.toml' -g 'setup.cfg' -g 'tox.ini' -g 'Pipfile' -g 'poetry.lock' -g 'uv.lock' && rg -n "pytest" core/requirements.txt skills/crawshrimp-skill/requirements.txt pyproject.toml setup.cfg tox.ini Pipfile poetry.lock uv.lock 2>/dev/null || true` | LIMITATION | only `core/requirements.txt` and `skills/crawshrimp-skill/requirements.txt` exist; neither declares `pytest` |
+| Local pytest environment | `venv/bin/python -m pip show pytest` | PASS | local venv has `pytest` 9.1.1; no repository metadata was changed |
+| Full Python discovery | `PYTHONPATH=. venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v` | PASS | 1290 tests, 0 failures, 0 errors, 1 skipped; log: `.superpowers/sdd/gate-logs/2026-07-18-task12-python-discover-final.log` |
 
 ## Automated Regression Result
 
-The focused Python remediation gate, focused Node remediation gate, broad Python baseline, broad Node baseline, and full app Node suite all passed after the fixes above.
+The focused Python remediation gate, focused Node remediation gate, broad Python baseline, broad Node baseline, full app Node suite, and full Python discovery all passed after the fixes above.
 
-Full Python discovery remains blocked rather than green. The user authorized installing `pytest` only if repo dependency metadata supported it. Live metadata inspection found only `core/requirements.txt` and `skills/crawshrimp-skill/requirements.txt`, and neither declares `pytest`; no dev dependency metadata was present. Therefore `pytest` was not installed and full Python discovery was not rerun.
+Full Python discovery required local environment setup because `test_bala_ai_video_review` imports `pytest`. The local venv now contains `pytest` 9.1.1. No repository dependency metadata was changed, and live metadata inspection still found only `core/requirements.txt` and `skills/crawshrimp-skill/requirements.txt`; neither declares `pytest`. A fresh environment will need an explicit local setup step or a future metadata change before running the same discovery command.
 
 ## Syntax, Diff, And Self-Review Result
 
 The Python syntax check, Node syntax checks, and `git diff --check` passed.
 
-The earlier full Python discovery test `test_agent_full_catalog_matrix.FullCatalogMatrixTests.test_full_catalog_l0_l1_matrix_and_write_report` rewrote `docs/superpowers/verification/2026-07-14-agent-full-catalog-matrix.json` as a side effect. That generated diff was discarded in the prior verification pass because it was outside Task 12's allowed edit set.
+The full Python discovery test `test_agent_full_catalog_matrix.FullCatalogMatrixTests.test_full_catalog_l0_l1_matrix_and_write_report` rewrote `docs/superpowers/verification/2026-07-14-agent-full-catalog-matrix.json` as a side effect. That generated diff was discarded with a targeted reverse patch because it was outside Task 12's allowed edit set.
 
 ## Warnings
 
@@ -65,13 +66,12 @@ The earlier full Python discovery test `test_agent_full_catalog_matrix.FullCatal
 ## Limitations And Deviations
 
 - No browser, Electron, live service, schedule execution, shell/workspace L2, or account-backed validation was run.
-- Full Python discovery is still not closed because `pytest` is missing from the active venv and is not declared by the repository dependency metadata found in this worktree.
-- Gate logs were not persisted under `.superpowers/sdd/gate-logs` to avoid creating extra repository files. Counts and failure summaries were recorded in this report from fresh command output.
+- Full Python discovery is closed only for this prepared local venv; `pytest` 9.1.1 is installed locally but remains undeclared in repo metadata.
+- The final full Python discovery log was persisted at `.superpowers/sdd/gate-logs/2026-07-18-task12-python-discover-final.log`.
 - This verification pass made no product feature changes and did not weaken coverage.
 
 ## Not Verified
 
-- Full Python discovery after installing or declaring `pytest`.
 - Live browser workspace behavior.
 - Electron shell behavior.
 - Real scheduled task execution.

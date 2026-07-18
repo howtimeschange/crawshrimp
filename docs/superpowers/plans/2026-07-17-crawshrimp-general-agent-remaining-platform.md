@@ -818,7 +818,7 @@ Do not infer parent goals by textual similarity. The client or worker passes par
 - Verification report records exact HEAD, commands, counts, limitations, and the independent L2 gate.
 - It does not claim live browser, schedule, shell sandbox, or real account validation unless those commands were run in the isolated authorized environment.
 
-**Task 12 verification note:** Live preflight at `43f2f9228d93005d1264b8942f3a487a5e29504b` found the previously missing Task 12 test and syntax paths present. Verification intentionally did not persist gate logs inside the repo; exact commands, counts, warnings, remediations, and remaining blockers are recorded in `docs/superpowers/verification/2026-07-17-crawshrimp-general-agent-remaining-platform.md`. The focused remediation gates, broad Python baseline, broad Node baseline, and full app Node suite now pass. Full Python discovery remains blocked because `pytest` is not installed and is not declared in the dependency metadata found in this worktree.
+**Task 12 verification note:** Live preflight at `43f2f9228d93005d1264b8942f3a487a5e29504b` found the previously missing Task 12 test and syntax paths present. Exact commands, counts, warnings, remediations, and remaining L2 gate are recorded in `docs/superpowers/verification/2026-07-17-crawshrimp-general-agent-remaining-platform.md`. The focused remediation gates, broad Python baseline, broad Node baseline, full app Node suite, and full Python discovery now pass. Full Python discovery required local venv setup with `pytest` 9.1.1; no repository dependency metadata was changed, so fresh environments still need that setup or a future metadata update.
 
 - [x] **Step 1: Run focused new suites**
 
