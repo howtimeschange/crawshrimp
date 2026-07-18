@@ -7,7 +7,7 @@ function normalizeOrigin(value) {
 
 function normalizeModel(providerConfig) {
   const modelId = providerConfig.model || providerConfig.modelId || providerConfig.id
-  const baseUrl = providerConfig.baseUrl || providerConfig.base_url
+  const baseUrl = providerConfig.effectiveBaseUrl || providerConfig.baseUrl || providerConfig.base_url
   const inputCapabilities = providerConfig.input_capabilities || providerConfig.inputCapabilities || {}
   if (!modelId) throw new Error('Provider model is required')
   return {
@@ -46,19 +46,32 @@ function selectCredential(config) {
   return credential
 }
 
-export function configureProviders(configs = []) {
+function proxyBaseUrl(config, options = {}) {
+  const proxyPath = String(config.proxyBaseUrl || '').trim()
+  if (!proxyPath) return config.baseUrl || config.base_url
+  const gatewayBaseUrl = String(options.gatewayBaseUrl || '').trim()
+  if (!gatewayBaseUrl) throw new Error('Gateway baseUrl is required for provider proxy')
+  return new URL(proxyPath, new URL(gatewayBaseUrl).origin).href.replace(/\/$/, '')
+}
+
+export function configureProviders(configs = [], options = {}) {
   const models = createModels()
   for (const config of configs) {
     if (!config?.id) throw new Error('Provider id is required')
-    const baseUrl = config.baseUrl || config.base_url
+    const baseUrl = proxyBaseUrl(config, options)
     const credential = selectCredential(config)
     const targetOrigin = config.networkRoute?.target_origin
-    if (targetOrigin && normalizeOrigin(baseUrl) !== normalizeOrigin(targetOrigin)) {
+    if (!config.proxyBaseUrl && targetOrigin && normalizeOrigin(baseUrl) !== normalizeOrigin(targetOrigin)) {
       throw new Error('Provider baseUrl must match validated network route origin')
     }
-    if (credential?.origin && targetOrigin && normalizeOrigin(credential.origin) !== normalizeOrigin(targetOrigin)) {
+    if (!config.proxyBaseUrl && credential?.origin && targetOrigin && normalizeOrigin(credential.origin) !== normalizeOrigin(targetOrigin)) {
       throw new Error('Provider credential origin must match validated network route origin')
     }
+    if (config.proxyBaseUrl && credential?.apiKey) {
+      throw new Error('Provider proxy credentials must not include apiKey')
+    }
+    const authToken = config.proxyBaseUrl ? String(options.workerToken || '') : String(credential?.apiKey || '')
+    if (config.proxyBaseUrl && !authToken) throw new Error('Worker token is required for provider proxy')
     const provider = createProvider({
       id: config.id,
       name: config.name || config.id,
@@ -67,10 +80,10 @@ export function configureProviders(configs = []) {
       auth: {
         apiKey: {
           name: `${config.name || config.id} API key`,
-          resolve: async () => credential?.apiKey ? { auth: { apiKey: credential.apiKey } } : undefined,
+          resolve: async () => authToken ? { auth: { apiKey: authToken } } : undefined,
         },
       },
-      models: [normalizeModel(config)],
+      models: [normalizeModel({ ...config, effectiveBaseUrl: baseUrl })],
       api: openAICompletionsApi(),
     })
     models.setProvider(provider)

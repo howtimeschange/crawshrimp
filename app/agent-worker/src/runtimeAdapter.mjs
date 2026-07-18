@@ -326,6 +326,9 @@ function validateCredentialSelection(input) {
   if (selectedCredential?.id !== credentialRef) {
     throw new Error('Bootstrap credentialRef must match the supplied credential id')
   }
+  if (input.provider?.proxyBaseUrl && selectedCredential?.apiKey) {
+    throw new Error('Bootstrap proxy credentials must not include apiKey')
+  }
   return { credentials, selectedCredential }
 }
 

@@ -431,7 +431,7 @@ function reduceAgentEvent(state, event) {
     current.shellTasks = upsertById(current.shellTasks, { ...normalizeShellTask(payload), turnId }, 'shell_task_id').slice(-20)
   } else if (type === 'workspace_diff') {
     current.workspaceDiffs = upsertById(current.workspaceDiffs, { ...normalizeWorkspaceDiff(payload), turnId }, 'checkpoint_id').slice(-20)
-  } else if (type === 'schedule_review') {
+  } else if (type === 'schedule_preview' || type === 'schedule_summary' || type === 'schedule_review') {
     const card = normalizeScheduleCard({ ...payload, turnId })
     if (card) current.scheduleCards = upsertById(current.scheduleCards, card, 'id').slice(-20)
   } else if (type === 'heartbeat_status') {
@@ -563,7 +563,7 @@ function timelineKindForEvent(type = '') {
   if (type.startsWith('permission_')) return 'permission'
   if (type === 'shell_task') return 'shell'
   if (type === 'workspace_diff') return 'diff'
-  if (type === 'schedule_review') return 'schedule'
+  if (type === 'schedule_preview' || type === 'schedule_summary' || type === 'schedule_review') return 'schedule'
   if (type === 'heartbeat_status') return 'heartbeat'
   if (['goal_identified'].includes(type)) return 'goal'
   if (['plan_created', 'skill_selected'].includes(type)) return 'plan'
@@ -596,7 +596,7 @@ function appendTimelineForEvent(session, event, type, payload, turnId) {
   if (type === 'permission_request' || type === 'permission_decided') itemPayload = { ...normalizePermission(payload), turnId }
   if (type === 'shell_task') itemPayload = { ...normalizeShellTask(payload), turnId }
   if (type === 'workspace_diff') itemPayload = { ...normalizeWorkspaceDiff(payload), turnId }
-  if (type === 'schedule_review') itemPayload = normalizeScheduleCard({ ...payload, turnId }) || itemPayload
+  if (type === 'schedule_preview' || type === 'schedule_summary' || type === 'schedule_review') itemPayload = normalizeScheduleCard({ ...payload, turnId }) || itemPayload
   if (type === 'heartbeat_status') itemPayload = normalizeHeartbeatCard({ ...payload, turnId }) || itemPayload
   if (type.startsWith('explore_')) itemPayload = mergeExploreReview(null, payload) || itemPayload
   if (type === 'approval_required') itemPayload = { ...(session.pendingApproval || itemPayload), turnId }

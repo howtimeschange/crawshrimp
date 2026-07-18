@@ -4,8 +4,10 @@ import os
 import ipaddress
 import sqlite3
 import tempfile
+import threading
 import unittest
 import warnings
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -35,6 +37,39 @@ def deterministic_provider_resolver(host, port, *args, **kwargs):
     return [(None, None, None, None, (address, port))]
 
 
+class _StreamingProviderHandler(BaseHTTPRequestHandler):
+    seen_authorization = ""
+    seen_path = ""
+
+    def do_POST(self):
+        type(self).seen_authorization = self.headers.get("authorization", "")
+        type(self).seen_path = self.path
+        self.rfile.read(int(self.headers.get("content-length") or 0))
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def log_message(self, *_args):
+        return
+
+
+class local_provider_server:
+    def __enter__(self):
+        _StreamingProviderHandler.seen_authorization = ""
+        _StreamingProviderHandler.seen_path = ""
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _StreamingProviderHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def __exit__(self, *_exc):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
 class AgentWorkerApiTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -55,6 +90,10 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def _api_request(self, method: str, path: str, json_body: dict | None = None, headers: list[tuple[bytes, bytes]] | None = None):
+        status, response_body = self._api_request_raw(method, path, json_body, headers=headers)
+        return status, json.loads(response_body.decode("utf-8") or "{}")
+
+    def _api_request_raw(self, method: str, path: str, json_body: dict | None = None, headers: list[tuple[bytes, bytes]] | None = None):
         async def run_request():
             from core import api_server
 
@@ -67,6 +106,7 @@ class AgentWorkerApiTests(unittest.TestCase):
                 if not sent:
                     sent = True
                     return {"type": "http.request", "body": body, "more_body": False}
+                await asyncio.sleep(3600)
                 return {"type": "http.disconnect"}
 
             async def send(message):
@@ -100,7 +140,7 @@ class AgentWorkerApiTests(unittest.TestCase):
 
             status = next(item["status"] for item in messages if item["type"] == "http.response.start")
             response_body = b"".join(item.get("body", b"") for item in messages if item["type"] == "http.response.body")
-            return status, json.loads(response_body.decode("utf-8") or "{}")
+            return status, response_body
 
         with patch.dict(os.environ, {"CRAWSHRIMP_API_TOKEN": "public-token", "CRAWSHRIMP_MAIN_TOKEN": "main-token"}, clear=False):
             return asyncio.run(run_request())
@@ -1625,7 +1665,7 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.assertEqual(deleted_bound[0], 400)
         self.assertEqual(self.store.get_attachment(attachment["attachment_id"])["state"], "deleted")
 
-    def test_bootstrap_includes_only_selected_provider_runtime_config_and_plaintext_credential(self):
+    def test_bootstrap_includes_only_selected_provider_runtime_config_and_proxy_credential_ref(self):
         self.service.store_credential("1xm", "sk-onexm-secret")
         token = self.service.issue_worker_token(self.turn["turn_id"], process_id="worker-1")["token"]
 
@@ -1645,6 +1685,7 @@ class AgentWorkerApiTests(unittest.TestCase):
                 "models": bootstrap["provider"]["models"],
                 "input_capabilities": {"text": True, "images": True},
                 "credentialRef": "credential-1xm",
+                "proxyBaseUrl": f"/agent/worker/turns/{self.turn['turn_id']}/providers/1xm/proxy/v1",
                 "networkRoute": {
                     "mode": "direct",
                     "proxy_url": "",
@@ -1660,10 +1701,12 @@ class AgentWorkerApiTests(unittest.TestCase):
                 "id": "credential-1xm",
                 "provider_id": "1xm",
                 "origin": "https://api.1xm.ai",
-                "apiKey": "sk-onexm-secret",
+                "scope": "worker_provider_proxy",
             }],
         )
-        self.assertEqual(bootstrap["selected_credential"]["apiKey"], "sk-onexm-secret")
+        self.assertNotIn("apiKey", bootstrap["selected_credential"])
+        self.assertNotIn("api_key", json.dumps(bootstrap, ensure_ascii=False))
+        self.assertNotIn("sk-onexm-secret", json.dumps(bootstrap, ensure_ascii=False))
         self.assertNotIn("sk-onexm-secret", json.dumps(self.service.list_providers_public(), ensure_ascii=False))
         self.assertNotIn("93.184.216.34", json.dumps(self.service.list_providers_public(), ensure_ascii=False))
         self.assertNotIn("sk-onexm-secret", (self.root / "agent-runtime.db").read_bytes().decode("latin-1", errors="ignore"))
@@ -1699,9 +1742,11 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.assertEqual(bootstrap["provider"]["id"], "custom_runtime")
         self.assertEqual(bootstrap["provider"]["baseUrl"], "https://custom.example.test/v1")
         self.assertEqual(bootstrap["provider"]["compat"], {"tool_choice_style": "openai_nested"})
-        self.assertEqual(bootstrap["credentials"][0]["apiKey"], "sk-custom-secret")
         serialized = json.dumps(bootstrap, ensure_ascii=False)
+        self.assertEqual(bootstrap["credentials"][0]["scope"], "worker_provider_proxy")
+        self.assertNotIn("apiKey", serialized)
         self.assertNotIn("sk-onexm-secret", serialized)
+        self.assertNotIn("sk-custom-secret", serialized)
 
         self.service.upsert_provider(
             {
@@ -1728,6 +1773,82 @@ class AgentWorkerApiTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "credential origin mismatch"):
             self.service.worker_bootstrap(mismatch_turn["turn_id"], mismatch_token)
+
+    def test_worker_provider_proxy_validates_token_turn_expiry_and_streams_without_secret_handoff(self):
+        with local_provider_server() as origin:
+            self.service.upsert_provider(
+                {
+                    "id": "local_openai",
+                    "type": "openai_compatible",
+                    "display_name": "Local OpenAI",
+                    "enabled": True,
+                    "base_url": f"{origin}/v1",
+                    "api_protocol": "openai-completions",
+                    "network_profile": "local",
+                    "models_source": "manual",
+                    "models": [{"id": "local-model", "supports_tools": True}],
+                }
+            )
+            self.service.store_credential("local_openai", "sk-local-provider-secret")
+            session = self.service.create_session("auto", ModelRef(provider_id="local_openai", model_id="local-model"))
+            turn = self.service.create_turn(session["session_id"], "inspect local", "auto", session["model_ref"])
+            token = self.service.issue_worker_token(turn["turn_id"], process_id="worker-local")["token"]
+            headers = [(b"authorization", f"Bearer {token}".encode("utf-8")), (b"content-type", b"application/json")]
+
+            bootstrap = self.service.worker_bootstrap(turn["turn_id"], token)
+            self.assertNotIn("sk-local-provider-secret", json.dumps(bootstrap, ensure_ascii=False))
+
+            status, body = self._api_request_raw(
+                "POST",
+                f"/agent/worker/turns/{turn['turn_id']}/providers/local_openai/proxy/v1/chat/completions",
+                {"stream": True, "messages": [{"role": "user", "content": "hello"}]},
+                headers=headers,
+            )
+            self.assertEqual(status, 200)
+            self.assertIn(b"data:", body)
+            self.assertEqual(_StreamingProviderHandler.seen_authorization, "Bearer sk-local-provider-secret")
+            self.assertEqual(_StreamingProviderHandler.seen_path, "/v1/chat/completions")
+
+            other = self.service.create_turn(session["session_id"], "other", "auto", session["model_ref"])
+            wrong_turn = self._api_request(
+                "POST",
+                f"/agent/worker/turns/{other['turn_id']}/providers/local_openai/proxy/v1/chat/completions",
+                {"stream": True},
+                headers=headers,
+            )
+            self.assertEqual(wrong_turn[0], 401)
+
+            expired = self.service.issue_worker_token(turn["turn_id"], process_id="worker-expired", expires_in=-1)["token"]
+            expired_headers = [(b"authorization", f"Bearer {expired}".encode("utf-8")), (b"content-type", b"application/json")]
+            expired_response = self._api_request(
+                "POST",
+                f"/agent/worker/turns/{turn['turn_id']}/providers/local_openai/proxy/v1/chat/completions",
+                {"stream": True},
+                headers=expired_headers,
+            )
+            self.assertEqual(expired_response[0], 401)
+
+            self.service.upsert_provider(
+                {
+                    "id": "other_local",
+                    "type": "openai_compatible",
+                    "display_name": "Other Local",
+                    "enabled": True,
+                    "base_url": f"{origin}/v1",
+                    "api_protocol": "openai-completions",
+                    "network_profile": "local",
+                    "models_source": "manual",
+                    "models": [{"id": "other-model"}],
+                }
+            )
+            self.service.store_credential("other_local", "sk-other-secret")
+            cross_provider = self._api_request(
+                "POST",
+                f"/agent/worker/turns/{turn['turn_id']}/providers/other_local/proxy/v1/chat/completions",
+                {"stream": True},
+                headers=headers,
+            )
+            self.assertEqual(cross_provider[0], 403)
 
     def test_bootstrap_without_selected_provider_credential_fails_closed(self):
         self.service.upsert_provider(

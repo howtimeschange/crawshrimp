@@ -208,7 +208,7 @@ class ProviderService:
     def credential_for_worker(self, provider_id: str, expected_origin: str) -> str:
         return self.credentials.read_for_worker(provider_id, expected_origin)
 
-    def runtime_provider_for_worker(self, provider_id: str, model_id: str) -> dict:
+    def runtime_provider_for_worker(self, provider_id: str, model_id: str, turn_id: str = "") -> dict:
         provider = self._provider_config(provider_id)
         self._ensure_provider_enabled(provider)
         self._validate_provider_config(provider)
@@ -230,15 +230,88 @@ class ProviderService:
             self.environ,
             resolver=self.resolver,
         ).to_worker_dict()
-        credential = self.credentials.read_for_worker(provider_id, provider["base_url"])
+        self.credentials.read_for_worker(provider_id, provider["base_url"])
         selected_credential = {
             "id": f"credential-{provider_id}",
             "provider_id": provider_id,
             "origin": normalize_origin(provider["base_url"]),
-            "apiKey": credential,
+            "scope": "worker_provider_proxy",
         }
         runtime["credentialRef"] = selected_credential["id"]
+        if turn_id:
+            runtime["proxyBaseUrl"] = f"/agent/worker/turns/{turn_id}/providers/{provider_id}/proxy{urlparse(provider['base_url']).path or ''}"
         return {"provider": runtime, "selected_credential": selected_credential}
+
+    def worker_proxy_request(
+        self,
+        provider_id: str,
+        provider_path: str,
+        query_string: str,
+        method: str,
+        headers: dict,
+        body: bytes,
+    ) -> dict:
+        provider = self._provider_config(provider_id)
+        self._ensure_provider_enabled(provider)
+        self._validate_provider_config(provider)
+        base_origin = normalize_origin(provider["base_url"])
+        safe_path = "/" + str(provider_path or "").lstrip("/")
+        target_url = base_origin + safe_path
+        if query_string:
+            target_url = f"{target_url}?{query_string}"
+        endpoint = _provider_endpoint(
+            target_url,
+            provider.get("network_profile", "internet"),
+            resolver=self.resolver,
+            environ=self.environ,
+        )
+        if endpoint["origin"] != base_origin:
+            raise CredentialOriginMismatch(provider_id)
+        credential = self.credentials.read_for_worker(provider_id, provider["base_url"])
+        request_headers = {
+            "Accept": str(headers.get("accept") or "text/event-stream, application/json"),
+            "Authorization": f"Bearer {credential}",
+            "Host": endpoint["host_header"],
+        }
+        content_type = str(headers.get("content-type") or "").strip()
+        if content_type:
+            request_headers["Content-Type"] = content_type
+        route = endpoint["route"]
+        conn = None
+        try:
+            if route.mode == "proxy":
+                conn = _default_proxy_connection_factory(route.proxy_url, 60, endpoint)
+            else:
+                address = endpoint["addresses"][0]
+                conn = (self.connection_factory or _default_connection_factory)(
+                    endpoint["scheme"],
+                    address,
+                    endpoint["port"],
+                    60,
+                    endpoint["host"],
+                )
+            conn.request(method.upper(), endpoint["path"], body=body, headers=request_headers)
+            response = conn.getresponse()
+
+            def chunks():
+                try:
+                    while True:
+                        chunk = response.read(65536)
+                        if not chunk:
+                            break
+                        yield chunk
+                finally:
+                    conn.close()
+
+            return {
+                "status": response.status,
+                "headers": dict(response.getheaders()),
+                "body": chunks(),
+            }
+        except Exception:
+            if conn is not None:
+                conn.close()
+            raise
 
     def refresh_models(self, provider_id: str, transport=None, max_redirects: int = 1) -> dict:
         provider = self._provider_config(provider_id)

@@ -88,14 +88,14 @@ export async function startTurn({ turnId, messages = [], gateway: gatewayConfig 
 
   try {
     const bootstrap = validateBootstrap(await turnGateway.bootstrap(turnId, { signal: controller.signal }))
-    state.knownSecrets = [
-      bootstrap.selectedCredential?.apiKey,
-      ...(Array.isArray(bootstrap.credentials) ? bootstrap.credentials.map(credential => credential?.apiKey) : []),
-    ].filter(Boolean)
+    state.knownSecrets = []
     if (state.aborted || controller.signal.aborted) return await settleAborted(turnId)
 
     const testProvider = makeTestProvider(bootstrap)
-    const configuredModels = testProvider ? undefined : configureProviders([{ ...bootstrap.provider, credential: bootstrap.selectedCredential }])
+    const configuredModels = testProvider ? undefined : configureProviders(
+      [{ ...bootstrap.provider, credential: bootstrap.selectedCredential }],
+      { gatewayBaseUrl: turnGateway.baseUrl, workerToken: turnGateway.workerToken },
+    )
     const provider = testProvider || makeProviderFromModels(configuredModels, bootstrap)
     const runtime = createWorkerRuntime({ bootstrap, provider, gateway: turnGateway })
     state.runtime = runtime
@@ -103,7 +103,9 @@ export async function startTurn({ turnId, messages = [], gateway: gatewayConfig 
     if (state.aborted || controller.signal.aborted) return await settleAborted(turnId)
 
     const runTurn = () => runtime.startTurn({ turnId, messages })
-    const result = testProvider ? await runTurn() : await withProviderFetch(bootstrap.provider.networkRoute, runTurn)
+    const result = (testProvider || bootstrap.provider.proxyBaseUrl)
+      ? await runTurn()
+      : await withProviderFetch(bootstrap.provider.networkRoute, runTurn)
     await writeMessage({ type: MESSAGE_TYPES.TURN_SETTLED, ...result })
     return result
   } catch (error) {

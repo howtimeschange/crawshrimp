@@ -52,6 +52,8 @@ const KNOWN_EVENT_TYPES = new Set([
   'workspace_diff',
   'memory_search',
   'memory_updated',
+  'schedule_preview',
+  'schedule_summary',
   'schedule_review',
   'heartbeat_status',
   ...LIFECYCLE_EVENT_TYPES,
@@ -823,7 +825,7 @@ function normalizePayloadForRenderer(type, payload = {}) {
   if (eventType === 'capability_match_summary') {
     return sanitizeCapabilityMatchSummary(safePayload)
   }
-  if (eventType === 'schedule_review' || eventType === 'heartbeat_status') {
+  if (eventType === 'schedule_preview' || eventType === 'schedule_summary' || eventType === 'schedule_review' || eventType === 'heartbeat_status') {
     return sanitizeScheduleHeartbeatPayload(safePayload)
   }
   if (eventType === 'explore_binding_acquired' || eventType === 'explore_binding_released' || eventType === 'explore_binding_release_blocked') {

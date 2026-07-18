@@ -36,7 +36,7 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from core import runtime_paths
@@ -9495,6 +9495,49 @@ def append_agent_worker_event(turn_id: str, req: AgentWorkerEventRequest, reques
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except (AgentIdempotencyConflict, AgentStateConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.api_route("/agent/worker/turns/{turn_id}/providers/{provider_id}/proxy/{provider_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def proxy_agent_worker_provider_request(turn_id: str, provider_id: str, provider_path: str, request: Request):
+    try:
+        proxied = _get_agent_service().proxy_worker_provider_request(
+            turn_id,
+            _worker_token_from_request(request),
+            provider_id,
+            provider_path,
+            request.url.query,
+            request.method,
+            {key.lower(): value for key, value in request.headers.items()},
+            await request.body(),
+        )
+        response_headers = {}
+        content_type = ""
+        for key, value in (proxied.get("headers") or {}).items():
+            lower = str(key).lower()
+            if lower in {"content-type", "cache-control"}:
+                response_headers[str(key)] = str(value)
+            if lower == "content-type":
+                content_type = str(value)
+        return StreamingResponse(
+            proxied["body"],
+            status_code=int(proxied["status"]),
+            media_type=content_type or None,
+            headers=response_headers,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="agent turn or provider not found") from exc
+    except PermissionError as exc:
+        detail = str(exc)
+        status = 403 if "provider binding mismatch" in detail else 401
+        raise HTTPException(status_code=status, detail=detail) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except ProviderDisabledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except AgentStateConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (ProviderNetworkError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/agent/worker/turns/{turn_id}/attachments/{attachment_id}/inspect")

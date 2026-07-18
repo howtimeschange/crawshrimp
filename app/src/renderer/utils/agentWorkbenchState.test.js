@@ -183,14 +183,27 @@ test('timeline includes existing card kinds in gateway order', () => {
   ])
 })
 
-test('schedule and heartbeat events replay into deterministic card state', () => {
+test('schedule preview summary and heartbeat events replay into deterministic card state', () => {
   const events = [
     {
-      event_id: 'schedule-review-1',
+      event_id: 'schedule-preview-1',
       sequence: 1,
       session_id: 'session-schedule',
       turn_id: 'turn-schedule',
-      type: 'schedule_review',
+      type: 'schedule_preview',
+      payload: {
+        schedule_uid: 'sched-1',
+        title: '每日导出',
+        enabled: true,
+        requires_confirmation: true,
+      },
+    },
+    {
+      event_id: 'schedule-summary-1',
+      sequence: 2,
+      session_id: 'session-schedule',
+      turn_id: 'turn-schedule',
+      type: 'schedule_summary',
       payload: {
         review_id: 'review-schedule-1',
         schedule_uid: 'sched-1',
@@ -200,7 +213,7 @@ test('schedule and heartbeat events replay into deterministic card state', () =>
     },
     {
       event_id: 'heartbeat-1',
-      sequence: 2,
+      sequence: 3,
       session_id: 'session-schedule',
       turn_id: 'turn-schedule',
       type: 'heartbeat_status',
@@ -219,8 +232,9 @@ test('schedule and heartbeat events replay into deterministic card state', () =>
   assert.deepEqual(twice.sessions['session-schedule'].scheduleCards, session.scheduleCards)
   assert.deepEqual(twice.sessions['session-schedule'].heartbeatCards, session.heartbeatCards)
   assert.equal(session.scheduleCards[0].schedule_uid, 'sched-1')
+  assert.equal(session.scheduleCards[0].classification, 'stale')
   assert.equal(session.heartbeatCards[0].classification, 'completed')
-  assert.deepEqual(session.timeline.map(item => item.kind), ['schedule', 'heartbeat'])
+  assert.deepEqual(session.timeline.map(item => item.kind), ['schedule', 'schedule', 'heartbeat'])
 })
 
 test('event reducer de-duplicates sequence and keeps approval pending', () => {

@@ -593,7 +593,7 @@ test('memory schedule and heartbeat events keep public fields safely', () => {
     },
   })
   const schedule = normalizeAgentEventForRenderer({
-    type: 'schedule_review',
+    type: 'schedule_preview',
     payload: {
       message: '导出位于 /Users/me/private/out.xlsx token=sk-private-token',
       schedule: {
@@ -611,15 +611,11 @@ test('memory schedule and heartbeat events keep public fields safely', () => {
       local_path: '/Users/me/private',
     },
   })
-  const heartbeat = normalizeAgentEventForRenderer({
-    type: 'heartbeat_status',
+  const summary = normalizeAgentEventForRenderer({
+    type: 'schedule_summary',
     payload: {
-      heartbeat: {
-        run_id: 1,
-        status: 'running',
-        health: 'stale',
-        heartbeat_age_seconds: 901,
-      },
+      schedule_summary: { schedule_uid: 'sched-1', title: '每日森马云盘导出', params: { token: 'sk-private-token' } },
+      heartbeat_summary: { review_id: 'review-1', classification: 'stale', heartbeat_age_seconds: 901, local_path: '/Users/me/private' },
       websocket_url: 'ws://127.0.0.1/private',
     },
   })
@@ -640,8 +636,11 @@ test('memory schedule and heartbeat events keep public fields safely', () => {
   assert.match(schedule.payload.schedule.params.note, /\[workspace\]/)
   assert.match(schedule.payload.schedule.params.note, /api_key=\[redacted\]/)
   assert.doesNotMatch(JSON.stringify(schedule), /\/Users\/me\/private\/out\.xlsx|C:\\Users\\alice\\secret\.xlsx|sk-private-token|sk-api-secret/)
-  assert.equal(heartbeat.payload.heartbeat.health, 'stale')
-  assert.equal(heartbeat.payload.websocket_url, undefined)
+  assert.equal(summary.payload.heartbeat_summary.classification, 'stale')
+  assert.equal(summary.payload.heartbeat_summary.local_path, undefined)
+  assert.equal(summary.payload.schedule_summary.schedule_uid, 'sched-1')
+  assert.equal(summary.payload.websocket_url, undefined)
+  assert.doesNotMatch(JSON.stringify(summary), /sk-private-token|\/Users\/me\/private/)
 })
 
 test('explore review events preserve public review fields safely', () => {

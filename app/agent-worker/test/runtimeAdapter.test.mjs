@@ -29,7 +29,7 @@ test('payload adapter flattens tool choice only when provider compat requests fl
   )
 })
 
-test('worker bootstrap accepts only supplied safe tools and selected credential', () => {
+test('worker bootstrap accepts only supplied safe tools and proxy credential reference', () => {
   assert.throws(() => validateBootstrap({ tools: [{ name: 'bash' }] }), /forbidden tool/i)
   assert.throws(() => validateBootstrap({ tools: Array.from({ length: 16 }, (_, index) => ({ name: `tool_${index}` })) }), /too many tools/i)
   assert.throws(() => validateBootstrap({ provider: { id: '1xm', model: 'm', credentialRef: 'one' }, credentials: [{ id: 'one' }, { id: 'two' }] }), /selected credential/i)
@@ -37,8 +37,8 @@ test('worker bootstrap accepts only supplied safe tools and selected credential'
   const bootstrap = validateBootstrap({
     turnId: 'turn-1',
     workerToken: 'worker-token',
-    provider: { id: '1xm', model: 'gpt-4.1-mini', credentialRef: 'cred-1' },
-    credentials: [{ id: 'cred-1', apiKey: 'short-lived' }],
+    provider: { id: '1xm', model: 'gpt-4.1-mini', credentialRef: 'cred-1', proxyBaseUrl: '/agent/worker/turns/turn-1/providers/1xm/proxy/v1' },
+    credentials: [{ id: 'cred-1', scope: 'worker_provider_proxy' }],
     tools: [{ name: 'scripts_search', description: 'Search scripts', parameters: { type: 'object' } }],
   })
 
@@ -49,8 +49,8 @@ test('worker bootstrap accepts only supplied safe tools and selected credential'
 
 test('bootstrap credentialRef must select exactly the supplied credential', () => {
   assert.doesNotThrow(() => validateBootstrap({
-    provider: { id: '1xm', model: 'm', credentialRef: 'cred-1' },
-    credentials: [{ id: 'cred-1', apiKey: 'short-lived' }],
+    provider: { id: '1xm', model: 'm', credentialRef: 'cred-1', proxyBaseUrl: '/agent/worker/turns/turn-1/providers/1xm/proxy/v1' },
+    credentials: [{ id: 'cred-1', scope: 'worker_provider_proxy' }],
     tools: [],
   }))
 
@@ -101,23 +101,27 @@ test('configureProviders consumes the Gateway bootstrap runtime config and selec
       compat: { tool_choice_style: 'flat_name' },
       input_capabilities: { text: true, images: true },
       credentialRef: 'credential-1xm',
+      proxyBaseUrl: '/agent/worker/turns/turn-1/providers/1xm/proxy/v1',
     },
     credentials: [{
       id: 'credential-1xm',
       provider_id: '1xm',
       origin: 'https://api.1xm.ai',
-      apiKey: 'sk-onexm-secret',
+      scope: 'worker_provider_proxy',
     }],
     tools: [],
   })
-  const onexmModels = configureProviders([{ ...onexm.provider, credential: onexm.selectedCredential }])
+  const onexmModels = configureProviders([{ ...onexm.provider, credential: onexm.selectedCredential }], {
+    gatewayBaseUrl: 'http://127.0.0.1:18765',
+    workerToken: 'worker-token',
+  })
   const onexmModel = onexmModels.getModel('1xm', 'gpt-5.6-terra')
-  assert.equal(onexmModel.baseUrl, 'https://api.1xm.ai/v1')
+  assert.equal(onexmModel.baseUrl, 'http://127.0.0.1:18765/agent/worker/turns/turn-1/providers/1xm/proxy/v1')
   assert.deepEqual(onexmModel.compat, { tool_choice_style: 'flat_name' })
   assert.deepEqual(onexmModel.input, ['text', 'image'])
   assert.deepEqual(
     await onexmModels.providers.get('1xm').auth.apiKey.resolve(),
-    { auth: { apiKey: 'sk-onexm-secret' } },
+    { auth: { apiKey: 'worker-token' } },
   )
 
   const custom = validateBootstrap({
@@ -132,21 +136,25 @@ test('configureProviders consumes the Gateway bootstrap runtime config and selec
       compat: { tool_choice_style: 'openai_nested' },
       input_capabilities: { text: true, images: false },
       credentialRef: 'credential-custom_runtime',
+      proxyBaseUrl: '/agent/worker/turns/turn-1/providers/custom_runtime/proxy/v1',
     },
     credentials: [{
       id: 'credential-custom_runtime',
       provider_id: 'custom_runtime',
       origin: 'http://127.0.0.1:11434',
-      apiKey: 'sk-custom-secret',
+      scope: 'worker_provider_proxy',
     }],
     tools: [],
   })
-  const customModels = configureProviders([{ ...custom.provider, credential: custom.selectedCredential }])
-  assert.equal(customModels.getModel('custom_runtime', 'custom-model').baseUrl, 'http://127.0.0.1:11434/v1')
+  const customModels = configureProviders([{ ...custom.provider, credential: custom.selectedCredential }], {
+    gatewayBaseUrl: 'http://127.0.0.1:18765',
+    workerToken: 'worker-token',
+  })
+  assert.equal(customModels.getModel('custom_runtime', 'custom-model').baseUrl, 'http://127.0.0.1:18765/agent/worker/turns/turn-1/providers/custom_runtime/proxy/v1')
   assert.deepEqual(customModels.getModel('custom_runtime', 'custom-model').input, ['text'])
   assert.deepEqual(
     await customModels.providers.get('custom_runtime').auth.apiKey.resolve(),
-    { auth: { apiKey: 'sk-custom-secret' } },
+    { auth: { apiKey: 'worker-token' } },
   )
   assert.equal(customModels.providers.has('1xm'), false)
 })

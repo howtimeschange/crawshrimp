@@ -884,7 +884,7 @@ class AgentService:
         context = self._ensure_turn_product_context(turn_id)
         capability_match_event = self.ensure_capability_match(turn_id)
         provider_id = turn["model_ref"]["provider_id"]
-        runtime_provider = self.providers.runtime_provider_for_worker(provider_id, turn["model_ref"]["model_id"])
+        runtime_provider = self.providers.runtime_provider_for_worker(provider_id, turn["model_ref"]["model_id"], turn_id=turn_id)
         provider = runtime_provider["provider"]
         selected_credential = runtime_provider["selected_credential"]
         if turn["status"] == "queued":
@@ -941,6 +941,32 @@ class AgentService:
             "capability_match": capability_match_event["payload"],
             "expires_at": binding["expires_at"],
         }
+
+    def proxy_worker_provider_request(
+        self,
+        turn_id: str,
+        token: str,
+        provider_id: str,
+        provider_path: str,
+        query_string: str,
+        method: str,
+        headers: dict,
+        body: bytes,
+    ) -> dict:
+        self.store.validate_worker_token(token, turn_id)
+        turn = self.store.get_turn(turn_id)
+        if turn["status"] not in ACTIVE_WORKER_TURN_STATUSES:
+            raise AgentStateConflict(turn_id, turn["status"], ACTIVE_WORKER_TURN_STATUSES)
+        if str(turn["model_ref"]["provider_id"]) != str(provider_id):
+            raise PermissionError("worker provider binding mismatch")
+        return self.providers.worker_proxy_request(
+            provider_id,
+            provider_path,
+            query_string,
+            method,
+            headers,
+            body,
+        )
 
     def _worker_pending_intent_summary(self, turn_id: str) -> dict | None:
         intents = self.store.list_prepared_intents_for_turn(turn_id, {"awaiting_input", "awaiting_approval"})
@@ -1316,10 +1342,8 @@ class AgentService:
         try:
             model_ref = turn.get("model_ref") or {}
             provider_id = str(model_ref.get("provider_id") or "")
-            model_id = str(model_ref.get("model_id") or "")
-            runtime_provider = self.providers.runtime_provider_for_worker(provider_id, model_id)
-            credential = runtime_provider.get("selected_credential") or {}
-            api_key = str(credential.get("apiKey") or "")
+            provider = self.providers._provider_config(provider_id)
+            api_key = self.providers.credential_for_worker(provider_id, provider["base_url"])
             return [api_key] if api_key else []
         except Exception:
             return []

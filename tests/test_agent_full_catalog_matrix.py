@@ -38,7 +38,10 @@ from core.agent.tool_registry import build_tool_specs
 from core.agent.trust import default_trust_profile
 
 
-REPORT_PATH = Path("docs/superpowers/verification/2026-07-14-agent-full-catalog-matrix.json")
+REPORT_PATH = Path(os.environ.get(
+    "CRAWSHRIMP_AGENT_CATALOG_MATRIX_REPORT",
+    str(Path(tempfile.gettempdir()) / "crawshrimp-agent-verification" / "2026-07-14-agent-full-catalog-matrix.json"),
+))
 L2_RUNNER_PATH = Path("scripts/agent-l2-experience-smoke.py")
 L2_REPORT_SCHEMA_PATH = Path("docs/superpowers/verification/agent-l2-experience-report.schema.json")
 
