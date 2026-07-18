@@ -116,3 +116,35 @@ node --test app/src/agentEventDto.test.js app/src/renderer/components/AgentInlin
 ```
 
 Result: 73 tests passed.
+
+## Final Residual Deep-Link Fix
+
+Closed the remaining schedule-card route gap: `App.vue` now preserves the schedule card `schedule_uid` when opening the existing Task Center view, and `TaskCenter.vue` accepts that target uid, marks the matching schedule row, switches back to the current schedule list when needed, and scrolls the loaded row into view. This does not add a backend API or dashboard path; schedule actions still use the existing `updateTaskSchedule` and `runTaskScheduleNow` APIs.
+
+RED check:
+
+```bash
+node --test app/src/renderer/views/TaskCenter.deepLink.test.js
+```
+
+Initial result: failed before implementation because Task Center had no target schedule prop/row marker/scroll behavior and App dropped the `schedule_uid`.
+
+GREEN checks:
+
+```bash
+node --test app/src/renderer/views/TaskCenter.deepLink.test.js app/src/renderer/components/AgentInlineScheduleCard.test.js app/src/renderer/components/AgentThread.source.test.js
+```
+
+Result: 12 tests passed.
+
+```bash
+node --test app/src/agentEventDto.test.js app/src/renderer/components/AgentInlineScheduleCard.test.js app/src/renderer/components/AgentInlineHeartbeatCard.test.js app/src/renderer/utils/agentWorkbenchState.test.js app/src/renderer/components/AgentThread.source.test.js app/src/renderer/views/TaskCenter.deepLink.test.js
+```
+
+Result: 75 tests passed.
+
+```bash
+git diff --check
+```
+
+Result: passed.

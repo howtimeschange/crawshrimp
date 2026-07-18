@@ -158,6 +158,7 @@
       <!-- 任务中心 -->
       <TaskCenter
         v-else-if="currentView === 'task_center' && !activeInstanceUid"
+        :target-schedule-uid="taskCenterTargetScheduleUid"
         @open-instance="openTaskInstance"
       />
       <TaskInstanceRunner
@@ -245,6 +246,7 @@ const status = ref({
 const activeScript = ref(null)   // { adapter_id, adapter_name, tasks[] }
 const activeTaskId = ref(null)
 const activeInstanceUid = ref('')
+const taskCenterTargetScheduleUid = ref('')
 const taskRunnerHandoffParams = ref({})
 const taskRunnerHandoffKey = ref(0)
 const scriptGroups = ref([])
@@ -369,6 +371,7 @@ function selectNav(item) {
   }
   currentView.value = item.id
   activeInstanceUid.value = ''
+  if (item.id !== 'task_center') taskCenterTargetScheduleUid.value = ''
   if (item.id !== 'settings') focusSettingsPanelId.value = ''
 }
 
@@ -518,7 +521,8 @@ function openTaskInstance(instanceUid) {
   activeInstanceUid.value = instanceUid || ''
 }
 
-function openTaskCenterFromAgent() {
+function openTaskCenterFromAgent(payload = {}) {
+  taskCenterTargetScheduleUid.value = String(payload?.schedule_uid || '')
   currentView.value = 'task_center'
   activeInstanceUid.value = ''
 }

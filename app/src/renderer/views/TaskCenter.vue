@@ -50,7 +50,8 @@
         v-for="item in combinedItems"
         v-else
         :key="item.rowUid"
-        :class="['tc-row', item.rowType]"
+        :class="['tc-row', item.rowType, { 'tc-row-target': isTargetSchedule(item) }]"
+        :data-schedule-uid="item.rowType === 'schedule' ? item.schedule_uid : undefined"
         :role="item.rowType === 'instance' ? 'button' : undefined"
         :tabindex="item.rowType === 'instance' ? 0 : undefined"
         @click="openTaskCenterItem(item)"
@@ -197,8 +198,11 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
+const props = defineProps({
+  targetScheduleUid: { type: String, default: '' },
+})
 const emit = defineEmits(['open-instance'])
 
 const defaultNotifyTemplate = `巴拉-AI测图数据抓取导出执行通知
@@ -491,6 +495,22 @@ function openTaskCenterItem(item) {
   emit('open-instance', item.instance_uid)
 }
 
+function isTargetSchedule(item) {
+  return item?.rowType === 'schedule' && String(item.schedule_uid || '') === String(props.targetScheduleUid || '')
+}
+
+function cssEscape(value) {
+  if (window.CSS?.escape) return window.CSS.escape(value)
+  return String(value).replace(/["\\]/g, '\\$&')
+}
+
+function scrollTargetScheduleIntoView() {
+  const uid = String(props.targetScheduleUid || '').trim()
+  if (!uid) return
+  const target = document.querySelector(`[data-schedule-uid="${cssEscape(uid)}"]`)
+  target?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+}
+
 function itemTypeLabel(item) {
   if (item?.rowType === 'schedule') return '定时任务'
   if (item?.task_id === 'tmall_ai_image_test_chain') return 'AI 测图任务'
@@ -665,6 +685,29 @@ function formatTime(value) {
 watch(activeGroup, () => {
   void loadInstances()
 })
+
+watch(
+  () => [
+    props.targetScheduleUid,
+    activeGroup.value,
+    loading.value,
+    schedulesLoading.value,
+    schedules.value.map(schedule => schedule.schedule_uid).join('|'),
+  ],
+  async () => {
+    const uid = String(props.targetScheduleUid || '').trim()
+    if (!uid || loading.value || schedulesLoading.value) return
+    const targetSchedule = schedules.value.find(schedule => String(schedule.schedule_uid || '') === uid)
+    if (!targetSchedule) return
+    if (!scheduleVisibleInActiveGroup(targetSchedule)) {
+      activeGroup.value = 'current'
+      return
+    }
+    await nextTick()
+    requestAnimationFrame(scrollTargetScheduleIntoView)
+  },
+  { immediate: true, flush: 'post' }
+)
 onMounted(() => {
   startAutoRefresh()
   void refreshAll()
@@ -1004,6 +1047,15 @@ onBeforeUnmount(stopAutoRefresh)
 .tc-row.schedule:hover {
   border-color: var(--border);
   background: var(--bg2);
+}
+.tc-row-target {
+  border-color: rgba(255, 107, 43, .72);
+  background: color-mix(in srgb, var(--bg2) 82%, var(--orange) 18%);
+  box-shadow: 0 0 0 2px rgba(255, 107, 43, .14);
+}
+.tc-row.schedule.tc-row-target:hover {
+  border-color: rgba(255, 107, 43, .72);
+  background: color-mix(in srgb, var(--bg2) 82%, var(--orange) 18%);
 }
 .tc-type-line {
   display: flex;
