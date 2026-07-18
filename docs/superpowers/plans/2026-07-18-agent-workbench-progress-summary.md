@@ -27,7 +27,7 @@
 - Consumes: `items: Array<{ id: string, eventType: string, payload: { value?: object } }>` and `active: boolean`.
 - Produces: a locally expandable `<section class="agent-progress-summary">` whose latest non-empty public `title`, `summary`, or detail is rendered in `.agent-progress-copy`.
 
-- [ ] **Step 1: Write the failing component-contract test**
+- [x] **Step 1: Write the failing component-contract test**
 
 ```js
 test('progress summary is collapsed by default and exposes a public live status', () => {
@@ -41,13 +41,13 @@ test('progress summary reads only public lifecycle DTO fields', () => {
 })
 ```
 
-- [ ] **Step 2: Run the test to verify RED**
+- [x] **Step 2: Run the test to verify RED**
 
 Run: `node --test app/src/renderer/components/AgentProgressSummary.test.js`
 
 Expected: FAIL because `AgentProgressSummary.vue` does not exist.
 
-- [ ] **Step 3: Implement the minimal component**
+- [x] **Step 3: Implement the minimal component**
 
 ```vue
 <section class="agent-progress-summary" :class="{ active }">
@@ -62,13 +62,13 @@ Expected: FAIL because `AgentProgressSummary.vue` does not exist.
 
 Derive `latestStatus` from the last non-empty public lifecycle title/summary/detail, clamp text to 600 characters, and animate only an overflowing copy element. Do not emit turn-control events.
 
-- [ ] **Step 4: Run the component test to verify GREEN**
+- [x] **Step 4: Run the component test to verify GREEN**
 
 Run: `node --test app/src/renderer/components/AgentProgressSummary.test.js`
 
 Expected: PASS with 2 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add app/src/renderer/components/AgentProgressSummary.vue app/src/renderer/components/AgentProgressSummary.test.js
@@ -85,7 +85,7 @@ git commit -m "feat(agent): add compact progress summary"
 - Consumes: visible timeline rows from `timelineItems`.
 - Produces: `progress` rows containing adjacent `goal`, `plan`, and `trace` items; all other visible item kinds retain their existing shape and order.
 
-- [ ] **Step 1: Write the failing aggregation contract test**
+- [x] **Step 1: Write the failing aggregation contract test**
 
 ```js
 test('AgentThread groups lifecycle rows into one compact progress summary', () => {
@@ -101,13 +101,13 @@ test('AgentThread keeps action-required rows out of progress summaries', () => {
 })
 ```
 
-- [ ] **Step 2: Run the test to verify RED**
+- [x] **Step 2: Run the test to verify RED**
 
 Run: `node --test app/src/renderer/components/AgentThread.source.test.js`
 
 Expected: FAIL because the progress component and grouping helper are absent.
 
-- [ ] **Step 3: Implement minimal grouping**
+- [x] **Step 3: Implement minimal grouping**
 
 ```js
 const timelineItems = computed(() => groupTimelineItems(rawTimelineItems.value))
@@ -130,13 +130,13 @@ function groupTimelineItems(items) {
 
 Render `AgentProgressSummary` for `item.kind === 'progress'`; pass `active` when the session has a non-terminal run status. Remove the direct default renders/imports for goal, plan, and trace cards.
 
-- [ ] **Step 4: Run focused tests to verify GREEN**
+- [x] **Step 4: Run focused tests to verify GREEN**
 
 Run: `node --test app/src/renderer/components/AgentProgressSummary.test.js app/src/renderer/components/AgentThread.source.test.js app/src/renderer/components/AgentThread.resultFiles.test.js`
 
 Expected: PASS with no failed tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add app/src/renderer/components/AgentThread.vue app/src/renderer/components/AgentThread.source.test.js
@@ -152,29 +152,29 @@ git commit -m "feat(agent): collapse lifecycle timeline details"
 **Interfaces:**
 - Uses the existing Vite hot-reload Electron session on port `5174` and source backend on port `18865`.
 
-- [ ] **Step 1: Run app regression suite**
+- [x] **Step 1: Run app regression suite**
 
 Run: `npm --prefix app test`
 
 Expected: exit 0 with no failed tests.
 
-- [ ] **Step 2: Build the renderer**
+- [x] **Step 2: Build the renderer**
 
 Run: `npm --prefix app run vite:build`
 
 Expected: Vite build exits 0.
 
-- [ ] **Step 3: Verify Electron UI**
+- [x] **Step 3: Verify Electron UI**
 
 Open the existing Agent Workbench session. Confirm lifecycle output is one default-collapsed “过程详情” summary with a single-line status; expand it and confirm historical details appear. Confirm Task Center navigation and the composer still render.
 
-- [ ] **Step 4: Verify worktree**
+- [x] **Step 4: Verify worktree**
 
 Run: `git diff --check && git status --short --branch`
 
 Expected: no whitespace errors; only the two protected user-owned untracked documents remain outside committed changes.
 
-- [ ] **Step 5: Commit implementation closeout**
+- [x] **Step 5: Commit implementation closeout**
 
 ```bash
 git add app/src/renderer/components/AgentProgressSummary.vue app/src/renderer/components/AgentProgressSummary.test.js app/src/renderer/components/AgentThread.vue app/src/renderer/components/AgentThread.source.test.js

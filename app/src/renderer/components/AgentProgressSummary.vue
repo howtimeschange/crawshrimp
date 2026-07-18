@@ -52,7 +52,8 @@ const latestStatus = computed(() => {
 const shouldMarquee = computed(() => latestStatus.value.length > 34)
 
 function toDetail(item, index) {
-  const value = item?.payload?.value && typeof item.payload.value === 'object' ? item.payload.value : {}
+  const rawPayload = item?.payload || {}
+  const value = rawPayload.value && typeof rawPayload.value === 'object' ? rawPayload.value : rawPayload
   const eventType = String(item?.eventType || '')
   return {
     id: String(item?.id || `${eventType}-${index}`),
@@ -67,6 +68,7 @@ function eventLabel(eventType) {
   return {
     goal_identified: '任务识别',
     plan_created: '执行计划',
+    skill_selected: '已选择能力',
     reasoning_summary: '进度说明',
     capability_match_summary: '能力匹配',
     capability_match: '能力匹配',
@@ -79,6 +81,7 @@ function fallbackTitle(eventType) {
   return {
     goal_identified: '已识别任务目标',
     plan_created: '执行计划已生成',
+    skill_selected: '已选择可执行能力',
     reasoning_summary: '正在分析任务',
     capability_match_summary: '正在匹配可用能力',
     capability_match: '正在匹配可用能力',

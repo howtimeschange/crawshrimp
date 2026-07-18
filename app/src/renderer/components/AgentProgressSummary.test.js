@@ -13,3 +13,8 @@ test('progress summary is collapsed by default and exposes a public live status'
 test('progress summary reads only public lifecycle DTO fields', () => {
   assert.doesNotMatch(source, /browser_binding_id|credential|token|websocket|runtime_generation/i)
 })
+
+test('progress summary accepts replayed public payloads with or without a value wrapper', () => {
+  assert.match(source, /item\?\.payload \|\| \{\}/)
+  assert.match(source, /rawPayload\.value/)
+})
