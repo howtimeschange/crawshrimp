@@ -107,6 +107,7 @@ test('relays only authorized leased mouse input without exposing target connecti
 
   assert.deepEqual(requests, [{
     binding_id: 'bb-owned', session_id: 'session-owner', window_id: 'window-owner', viewport_revision: 7,
+    lease_seconds: 300,
   }])
   assert.deepEqual(authorizations, [[lease.lease_id, {
     binding_id: 'bb-owned',

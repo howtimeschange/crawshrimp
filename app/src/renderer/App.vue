@@ -701,17 +701,17 @@ input, select, textarea { font-family: inherit; }
 <style scoped>
 .layout {
   display: grid;
-  grid-template-columns: 168px 1fr;
+  grid-template-columns: 168px minmax(0, 1fr);
   grid-template-rows: 40px 1fr;
   height: 100vh;
 }
 
 .layout.sidebar-collapsed {
-  grid-template-columns: 56px 1fr;
+  grid-template-columns: 56px minmax(0, 1fr);
 }
 
 .layout.layout-browser-narrow {
-  grid-template-columns: 56px 1fr;
+  grid-template-columns: 56px minmax(0, 1fr);
 }
 
 /* 标题栏 */
@@ -954,7 +954,7 @@ nav {
 @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.3} }
 
 /* 主内容 */
-.content { overflow: hidden; background: var(--bg); height: 100%; min-height: 0; }
+.content { overflow: hidden; background: var(--bg); height: 100%; min-width: 0; min-height: 0; }
 
 @media (max-width: 760px) {
   .layout.layout-ai-image {

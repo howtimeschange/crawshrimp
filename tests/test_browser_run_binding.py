@@ -299,6 +299,46 @@ class BrowserRunBindingTests(unittest.IsolatedAsyncioTestCase):
             api_server._run_controls.clear()
             api_server._run_controls.update(original_controls)
 
+    async def test_prepare_temu_binding_opens_agentseller_shell_before_protected_deep_link(self):
+        from core import api_server
+
+        class FakeTask:
+            id = "goods_traffic_list"
+            entry_url = "https://agentseller.temu.com/main/flux-analysis-full"
+            browser_workspace = True
+            browser_concurrency = {"mode": "read_safe", "site_scope": "temu-seller", "requires_foreground": False}
+
+        class FakeAdapter:
+            id = "temu"
+            entry_url = "https://agentseller.temu.com"
+
+        run_uid = "run_prepare_temu_shell"
+        run_id = data_sink.begin_run("temu", FakeTask.id, run_uid=run_uid, status="allocating")
+        create_target = AsyncMock(return_value={
+            "id": "target-prepare-shell",
+            "url": "https://agentseller.temu.com/",
+            "title": "TEMU Agent Center",
+        })
+        original_workspace = api_server.browser_workspace
+        try:
+            api_server.browser_workspace = self.service
+            with patch("core.api_server._create_browser_workspace_target", new=create_target):
+                binding = await api_server._allocate_prepared_browser_binding(
+                    adapter_id="temu",
+                    task_id=FakeTask.id,
+                    task=FakeTask(),
+                    adapter=FakeAdapter(),
+                    run_params={},
+                    run_uid=run_uid,
+                    run_id=run_id,
+                    policy=api_server._task_browser_concurrency_policy(FakeTask(), "temu-seller"),
+                )
+
+            create_target.assert_awaited_once_with("https://agentseller.temu.com/")
+            self.assertEqual(binding.url, "https://agentseller.temu.com/")
+        finally:
+            api_server.browser_workspace = original_workspace
+
     async def test_prepare_task_run_rejects_risk_only_fingerprint_change_before_side_effects(self):
         from core import api_server
 

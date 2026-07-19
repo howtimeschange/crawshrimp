@@ -962,6 +962,88 @@ test('explore review events keep findings and the explicit user choice in sessio
   assert.equal(state.sessions['session-explore'].exploreReview.next_tool, 'author.draft_adapter')
 })
 
+test('explore binding lifecycle opens and clears the session browser without rendering review cards', () => {
+  let state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-binding'), [
+    {
+      event_id: 'evt-binding-acquired',
+      sequence: 1,
+      session_id: 'session-binding',
+      turn_id: 'turn-binding',
+      type: 'explore_binding_acquired',
+      payload: {
+        browser_binding_id: 'bb-explore-live',
+        run_uid: 'explore:turn-binding',
+        state: 'bound',
+      },
+    },
+  ])
+
+  assert.equal(state.sessions['session-binding'].browser_binding_id, 'bb-explore-live')
+  assert.equal(state.sessions['session-binding'].uiHints?.expandBrowserPanel, true)
+  assert.equal(state.sessions['session-binding'].exploreReview, null)
+  assert.deepEqual(state.sessions['session-binding'].timeline, [])
+
+  state = reduceAgentEvents(state, [{
+    event_id: 'evt-binding-released',
+    sequence: 2,
+    session_id: 'session-binding',
+    turn_id: 'turn-binding',
+    type: 'explore_binding_released',
+    payload: {
+      browser_binding_id: 'bb-explore-live',
+      run_uid: 'explore:turn-binding',
+      state: 'released',
+    },
+  }])
+
+  assert.equal(state.sessions['session-binding'].browser_binding_id, '')
+  assert.equal(state.sessions['session-binding'].exploreReview, null)
+  assert.deepEqual(state.sessions['session-binding'].timeline, [])
+})
+
+test('explore review lifecycle merges into one chronological card per review and turn', () => {
+  const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-review-card'), [
+    { event_id: 'evt-review-start', sequence: 1, session_id: 'session-review-card', turn_id: 'turn-review-card', type: 'explore_started', payload: { review_id: 'review-card-1', state: 'exploring', target_summary: '未知商家后台' } },
+    { event_id: 'evt-review-findings', sequence: 2, session_id: 'session-review-card', turn_id: 'turn-review-card', type: 'explore_findings', payload: { review_id: 'review-card-1', site_summary: '存在商品表格', observed_constraints: ['需要登录'] } },
+    { event_id: 'evt-review-choice', sequence: 3, session_id: 'session-review-card', turn_id: 'turn-review-card', type: 'explore_choice_required', payload: { review_id: 'review-card-1', choices: ['one_off', 'solidify'] } },
+  ])
+
+  const cards = state.sessions['session-review-card'].timeline.filter(item => item.kind === 'explore')
+  assert.equal(cards.length, 1)
+  assert.equal(cards[0].payload.review_id, 'review-card-1')
+  assert.equal(cards[0].payload.target_summary, '未知商家后台')
+  assert.equal(cards[0].payload.site_summary, '存在商品表格')
+  assert.deepEqual(cards[0].payload.observed_constraints, ['需要登录'])
+  assert.deepEqual(cards[0].payload.choices, ['one_off', 'solidify'])
+})
+
+test('hydrate compacts legacy explore cards and removes persisted binding lifecycle rows', () => {
+  const restored = hydrateWorkbenchSessions({
+    version: 2,
+    selectedSessionId: 'session-legacy-explore',
+    sessionOrder: ['session-legacy-explore'],
+    sessions: {
+      'session-legacy-explore': {
+        sessionId: 'session-legacy-explore',
+        turnId: 'turn-legacy-explore',
+        timeline: [
+          { id: 'legacy-binding', sequence: 1, turnId: 'turn-legacy-explore', kind: 'explore', eventType: 'explore_binding_acquired', payload: { browser_binding_id: 'bb-stale' } },
+          { id: 'legacy-start', sequence: 2, turnId: 'turn-legacy-explore', kind: 'explore', eventType: 'explore_started', payload: { review_id: 'review-legacy', target_summary: '未知后台' } },
+          { id: 'legacy-findings', sequence: 3, turnId: 'turn-legacy-explore', kind: 'explore', eventType: 'explore_findings', payload: { review_id: 'review-legacy', observed_constraints: ['需要登录'] } },
+          { id: 'legacy-choice', sequence: 4, turnId: 'turn-legacy-explore', kind: 'explore', eventType: 'explore_choice_required', payload: { review_id: 'review-legacy', choices: ['one_off', 'solidify'] } },
+        ],
+      },
+    },
+  })
+
+  const cards = restored.sessions['session-legacy-explore'].timeline.filter(item => item.kind === 'explore')
+  assert.equal(cards.length, 1)
+  assert.equal(cards[0].id, 'explore:turn-legacy-explore:review-legacy')
+  assert.equal(cards[0].payload.target_summary, '未知后台')
+  assert.deepEqual(cards[0].payload.observed_constraints, ['需要登录'])
+  assert.deepEqual(cards[0].payload.choices, ['one_off', 'solidify'])
+})
+
 test('full-match explore review preserves an explicit empty choice allowlist and reuse recommendation', () => {
   const state = reduceAgentEvents(selectAgentSession(emptyAgentWorkbenchState(), 'session-reuse'), [
     { sequence: 1, session_id: 'session-reuse', turn_id: 'turn-reuse', type: 'explore_started', payload: { review_id: 'review-reuse', state: 'exploring', target_summary: '已有可复用能力' } },

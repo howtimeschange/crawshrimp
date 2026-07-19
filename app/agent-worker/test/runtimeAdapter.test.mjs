@@ -31,7 +31,7 @@ test('payload adapter flattens tool choice only when provider compat requests fl
 
 test('worker bootstrap accepts only supplied safe tools and proxy credential reference', () => {
   assert.throws(() => validateBootstrap({ tools: [{ name: 'bash' }] }), /forbidden tool/i)
-  assert.throws(() => validateBootstrap({ tools: Array.from({ length: 16 }, (_, index) => ({ name: `tool_${index}` })) }), /too many tools/i)
+  assert.throws(() => validateBootstrap({ tools: Array.from({ length: 65 }, (_, index) => ({ name: `tool_${index}` })) }), /too many tools/i)
   assert.throws(() => validateBootstrap({ provider: { id: '1xm', model: 'm', credentialRef: 'one' }, credentials: [{ id: 'one' }, { id: 'two' }] }), /selected credential/i)
 
   const bootstrap = validateBootstrap({

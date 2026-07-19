@@ -87,7 +87,37 @@ function classifyActions(text) {
   return unique(actions)
 }
 
+function extractMemoryRememberIntent(text) {
+  const source = String(text || '').trim()
+  const marker = source.match(/(?:^|[\n。！？!?])\s*(?:请|帮我)?(?:记住|记录)(?:这个|以下|我的)?(?:项目|用户|平台|适配器|任务|页面|字段|工作流)?(?:偏好|规则|知识|模式)?\s*[：:]\s*/)
+  if (!marker) return null
+  const tail = source.slice((marker.index || 0) + marker[0].length).trim()
+  const sentences = tail.match(/[^。！？!?]+[。！？!?]?/g) || []
+  const content = []
+  for (const rawSentence of sentences) {
+    const sentence = String(rawSentence || '').trim()
+    if (!sentence) continue
+    if (/^(?:只记录|仅记录|不要|别|不调用|无需调用|禁止调用)/.test(sentence)) break
+    content.push(sentence)
+  }
+  const markerText = String(marker[0] || '')
+  const kind = /偏好/.test(markerText) ? 'preference' : 'workflow'
+  let scope = 'workflow'
+  if (/(?:用户|我的|项目)/.test(markerText) || kind === 'preference') scope = 'user'
+  else if (/平台/.test(markerText)) scope = 'platform'
+  else if (/适配器/.test(markerText)) scope = 'adapter'
+  else if (/任务/.test(markerText)) scope = 'task'
+  else if (/页面/.test(markerText)) scope = 'page'
+  else if (/字段/.test(markerText)) scope = 'field'
+  return {
+    content: content.join('').trim(),
+    kind,
+    scope,
+  }
+}
+
 function buildGoal(platforms, actions) {
+  if (actions.includes('remember')) return '记录安全运营偏好'
   if (platforms.includes('semir-cloud-drive') && actions.includes('download')) return '下载森马云盘中指定款号的图片文件夹'
   if (platforms.includes('temu') && actions.includes('export')) return '导出 Temu 商品数据'
   if (actions.includes('analyze')) return '分析脚本结果文件'
@@ -107,11 +137,18 @@ export function parseTaskIntent(messages, options = {}) {
     ...(Array.isArray(options.source_message_ids) ? options.source_message_ids : []),
     ...collectSourceMessageIds(messages),
   ])
-  const platforms = classifyPlatform(text)
-  const actions = classifyActions(text)
-  const itemCodes = extractItemCodes(text)
-  const folderTargets = extractFolderTargets(text)
-  const inputs = extractParams(text)
+  const memoryRemember = extractMemoryRememberIntent(text)
+  const platforms = memoryRemember ? [] : classifyPlatform(text)
+  const actions = memoryRemember ? ['remember'] : classifyActions(text)
+  const itemCodes = memoryRemember ? [] : extractItemCodes(text)
+  const folderTargets = memoryRemember ? [] : extractFolderTargets(text)
+  const inputs = memoryRemember
+    ? {
+        memory_content: memoryRemember.content,
+        memory_kind: memoryRemember.kind,
+        memory_scope: memoryRemember.scope,
+      }
+    : extractParams(text)
   if (itemCodes.length) inputs.item_codes = itemCodes
   if (folderTargets.length) inputs.folder_targets = folderTargets
   const hasTaskSignal = Boolean(
@@ -124,6 +161,7 @@ export function parseTaskIntent(messages, options = {}) {
   )
 
   const missing = []
+  if (memoryRemember && !memoryRemember.content) missing.push('memory_content')
   if (itemCodes.length && !actions.length) missing.push('action')
   if (platforms.includes('semir-cloud-drive') && actions.includes('download') && !inputs.cloud_path) missing.push('cloud_path')
   if (platforms.includes('semir-cloud-drive') && actions.includes('download') && !itemCodes.length) missing.push('item_codes')
@@ -157,10 +195,10 @@ export function parseTaskIntent(messages, options = {}) {
     constraints: platforms.includes('semir-cloud-drive') ? ['使用当前已登录的森马云盘会话'] : [],
     missing_inputs: missing,
     risk: {
-      side_effect: actions.includes('download') ? 'read_download' : actions.includes('export') ? 'read_download' : 'read_only',
+      side_effect: actions.includes('remember') ? 'local_write' : actions.includes('download') ? 'read_download' : actions.includes('export') ? 'read_download' : 'read_only',
       egress: actions.some(action => ['download', 'export'].includes(action)) ? 'local_file' : 'none',
     },
-    requires_clarification: hasTaskSignal && (missing.includes('action') || (!platforms.length && !actions.length)),
+    requires_clarification: hasTaskSignal && (missing.includes('action') || missing.includes('memory_content') || (!platforms.length && !actions.length)),
     source_message_ids: sourceMessageIds,
     source_text: text,
   }

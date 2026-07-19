@@ -137,6 +137,7 @@ class BrowserInputRelay {
       session_id: safeSessionId,
       window_id: safeWindowId,
       viewport_revision: revision,
+      lease_seconds: 300,
     })
     const leaseId = String(lease?.lease_id || '').trim()
     if (!leaseId || String(lease?.browser_binding_id || '') !== safeBindingId) throw new Error('browser control lease was rejected')

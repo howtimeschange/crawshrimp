@@ -9,6 +9,7 @@
         <span class="browser-url">{{ displayUrl }}</span>
       </div>
       <div class="browser-status-actions">
+        <span v-if="controlError" class="control-error" role="alert" :title="controlError">{{ controlError }}</span>
         <span v-if="latencyLabel" class="browser-latency">{{ latencyLabel }}</span>
         <span class="readonly-badge" :class="{ controlling: isControlling }">{{ controlLabel }}</span>
         <button
@@ -108,6 +109,7 @@ let resizeObserver = null
 let intersectionObserver = null
 let mounted = false
 let shownBindingId = ''
+let controlExpiryTimer = null
 const controlLease = ref(null)
 const controlBusy = ref(false)
 const controlError = ref('')
@@ -125,7 +127,11 @@ const sessionId = computed(() => String(props.binding?.session_id || props.bindi
 const isControlling = computed(() => Boolean(controlLease.value?.lease_id))
 const controlLabel = computed(() => isControlling.value ? '你正在控制' : '只读')
 const canRequestControl = computed(() => Boolean(
-  bindingId.value && sessionId.value && surfaceStatus.value === 'live' && !devFixture.value && !isControlling.value
+  bindingId.value && sessionId.value && surfaceStatus.value === 'live' && !devFixture.value
+  && !isControlling.value && !controlBusy.value
+))
+const shouldAutoRequestControl = computed(() => Boolean(
+  props.binding?.status === 'awaiting_approval' && canRequestControl.value
 ))
 const takeoverReason = computed(() => {
   const reason = String(props.binding?.takeover_reason || props.binding?.takeoverReason || '').trim()
@@ -162,11 +168,16 @@ const overlayState = computed(() => {
 })
 
 watch(bindingId, async (nextBindingId, previousBindingId) => {
+  controlError.value = ''
   if (previousBindingId && previousBindingId !== nextBindingId) {
     await releaseControl()
     await hideEmbeddedSurface(previousBindingId)
   }
   await nextTick(syncEmbeddedSurface)
+})
+
+watch(shouldAutoRequestControl, shouldRequest => {
+  if (shouldRequest) void requestControl()
 })
 
 onMounted(() => {
@@ -217,6 +228,7 @@ async function syncEmbeddedSurface() {
     shownBindingId = bindingId.value
     surfaceBounds.value = bounds
     surfaceStatus.value = 'live'
+    if (shouldAutoRequestControl.value) await requestControl()
   } catch (error) {
     surfaceStatus.value = 'error'
     surfaceError.value = error?.message || '内嵌浏览器挂载失败'
@@ -240,6 +252,7 @@ async function requestControl() {
   controlError.value = ''
   try {
     controlLease.value = await window.cs.requestBrowserControl(bindingId.value, sessionId.value)
+    scheduleControlExpiry(controlLease.value)
   } catch (error) {
     controlError.value = error?.message || '无法获取浏览器控制权'
   } finally {
@@ -247,7 +260,28 @@ async function requestControl() {
   }
 }
 
+function clearControlExpiryTimer() {
+  if (controlExpiryTimer === null) return
+  clearTimeout(controlExpiryTimer)
+  controlExpiryTimer = null
+}
+
+function scheduleControlExpiry(lease) {
+  clearControlExpiryTimer()
+  const leaseId = String(lease?.lease_id || '')
+  const expiresAtMs = Date.parse(String(lease?.expires_at || ''))
+  if (!leaseId || !Number.isFinite(expiresAtMs)) return
+  controlExpiryTimer = setTimeout(() => {
+    controlExpiryTimer = null
+    if (String(controlLease.value?.lease_id || '') !== leaseId) return
+    controlLease.value = null
+    controlError.value = '控制已到期，请重新点击“在抓虾内登录”'
+    void window.cs?.releaseBrowserControl?.(leaseId).catch(() => {})
+  }, Math.max(0, expiresAtMs - Date.now()))
+}
+
 async function releaseControl() {
+  clearControlExpiryTimer()
   const leaseId = String(controlLease.value?.lease_id || '')
   if (!leaseId) return
   controlBusy.value = true
@@ -342,6 +376,15 @@ async function releaseControl() {
 .readonly-badge {
   color: var(--text2);
   font-size: 12px;
+}
+
+.control-error {
+  max-width: 260px;
+  overflow: hidden;
+  color: var(--red, #f87171);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .readonly-badge.controlling {

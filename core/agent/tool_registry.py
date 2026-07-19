@@ -145,10 +145,10 @@ def build_tool_specs(mode: str, development_zone: bool = False, trust_profile: d
         for shell_id in EXPECTED_SHELL_IDS:
             if shell_id not in ids:
                 ids.append(shell_id)
+    for memory_id in EXPECTED_MEMORY_IDS:
+        if memory_id not in ids:
+            ids.append(memory_id)
     if trust_mode in {"developer_workspace", "trusted_project"}:
-        for memory_id in EXPECTED_MEMORY_IDS:
-            if memory_id not in ids:
-                ids.append(memory_id)
         for schedule_id in EXPECTED_SCHEDULE_IDS:
             if schedule_id not in ids:
                 ids.append(schedule_id)

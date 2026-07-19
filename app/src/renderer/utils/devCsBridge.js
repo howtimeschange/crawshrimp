@@ -376,14 +376,12 @@ export function createDevCsBridge() {
       assertCurrentTabModeSupported(params || {})
       return apiCall('POST', `/tasks/${encodePathPart(aid)}/${encodePathPart(tid)}/params/probe`, {
         params: params || {},
-        current_tab_id: options.current_tab_id || '',
       })
     },
     runTask: async (aid, tid, params, options = {}) => {
       assertCurrentTabModeSupported(params || {})
       return apiCall('POST', `/tasks/${encodePathPart(aid)}/${encodePathPart(tid)}/run`, {
         params: params || {},
-        current_tab_id: options.current_tab_id || '',
       })
     },
     pauseTask: (aid, tid, instanceUid = '') => {

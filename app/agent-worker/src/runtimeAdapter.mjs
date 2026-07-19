@@ -26,6 +26,7 @@ const FORBIDDEN_TOOL_NAMES = new Set([
   'pi-coding-agent',
   'pi_coding_agent',
 ])
+const GATEWAY_TOOL_LIMIT = 64
 const TOOL_ROUND_LIMIT = 12
 const ATTACHMENT_TEXT_LIMIT = 64 * 1024
 const ATTACHMENT_TOTAL_TEXT_LIMIT = 256 * 1024
@@ -135,6 +136,32 @@ function unwrapToolOutput(result) {
     : (result && typeof result === 'object' ? result : {})
 }
 
+function onboardingSearchQuery(messages, observedResult) {
+  const observed = unwrapToolOutput(observedResult)
+  const page = observed.page && typeof observed.page === 'object' ? observed.page : {}
+  return [
+    String(page.title || '').trim(),
+    String(page.url || '').trim(),
+    collectUserText(messages).trim(),
+  ].filter(Boolean).join(' ').slice(0, 1200)
+}
+
+function exploreBindingFromEnsureOpen(result, turnId) {
+  const output = unwrapToolOutput(result)
+  const binding = output.explore_binding && typeof output.explore_binding === 'object'
+    ? output.explore_binding
+    : output
+  const runUid = String(binding.run_uid || '').trim()
+  const expectedRunUid = `explore:${turnId}`
+  if (runUid !== expectedRunUid) {
+    throw new Error('chrome.ensure_open did not return the current turn explore binding')
+  }
+  return {
+    browserBindingId: String(binding.browser_binding_id || '').trim(),
+    runUid,
+  }
+}
+
 function parseAnalysisIntent(messages) {
   const text = collectUserText(messages)
   if (!/(分析此结果|分析(?:这个|该)?(?:结果|文件)|汇总(?:这个|该)?(?:结果|文件))/i.test(text)) {
@@ -175,6 +202,19 @@ function parseParamsFromUserText(text) {
   else if (/近\s*30\s*日|近30天/.test(source)) params.time_range = '近30日'
   if (/(mode\s*=\s*current|当前页面|已登录)/i.test(source)) params.mode = 'current'
   else if (/(mode\s*=\s*new|全新页面)/i.test(source)) params.mode = 'new'
+  return params
+}
+
+function normalizeParamsForInspectSchema(paramsSchema, userParams = {}) {
+  const params = { ...userParams }
+  const ids = new Set((Array.isArray(paramsSchema) ? paramsSchema : [])
+    .map(item => String(item?.id || '').trim())
+    .filter(Boolean))
+  if (params.time_range !== undefined && !ids.has('time_range')) {
+    const target = ['list_time_range', 'detail_time_range'].find(id => ids.has(id))
+    if (target && params[target] === undefined) params[target] = params.time_range
+    if (target) delete params.time_range
+  }
   return params
 }
 
@@ -247,6 +287,32 @@ function normalizeGatewayCapabilityMatch(value) {
     malformed,
     gateway_owned: true,
   }
+}
+
+// A bootstrap capability match is computed before the worker has performed its
+// scoped scripts.search call. It is useful as a consistency check, but it must
+// never make the worker ignore the exact, token-bound search result for this
+// turn. The latter is what scripts.inspect and scripts.run authorize against.
+function resolveSearchBoundCapabilityFit(gatewayFit, taskIntent, searchResult) {
+  const brokerFit = resolveCapabilityFit(taskIntent, searchResult)
+  if (!gatewayFit) return brokerFit
+  // A malformed policy decision is a security boundary, not a stale catalog
+  // candidate. Keep the existing fail-closed behaviour for that case.
+  if (gatewayFit.malformed) return gatewayFit
+
+  const gatewayHit = gatewayFit.fit === 'fully_satisfies'
+    ? pickHitFromFit(searchResult, gatewayFit)
+    : null
+  if (gatewayHit) return gatewayFit
+
+  if (brokerFit.fit !== 'no_match') {
+    return {
+      ...brokerFit,
+      reason: `已按本轮脚本搜索结果重新匹配。${brokerFit.reason}`,
+      bootstrap_mismatch: true,
+    }
+  }
+  return gatewayFit
 }
 
 function buildSearchSummaryText(result, { executeIntent = false } = {}) {
@@ -567,7 +633,7 @@ export function adaptProviderPayload(provider, payload) {
 
 export function validateBootstrap(input = {}) {
   const tools = Array.isArray(input.tools) ? input.tools : []
-  if (tools.length > 15) throw new Error('Too many tools supplied by bootstrap')
+  if (tools.length > GATEWAY_TOOL_LIMIT) throw new Error('Too many tools supplied by bootstrap')
   for (const tool of tools) {
     if (!tool?.name) throw new Error('Bootstrap tool name is required')
     validateToolName(tool.name)
@@ -591,6 +657,29 @@ export function validateBootstrap(input = {}) {
   }
 }
 
+function solidifySystemPrompt(review = {}) {
+  const safeReview = {
+    target_summary: String(review?.target_summary || '').slice(0, 600),
+    site_summary: String(review?.site_summary || '').slice(0, 600),
+    observed_constraints: (Array.isArray(review?.observed_constraints) ? review.observed_constraints : [])
+      .map(item => String(item || '').slice(0, 240))
+      .filter(Boolean)
+      .slice(0, 12),
+    proposed_params: review?.proposed_params && typeof review.proposed_params === 'object'
+      ? Object.fromEntries(Object.entries(review.proposed_params).slice(0, 20))
+      : {},
+  }
+  return [
+    '## 当前任务：把已审查的页面探索固化为抓虾 Adapter 草稿',
+    `公开探查上下文：${JSON.stringify(safeReview)}`,
+    '必须调用 author_draft_adapter，且 files 同时包含根目录 manifest.yaml 和至少一个 scripts/<task>.js。',
+    'README.md 不能放在根目录；禁止只生成 README.md、说明文档或无 task 的占位 manifest。',
+    'manifest.yaml 最少包含：唯一的小写连字符 id、name、version、entry_url，以及 tasks 下的 id/name/script/trigger(type: manual)。',
+    'scripts/<task>.js 必须是可静态校验的页面内 JavaScript async IIFE，返回 { success, data, meta }；不得使用 require、Node.js API 或凭证。',
+    '根据公开探查上下文采用保守名称和参数；当前只生成草稿，后续静态校验和安装审批由 Gateway 完成。',
+  ].join('\n')
+}
+
 export function createWorkerRuntime({ bootstrap, provider, gateway }) {
   const safeBootstrap = validateBootstrap(bootstrap)
   const suppliedToolNames = new Set(safeBootstrap.tools.map((tool) => tool.name))
@@ -609,6 +698,13 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     let sawAssistantText = false
     const executeIntent = isExecuteIntent(messages)
     const gatewayCapabilityMatch = safeBootstrap.capabilityMatch
+    const onboardingGoal = String(safeBootstrap.goal?.domain || '').trim() === 'onboarding'
+    const onboardingReviewState = String(
+      safeBootstrap.onboarding?.review_state
+      || safeBootstrap.explore_review?.state
+      || '',
+    ).trim()
+    const solidifyOnboarding = onboardingGoal && onboardingReviewState === 'reviewing_adapter'
     const taskIntent = parseTaskIntent(messages, {
       sessionId: safeBootstrap.session_id || safeBootstrap.sessionId || safeBootstrap.session?.session_id,
       turnId,
@@ -691,7 +787,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
       const nested = result && typeof result === 'object'
         ? (result.output && typeof result.output === 'object' ? result.output : result)
         : {}
-      const capabilityFit = gatewayCapabilityMatch || resolveCapabilityFit(taskIntent, result)
+      const capabilityFit = resolveSearchBoundCapabilityFit(gatewayCapabilityMatch, taskIntent, result)
       orchestration = reduceOrchestrationState(orchestration, {
         type: 'search_recorded',
         result,
@@ -844,7 +940,10 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           await emitAssistantText('自动 inspect 后未拿到 capability_ref，无法继续 scripts_run。')
           return { continued: true }
         }
-        const userParams = parseParamsFromUserText(collectUserText(messages))
+        const userParams = normalizeParamsForInspectSchema(
+          paramsSchema,
+          parseParamsFromUserText(collectUserText(messages)),
+        )
         const { params, missingRequired } = defaultParamsFromInspectSchema(paramsSchema, userParams)
         // Prefer navigating via entry_url only when the script did not declare
         // its own mode default; otherwise respect the adapter's UX contract.
@@ -886,6 +985,111 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         }
       }
       return { continued: true }
+    }
+
+    const runDeterministicOnboardingChain = async () => {
+      if (!onboardingGoal) return { handled: false }
+      if (onboardingReviewState === 'one_off_completed') {
+        await emitAssistantText('本次页面探索已结束，未创建或安装任何抓虾脚本。')
+        return { handled: true, status: 'completed' }
+      }
+      if (onboardingReviewState) return { handled: false }
+      for (const requiredTool of ['chrome_ensure_open', 'browser_observe', 'knowledge_search', 'scripts_search']) {
+        if (!suppliedToolNames.has(requiredTool)) {
+          throw new Error(`Onboarding bootstrap is missing required tool: ${requiredTool}`)
+        }
+      }
+      const opened = await runGatewayTool('chrome_ensure_open', {})
+      if (opened?.limited) return { handled: true, status: 'tool_round_limit' }
+      const binding = exploreBindingFromEnsureOpen(opened?.result, turnId)
+      const observed = await runGatewayTool('browser_observe', { run_uid: binding.runUid })
+      if (observed?.limited) return { handled: true, status: 'tool_round_limit' }
+      const query = onboardingSearchQuery(messages, observed?.result) || '当前页面 自动导出'
+      const knowledge = await runGatewayTool('knowledge_search', { query, limit: 8 })
+      if (knowledge?.limited) return { handled: true, status: 'tool_round_limit' }
+      const searched = await runGatewayTool('scripts_search', { query, limit: 10 })
+      if (searched?.limited) return { handled: true, status: 'tool_round_limit' }
+      await emitAssistantText(
+        '页面观察、历史知识和现有能力搜索已完成。探查结果已整理，请在下方选择“本次任务结束”或“固化为抓虾脚本”。',
+      )
+      return { handled: true, status: 'awaiting_input' }
+    }
+
+    const runDeterministicMemoryChain = async () => {
+      if (!taskIntent.actions.includes('remember')) return { handled: false }
+      const content = String(taskIntent.inputs?.memory_content || '').trim()
+      if (!content) {
+        await emitAssistantText('请告诉我要记录的安全偏好内容；尚未写入记忆。')
+        return { handled: true, status: 'awaiting_input' }
+      }
+      if (!suppliedToolNames.has('memory_remember')) {
+        await emitTurnError('当前智能体未提供安全记忆写入能力，偏好尚未记录。', 'memory_remember_unavailable')
+        return { handled: true, status: 'error' }
+      }
+      const remembered = await runGatewayTool('memory_remember', {
+        content,
+        kind: String(taskIntent.inputs?.memory_kind || 'preference'),
+        memory_type: String(taskIntent.inputs?.memory_kind || 'preference'),
+        scope: String(taskIntent.inputs?.memory_scope || 'user'),
+        confidence: 0.9,
+      })
+      if (remembered?.limited) return { handled: true, status: 'tool_round_limit' }
+      const body = unwrapToolOutput(remembered?.result)
+      if (String(body.memory_id || '').trim()) {
+        await emitAssistantText(`已记录安全偏好：${content}`)
+        return { handled: true, status: 'completed' }
+      }
+      if (String(body.status || '') === 'awaiting_approval' || body.approval_id) {
+        await emitAssistantText('这条偏好尚未记录，正在等待你的写入确认。')
+        return { handled: true, status: 'awaiting_approval' }
+      }
+      await emitTurnError('记忆写入没有返回持久化标识，偏好尚未记录。', 'memory_remember_not_persisted')
+      return { handled: true, status: 'error' }
+    }
+
+    const latestToolResult = (name) => {
+      for (let index = orchestration.toolResults.length - 1; index >= 0; index -= 1) {
+        const item = orchestration.toolResults[index]
+        if (String(item?.name || '') === name) return item.result
+      }
+      return null
+    }
+    const autoContinueSolidifyChain = async () => {
+      if (!solidifyOnboarding) return { handled: false }
+      const draftedResult = latestToolResult('author_draft_adapter')
+      if (!draftedResult) return { handled: false }
+      const drafted = unwrapToolOutput(draftedResult)
+      const artifactRef = String(drafted.artifact_ref || '').trim()
+      if (!artifactRef) throw new Error('author.draft_adapter returned no artifact_ref')
+
+      let validatedResult = latestToolResult('author_validate_adapter')
+      if (!validatedResult) {
+        const validation = await runGatewayTool('author_validate_adapter', { artifact_ref: artifactRef })
+        if (validation?.limited) return { handled: true, status: 'tool_round_limit' }
+        validatedResult = validation?.result
+      }
+      const validated = unwrapToolOutput(validatedResult)
+      if (validated.valid !== true) {
+        await emitAssistantText('Adapter 静态校验未通过，未进入安装审批。请根据校验结果修正草稿后重试。')
+        return { handled: true, status: 'awaiting_input' }
+      }
+
+      let installResult = latestToolResult('author_install_adapter')
+      if (!installResult) {
+        const install = await runGatewayTool('author_install_adapter', {
+          artifact_ref: artifactRef,
+          install_mode: 'copy',
+        })
+        if (install?.limited) return { handled: true, status: 'tool_round_limit' }
+        installResult = install?.result
+      }
+      const install = unwrapToolOutput(installResult)
+      if (String(install.status || '') === 'awaiting_approval' || install.approval_id) {
+        await emitAssistantText('Adapter 草稿已通过静态校验；安装仍在等待你的单次审批，尚未安装。')
+        return { handled: true, status: 'awaiting_approval' }
+      }
+      await emitAssistantText('Adapter 已在审批和服务端复验后安装。')
+      return { handled: true, status: 'completed' }
     }
 
     const prepareAnalysisEvidence = async () => {
@@ -988,6 +1192,14 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         return { turnId, status: 'completed', toolRounds: orchestration.toolRounds }
       }
       await emitIntentPlan()
+      const memory = await runDeterministicMemoryChain()
+      if (memory.handled) {
+        return { turnId, status: memory.status, toolRounds: orchestration.toolRounds }
+      }
+      const onboarding = await runDeterministicOnboardingChain()
+      if (onboarding.handled) {
+        return { turnId, status: onboarding.status, toolRounds: orchestration.toolRounds }
+      }
       const materializedMessages = await materializeAttachmentMessages({
         messages,
         attachments: safeBootstrap.attachments,
@@ -995,11 +1207,16 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
         provider: safeBootstrap.provider,
       })
       // Prefer pi-ai context.systemPrompt (not a fake user/system message row).
-      const systemPrompt = String(safeBootstrap.system_prompt || safeBootstrap.systemPrompt || '').trim()
+      const baseSystemPrompt = String(safeBootstrap.system_prompt || safeBootstrap.systemPrompt || '').trim()
+      const systemPrompt = [
+        baseSystemPrompt,
+        solidifyOnboarding ? solidifySystemPrompt(safeBootstrap.explore_review || {}) : '',
+      ].filter(Boolean).join('\n\n')
       let messagesForProvider = (Array.isArray(materializedMessages) ? materializedMessages : [])
         .filter((message) => String(message?.role || '').toLowerCase() !== 'system')
       const piTools = (Array.isArray(safeBootstrap.tools) ? safeBootstrap.tools : [])
         .filter(tool => !(scriptsLockedByContinuation() && isScriptsLifecycleToolName(tool.name)))
+        .filter(tool => !solidifyOnboarding || String(tool?.name || '').startsWith('author_'))
         .map((tool) => ({
           name: tool.name,
           description: String(tool.description || tool.canonical_id || tool.name || ''),
@@ -1018,7 +1235,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
           aborted: state.aborted,
           hasTools: piTools.length > 0,
           limit: TOOL_ROUND_LIMIT,
-        })
+        }) || (solidifyOnboarding && latestToolResult('author_draft_adapter') === null && piTools.length > 0)
         const stream = provider.stream({
           model: safeBootstrap.provider,
           messages: messagesForProvider,
@@ -1158,7 +1375,21 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
             )
             return { turnId, status: 'completed', toolRounds: orchestration.toolRounds }
           }
+          if (solidifyOnboarding && latestToolResult('author_draft_adapter') === null) {
+            await emitTurnError('模型未生成 Adapter 草稿，固化流程已停止。', 'solidify_draft_missing')
+            return {
+              turnId,
+              status: 'error',
+              toolRounds: orchestration.toolRounds,
+              error: 'solidify_draft_missing',
+            }
+          }
           return { turnId, status: 'completed', toolRounds: orchestration.toolRounds }
+        }
+
+        const solidify = await autoContinueSolidifyChain()
+        if (solidify.handled) {
+          return { turnId, status: solidify.status, toolRounds: orchestration.toolRounds }
         }
 
         // Model called tools this round; if execute intent still incomplete after search, auto-chain.

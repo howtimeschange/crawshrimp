@@ -263,6 +263,33 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.assertEqual(bootstrap["pending_intent"]["params"], {"mode": "current"})
         self.assertNotIn("cap-pending", json.dumps(bootstrap["pending_intent"], ensure_ascii=False))
 
+    def test_worker_bootstrap_includes_authoritative_onboarding_and_explore_review_state(self):
+        turn = self.service.create_turn(
+            self.session["session_id"],
+            "这个页面以后要能自动导出",
+            "auto",
+            self.session["model_ref"],
+        )
+        now = "2026-07-18T00:00:00+00:00"
+        review = self.store.create_explore_review({
+            "review_id": "explore-bootstrap-state",
+            "session_id": self.session["session_id"],
+            "turn_id": turn["turn_id"],
+            "tool_call_id": "call-search",
+            "state": "reviewing_adapter",
+            "choice": "solidify",
+            "findings": {"target_summary": "可固化", "_allowed_choices": ["one_off", "solidify"]},
+            "created_at": now,
+            "updated_at": now,
+        })
+        token = self.service.issue_worker_token(turn["turn_id"], process_id="worker-onboarding-state")["token"]
+
+        bootstrap = self.service.worker_bootstrap(turn["turn_id"], token)
+
+        self.assertEqual(bootstrap["onboarding"]["review_state"], "reviewing_adapter")
+        self.assertEqual(bootstrap["explore_review"]["review_id"], review["review_id"])
+        self.assertEqual(bootstrap["explore_review"]["choice"], "solidify")
+
     def test_worker_bootstrap_includes_developer_workspace_tools_when_profile_allows(self):
         store = AgentStore(self.root / "agent-runtime-dev.db")
         service = AgentService(store, data_root=self.root, resolver=deterministic_provider_resolver, development_zone=True)
@@ -1408,7 +1435,7 @@ class AgentWorkerApiTests(unittest.TestCase):
         self.assertEqual(first[0], 200)
         self.assertEqual(second[0], 401)
         self.assertEqual(first[1]["turn"]["turn_id"], self.turn["turn_id"])
-        self.assertLessEqual(len(first[1]["tools"]), 15)
+        self.assertLessEqual(len(first[1]["tools"]), 18)
         serialized = json.dumps(first[1], ensure_ascii=False)
         for excluded in (token, "public-token", "main-token", "agent-master.key"):
             self.assertNotIn(excluded, serialized)

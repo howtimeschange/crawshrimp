@@ -66,13 +66,20 @@ class AgentC1ToolTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_execution_mode_contains_orchestration_c1_c2_tools(self):
-        # Product: 执行/auto/ask/manual share C1+C2 so the model can observe when scripts miss.
+        # Product: 执行/auto/ask/manual share C1+C2 and the low-risk memory
+        # pack so the model can observe when scripts miss and reuse preferences.
         tools = build_tool_specs(mode="执行", development_zone=False)
-        expected = list(EXPECTED_C1_IDS) + ["browser.observe", "knowledge.search"]
+        expected = list(EXPECTED_C1_IDS) + [
+            "browser.observe",
+            "knowledge.search",
+            "memory.remember",
+            "memory.search",
+            "memory.forget",
+        ]
 
         self.assertEqual([tool.canonical_id for tool in tools], expected)
         self.assertEqual([tool.wire_name for tool in tools], [item.replace(".", "_") for item in expected])
-        self.assertEqual(len(tools), 13)
+        self.assertEqual(len(tools), 16)
         self.assertTrue(all("." not in tool.wire_name for tool in tools))
         self.assertTrue(all(tool.schema_version == 1 for tool in tools))
         self.assertNotIn("shell.run", [tool.canonical_id for tool in tools])

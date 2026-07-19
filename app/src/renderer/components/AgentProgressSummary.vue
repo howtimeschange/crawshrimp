@@ -58,9 +58,9 @@ function toDetail(item, index) {
   return {
     id: String(item?.id || `${eventType}-${index}`),
     label: eventLabel(eventType),
-    title: clamp(value.title || value.goal || value.name || value.summary || fallbackTitle(eventType), 240),
-    summary: clamp(value.summary || value.description || value.message || '', 600),
-    items: publicList(value.steps || value.plan || value.items || value.tools || value.evidence || value.selected_skills || value.constraints),
+    title: clamp(value.title || value.goal || value.name || value.outcome || value.status || value.summary || fallbackTitle(eventType), 240),
+    summary: clamp(value.summary || value.detail || value.description || value.message || value.note || '', 600),
+    items: publicList(value.steps || value.plan || value.items || value.tools || value.evidence || value.selected_skills || value.constraints || value.findings || value.next_actions || value.nextActions || value.reusable_candidates || value.reusableCandidates),
   }
 }
 
@@ -74,6 +74,16 @@ function eventLabel(eventType) {
     capability_match: '能力匹配',
     toolchain_trace: '工具链',
     evidence_chain: '证据',
+    step_started: '执行步骤',
+    step_completed: '执行步骤',
+    tool_call: '执行步骤',
+    tool_result: '执行步骤',
+    tool_started: '执行步骤',
+    tool_finished: '执行步骤',
+    intent_plan: '执行步骤',
+    ops_review: '执行复盘',
+    memory_search: '记忆',
+    memory_updated: '记忆',
   }[eventType] || '执行过程'
 }
 
@@ -87,6 +97,16 @@ function fallbackTitle(eventType) {
     capability_match: '正在匹配可用能力',
     toolchain_trace: '正在调用工具链',
     evidence_chain: '正在整理任务证据',
+    step_started: '正在执行任务',
+    step_completed: '已完成执行步骤',
+    tool_call: '正在调用工具',
+    tool_result: '已收到工具结果',
+    tool_started: '正在调用工具',
+    tool_finished: '已完成工具调用',
+    intent_plan: '正在理解任务',
+    ops_review: '执行复盘已生成',
+    memory_search: '已检索相关记忆',
+    memory_updated: '已更新记忆',
   }[eventType] || '正在处理任务'
 }
 

@@ -104,6 +104,19 @@ export function resolveCapabilityFit(intent = {}, searchResult = {}) {
       next_action: 'ask_user',
     }
   }
+  if (!normalize(intent.platforms).length) {
+    return {
+      fit: 'no_match',
+      capability_id: '',
+      confidence: 0,
+      matched_atoms: {},
+      missing_inputs: intent.missing_inputs || [],
+      missing_capabilities: intent.actions || [],
+      requires_approval: false,
+      reason: '当前页面的平台身份尚未确认，不能仅凭通用导出动作选择跨平台脚本；需要先观察页面并完成探查。',
+      next_action: 'enter_observe_author_mode',
+    }
+  }
   const ranked = hits
     .map(hit => ({ hit, ...scoreHit(intent, hit) }))
     .sort((a, b) => b.score - a.score)

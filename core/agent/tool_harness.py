@@ -212,7 +212,12 @@ _TOOL_HARNESS: dict[str, dict] = {
         },
     },
     "author.draft_adapter": {
-        "description": "Draft a new adapter under the session sandbox (development zone only).",
+        "description": (
+            "Draft a new adapter under the session sandbox (development zone only). "
+            "files MUST include root manifest.yaml and at least one scripts/<task>.js referenced by the manifest. "
+            "Top-level README.md and documentation-only placeholders are rejected. The manifest needs a unique "
+            "lowercase adapter id, name, version, entry_url, and at least one manual task with id/name/script/trigger."
+        ),
         "parameters": {
             "type": "object",
             "properties": {

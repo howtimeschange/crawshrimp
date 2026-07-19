@@ -5,7 +5,7 @@
     const hostname = String(location.hostname || '')
     const pathname = String(location.pathname || '')
     const text = (document.body?.innerText || '').replace(/\s+/g, ' ')
-    const onLoginPage = href.includes('/login') || /扫码登录|账号登录|还没有店铺/.test(text)
+    const onLoginPage = href.includes('/login') || /^\/(?:auth|main)\/authentication(?:\/|$)/.test(pathname) || /扫码登录|账号登录|还没有店铺/.test(text)
     const onSellerLanding = href.includes('/settle/site-main')
     const hasSession = cookies.includes('temu_token') || cookies.includes('seller_token')
     const hasBackendContextCookie = /(?:^|;\s*)(mallid|mall_id|seller_id|seller_temp|temu_token|seller_token)=/i.test(cookies)

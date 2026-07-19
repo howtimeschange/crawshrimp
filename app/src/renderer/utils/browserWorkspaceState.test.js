@@ -8,6 +8,7 @@ import {
   loadBrowserWorkspacePreferences,
   normalizeBrowserBindings,
   nextExpandedLeftPanePercent,
+  preferredFocusedBindingId,
   setBrowserPanelExpanded,
   shouldWatchFocusedBinding,
   stateWithRuns,
@@ -49,6 +50,7 @@ test('collapse is a window-only preference and disables hidden media', () => {
 
 test('workspace preferences restore the previous split without task state', () => {
   const prefs = loadBrowserWorkspacePreferences(storageWith({
+    layoutVersion: 2,
     browserPanelExpanded: false,
     leftPanePercent: 41,
     focusedBindingId: 'must-not-restore',
@@ -57,10 +59,25 @@ test('workspace preferences restore the previous split without task state', () =
   assert.deepEqual(prefs, { browserPanelExpanded: false, leftPanePercent: 41 })
 })
 
+test('legacy default split is migrated to a balanced chat and browser layout', () => {
+  const migrated = loadBrowserWorkspacePreferences(storageWith({
+    browserPanelExpanded: true,
+    leftPanePercent: 35.84945913461539,
+  }))
+  const deliberateCurrentSplit = loadBrowserWorkspacePreferences(storageWith({
+    layoutVersion: 2,
+    browserPanelExpanded: true,
+    leftPanePercent: 35.84945913461539,
+  }))
+
+  assert.deepEqual(migrated, { browserPanelExpanded: true, leftPanePercent: 50 })
+  assert.deepEqual(deliberateCurrentSplit, { browserPanelExpanded: true, leftPanePercent: 35.84945913461539 })
+})
+
 test('left pane preference is clamped to the approved browser workspace range', () => {
   assert.equal(updateLeftPanePercent(stateWithRuns('bb-a'), 20).leftPanePercent, 32)
-  assert.equal(updateLeftPanePercent(stateWithRuns('bb-a'), 60).leftPanePercent, 55)
-  assert.equal(updateLeftPanePercent(stateWithRuns('bb-a'), 44).leftPanePercent, 44)
+  assert.equal(updateLeftPanePercent(stateWithRuns('bb-a'), 70).leftPanePercent, 60)
+  assert.equal(updateLeftPanePercent(stateWithRuns('bb-a'), 50).leftPanePercent, 50)
 })
 
 test('expanded split preference ignores collapsed and narrow layout updates until reopened', () => {
@@ -180,4 +197,45 @@ test('extracts the real session key and allowlisted takeover reason for viewport
   }])
   assert.equal(invalid.session_id, 'session-real')
   assert.equal(invalid.takeover_reason, undefined)
+})
+
+test('keeps active bindings ahead of terminal takeover browser history', () => {
+  const bindings = extractBrowserBindingsFromSessions({
+    'session-old-captcha': {
+      title: '旧验证码任务',
+      browser_binding_id: 'bb-old-captcha',
+      runStatus: 'failed',
+      runFailure: { browser_binding_id: 'bb-old-captcha', takeover_reason: 'captcha' },
+    },
+    'session-active': { title: '当前任务', browser_binding_id: 'bb-active', runStatus: 'running' },
+  })
+
+  assert.deepEqual(bindings.map(binding => binding.browser_binding_id), [
+    'bb-active',
+    'bb-old-captcha',
+  ])
+})
+
+test('does not remount ordinary terminal bindings from persisted session history', () => {
+  const bindings = extractBrowserBindingsFromSessions({
+    'session-old-failed': { title: '旧失败任务', browser_binding_id: 'bb-old-failed', runStatus: 'failed' },
+    'session-old-interrupted': { title: '旧中断任务', browser_binding_id: 'bb-old-interrupted', runStatus: 'interrupted' },
+    'session-captcha': {
+      title: '需要验证码的任务',
+      browser_binding_id: 'bb-captcha',
+      runStatus: 'failed',
+      runFailure: { browser_binding_id: 'bb-captcha', takeover_reason: 'captcha' },
+    },
+  })
+
+  assert.deepEqual(bindings.map(binding => binding.browser_binding_id), ['bb-captcha'])
+})
+
+test('moves the viewport from retained terminal history to an active binding', () => {
+  const bindings = [
+    { browser_binding_id: 'bb-running', status: 'running' },
+    { browser_binding_id: 'bb-old-failed', status: 'failed' },
+  ]
+
+  assert.equal(preferredFocusedBindingId(bindings, 'bb-old-failed'), 'bb-running')
 })

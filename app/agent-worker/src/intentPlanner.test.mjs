@@ -131,3 +131,25 @@ test('collectUserText accepts mixed message content blocks', () => {
 
   assert.equal(text, '下载\n森马云盘')
 })
+
+test('parseTaskIntent treats an explicit safe preference as memory instead of report analysis', () => {
+  const intent = parseTaskIntent([
+    {
+      id: 'msg-memory-1',
+      role: 'user',
+      content: '记住这个项目偏好：验收报告默认使用中文。只记录安全偏好，不调用浏览器或外部服务。',
+    },
+  ], { sessionId: 'session-memory', turnId: 'turn-memory' })
+
+  assert.equal(intent.goal, '记录安全运营偏好')
+  assert.deepEqual(intent.actions, ['remember'])
+  assert.deepEqual(intent.inputs, {
+    memory_content: '验收报告默认使用中文。',
+    memory_kind: 'preference',
+    memory_scope: 'user',
+  })
+  assert.deepEqual(intent.platforms, [])
+  assert.deepEqual(intent.outputs, [])
+  assert.equal(intent.risk.side_effect, 'local_write')
+  assert.equal(intent.requires_clarification, false)
+})

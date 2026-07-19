@@ -212,7 +212,7 @@ class DualCapabilitySolidificationTests(unittest.TestCase):
         self.assertIn("author.draft_adapter", tools)
         self.assertIn("author.validate_adapter", tools)
         self.assertIn("author.install_adapter", tools)
-        self.assertLessEqual(len(tools), 15)
+        self.assertLessEqual(len(tools), 18)
         defs = public_tool_definitions("auto", development_zone=True)
         self.assertEqual(len(defs), len(tools))
 

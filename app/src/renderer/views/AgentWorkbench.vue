@@ -523,6 +523,7 @@ onUnmounted(() => {
   height: 100%;
   min-height: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: 52px minmax(0, 1fr) auto;
   background: var(--bg);
   overflow: hidden;
@@ -579,7 +580,7 @@ onUnmounted(() => {
 
 .agent-conversation-rail {
   width: 100%;
-  max-width: min(760px, 100%);
+  max-width: 100%;
   margin: 0 auto;
   min-width: 0;
 }
@@ -596,7 +597,7 @@ onUnmounted(() => {
 }
 
 .agent-composer-dock .agent-conversation-rail {
-  max-width: min(760px, 100%);
+  max-width: 100%;
 }
 
 @media (max-width: 900px) {

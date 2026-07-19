@@ -72,3 +72,16 @@ test('auth_check still rejects the login page', async () => {
   assert.equal(result.success, true)
   assert.equal(result.meta.logged_in, false)
 })
+
+test('auth_check rejects agentseller authentication routes even when the page advertises seller center', async () => {
+  for (const pathname of ['/auth/authentication', '/main/authentication']) {
+    const result = await runAuthCheck({
+      href: `https://agentseller.temu.com${pathname}?redirectUrl=%2Fmain%2Fflux-analysis-full`,
+      bodyText: 'TEMU Agent Center 商家中心 手机号登录 邮箱登录',
+    })
+
+    assert.equal(result.success, true)
+    assert.equal(result.meta.logged_in, false, pathname)
+    assert.equal(result.data[0].on_login_page, true, pathname)
+  }
+})

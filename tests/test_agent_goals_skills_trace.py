@@ -6,6 +6,12 @@ from core.agent.public_trace import public_reasoning_summary, redact_public
 
 
 class AgentGoalsSkillsTraceTests(unittest.TestCase):
+    def test_platform_export_goal_keeps_the_named_platform_for_capability_matching(self):
+        goal = classify_goal("导出 Temu 近7天商品流量")
+
+        self.assertEqual(goal["target_platforms"], ["temu"])
+        self.assertEqual(goal["target_topics"], ["goods_traffic_list"])
+
     def test_onboarding_goal_selects_general_and_web_skills(self):
         goal = classify_goal("这个页面以后要能自动导出")
         skills = select_skills(goal)

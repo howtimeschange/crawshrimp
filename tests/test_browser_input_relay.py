@@ -290,6 +290,30 @@ class BrowserInputRelayLeaseTests(unittest.TestCase):
                 ),
             )
             self.assertTrue(released["resume_required"])
+
+            with patch("core.api_server._pause_run_jid", return_value={"status": "paused"}):
+                terminal_lease = api_server.request_browser_control_lease(
+                    self.binding.binding_id,
+                    api_server.BrowserControlLeaseRequest(
+                        session_id=session["session_id"], window_id="window-owner", viewport_revision=7,
+                    ),
+                )
+            intent = agent_store.get_prepared_intent_by_approval(approval["approval_id"])
+            agent_store.update_prepared_intent_state(
+                intent["intent_id"], {"dispatched"}, "failed", "worker_transport_failed",
+            )
+            api_server.browser_workspace.release_binding(self.binding.binding_id, "run-owner")
+
+            terminal_released = api_server.release_browser_control_lease(
+                terminal_lease["lease_id"],
+                api_server.BrowserControlReleaseRequest(
+                    binding_id=self.binding.binding_id,
+                    session_id=session["session_id"],
+                    window_id="window-owner",
+                ),
+            )
+            self.assertEqual(terminal_released["state"], "revoked")
+            self.assertFalse(terminal_released["resume_required"])
         finally:
             api_server.browser_workspace = original_workspace
             api_server.agent_service = original_agent_service
@@ -355,6 +379,91 @@ class BrowserInputRelayLeaseTests(unittest.TestCase):
                 )
             self.assertEqual(lease["browser_binding_id"], self.binding.binding_id)
             self.assertEqual(lease["state"], "active")
+        finally:
+            api_server.browser_workspace = original_workspace
+            api_server.agent_service = original_agent_service
+
+    def test_explore_binding_control_lease_uses_turn_session_ownership_without_pausing_a_run(self):
+        from fastapi import HTTPException
+        from core import api_server
+
+        agent_store = AgentStore(self.root / "agent-runtime.db")
+        session = agent_store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        foreign_session = agent_store.create_session("auto", ModelRef(provider_id="1xm", model_id="gpt-5.6-terra"))
+        turn = agent_store.create_turn(session["session_id"], "这个页面以后要能自动导出", "auto", session["model_ref"])
+        workspace = BrowserRuntimeService(self.store, process_verifier=lambda _identity: None, now=lambda: self.now)
+        service = AgentService(agent_store, browser_workspace=workspace)
+        binding = service.acquire_explore_binding(
+            turn["turn_id"],
+            "target-explore-control",
+            url="https://seller.example.test/page",
+            title="Seller",
+        )
+        binding_id = binding["browser_binding_id"]
+        original_workspace = api_server.browser_workspace
+        original_agent_service = api_server.agent_service
+        api_server.browser_workspace = workspace
+        api_server.agent_service = service
+        try:
+            with patch("core.api_server._pause_run_jid", side_effect=AssertionError("Explore has no task run to pause")):
+                lease = api_server.request_browser_control_lease(
+                    binding_id,
+                    api_server.BrowserControlLeaseRequest(
+                        session_id=session["session_id"], window_id="window-owner", viewport_revision=7,
+                    ),
+                )
+            self.assertEqual(lease["browser_binding_id"], binding_id)
+            self.assertEqual(lease["state"], "active")
+
+            authorized = api_server.authorize_browser_control_input(
+                lease["lease_id"],
+                api_server.BrowserControlInputRequest(
+                    binding_id=binding_id,
+                    session_id=session["session_id"],
+                    window_id="window-owner",
+                    viewport_revision=7,
+                    method="Input.insertText",
+                    params={"text": "登录"},
+                    viewport={},
+                ),
+            )
+            self.assertEqual(authorized["state"], "active")
+
+            with self.assertRaises(HTTPException) as denied_input:
+                api_server.authorize_browser_control_input(
+                    lease["lease_id"],
+                    api_server.BrowserControlInputRequest(
+                        binding_id=binding_id,
+                        session_id=foreign_session["session_id"],
+                        window_id="window-owner",
+                        viewport_revision=7,
+                        method="Input.insertText",
+                        params={"text": "bad"},
+                        viewport={},
+                    ),
+                )
+            self.assertEqual(denied_input.exception.status_code, 400)
+
+            with self.assertRaises(HTTPException) as denied_release:
+                api_server.release_browser_control_lease(
+                    lease["lease_id"],
+                    api_server.BrowserControlReleaseRequest(
+                        binding_id=binding_id,
+                        session_id=foreign_session["session_id"],
+                        window_id="window-owner",
+                    ),
+                )
+            self.assertEqual(denied_release.exception.status_code, 400)
+
+            released = api_server.release_browser_control_lease(
+                lease["lease_id"],
+                api_server.BrowserControlReleaseRequest(
+                    binding_id=binding_id,
+                    session_id=session["session_id"],
+                    window_id="window-owner",
+                ),
+            )
+            self.assertFalse(released["resume_required"])
         finally:
             api_server.browser_workspace = original_workspace
             api_server.agent_service = original_agent_service

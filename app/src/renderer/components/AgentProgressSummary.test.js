@@ -18,3 +18,10 @@ test('progress summary accepts replayed public payloads with or without a value 
   assert.match(source, /item\?\.payload \|\| \{\}/)
   assert.match(source, /rawPayload\.value/)
 })
+
+test('progress summary presents steps, reviews, and memory as public expandable details', () => {
+  assert.match(source, /step_started: '执行步骤'/)
+  assert.match(source, /ops_review: '执行复盘'/)
+  assert.match(source, /memory_search: '记忆'/)
+  assert.doesNotMatch(source, /browser_binding_id|credential|token|websocket|runtime_generation/i)
+})

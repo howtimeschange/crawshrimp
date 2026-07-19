@@ -71,8 +71,8 @@ test('desktop backend terminates stale crawshrimp backend processes for the same
   assert.match(main, /function readBackendLockPid\(\)/)
   assert.match(main, /const lockPid = runtime\.owns_backend_instance === false \? Number\(runtime\.backend_lock_pid \|\| 0\) \|\| readBackendLockPid\(\) : 0/)
   assert.match(main, /sameRuntimePath\(runtimeDataDir, expectedBackendDataDir\(\)\)/)
-  assert.match(main, /stopProcessTreeByPid\(runtimePid\)/)
-  assert.match(main, /await waitForPidExit\(runtimePid/)
+  assert.match(main, /const \{ terminateStaleBackend \} = require\('\.\/backendTermination'\)/)
+  assert.match(main, /return terminateStaleBackend\(\{[\s\S]*terminate: \(pid, signal\) => stopProcessTreeByPid\(pid, null, signal\),[\s\S]*waitForExit: waitForPidExit/)
   assert.match(main, /await stopForeignBackendRuntime\(runtime\)/)
   assert.match(main, /taskkill', \['\/F', '\/T', '\/PID', String\(pid\)\]/)
 })
@@ -94,12 +94,12 @@ test('desktop hides native application menu on Windows and Linux', () => {
   const main = readRepoFile('app/src/main.js')
 
   assert.match(main, /const \{[^}]*\bMenu\b[^}]*\} = require\('electron'\)/)
-  assert.match(main, /const \{[^}]*\bMessageChannelMain\b[^}]*\} = require\('electron'\)/)
   assert.match(main, /const \{[^}]*\bpowerMonitor\b[^}]*\} = require\('electron'\)/)
   assert.match(main, /function hideNativeAppMenu\(\) \{\s*if \(process\.platform === 'darwin'\) return\s*Menu\.setApplicationMenu\(null\)\s*\}/)
   assert.match(main, /autoHideMenuBar: process\.platform !== 'darwin'/)
-  assert.match(main, /if \(process\.platform !== 'darwin'\) \{\s*mainWindow\.setMenuBarVisibility\(false\)\s*\}/)
-  assert.match(main, /app\.whenReady\(\)\.then\(async \(\) => \{\s*hideNativeAppMenu\(\)\s*createWindow\(\)/)
+  assert.match(main, /if \(process\.platform !== 'darwin'\) \{\s*createdWindow\.setMenuBarVisibility\(false\)\s*\}/)
+  assert.match(main, /app\.whenReady\(\)\.then\(async \(\) => \{\s*hideNativeAppMenu\(\)/)
+  assert.match(main, /ensureDefaultLocalMediaRoots\(\)\s*createWindow\(\)/)
 })
 
 test('desktop lifecycle confirms active tasks before quitting', () => {
@@ -186,8 +186,8 @@ test('desktop launch-chrome IPC returns only public browser status', () => {
   const main = readRepoFile('app/src/main.js')
 
   assert.match(main, /const \{ buildPublicDesktopStatus, buildPublicLaunchChromeResult \} = require\('\.\/desktopStatus'\)/)
-  assert.match(main, /secureHandle\('launch-chrome', async \(_, customPath\) => buildPublicLaunchChromeResult\(await launchChrome\(customPath \|\| ''\)\)\)/)
-  assert.doesNotMatch(main, /secureHandle\('launch-chrome', async \(_, customPath\) => launchChrome\(customPath \|\| ''\)\)/)
+  assert.match(main, /secureHandle\('launch-chrome', async \(\) => \{[\s\S]*await startEmbeddedBrowserRuntime\(\)[\s\S]*return buildPublicLaunchChromeResult\(\{ ok: true, code: 'EMBEDDED_READY' \}\)/)
+  assert.doesNotMatch(main, /secureHandle\('launch-chrome',[\s\S]{0,160}?return \{ ok: true/)
 })
 
 test('desktop renderer exposes backend repair and structured runtime diagnostics', () => {
@@ -285,10 +285,12 @@ test('desktop API helper rejects HTTP error responses with backend detail', () =
   const main = readRepoFile('app/src/main.js')
   const backendApi = readRepoFile('app/src/backendApi.js')
 
-  assert.match(main, /const \{ requestBackendApi \} = require\('\.\/backendApi'\)/)
+  assert.match(main, /\brequestBackendApi,\s*[\s\S]{0,240}?\} = require\('\.\/backendApi'\)/)
   assert.match(main, /function apiCall\(method, urlPath, body = null, options = \{\}\) \{\s*return requestBackendApi\(\{/)
   assert.match(backendApi, /if \(statusCode >= 400\) \{\s*reject\(backendErrorFromResponse\(statusCode, res\.statusMessage, payload\)\)/)
-  assert.match(backendApi, /payload\.detail \|\| payload\.error \|\| payload\.message/)
+  assert.match(backendApi, /function structuredErrorDetail\(value, seen = new Set\(\)\)/)
+  assert.match(backendApi, /for \(const key of \['detail', 'error'\]\)/)
+  assert.match(backendApi, /const error = new Error\(detail\.message \|\| fallback\)/)
   assert.match(backendApi, /error\.statusCode = statusCode/)
 })
 

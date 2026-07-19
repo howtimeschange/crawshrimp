@@ -62,22 +62,11 @@
           </template>
         </template>
 
-        <ol v-else-if="item.kind === 'step'" class="agent-steps" aria-label="执行步骤">
-          <li :class="stepClass(item.payload)">
-            <span class="agent-step-status"></span>
-            <div class="agent-step-body">
-              <div class="agent-step-line">
-                <span>{{ item.payload.label }}</span>
-                <code v-if="item.payload.code">{{ item.payload.code }}</code>
-              </div>
-              <p v-if="item.payload.detail" class="agent-step-detail">{{ item.payload.detail }}</p>
-            </div>
-          </li>
-        </ol>
-
         <AgentApprovalCard
           v-else-if="item.kind === 'approval' && item.eventType === 'approval_required'"
           :approval="item.payload"
+          :expired="!isCurrentPendingApproval(item)"
+          :run-status="runStatus"
           @decide="$emit('decide', $event)"
           @update-params="$emit('update-params', $event)"
           @pick-attachment="$emit('pick-attachment')"
@@ -105,11 +94,7 @@
           @heartbeat-card-action="$emit('heartbeat-card-action', $event)"
         />
         <AgentProgressSummary v-else-if="item.kind === 'progress'" :items="item.payload.items" :active="isRunActive" />
-        <AgentInlineOpsReview v-else-if="item.kind === 'ops_review'" :item="item" />
-        <AgentInlineMemoryNote v-else-if="item.kind === 'memory'" :item="item" />
       </div>
-
-      <div v-if="showTaskCompleted" class="agent-state ok">任务已完成</div>
     </template>
   </section>
 </template>
@@ -124,8 +109,6 @@ import AgentDiffCard from './AgentDiffCard.vue'
 import AgentInlineScheduleCard from './AgentInlineScheduleCard.vue'
 import AgentInlineHeartbeatCard from './AgentInlineHeartbeatCard.vue'
 import AgentProgressSummary from './AgentProgressSummary.vue'
-import AgentInlineOpsReview from './AgentInlineOpsReview.vue'
-import AgentInlineMemoryNote from './AgentInlineMemoryNote.vue'
 import { renderAgentMessageMarkdown } from '../utils/agentMessageMarkdown.js'
 
 const props = defineProps({
@@ -155,13 +138,14 @@ const rawTimelineItems = computed(() => {
     rows.push({
       id: message.timelineId || message.id,
       sequence: Number(message.sequence || 0) || 0,
+      turnId: String(message.turnId || ''),
       kind: message.resultFiles?.length ? 'result_files' : 'message',
       eventType: message.role === 'user' ? 'user_message' : 'message_delta',
       payload: message,
     })
   }
   for (const step of props.steps || []) {
-    rows.push({ id: step.id, sequence: Number(step.sequence || 0) || 0, kind: 'step', eventType: step.status || 'step', payload: step })
+    rows.push({ id: step.id, sequence: Number(step.sequence || 0) || 0, turnId: String(step.turnId || ''), kind: 'step', eventType: step.status || 'step', payload: step })
   }
   const embedded = new Set()
   for (const message of props.messages || []) {
@@ -193,32 +177,39 @@ const rawTimelineItems = computed(() => {
 })
 
 function groupTimelineItems(items) {
+  const progressKinds = new Set(['goal', 'plan', 'trace', 'step', 'ops_review', 'memory'])
+  const grouped = new Map()
   const rows = []
-  let progressItems = []
-  const flushProgress = () => {
-    if (!progressItems.length) return
-    const first = progressItems[0]
-    const last = progressItems.at(-1)
-    rows.push({
-      id: `progress-${first.id}`,
-      sequence: last.sequence,
-      kind: 'progress',
-      eventType: 'progress',
-      payload: { items: progressItems },
-    })
-    progressItems = []
-  }
 
-  for (const item of items) {
-    if (['goal', 'plan', 'trace'].includes(item.kind)) {
-      progressItems.push(item)
+  for (const [index, item] of items.entries()) {
+    if (!progressKinds.has(item.kind)) {
+      rows.push({ item, index })
       continue
     }
-    flushProgress()
-    rows.push(item)
+    const turnId = String(item.turnId || '__session__')
+    const group = grouped.get(turnId) || { items: [], last: item, index }
+    group.items.push(item)
+    group.last = item
+    group.index = index
+    grouped.set(turnId, group)
   }
-  flushProgress()
+
+  for (const [turnId, group] of grouped) {
+    rows.push({
+      index: group.index,
+      item: {
+        id: `progress-${turnId}`,
+        sequence: Number(group.last.sequence || 0) || 0,
+        turnId: turnId === '__session__' ? '' : turnId,
+        kind: 'progress',
+        eventType: 'progress',
+        payload: { items: group.items },
+      },
+    })
+  }
   return rows
+    .sort((left, right) => Number(left.item.sequence || 0) - Number(right.item.sequence || 0) || left.index - right.index)
+    .map(row => row.item)
 }
 
 function isVisibleTimelineItem(item) {
@@ -236,33 +227,19 @@ function timelineItemClass(item) {
   return ['agent-timeline-card-row']
 }
 
-const isRunActive = computed(() => !['idle', 'completed', 'failed', 'cancelled', 'interrupted'].includes(String(props.runStatus || 'idle')))
-
-// Green banner only when the turn actually produced a user-visible outcome.
-// Empty completion / search-only-with-no-text should not look like success.
-const showTaskCompleted = computed(() => {
-  if (props.pendingApproval) return false
-  const status = String(props.runStatus || '')
-  if (status === 'failed' || status === 'cancelled' || status === 'interrupted') return false
-  if (status !== 'completed') return false
-  const hasAssistantText = (props.messages || []).some(
-    (message) => message?.role === 'assistant' && String(message.text || '').trim(),
+function isCurrentPendingApproval(item) {
+  return Boolean(
+    item?.payload?.approval_id
+    && props.pendingApproval?.approval_id
+    && item.payload?.approval_id === props.pendingApproval?.approval_id
   )
-  const hasResultFiles = Array.isArray(props.resultFiles) && props.resultFiles.length > 0
-  // Require a written report or result attachments — steps alone are not enough.
-  return hasAssistantText || hasResultFiles
-})
+}
+
+const isRunTerminal = computed(() => ['completed', 'failed', 'cancelled', 'interrupted'].includes(String(props.runStatus || 'idle')))
+const isRunActive = computed(() => !isRunTerminal.value && String(props.runStatus || 'idle') !== 'idle')
 
 function renderMarkdown(text) {
   return renderAgentMessageMarkdown(text)
-}
-
-function stepClass(step) {
-  return {
-    done: ['completed', 'tool_result', 'tool_finished'].includes(step.status),
-    pending: ['pending', 'approval_required', 'idle'].includes(step.status),
-    running: ['running', 'step_started', 'tool_call', 'tool_started'].includes(step.status),
-  }
 }
 
 function kindLabel(kind) {
@@ -338,6 +315,13 @@ function formatBytes(size) {
 
 .agent-message-row.assistant {
   justify-content: flex-start;
+}
+
+.agent-timeline-card-row {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .agent-message {
@@ -547,102 +531,6 @@ function formatBytes(size) {
   color: var(--text);
 }
 
-.agent-steps {
-  width: 100%;
-  list-style: none;
-  display: grid;
-  margin: 0;
-  padding: 0;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  overflow: hidden;
-  background: rgba(255, 255, 255, 0.015);
-}
-
-.agent-steps li {
-  display: grid;
-  grid-template-columns: 14px minmax(0, 1fr);
-  align-items: start;
-  gap: 12px;
-  min-height: 40px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border);
-  color: var(--text2);
-  font-size: 13px;
-}
-
-.agent-step-body {
-  min-width: 0;
-  display: grid;
-  gap: 4px;
-}
-
-.agent-step-line {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  min-width: 0;
-}
-
-.agent-step-line > span {
-  min-width: 0;
-  flex: 1 1 auto;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.agent-step-detail {
-  margin: 0;
-  color: var(--text3);
-  font-size: 12px;
-  line-height: 1.45;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.agent-steps li:last-child {
-  border-bottom: 0;
-}
-
-.agent-steps li.pending {
-  background: rgba(255, 107, 43, 0.1);
-  color: var(--text);
-}
-
-.agent-steps li.running {
-  color: var(--text);
-}
-
-.agent-step-status {
-  width: 10px;
-  height: 10px;
-  border: 1.5px solid currentColor;
-  border-radius: 50%;
-}
-
-.agent-steps li.done .agent-step-status {
-  background: var(--text2);
-  border-color: var(--text2);
-}
-
-.agent-steps li.running .agent-step-status {
-  border-color: var(--orange);
-  background: var(--orange);
-  box-shadow: 0 0 0 3px rgba(255, 107, 43, 0.18);
-}
-
-.agent-steps code {
-  color: var(--text3);
-  font-size: 11px;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 46%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .agent-state {
   width: 100%;
   border: 1px solid var(--border);
@@ -676,10 +564,4 @@ function formatBytes(size) {
   color: var(--orange);
 }
 
-.agent-state.ok {
-  color: #4ade80;
-  text-align: center;
-  background: rgba(74, 222, 128, 0.06);
-  border-color: rgba(74, 222, 128, 0.22);
-}
 </style>

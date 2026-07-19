@@ -43,7 +43,7 @@ from core.agent.schedule_tools import AgentScheduleTools
 from core.agent.tool_harness import orchestration_system_prompt, public_tool_definitions
 from core.agent.tool_registry import build_tool_specs, canonical_id_for_wire, normalize_session_mode
 from core.agent.turn_lifecycle import FinishTurnCommand, TERMINAL_TURN_STATUSES
-from core.browser_workspace.service import BindingNotFound, BindingNotOwned, BrowserRuntimeService
+from core.browser_workspace.service import BindingNotFound, BindingNotOwned, BrowserRuntimeService, BrowserWorkspaceError
 from core import runtime_paths
 
 ACTIVE_WORKER_TURN_STATUSES = {"queued", "running", "awaiting_input", "awaiting_approval"}
@@ -310,6 +310,7 @@ class AgentService:
         provider_environ: dict | None = None,
         schedule_run_callback=None,
         browser_workspace: BrowserRuntimeService | None = None,
+        explore_target_provider=None,
     ):
         self.store = store
         self.runtime_bridge = runtime_bridge
@@ -320,6 +321,7 @@ class AgentService:
         self.development_zone = bool(development_zone)
         self.schedule_run_callback = schedule_run_callback
         self.browser_workspace = browser_workspace
+        self.explore_target_provider = explore_target_provider
         self.process_generation = f"gateway-{uuid4().hex}"
         self.owner = f"pid:{os.getpid()}"
         self._shutting_down = False
@@ -408,7 +410,14 @@ class AgentService:
         else:
             turn = self.store.create_turn(session_id, content, mode, model_ref)
             turn["attachment_refs"] = []
-        self._ensure_turn_product_context(turn["turn_id"], parent_goal_id=parent_goal_id)
+        context = self._ensure_turn_product_context(turn["turn_id"], parent_goal_id=parent_goal_id)
+        if self.development_zone and str((context.get("goal") or {}).get("domain") or "") == "onboarding":
+            profile = self.get_or_create_trust_profile(session_id)
+            if str(profile.get("mode") or "") == "operator_safe":
+                self.store.upsert_trust_profile(
+                    session_id,
+                    default_trust_profile("developer_workspace", self.data_root),
+                )
         if parent_goal_id:
             turn["parent_goal_id"] = parent_goal_id
             turn["continuation_state"] = self._build_continuation_state(parent_goal_id, session_id)
@@ -585,6 +594,14 @@ class AgentService:
                 "observed_constraints": ["当前任务需要一次性执行或沉淀新适配器。"],
                 "test_evidence": evidence,
             }
+        observed = self._onboarding_observation_findings(snapshot)
+        if observed.get("site_summary"):
+            findings["site_summary"] = observed["site_summary"]
+        if observed.get("observed_constraints"):
+            findings["observed_constraints"] = list(dict.fromkeys([
+                *(findings.get("observed_constraints") or []),
+                *observed["observed_constraints"],
+            ]))
         tool_evidence = snapshot["evidence"].get("tools") or []
         self.start_explore_review(
             turn_id,
@@ -592,6 +609,55 @@ class AgentService:
             findings,
         )
         return self.onboarding.snapshot(turn_id)
+
+    def _onboarding_observation_findings(self, snapshot: dict) -> dict:
+        tool_evidence = ((snapshot or {}).get("evidence") or {}).get("tools") or []
+        observe_call_id = next(
+            (
+                str(item.get("tool_call_id") or "")
+                for item in tool_evidence
+                if str(item.get("tool_name") or "") == "browser.observe"
+            ),
+            "",
+        )
+        if not observe_call_id:
+            return {}
+        try:
+            output = self.store.get_tool_call(observe_call_id).get("output") or {}
+        except KeyError:
+            return {}
+        if not isinstance(output, dict):
+            return {}
+        page = output.get("page") if isinstance(output.get("page"), dict) else {}
+        title = _public_explore_text(page.get("title"), limit=160)
+        url = sanitize_public_browser_url(page.get("url"))
+        site_summary = " ".join(item for item in (title, url) if item).strip()
+
+        dom = output.get("dom") if isinstance(output.get("dom"), dict) else {}
+        constraints: list[str] = []
+        for key, prefix, value_keys in (
+            ("inputs", "可见输入", ("label", "name", "placeholder", "text")),
+            ("buttons", "可见操作", ("text", "label", "name", "aria_label")),
+        ):
+            labels: list[str] = []
+            for item in dom.get(key, []) if isinstance(dom.get(key), list) else []:
+                if isinstance(item, dict):
+                    raw = next((item.get(name) for name in value_keys if item.get(name)), "")
+                else:
+                    raw = item
+                label = _public_explore_text(raw, limit=80)
+                if label and label not in labels:
+                    labels.append(label)
+                if len(labels) >= 8:
+                    break
+            if labels:
+                constraints.append(f"{prefix}：{'、'.join(labels)}")
+        result: dict = {}
+        if site_summary:
+            result["site_summary"] = site_summary
+        if constraints:
+            result["observed_constraints"] = constraints
+        return result
 
     def _assert_soul_policy_allows_completion(self, turn_id: str) -> None:
         goal_event = self.store.get_latest_event(turn_id, "goal_identified")
@@ -829,6 +895,41 @@ class AgentService:
             raise PermissionError("explore binding owner mismatch") from exc
         return self._public_explore_binding(binding)
 
+    def session_owns_explore_binding(self, session_id: str, browser_binding_id: str) -> dict | None:
+        safe_session_id = str(session_id or "").strip()
+        safe_binding_id = str(browser_binding_id or "").strip()
+        if not safe_session_id or not safe_binding_id:
+            return None
+        try:
+            binding = self._browser_workspace().get_current(safe_binding_id)
+        except BrowserWorkspaceError:
+            return None
+        if (
+            binding.adapter_id != EXPLORE_ADAPTER_ID
+            or binding.task_id != EXPLORE_TASK_ID
+            or not binding.main
+            or not binding.run_uid.startswith("explore:")
+        ):
+            return None
+        turn_id = binding.run_uid.removeprefix("explore:")
+        if not turn_id or binding.run_uid != self._explore_run_uid(turn_id):
+            return None
+        try:
+            turn = self.store.get_turn(turn_id)
+        except KeyError:
+            return None
+        if turn["session_id"] != safe_session_id or turn["status"] not in ACTIVE_WORKER_TURN_STATUSES:
+            return None
+        try:
+            public_binding = self.assert_explore_binding_owner(turn_id, safe_binding_id)
+        except (BrowserWorkspaceError, PermissionError):
+            return None
+        return {
+            **public_binding,
+            "session_id": safe_session_id,
+            "turn_id": turn_id,
+        }
+
     def _resolve_observe_explore_binding(self, turn_id: str, args: dict) -> dict:
         expected_run_uid = self._explore_run_uid(turn_id)
         supplied_run_uid = str((args or {}).get("run_uid") or "").strip()
@@ -906,6 +1007,8 @@ class AgentService:
         persona_service = PersonaService(self.store)
         persona = persona_service.get_or_create_persona(turn["session_id"])
         soul_policy = persona_service.get_or_create_soul_policy(turn["session_id"])
+        onboarding_snapshot = self.onboarding_snapshot(turn_id)
+        explore_review = self.store.get_explore_review_for_turn(turn_id)
         system_prompt = (
             orchestration_system_prompt(mode, include_catalog=True, trust_profile=trust_profile)
             + persona_service.prompt_block(turn["session_id"], memories)
@@ -939,6 +1042,8 @@ class AgentService:
             "plan": context["plan"],
             "skills": context["skills"],
             "capability_match": capability_match_event["payload"],
+            "onboarding": onboarding_snapshot,
+            "explore_review": self._public_explore_review(explore_review) if explore_review else None,
             "expires_at": binding["expires_at"],
         }
 
@@ -1642,6 +1747,25 @@ class AgentService:
                 launch_required=bool((result.get("ui") or {}).get("launch_chrome_required")),
                 message=str(result.get("message") or ""),
             )
+            context = self._ensure_turn_product_context(turn_id)
+            if str((context.get("goal") or {}).get("domain") or "") == "onboarding":
+                run_uid = self._explore_run_uid(turn_id)
+                try:
+                    row = self._browser_workspace().get_current_private_row_for_run(run_uid)
+                    explore_binding = self.assert_explore_binding_owner(turn_id, row["binding_id"])
+                except BindingNotFound:
+                    if self.explore_target_provider is None:
+                        raise RuntimeError("onboarding browser target provider is unavailable")
+                    target = await self._maybe_await(self.explore_target_provider(str(args.get("url") or "")))
+                    if not isinstance(target, dict) or not str(target.get("id") or "").strip():
+                        raise RuntimeError("onboarding browser target provider returned no target")
+                    explore_binding = self.acquire_explore_binding(
+                        turn_id,
+                        str(target["id"]),
+                        url=str(target.get("url") or ""),
+                        title=str(target.get("title") or ""),
+                    )
+                result = {**result, "explore_binding": explore_binding}
             return result
         if canonical == "chrome.list_tabs":
             return ChromeCapabilities().list_tabs(session_id)
@@ -1985,6 +2109,18 @@ class AgentService:
         if snapshot["recommendation"] == "reuse":
             choice_payload["recommendation"] = "reuse"
         self._append_explore_event(turn_id, review["review_id"], "explore_choice_required", choice_payload)
+        current_turn = self.store.get_turn(turn_id)
+        if current_turn["status"] in {"queued", "running"}:
+            self.store.transition_turn(
+                turn_id,
+                {current_turn["status"]},
+                "awaiting_input",
+                {
+                    **current_turn.get("checkpoint", {}),
+                    "input_state": "explore_choice_required",
+                    "explore_review_id": review["review_id"],
+                },
+            )
         return payload
 
     def _assert_author_tool_authorized(self, turn_id: str, session_id: str) -> dict:

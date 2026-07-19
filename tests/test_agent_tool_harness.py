@@ -140,6 +140,9 @@ class AgentToolHarnessTests(unittest.TestCase):
         self.assertNotIn("shell_exec", names)
         self.assertNotIn("workspace_write_file", names)
         self.assertIn("scripts_search", names)
+        self.assertIn("memory_remember", names)
+        self.assertIn("memory_search", names)
+        self.assertIn("memory_forget", names)
 
     def test_orchestration_prompt_allows_gateway_shell_not_fake_shell(self):
         profile = {"mode": "developer_workspace", "shell_policy": "allow_once"}

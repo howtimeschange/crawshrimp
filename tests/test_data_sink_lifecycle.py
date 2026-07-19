@@ -26,6 +26,23 @@ class DataSinkLifecycleTests(unittest.TestCase):
                 self.assertEqual(active["error"], "backend restarted")
                 self.assertEqual(done["status"], "done")
 
+    def test_stop_orphaned_active_runs_can_recover_prepared_approvals(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.dict(os.environ, {"CRAWSHRIMP_DATA": tmpdir}, clear=False):
+                data_sink.init_db()
+                pending_id = data_sink.begin_run("temu", "goods_traffic_list", status="awaiting_approval")
+
+                updated = data_sink.stop_orphaned_active_runs(
+                    "backend restarted",
+                    statuses={"awaiting_approval"},
+                )
+
+                self.assertEqual(updated, 1)
+                pending = data_sink.get_latest_run("temu", "goods_traffic_list")
+                self.assertEqual(pending["id"], pending_id)
+                self.assertEqual(pending["status"], "stopped")
+                self.assertEqual(pending["error"], "backend restarted")
+
     def test_finish_run_clears_stale_error_from_orphan_marker(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch.dict(os.environ, {"CRAWSHRIMP_DATA": tmpdir}, clear=False):

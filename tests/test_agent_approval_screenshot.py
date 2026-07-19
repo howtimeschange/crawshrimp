@@ -1,5 +1,6 @@
 import asyncio
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -31,6 +32,52 @@ class FakeCdp:
         if isinstance(self.url, Exception):
             raise self.url
         return self.url
+
+
+class SlowSyncScreenshotCdp:
+    def __init__(self, delay_seconds=0.15):
+        self.delay_seconds = delay_seconds
+
+    def capture_screenshot(self, _target_id):
+        time.sleep(self.delay_seconds)
+        return b"png-bytes"
+
+    def target_url(self, _target_id):
+        return "https://seller.example.test/item"
+
+
+class DelayedEmbeddedSurfaceCdp:
+    """Models Electron before the renderer has attached its WebContentsView."""
+
+    def __init__(self, empty_captures=2):
+        self.empty_captures = empty_captures
+        self.capture_calls = 0
+
+    async def capture_screenshot(self, _target_id):
+        self.capture_calls += 1
+        if self.capture_calls <= self.empty_captures:
+            raise RuntimeError("embedded browser screenshot payload is empty")
+        return b"mounted-png-bytes"
+
+    async def target_url(self, _target_id):
+        return "https://seller.example.test/item"
+
+
+class DelayedUnknownVizSurfaceCdp:
+    """Models Electron capturePage while the native surface is not drawable yet."""
+
+    def __init__(self, failing_captures=2):
+        self.failing_captures = failing_captures
+        self.capture_calls = 0
+
+    async def capture_screenshot(self, _target_id):
+        self.capture_calls += 1
+        if self.capture_calls <= self.failing_captures:
+            raise RuntimeError("UnknownVizError")
+        return b"drawable-png-bytes"
+
+    async def target_url(self, _target_id):
+        return "https://seller.example.test/item"
 
 
 class AgentApprovalScreenshotTests(unittest.TestCase):
@@ -142,6 +189,64 @@ class AgentApprovalScreenshotTests(unittest.TestCase):
 
             after = list((self.root / "agent-approval-evidence").glob("**/*")) if (self.root / "agent-approval-evidence").exists() else []
             self.assertEqual(before, after)
+
+    def test_capture_times_out_sync_screenshot_without_blocking_event_loop(self):
+        service = BrowserRuntimeService(
+            self.store,
+            process_verifier=lambda _identity: None,
+            cdp_client=SlowSyncScreenshotCdp(),
+        )
+        service.approval_evidence_timeout_seconds = 0.02
+
+        async def capture_with_probe():
+            probe_ran = asyncio.Event()
+
+            async def probe():
+                await asyncio.sleep(0.005)
+                probe_ran.set()
+
+            probe_task = asyncio.create_task(probe())
+            started = time.monotonic()
+            with self.assertRaisesRegex(ApprovalEvidenceCaptureError, "timed out"):
+                await service.capture_approval_evidence(self.binding.binding_id)
+            elapsed = time.monotonic() - started
+            await probe_task
+            return elapsed, probe_ran.is_set()
+
+        elapsed, probe_ran = asyncio.run(capture_with_probe())
+
+        self.assertLess(elapsed, 0.10)
+        self.assertTrue(probe_ran)
+
+    def test_capture_retries_empty_embedded_surface_until_renderer_mounts(self):
+        cdp = DelayedEmbeddedSurfaceCdp(empty_captures=2)
+        service = BrowserRuntimeService(
+            self.store,
+            process_verifier=lambda _identity: None,
+            cdp_client=cdp,
+        )
+        service.approval_evidence_timeout_seconds = 0.10
+        service.approval_evidence_retry_interval_seconds = 0.001
+
+        evidence = asyncio.run(service.capture_approval_evidence(self.binding.binding_id))
+
+        self.assertEqual(cdp.capture_calls, 3)
+        self.assertRegex(evidence["artifact_hash"], r"^sha256:[a-f0-9]{64}$")
+
+    def test_capture_retries_unknown_viz_error_until_embedded_surface_is_drawable(self):
+        cdp = DelayedUnknownVizSurfaceCdp(failing_captures=2)
+        service = BrowserRuntimeService(
+            self.store,
+            process_verifier=lambda _identity: None,
+            cdp_client=cdp,
+        )
+        service.approval_evidence_timeout_seconds = 0.10
+        service.approval_evidence_retry_interval_seconds = 0.001
+
+        evidence = asyncio.run(service.capture_approval_evidence(self.binding.binding_id))
+
+        self.assertEqual(cdp.capture_calls, 3)
+        self.assertRegex(evidence["artifact_hash"], r"^sha256:[a-f0-9]{64}$")
 
 
 if __name__ == "__main__":

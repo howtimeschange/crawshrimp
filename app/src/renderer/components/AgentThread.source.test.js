@@ -17,16 +17,26 @@ test('AgentThread renders exactly one timeline loop for conversation items', () 
   assert.equal((source.match(/v-if="steps\.length"/g) || []).length, 0)
 })
 
-test('AgentThread uses one compact progress summary for low-signal lifecycle events', () => {
+test('AgentThread uses one compact progress summary per turn for low-signal lifecycle events', () => {
   const source = readFileSync(new URL('./AgentThread.vue', import.meta.url), 'utf8')
 
   assert.equal((source.match(/import AgentProgressSummary from/g) || []).length, 1)
   assert.equal((source.match(/<AgentProgressSummary/g) || []).length, 1)
   assert.match(source, /groupTimelineItems/)
-  assert.match(source, /\['goal', 'plan', 'trace'\]/)
+  assert.match(source, /\['goal', 'plan', 'trace', 'step', 'ops_review', 'memory'\]/)
+  assert.match(source, /item\.turnId \|\| '__session__'/)
   assert.doesNotMatch(source, /import AgentInlineGoalCard from/)
   assert.doesNotMatch(source, /import AgentInlinePlanCard from/)
   assert.doesNotMatch(source, /import AgentInlineTraceCard from/)
+  assert.doesNotMatch(source, /AgentInlineOpsReview/)
+  assert.doesNotMatch(source, /AgentInlineMemoryNote/)
+})
+
+test('AgentThread does not render a generic task-completed banner', () => {
+  const source = readFileSync(new URL('./AgentThread.vue', import.meta.url), 'utf8')
+
+  assert.doesNotMatch(source, /showTaskCompleted/)
+  assert.doesNotMatch(source, /任务已完成/)
 })
 
 test('AgentThread keeps action-required rows out of progress summaries', () => {
@@ -36,6 +46,16 @@ test('AgentThread keeps action-required rows out of progress summaries', () => {
     assert.equal((source.match(new RegExp(`import ${name} from`, 'g')) || []).length, 1)
   }
   assert.match(source, /approval_required/)
+})
+
+test('AgentThread keeps only the currently pending approval actionable across turns', () => {
+  const source = readFileSync(new URL('./AgentThread.vue', import.meta.url), 'utf8')
+
+  assert.match(source, /:expired="!isCurrentPendingApproval\(item\)"/)
+  assert.match(source, /:run-status="runStatus"/)
+  assert.match(source, /function isCurrentPendingApproval\(item\)/)
+  assert.match(source, /item\.payload\?\.approval_id === props\.pendingApproval\?\.approval_id/)
+  assert.doesNotMatch(source, /:expired="isRunTerminal"/)
 })
 
 test('AgentThread imports and renders schedule and heartbeat cards once', () => {

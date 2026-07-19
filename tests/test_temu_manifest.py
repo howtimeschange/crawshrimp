@@ -52,7 +52,7 @@ class TemuManifestTests(unittest.TestCase):
         manifest = yaml.safe_load(Path("adapters/temu/manifest.yaml").read_text(encoding="utf-8"))
         tasks = {item["id"]: item for item in manifest["tasks"]}
 
-        for task_id in ["goods_data", "activity_data"]:
+        for task_id in ["goods_data", "goods_traffic_list", "activity_data"]:
             self.assertEqual(
                 tasks[task_id]["browser_concurrency"],
                 {"mode": "read_safe", "site_scope": "temu-seller", "requires_foreground": False},
@@ -63,7 +63,7 @@ class TemuManifestTests(unittest.TestCase):
             for task_id, task in tasks.items()
             if task.get("browser_concurrency", {}).get("mode") == "read_safe"
         }
-        self.assertEqual(declared, {"goods_data", "activity_data"})
+        self.assertEqual(declared, {"goods_data", "goods_traffic_list", "activity_data"})
 
 
 if __name__ == "__main__":

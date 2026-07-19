@@ -25,7 +25,7 @@ test('main exposes the native embedded browser only through a binding-scoped sec
   assert.match(source, /WebContentsView/)
   assert.match(source, /EmbeddedBrowserRuntime/)
   assert.match(handler, /media-bootstrap/)
-  assert.match(handler, /bootstrap\.target_id/)
+  assert.match(handler, /bootstrap\?\.target_id/)
   assert.match(handler, /embeddedBrowserRuntime\.showBinding/)
   assert.match(handler, /event\.senderFrame/)
   assert.doesNotMatch(handler, /payload\.target|bounds\.target|rendererTarget/)

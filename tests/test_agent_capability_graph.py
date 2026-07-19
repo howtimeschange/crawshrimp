@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from core import adapter_loader
 from core.agent.capability_graph import CapabilityGraph
+from core.agent.goals import classify_goal
 from core.agent.capabilities.script_profiles import build_script_capability_profile, profile_hash
 from core.agent.capabilities.scripts import build_task_execution_snapshot
 from core.agent.service import AgentService
@@ -305,6 +306,60 @@ class AgentCapabilityGraphTests(unittest.TestCase):
         self.assertEqual(match["matches"], [])
         self.assertIn("temu", match["missing_capabilities"])
 
+    def test_match_routes_temu_goods_traffic_export_to_temu_capability(self):
+        self.store.replace_capability_catalog([
+            _catalog_node(
+                "script:aliexpress-ops-assistant/deal_analysis",
+                platform="aliexpress-ops-assistant",
+                actions=["export"],
+                object_types=["product"],
+                outputs=["spreadsheet"],
+            ),
+            _catalog_node(
+                "script:temu/goods_traffic_list",
+                platform="temu",
+                platform_aliases=["temu", "Temu 运营助手"],
+                actions=["export"],
+                object_types=["product"],
+                outputs=["spreadsheet"],
+            ),
+        ])
+
+        match = CapabilityGraph(self.store).match(classify_goal("导出 Temu 近7天商品流量"))
+
+        self.assertEqual(match["matches"][0]["capability_id"], "script:temu/goods_traffic_list")
+        self.assertEqual(match["matches"][0]["matched_platforms"], ["temu"])
+
+    def test_match_prefers_goods_traffic_list_over_other_temu_exports(self):
+        self.store.replace_capability_catalog([
+            _catalog_node(
+                "script:temu/activity_data",
+                platform="temu",
+                actions=["export"],
+                object_types=["product"],
+                outputs=["spreadsheet"],
+            ),
+            _catalog_node(
+                "script:temu/goods_traffic_detail",
+                platform="temu",
+                actions=["export"],
+                object_types=["product"],
+                outputs=["spreadsheet"],
+            ),
+            _catalog_node(
+                "script:temu/goods_traffic_list",
+                platform="temu",
+                actions=["export"],
+                object_types=["product"],
+                outputs=["spreadsheet"],
+            ),
+        ])
+
+        match = CapabilityGraph(self.store).match(classify_goal("导出 Temu 近7天商品流量"))
+
+        self.assertEqual(match["matches"][0]["capability_id"], "script:temu/goods_traffic_list")
+        self.assertIn("任务匹配", match["matches"][0]["reason"])
+
     def test_match_is_partial_when_requested_object_or_output_is_missing(self):
         self.store.replace_capability_catalog([
             _catalog_node(
@@ -346,6 +401,24 @@ class AgentCapabilityGraphTests(unittest.TestCase):
 
         self.assertEqual(match["fit"], "no_match")
         self.assertEqual(match["matches"], [])
+
+    def test_unknown_page_onboarding_cannot_fully_match_a_cross_platform_export(self):
+        self.store.replace_capability_catalog([
+            _catalog_node(
+                "script:amazon-ops-assistant/amazon_label_batch_process",
+                platform="amazon-ops-assistant",
+                actions=["export"],
+                object_types=["page", "table"],
+                outputs=["spreadsheet"],
+                reliability_score=0.99,
+            )
+        ])
+
+        match = CapabilityGraph(self.store).match(classify_goal("这个页面以后要能自动导出"))
+
+        self.assertNotEqual(match["fit"], "fully_satisfies")
+        self.assertEqual(match["matches"], [])
+        self.assertIn("页面", match["summary"])
 
     def test_match_is_persisted_as_public_gateway_summary(self):
         turn = self.service.create_turn(

@@ -273,6 +273,21 @@ class BrowserBindingStore:
             ).fetchall()
             return [dict(row) for row in rows]
 
+    def list_recent_page_urls(self, limit: int = 20) -> list[str]:
+        safe_limit = max(1, min(int(limit or 20), 100))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT url
+                FROM browser_bindings
+                WHERE TRIM(url) != ''
+                ORDER BY created_at DESC, binding_id DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+            return [str(row["url"] or "").strip() for row in rows if str(row["url"] or "").strip()]
+
     def release_binding(self, binding_id: str, owner: str) -> dict[str, Any] | None:
         now = utc_now()
         with self._connect() as conn:

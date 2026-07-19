@@ -4,6 +4,7 @@ from pathlib import Path
 
 from core.agent.store import AgentStore
 from core.agent.models import ModelRef
+from core.agent.service import AgentService
 from core.agent.trust import (
     default_trust_profile,
     is_denied_path,
@@ -48,6 +49,21 @@ class AgentTrustTests(unittest.TestCase):
         self.assertEqual(loaded["workspace_root"], str(self.root.resolve()))
         self.assertEqual(loaded["shell_policy"], "allow_once")
         self.assertTrue(loaded["writable_roots"][0].startswith(str(self.root.resolve())))
+
+    def test_explicit_onboarding_goal_opens_developer_tool_surface_but_keeps_side_effect_approval(self):
+        service = AgentService(self.store, data_root=self.root, development_zone=True)
+        service.create_turn(
+            self.session["session_id"],
+            "这个页面以后要能自动导出",
+            "auto",
+            self.session["model_ref"],
+        )
+
+        profile = self.store.get_trust_profile(self.session["session_id"])
+
+        self.assertEqual(profile["mode"], "developer_workspace")
+        self.assertEqual(profile["shell_policy"], "allow_once")
+        self.assertEqual(profile["destructive_policy"], "approval_required")
 
     def test_denied_paths_include_env_keys_and_browser_profile(self):
         profile = default_trust_profile("developer_workspace", self.root)

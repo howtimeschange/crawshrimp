@@ -1,7 +1,8 @@
 export const BROWSER_WORKSPACE_PREFS_KEY = 'crawshrimp.browserWorkspace.v1'
-export const DEFAULT_LEFT_PANE_PERCENT = 39
+export const BROWSER_WORKSPACE_LAYOUT_VERSION = 2
+export const DEFAULT_LEFT_PANE_PERCENT = 50
 export const MIN_LEFT_PANE_PERCENT = 32
-export const MAX_LEFT_PANE_PERCENT = 55
+export const MAX_LEFT_PANE_PERCENT = 60
 const TAKEOVER_REASONS = new Set(['file_chooser', 'os_permission', 'captcha', 'complex_ime', 'site_blocked'])
 
 export function stateWithRuns(...bindingIds) {
@@ -60,9 +61,15 @@ export function loadBrowserWorkspacePreferences(storage = globalThis.localStorag
     const raw = storage?.getItem?.(BROWSER_WORKSPACE_PREFS_KEY)
     if (!raw) return fallback
     const parsed = JSON.parse(raw)
+    const rawPercent = Number(parsed.leftPanePercent)
+    const savedPercent = clampLeftPanePercent(rawPercent)
+    const isLegacyNarrowSplit = Number(parsed.layoutVersion || 0) < BROWSER_WORKSPACE_LAYOUT_VERSION && rawPercent < 42
     return {
       browserPanelExpanded: parsed.browserPanelExpanded !== false,
-      leftPanePercent: clampLeftPanePercent(parsed.leftPanePercent),
+      // Version 1 allowed the browser pane to persist below a readable chat
+      // width. Upgrade those legacy narrow splits once; later manual choices
+      // are versioned and remain untouched.
+      leftPanePercent: isLegacyNarrowSplit ? DEFAULT_LEFT_PANE_PERCENT : savedPercent,
     }
   } catch {
     return fallback
@@ -72,6 +79,7 @@ export function loadBrowserWorkspacePreferences(storage = globalThis.localStorag
 export function saveBrowserWorkspacePreferences(storage, prefs) {
   try {
     storage?.setItem?.(BROWSER_WORKSPACE_PREFS_KEY, JSON.stringify({
+      layoutVersion: BROWSER_WORKSPACE_LAYOUT_VERSION,
       browserPanelExpanded: prefs?.browserPanelExpanded !== false,
       leftPanePercent: clampLeftPanePercent(prefs?.leftPanePercent),
     }))
@@ -121,6 +129,17 @@ export function normalizeBrowserBindings(bindings = []) {
   return normalized
 }
 
+export function preferredFocusedBindingId(bindings = [], currentBindingId = '') {
+  const normalized = Array.isArray(bindings) ? bindings : []
+  const active = normalized.find(binding => isActiveBrowserBinding(binding))
+  const current = String(currentBindingId || '').trim()
+  const currentBinding = normalized.find(binding => publicBindingId(binding) === current)
+  if (active && (!currentBinding || !isActiveBrowserBinding(currentBinding))) {
+    return publicBindingId(active)
+  }
+  return currentBinding ? current : publicBindingId(normalized[0])
+}
+
 export function extractBrowserBindingsFromSessions(sessions = {}) {
   const bindings = []
   for (const [sessionKey, sessionValue] of Object.entries(sessions || {})) {
@@ -148,11 +167,32 @@ export function extractBrowserBindingsFromSessions(sessions = {}) {
       if ((!failureBindingId || failureBindingId === safeId) && TAKEOVER_REASONS.has(takeoverReason)) {
         binding.takeover_reason = takeoverReason
       }
+      // Browser targets belong to an Electron runtime generation. A terminal
+      // run restored from renderer storage can only point at a target from an
+      // older generation after the desktop app restarts, so remounting it
+      // produces a guaranteed stale-binding error. Keep terminal bindings only
+      // when the worker explicitly asked for a user takeover (for example a
+      // CAPTCHA); those are still actionable while their runtime is alive.
+      if (!isActiveBrowserBinding(binding) && !binding.takeover_reason) continue
       bindings.push(binding)
-      if (bindings.length >= 2) return bindings
     }
   }
+  // Active tasks take priority so their native viewport remains available for
+  // evidence capture and the user control lease.
   return bindings
+    .map((binding, index) => ({ binding, index }))
+    .sort((left, right) => {
+      const leftActive = isActiveBrowserBinding(left.binding) ? 0 : 1
+      const rightActive = isActiveBrowserBinding(right.binding) ? 0 : 1
+      return leftActive - rightActive || left.index - right.index
+    })
+    .slice(0, 2)
+    .map(item => item.binding)
+}
+
+function isActiveBrowserBinding(binding = {}) {
+  return new Set(['queued', 'running', 'awaiting_input', 'awaiting_approval'])
+    .has(String(binding.status || '').toLowerCase())
 }
 
 function copyPublicBindingField(target, source, field) {

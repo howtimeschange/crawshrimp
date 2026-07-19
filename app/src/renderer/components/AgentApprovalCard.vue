@@ -1,7 +1,8 @@
 <template>
-  <article class="agent-approval-card" aria-label="需要确认后继续">
-    <p class="agent-approval-kicker">需要确认后继续</p>
+  <article class="agent-approval-card" :class="{ expired }" :aria-label="approvalAriaLabel">
+    <p class="agent-approval-kicker">{{ approvalKicker }}</p>
     <h3>{{ approval.title || '需要确认的操作' }}</h3>
+    <p v-if="expired" class="agent-approval-expired-note">{{ resolvedApprovalNote }}</p>
     <ol class="agent-approval-steps" aria-label="执行步骤">
       <li class="done"><span>1</span>查找脚本</li>
       <li :class="{ active: inputState === 'awaiting_input', done: inputState === 'awaiting_approval' }"><span>2</span>检查参数</li>
@@ -21,7 +22,7 @@
         <dd>{{ approval.adapter_label || approval.adapter_id }} / {{ approval.task_label || approval.task_id || '—' }}</dd>
       </div>
     </dl>
-    <form v-if="hasEditableParams && editing" class="agent-approval-params agent-approval-form" aria-label="待确认参数" @submit.prevent="submitParams">
+    <form v-if="!expired && hasEditableParams && editing" class="agent-approval-params agent-approval-form" aria-label="待确认参数" @submit.prevent="submitParams">
       <p class="agent-approval-params-title">参数与配置（可修改）</p>
       <label v-for="field in visibleFields" :key="field.id" class="agent-approval-field">
         <span>{{ field.label || field.id }}<b v-if="field.required">*</b></span>
@@ -123,7 +124,7 @@
         </div>
       </dl>
     </div>
-    <div class="agent-approval-actions">
+    <div v-if="!expired" class="agent-approval-actions">
       <button v-if="hasEditableParams && editing" type="button" class="agent-primary" :disabled="decisionPending || form.submitDisabled" @click="submitParams">确认参数并继续</button>
       <button v-else-if="inputState !== 'awaiting_input'" type="button" class="agent-primary" :disabled="approvalAllowActionDisabled" @click="decideApproval('allow_once')">确认并执行</button>
       <button v-if="hasEditableParams && !editing" type="button" class="agent-secondary" :disabled="decisionPending" @click="editing = true">返回修改</button>
@@ -140,6 +141,8 @@ import { createApprovalParamForm, isApprovalParamVisible } from '../utils/approv
 
 const props = defineProps({
   approval: { type: Object, required: true },
+  expired: { type: Boolean, default: false },
+  runStatus: { type: String, default: 'idle' },
 })
 const emit = defineEmits(['decide', 'update-params', 'pick-attachment'])
 
@@ -168,6 +171,21 @@ const approvalAllowDisabled = computed(() => approvalRequiresEvidence.value && (
 const approvalAllowActionDisabled = computed(() => decisionPending.value || approvalAllowDisabled.value)
 const showsAdapterReview = computed(() => props.approval?.canonical_tool === 'author.install_adapter')
 const inputState = computed(() => String(props.approval?.input_state || 'awaiting_approval'))
+const activeRunStatuses = new Set(['queued', 'running', 'awaiting_input', 'awaiting_approval'])
+const terminalRunStatuses = new Set(['completed', 'complete', 'succeeded', 'success', 'failed', 'failure', 'error', 'cancelled', 'canceled', 'aborted', 'interrupted', 'rejected', 'expired'])
+const normalizedRunStatus = computed(() => String(props.runStatus || 'idle').trim().toLowerCase())
+const approvalKicker = computed(() => {
+  if (!props.expired) return '需要确认后继续'
+  if (activeRunStatuses.has(normalizedRunStatus.value)) return '已确认，正在执行'
+  if (terminalRunStatuses.has(normalizedRunStatus.value)) return '确认记录'
+  return '确认已处理'
+})
+const resolvedApprovalNote = computed(() => {
+  if (activeRunStatuses.has(normalizedRunStatus.value)) return '操作已经确认，任务正在继续执行。'
+  if (terminalRunStatuses.has(normalizedRunStatus.value)) return '这项确认已经处理，本次任务已结束。'
+  return '这项确认已经处理，无需重复操作。'
+})
+const approvalAriaLabel = computed(() => props.expired ? approvalKicker.value : '需要确认后继续')
 const hasEditableParams = computed(() => {
   void formVersion.value
   return form.value.fields.length > 0
@@ -407,7 +425,7 @@ onBeforeUnmount(() => {
 
 .agent-approval-card dl > div {
   display: grid;
-  grid-template-columns: 56px minmax(0, 1fr);
+  grid-template-columns: 128px minmax(0, 1fr);
   gap: 10px;
   min-width: 0;
 }
@@ -440,6 +458,11 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 520px) {
+  .agent-approval-card dl > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 3px;
+  }
+
   .agent-approval-evidence {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -458,6 +481,17 @@ onBeforeUnmount(() => {
   margin: 0 0 8px;
   font-size: 12px;
   color: var(--text3);
+}
+
+.agent-approval-expired-note {
+  margin: -2px 0 14px;
+  padding: 9px 10px;
+  border: 1px solid rgba(248, 113, 113, 0.34);
+  border-radius: 8px;
+  background: rgba(248, 113, 113, 0.08);
+  color: #fecaca;
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .agent-approval-params dl {

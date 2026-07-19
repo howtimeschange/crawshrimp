@@ -1,7 +1,12 @@
 import { getUnroutedFetch } from './providerFetch.mjs'
+import { Agent } from 'undici'
 
 const DEFAULT_TIMEOUT_MS = 30000
 const DEFAULT_TOOL_TIMEOUT_MS = 30 * 60 * 1000
+const LONG_GATEWAY_REQUEST_DISPATCHER = new Agent({
+  headersTimeout: DEFAULT_TOOL_TIMEOUT_MS,
+  bodyTimeout: DEFAULT_TOOL_TIMEOUT_MS,
+})
 
 function gatewayFailureMessage(payload, status) {
   const detail = payload && typeof payload === 'object' ? payload.detail : undefined
@@ -137,6 +142,7 @@ export class GatewayClient {
     try {
       const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         ...init,
+        ...(timeoutMs > this.timeoutMs ? { dispatcher: LONG_GATEWAY_REQUEST_DISPATCHER } : {}),
         redirect: 'manual',
         signal: timeout.signal,
         headers: {

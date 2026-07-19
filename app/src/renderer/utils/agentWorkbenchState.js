@@ -421,6 +421,25 @@ function reduceAgentEvent(state, event) {
     appendResultFiles(current, payload, event, turnId)
   } else if (type === 'analysis_source') {
     current.pendingAnalysisSource = normalizeAnalysisSource(payload)
+  } else if (type === 'explore_binding_acquired') {
+    const bindingId = normalizeBindingId(payload)
+    if (bindingId) {
+      current.browser_binding_id = bindingId
+      current.uiHints = {
+        ...(current.uiHints && typeof current.uiHints === 'object' ? current.uiHints : {}),
+        expandBrowserPanel: true,
+        browserBindingId: bindingId,
+        browserHintAt: Date.now(),
+      }
+    }
+  } else if (type === 'explore_binding_released') {
+    const bindingId = normalizeBindingId(payload)
+    if (!bindingId || !current.browser_binding_id || current.browser_binding_id === bindingId) {
+      current.browser_binding_id = ''
+    }
+  } else if (type === 'explore_binding_release_blocked') {
+    const bindingId = normalizeBindingId(payload)
+    if (bindingId && current.browser_binding_id === bindingId) current.browser_binding_id = ''
   } else if (type.startsWith('explore_')) {
     current.exploreReview = mergeExploreReview(current.exploreReview, payload)
   } else if (type === 'permission_request') {
@@ -574,8 +593,16 @@ function timelineKindForEvent(type = '') {
   return 'event'
 }
 
+function isExploreBindingLifecycleEvent(type = '') {
+  return [
+    'explore_binding_acquired',
+    'explore_binding_released',
+    'explore_binding_release_blocked',
+  ].includes(String(type || ''))
+}
+
 function appendTimelineForEvent(session, event, type, payload, turnId) {
-  if (!type || [
+  if (!type || isExploreBindingLifecycleEvent(type) || [
     'message_delta',
     'message',
     'assistant_message',
@@ -589,7 +616,11 @@ function appendTimelineForEvent(session, event, type, payload, turnId) {
     'intent_plan',
     'capability_match',
   ].includes(type)) return
-  const id = timelineEventId(event, turnId, session)
+  const eventId = timelineEventId(event, turnId, session)
+  const reviewId = type.startsWith('explore_')
+    ? String(payload?.review_id || payload?.reviewId || '').trim()
+    : ''
+  const id = reviewId ? `explore:${turnId || '__session__'}:${reviewId}` : eventId
   if (!id) return
   const sequence = Number(event.sequence || 0) || 0
   let itemPayload = sanitizeTimelinePayload(payload, type)
@@ -598,7 +629,10 @@ function appendTimelineForEvent(session, event, type, payload, turnId) {
   if (type === 'workspace_diff') itemPayload = { ...normalizeWorkspaceDiff(payload), turnId }
   if (type === 'schedule_preview' || type === 'schedule_summary' || type === 'schedule_review') itemPayload = normalizeScheduleCard({ ...payload, turnId }) || itemPayload
   if (type === 'heartbeat_status') itemPayload = normalizeHeartbeatCard({ ...payload, turnId }) || itemPayload
-  if (type.startsWith('explore_')) itemPayload = mergeExploreReview(null, payload) || itemPayload
+  if (type.startsWith('explore_')) {
+    const existing = (session.timeline || []).find(item => item?.id === id)
+    itemPayload = mergeExploreReview(existing?.payload, payload) || itemPayload
+  }
   if (type === 'approval_required') itemPayload = { ...(session.pendingApproval || itemPayload), turnId }
   upsertTimelineItem(session, {
     id,
@@ -672,8 +706,43 @@ function normalizeTimeline(value, session = {}) {
         order: normalizeTimelineOrder(item.order, item),
       } : null).filter(item => item?.id)
     : []
-  if (rows.length) return rows.sort(compareTimelineItems)
+  if (rows.length) return compactTimelineRows(rows)
   return buildCompatibilityTimeline(session)
+}
+
+function compactTimelineRows(rows = []) {
+  const compacted = []
+  const exploreIndexes = new Map()
+  const ordered = [...rows].sort(compareTimelineItems)
+  for (const row of ordered) {
+    if (isExploreBindingLifecycleEvent(row.eventType)) continue
+    const reviewId = row.kind === 'explore'
+      ? String(row.payload?.review_id || row.payload?.reviewId || '').trim()
+      : ''
+    if (!reviewId) {
+      compacted.push(row)
+      continue
+    }
+    const key = `${String(row.turnId || '__session__')}:${reviewId}`
+    const existingIndex = exploreIndexes.get(key)
+    if (existingIndex === undefined) {
+      exploreIndexes.set(key, compacted.length)
+      compacted.push({
+        ...row,
+        id: `explore:${String(row.turnId || '__session__')}:${reviewId}`,
+        payload: mergeExploreReview(null, row.payload) || row.payload,
+      })
+      continue
+    }
+    const existing = compacted[existingIndex]
+    compacted[existingIndex] = {
+      ...existing,
+      sequence: Math.max(Number(existing.sequence || 0) || 0, Number(row.sequence || 0) || 0),
+      eventType: row.eventType || existing.eventType,
+      payload: mergeExploreReview(existing.payload, row.payload) || existing.payload,
+    }
+  }
+  return compacted.sort(compareTimelineItems)
 }
 
 function buildCompatibilityTimeline(session = {}) {

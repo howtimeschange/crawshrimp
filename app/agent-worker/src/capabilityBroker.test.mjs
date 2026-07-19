@@ -201,3 +201,20 @@ test('resolveCapabilityFit penalizes unrequested generation and upload actions',
   assert.equal(fit.fit, 'fully_satisfies')
   assert.equal(fit.capability_id, 'script:semir-cloud-drive/batch_image_download')
 })
+
+test('resolveCapabilityFit does not fully satisfy an unknown current page from a cross-platform export action alone', () => {
+  const intent = parseTaskIntent('这个页面以后要能自动导出')
+  const fit = resolveCapabilityFit(intent, {
+    top_hits: [profileHit(
+      'amazon-ops-assistant',
+      'amazon_label_batch_process',
+      ['export'],
+      ['spreadsheet'],
+      { outputs: [{ type: 'spreadsheet' }] },
+    )],
+  })
+
+  assert.notEqual(fit.fit, 'fully_satisfies')
+  assert.equal(fit.capability_id, '')
+  assert.match(fit.reason, /页面|平台|身份|探查/)
+})

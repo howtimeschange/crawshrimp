@@ -107,6 +107,17 @@ def _infer_outputs(text: str) -> list[str]:
     return outputs
 
 
+def _infer_topics(text: str, *, default_goods_traffic_list: bool = False) -> list[str]:
+    lowered = _norm(text)
+    if "goods_traffic_detail" in lowered or ("商品流量" in lowered and "详情" in lowered):
+        return ["goods_traffic_detail"]
+    if "goods_traffic_list" in lowered or ("商品流量" in lowered and ("列表" in lowered or "商品明细" in lowered)):
+        return ["goods_traffic_list"]
+    if default_goods_traffic_list and "商品流量" in lowered:
+        return ["goods_traffic_list"]
+    return []
+
+
 def _intersections(left: Iterable[object], right: Iterable[object]) -> list[str]:
     right_norm = {_norm(item) for item in right if _norm(item)}
     return [item for item in _unique(left) if _norm(item) in right_norm]
@@ -356,10 +367,26 @@ class CapabilityGraph:
         revision = self.catalog_revision()
         text = _goal_text(goal)
         platforms = _goal_list(goal, "target_platforms")
+        topics = _unique([*_goal_list(goal, "target_topics"), *_infer_topics(text, default_goods_traffic_list=True)])
         actions = _unique([*_goal_list(goal, "actions"), *_infer_actions(text)])
         objects = _unique([*_goal_list(goal, "target_objects"), *_infer_objects(text)])
         outputs = _infer_outputs(" ".join([text, *(_goal_list(goal, "success_criteria"))]))
-        if not platforms and not actions and not objects and not outputs:
+        if (
+            isinstance(goal, dict)
+            and str(goal.get("domain") or "") == "onboarding"
+            and not platforms
+            and not topics
+        ):
+            return {
+                "fit": "no_match",
+                "confidence": 0,
+                "matches": [],
+                "missing_capabilities": ["verified_page_identity"],
+                "requires_approval": False,
+                "summary": "当前页面身份尚未由页面观察确认，不能仅凭通用导出动作复用跨平台能力。",
+                "catalog_revision": revision,
+            }
+        if not platforms and not topics and not actions and not objects and not outputs:
             return {
                 "fit": "no_match",
                 "confidence": 0,
@@ -385,6 +412,12 @@ class CapabilityGraph:
             if platforms and not platform_matches:
                 continue
             missing_platforms.difference_update(_norm(item) for item in platform_matches)
+            node_topics = _infer_topics(" ".join([
+                str(node.get("task_id") or ""),
+                str(node.get("title") or ""),
+                *(str(item or "") for item in (node.get("evidence_examples") or [])),
+            ]))
+            topic_matches = _intersections(topics, node_topics)
 
             node_actions = node.get("actions") or []
             action_matches = _intersections(actions, node_actions)
@@ -410,10 +443,15 @@ class CapabilityGraph:
                 item for item in outputs
                 if _norm(item) not in {_norm(value) for value in output_types}
             ]
+            missing_topics = [
+                topic for topic in topics
+                if _norm(topic) not in {_norm(item) for item in node_topics}
+            ]
             matched_dimension_count = sum(
                 1
                 for requested, matched in (
                     (platforms, platform_matches),
+                    (topics, topic_matches),
                     (actions, action_matches),
                     (objects, object_matches),
                     (outputs, output_matches),
@@ -422,6 +460,7 @@ class CapabilityGraph:
             )
             score = (
                 len(platform_matches) * 100
+                + len(topic_matches) * 60
                 + len(action_matches) * 30
                 + len(object_matches) * 12
                 + len(output_matches) * 8
@@ -436,7 +475,7 @@ class CapabilityGraph:
             risk = dict(node.get("risk_profile") or {})
             risk_level = str(risk.get("level") or "L3").upper()
             requires_approval = bool(risk.get("requires_approval", risk_level == "L3"))
-            missing_for_node = [*missing_actions, *missing_objects, *missing_outputs]
+            missing_for_node = [*missing_topics, *missing_actions, *missing_objects, *missing_outputs]
             fit = (
                 "fully_satisfies"
                 if not missing_for_node
@@ -445,6 +484,7 @@ class CapabilityGraph:
             ranked.append({
                 "sort": (
                     1 if platform_matches or not platforms else 0,
+                    len(topic_matches),
                     len(action_matches),
                     len(object_matches),
                     len(output_matches),
@@ -456,7 +496,7 @@ class CapabilityGraph:
                 "public": {
                     "capability_id": str(node["capability_id"]),
                     "label": str(node.get("title") or node["capability_id"]),
-                    "reason": self._match_reason(node, platform_matches, action_matches, object_matches, output_matches),
+                    "reason": self._match_reason(node, platform_matches, topic_matches, action_matches, object_matches, output_matches),
                     "confidence": min(0.99, max(0.0, score / 160)),
                     "matched_platforms": platform_matches,
                     "matched_actions": action_matches,
@@ -498,6 +538,7 @@ class CapabilityGraph:
         self,
         node: dict,
         platform_matches: list[str],
+        topic_matches: list[str],
         action_matches: list[str],
         object_matches: list[str],
         output_matches: list[str],
@@ -505,6 +546,8 @@ class CapabilityGraph:
         parts = []
         if platform_matches:
             parts.append(f"平台匹配 {', '.join(platform_matches)}")
+        if topic_matches:
+            parts.append(f"任务匹配 {', '.join(topic_matches)}")
         if action_matches:
             parts.append(f"动作匹配 {', '.join(action_matches)}")
         if object_matches:

@@ -263,6 +263,10 @@ tasks:
     description: 抓取 Temu 后台「商品流量 > 商品明细」列表数据，支持外层站点与页面筛选，并自动全量翻页
     script: goods-traffic-list.js
     entry_url: https://agentseller.temu.com/main/flux-analysis-full
+    browser_concurrency:
+      mode: read_safe
+      site_scope: temu-seller
+      requires_foreground: false
     params:
       - id: mode
         type: radio

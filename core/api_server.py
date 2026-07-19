@@ -461,6 +461,7 @@ def _get_agent_service() -> AgentService:
                     development_zone=_agent_development_zone_enabled(),
                     schedule_run_callback=lambda schedule_uid: _run_task_schedule(schedule_uid),
                     browser_workspace=browser_workspace,
+                    explore_target_provider=_create_agent_explore_target,
                 )
     return agent_service
 
@@ -5275,6 +5276,51 @@ def _serialize_task_param(adapter_id: str, param) -> dict:
     return data
 
 
+def _browser_auth_result_logged_in(auth_result) -> bool:
+    if not getattr(auth_result, "success", False):
+        return False
+    meta = getattr(auth_result, "meta", None)
+    if isinstance(meta, dict) and meta.get("logged_in"):
+        return True
+    data = getattr(auth_result, "data", None)
+    return bool(data and isinstance(data, list) and isinstance(data[0], dict) and data[0].get("logged_in"))
+
+
+async def _wait_for_browser_login(
+    *,
+    runner,
+    auth_source: str,
+    wait_for_control,
+    platform_name: str,
+    log,
+    sleep=asyncio.sleep,
+) -> None:
+    """Keep the run alive while a user completes browser authentication.
+
+    Login is an explicit human-blocked phase, not a terminal script failure. The
+    task remains stoppable through its normal run control and keeps heartbeating
+    as ``require_login``. Popup discovery also records any managed authentication
+    child before cleanup or ownership validation needs it.
+    """
+    elapsed = 0
+    while True:
+        await wait_for_control({"records": 0, "phase": "require_login"})
+        discover_popups = getattr(runner, "_discover_owned_child_targets", None)
+        if callable(discover_popups):
+            try:
+                await discover_popups("popup")
+            except Exception:
+                logger.debug("browser login popup discovery failed", exc_info=True)
+        auth_result = await runner.evaluate(auth_source)
+        if _browser_auth_result_logged_in(auth_result):
+            log("用户已完成登录，继续执行任务")
+            return
+        elapsed += 1
+        if elapsed in (1, 5) or elapsed % 15 == 0:
+            log(f"等待用户登录 {platform_name}… {elapsed}s")
+        await sleep(1)
+
+
 async def _execute_task(
     adapter_id: str,
     task_id: str,
@@ -6160,24 +6206,13 @@ async def _execute_task(
                         await asyncio.sleep(2)
                     else:
                         log(f"检测到未登录，请在当前页面完成 {platform_name} 登录…")
-                    wait_seconds = 300
-                    for i in range(wait_seconds):
-                        await wait_for_control({"records": 0})
-                        auth_result = await runner.evaluate(auth_source)
-                        ok = False
-                        if auth_result.success:
-                            if isinstance(auth_result.meta, dict):
-                                ok = bool(auth_result.meta.get('logged_in'))
-                            if not ok and auth_result.data and isinstance(auth_result.data, list):
-                                ok = bool((auth_result.data[0] or {}).get('logged_in'))
-                        if ok:
-                            log("用户已完成登录，继续执行任务")
-                            break
-                        if i in (0, 4) or (i + 1) % 15 == 0:
-                            log(f"等待用户登录 {platform_name}… {i + 1}/{wait_seconds}s")
-                        await asyncio.sleep(1)
-                    else:
-                        raise RuntimeError(f"等待登录超时（5分钟）。请完成 {platform_name} 登录后重试。")
+                    await _wait_for_browser_login(
+                        runner=runner,
+                        auth_source=auth_source,
+                        wait_for_control=wait_for_control,
+                        platform_name=platform_name,
+                        log=log,
+                    )
 
                 should_return_to_entry = mode == 'new'
                 if mode == 'current':
@@ -6556,7 +6591,9 @@ async def lifespan(app: FastAPI):
 
     if owns_backend_instance:
         orphaned_active_runs = data_sink.list_active_runs(ACTIVE_LIVE_STATUSES)
-        orphaned_runs = data_sink.stop_orphaned_active_runs()
+        orphaned_runs = data_sink.stop_orphaned_active_runs(
+            statuses=PREPARED_TASK_RUN_ACTIVE_STATUSES,
+        )
         if orphaned_active_runs:
             _cleanup_orphaned_runtime_artifacts(orphaned_active_runs)
             heartbeat_service = HeartbeatService()
@@ -6828,8 +6865,22 @@ def _agent_session_active_browser_binding_intent(binding_id: str, session_id: st
         return None
 
 
+def _agent_session_browser_binding_owner(binding_id: str, session_id: str) -> dict | None:
+    intent = _agent_session_active_browser_binding_intent(binding_id, session_id)
+    if intent:
+        return {"kind": "prepared_intent", "intent": intent}
+    try:
+        explore_binding = _get_agent_service().session_owns_explore_binding(session_id, binding_id)
+    except Exception:
+        logger.debug("Explore browser control session lookup failed", exc_info=True)
+        return None
+    if explore_binding:
+        return {"kind": "explore", "explore_binding": explore_binding}
+    return None
+
+
 def _agent_session_owns_browser_binding(binding_id: str, session_id: str) -> bool:
-    return bool(_agent_session_active_browser_binding_intent(binding_id, session_id))
+    return bool(_agent_session_browser_binding_owner(binding_id, session_id))
 
 
 @app.post("/browser/runtime/ensure")
@@ -6895,11 +6946,12 @@ def request_browser_control_lease(
     _: None = Depends(require_main_token),
 ):
     try:
-        intent = _agent_session_active_browser_binding_intent(binding_id, req.session_id)
-        if not intent:
+        owner = _agent_session_browser_binding_owner(binding_id, req.session_id)
+        if not owner:
             raise BrowserControlLeaseDenied("browser control session does not own this binding")
         binding = browser_workspace.get_current(binding_id)
-        if str(intent.get("state") or "") != "awaiting_approval":
+        intent = owner.get("intent") if owner["kind"] == "prepared_intent" else None
+        if intent and str(intent.get("state") or "") != "awaiting_approval":
             jid = _run_jid(binding.adapter_id, binding.task_id, binding.instance_uid)
             pause_result = _pause_run_jid(jid)
             pause_status = str((pause_result or {}).get("status") or "").strip()
@@ -6946,15 +6998,14 @@ def release_browser_control_lease(
     _: None = Depends(require_main_token),
 ):
     try:
-        if not _agent_session_owns_browser_binding(req.binding_id, req.session_id):
-            raise BrowserControlLeaseDenied("browser control session does not own this binding")
+        owner = _agent_session_browser_binding_owner(req.binding_id, req.session_id)
         released = browser_workspace.release_control(
             lease_id,
             req.binding_id,
             session_id=req.session_id,
             window_id=req.window_id,
         )
-        return {**released, "resume_required": True}
+        return {**released, "resume_required": bool(owner and owner["kind"] == "prepared_intent")}
     except BrowserWorkspaceError as exc:
         raise _browser_workspace_http_error(exc) from exc
 
@@ -10998,6 +11049,52 @@ async def _create_browser_workspace_target(url: str) -> dict:
     return await get_bridge().new_tab_async(url or "about:blank")
 
 
+def _safe_agent_explore_source_url(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    sensitive_query_key = re.compile(
+        r"(?:^|_)(?:access_?token|auth(?:orization)?|cookie|credential|password|secret|session|signature|api_?key|code)(?:$|_)",
+        re.IGNORECASE,
+    )
+    if any(sensitive_query_key.search(str(key or "")) for key in parse_qs(parsed.query, keep_blank_values=True)):
+        return ""
+    return parsed._replace(fragment="").geturl()
+
+
+async def _create_agent_explore_target(requested_url: str = "") -> dict:
+    """Clone the latest safe embedded page into a fresh turn-owned target.
+
+    A fresh target avoids stealing an active script binding while retaining the
+    same embedded-browser session (including the user's login state). Target ids
+    stay inside the Gateway boundary and are never returned to the Worker.
+    """
+    bridge = get_bridge()
+    target_url = _safe_agent_explore_source_url(requested_url)
+    if not target_url:
+        target_url = ""
+        tabs = await bridge.get_tabs_async(timeout=5)
+        for tab in reversed(tabs):
+            candidate = _safe_agent_explore_source_url((tab or {}).get("url") or "")
+            if str((tab or {}).get("type") or "") == "page" and candidate:
+                target_url = candidate
+                break
+    if not target_url:
+        for candidate in browser_workspace.store.list_recent_page_urls(limit=20):
+            target_url = _safe_agent_explore_source_url(candidate)
+            if target_url:
+                break
+    return await bridge.new_tab_async(target_url or "about:blank")
+
+
 async def _close_browser_workspace_target(target_id: str) -> None:
     await get_bridge().close_tab_async(target_id)
 
@@ -11058,7 +11155,8 @@ async def _allocate_prepared_browser_binding(
     binding = None
     try:
         entry_url = str(getattr(task, "entry_url", "") or getattr(adapter, "entry_url", "") or "").strip()
-        target = await _create_browser_workspace_target(entry_url or "about:blank")
+        open_entry_url = _temu_new_tab_entry_url(entry_url) if adapter_id == "temu" else entry_url
+        target = await _create_browser_workspace_target(open_entry_url or "about:blank")
         target_id = str((target or {}).get("id") or "").strip()
         if not target_id:
             raise BrowserWorkspaceError("created browser target did not return an id")

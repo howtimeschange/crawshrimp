@@ -325,6 +325,30 @@ test('gateway callTool uses an extended timeout while bootstrap keeps the short 
   await toolRejected
 })
 
+test('gateway callTool overrides the undici response headers timeout for approval waits', async () => {
+  let requestInit
+  const client = new GatewayClient({
+    baseUrl: 'http://127.0.0.1:9',
+    workerToken: 'secret-token',
+    fetchImpl: async (_url, init) => {
+      requestInit = init
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    },
+  })
+
+  await client.callTool({ id: 'call-long-approval', name: 'scripts_run', arguments: {} })
+
+  assert.ok(requestInit?.dispatcher, 'long Gateway requests must provide an undici dispatcher')
+  const optionsSymbol = Object.getOwnPropertySymbols(requestInit.dispatcher)
+    .find(symbol => symbol.description === 'options')
+  assert.ok(optionsSymbol, 'undici dispatcher must expose its configured timeout options')
+  assert.equal(requestInit.dispatcher[optionsSymbol].headersTimeout, 30 * 60 * 1000)
+  assert.equal(requestInit.dispatcher[optionsSymbol].bodyTimeout, 30 * 60 * 1000)
+})
+
 test('gateway callTool external abort is prompt despite extended timeout', async () => {
   const controller = new AbortController()
   const client = new GatewayClient({

@@ -65,3 +65,20 @@ test('approval card keeps the compact confirmation flow while emitting schema-no
   assert.match(source, /class="agent-primary"/)
   assert.match(source, /class="agent-danger"/)
 })
+
+test('resolved approval copy distinguishes an active run from a terminal confirmation record', () => {
+  const source = readFileSync(componentPath, 'utf8')
+
+  assert.match(source, /runStatus/)
+  assert.match(source, /已确认，正在执行/)
+  assert.match(source, /操作已经确认，任务正在继续执行/)
+  assert.match(source, /确认记录/)
+  assert.doesNotMatch(source, /本次执行已结束，原确认已失效。请重新发起任务。/)
+})
+
+test('approval card reserves a readable label column and stacks parameter rows on narrow surfaces', () => {
+  const source = readFileSync(componentPath, 'utf8')
+
+  assert.match(source, /grid-template-columns:\s*128px minmax\(0, 1fr\)/)
+  assert.match(source, /@media \(max-width: 520px\)[\s\S]*?\.agent-approval-card dl > div\s*\{[\s\S]*?grid-template-columns:\s*minmax\(0, 1fr\)/)
+})

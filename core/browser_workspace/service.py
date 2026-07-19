@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import asyncio
+import inspect
 import logging
 import os
 import subprocess
@@ -225,6 +226,9 @@ class ProcessIdentityVerifier:
 
 
 class BrowserRuntimeService:
+    APPROVAL_EVIDENCE_TIMEOUT_SECONDS = 8.0
+    APPROVAL_EVIDENCE_RETRY_INTERVAL_SECONDS = 0.10
+
     CONTROL_METHODS = {
         "Input.dispatchMouseEvent",
         "Input.dispatchKeyEvent",
@@ -245,6 +249,8 @@ class BrowserRuntimeService:
         self.cdp_client = cdp_client
         self.control_session_authorizer = control_session_authorizer
         self.now = now or (lambda: datetime.now(timezone.utc))
+        self.approval_evidence_timeout_seconds = self.APPROVAL_EVIDENCE_TIMEOUT_SECONDS
+        self.approval_evidence_retry_interval_seconds = self.APPROVAL_EVIDENCE_RETRY_INTERVAL_SECONDS
 
     def ensure_runtime(self, identity: ManagedRuntimeIdentity) -> dict:
         self._validate_identity(identity, self.process_verifier)
@@ -451,13 +457,59 @@ class BrowserRuntimeService:
         if cdp is None:
             from core.cdp_bridge import get_bridge
             cdp = get_bridge()
+        timeout_seconds = max(float(self.approval_evidence_timeout_seconds), 0.01)
+        retry_interval = max(float(self.approval_evidence_retry_interval_seconds), 0.001)
+        deadline = asyncio.get_running_loop().time() + timeout_seconds
+        screenshot = b""
+        last_capture_error: Exception | None = None
         try:
-            screenshot = cdp.capture_screenshot(binding.target_id)
-            if asyncio.iscoroutine(screenshot) or hasattr(screenshot, "__await__"):
-                screenshot = await screenshot
-            url = cdp.target_url(binding.target_id) if hasattr(cdp, "target_url") else binding.url
-            if asyncio.iscoroutine(url) or hasattr(url, "__await__"):
-                url = await url
+            # A prepared embedded target is initially hidden. The renderer receives the
+            # binding event before this call, but may need a frame to attach the native
+            # WebContentsView. Retry only inside the existing bounded evidence window;
+            # approval is still fail-closed until a real PNG is captured.
+            while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    if last_capture_error is not None:
+                        raise last_capture_error
+                    raise asyncio.TimeoutError()
+                try:
+                    screenshot = await self._capture_approval_cdp_value(
+                        cdp.capture_screenshot,
+                        binding.target_id,
+                        timeout_seconds=remaining,
+                    )
+                    if screenshot:
+                        break
+                    last_capture_error = RuntimeError("approval evidence screenshot is empty")
+                except asyncio.TimeoutError:
+                    raise
+                except Exception as exc:
+                    last_capture_error = exc
+                    # The embedded runtime explicitly reports this while its native
+                    # view is waiting for renderer attachment. Other CDP failures are
+                    # not expected to heal by waiting and should fail promptly.
+                    if not any(marker in str(exc).lower() for marker in (
+                        "screenshot payload is empty",
+                        "display surface not available for capture",
+                        "unknownvizerror",
+                    )):
+                        raise
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise last_capture_error
+                await asyncio.sleep(min(retry_interval, remaining))
+            url = (
+                await self._capture_approval_cdp_value(
+                    cdp.target_url,
+                    binding.target_id,
+                    timeout_seconds=max(deadline - asyncio.get_running_loop().time(), 0.01),
+                )
+                if hasattr(cdp, "target_url")
+                else binding.url
+            )
+        except asyncio.TimeoutError as exc:
+            raise ApprovalEvidenceCaptureError("approval evidence capture timed out") from exc
         except Exception as exc:
             raise ApprovalEvidenceCaptureError(str(exc)) from exc
         if not screenshot:
@@ -488,6 +540,19 @@ class BrowserRuntimeService:
             "target_generation": binding.target_generation,
             "captured_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    async def _capture_approval_cdp_value(self, call, *args, timeout_seconds: float | None = None):
+        timeout_seconds = max(
+            float(self.approval_evidence_timeout_seconds if timeout_seconds is None else timeout_seconds),
+            0.01,
+        )
+        if inspect.iscoroutinefunction(call):
+            result = call(*args)
+        else:
+            result = await asyncio.wait_for(asyncio.to_thread(call, *args), timeout=timeout_seconds)
+        if inspect.isawaitable(result):
+            return await asyncio.wait_for(result, timeout=timeout_seconds)
+        return result
 
     def resolve_approval_evidence_path(self, binding_id: str, filename: str) -> Path:
         safe_binding = str(binding_id or "").strip()

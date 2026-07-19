@@ -42,6 +42,113 @@ function semirDownloadAtom() {
   }
 }
 
+test('validateBootstrap accepts the complete Gateway-owned P0-P5 tool surface', () => {
+  const names = [
+    'scripts_search', 'scripts_inspect', 'scripts_run', 'scripts_get_run', 'scripts_control',
+    'chrome_ensure_open', 'chrome_list_tabs', 'data_list_outputs', 'data_preview_table', 'data_summarize_output',
+    'browser_observe', 'knowledge_search', 'author_draft_adapter', 'author_validate_adapter', 'author_install_adapter',
+    'workspace_read_file', 'workspace_list_dir', 'workspace_grep', 'workspace_diff', 'workspace_apply_patch',
+    'workspace_write_file', 'workspace_rollback', 'shell_exec', 'shell_kill', 'shell_task_output',
+    'memory_remember', 'memory_search', 'memory_forget', 'schedules_list', 'schedules_preview',
+    'schedules_confirm', 'schedules_patch_confirmed', 'schedules_enable', 'schedules_disable', 'schedules_create',
+    'schedules_run_now', 'schedules_review', 'heartbeat_check',
+  ]
+
+  const bootstrap = validateBootstrap({
+    turnId: 'turn-full-tool-surface',
+    provider: { id: '1xm', model: 'gpt-5.6-terra' },
+    credentials: [],
+    tools: names.map(name => ({ name, description: name, parameters: { type: 'object' } })),
+  })
+
+  assert.equal(bootstrap.tools.length, names.length)
+})
+
+test('runtime persists an explicit safe preference before acknowledging it', async () => {
+  const emitted = []
+  const calls = []
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      session_id: 'session-memory',
+      turnId: 'turn-memory',
+      provider: { id: 'faux-test', model: 'faux' },
+      credentials: [],
+      tools: [{ name: 'memory_remember', description: 'Remember', parameters: { type: 'object' } }],
+    },
+    provider: {
+      async *stream() {
+        throw new Error('provider must not run for explicit memory intent')
+      },
+    },
+    gateway: {
+      emit: async event => emitted.push(event),
+      callTool: async (call) => {
+        calls.push(call)
+        return {
+          output: {
+            memory_id: 'memory-safe-1',
+            content: call.arguments.content,
+            kind: call.arguments.kind,
+            scope: call.arguments.scope,
+          },
+        }
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-memory',
+    messages: [{ role: 'user', content: '记住这个项目偏好：验收报告默认使用中文。只记录安全偏好，不调用浏览器或外部服务。' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, 'memory_remember')
+  assert.deepEqual(calls[0].arguments, {
+    content: '验收报告默认使用中文。',
+    kind: 'preference',
+    memory_type: 'preference',
+    scope: 'user',
+    confidence: 0.9,
+  })
+  const text = emitted.filter(event => event.type === 'message_delta').map(event => event.delta).join('')
+  assert.match(text, /已记录/)
+  const toolFinish = emitted.find(event => event.type === 'tool_result' && event.payload?.name === 'memory_remember')
+  assert.equal(toolFinish?.payload?.status, 'tool_finished')
+})
+
+test('runtime never says an explicit preference is recorded without a durable memory id', async () => {
+  const emitted = []
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      session_id: 'session-memory-pending',
+      turnId: 'turn-memory-pending',
+      provider: { id: 'faux-test', model: 'faux' },
+      credentials: [],
+      tools: [{ name: 'memory_remember', description: 'Remember', parameters: { type: 'object' } }],
+    },
+    provider: {
+      async *stream() {
+        throw new Error('provider must not run for explicit memory intent')
+      },
+    },
+    gateway: {
+      emit: async event => emitted.push(event),
+      callTool: async () => ({ output: { status: 'awaiting_approval', approval_id: 'approval-memory-1' } }),
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-memory-pending',
+    messages: [{ role: 'user', content: '记住偏好：默认使用中文。' }],
+  })
+
+  assert.equal(result.status, 'awaiting_approval')
+  const text = emitted.filter(event => event.type === 'message_delta').map(event => event.delta).join('')
+  assert.doesNotMatch(text, /已记录/)
+  assert.match(text, /等待.*确认|尚未记录/)
+})
+
 test('validateBootstrap accepts only safe turn-scoped attachment refs without paths', () => {
   const bootstrap = validateBootstrap({
     turnId: 'turn-1',
@@ -784,6 +891,197 @@ test('empty provider stream settles as empty_completion and emits error', async 
   assert.equal(emits.some((event) => event.type === 'error'), true)
 })
 
+test('onboarding goal deterministically completes observe knowledge and script search when the model stops after opening the browser', async () => {
+  const callNames = []
+  const emits = []
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-onboarding-deterministic',
+      session_id: 'session-onboarding-deterministic',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      goal: {
+        goal_id: 'goal:turn-onboarding-deterministic',
+        domain: 'onboarding',
+        desired_outcome: '把当前页面沉淀为可复用导出能力',
+      },
+      tools: [
+        { name: 'chrome_ensure_open', description: 'Open browser', parameters: { type: 'object' } },
+        { name: 'browser_observe', description: 'Observe page', parameters: { type: 'object' } },
+        { name: 'knowledge_search', description: 'Search knowledge', parameters: { type: 'object' } },
+        { name: 'scripts_search', description: 'Search scripts', parameters: { type: 'object' } },
+      ],
+      attachments: [],
+    },
+    provider: {
+      async *stream({ toolResults }) {
+        if (toolResults.length === 0) {
+          yield { type: 'tool_call', id: 'model-open-browser', name: 'chrome_ensure_open', arguments: {} }
+          return
+        }
+        yield { type: 'done' }
+      },
+    },
+    gateway: {
+      emit: async event => emits.push(event),
+      callTool: async toolCall => {
+        callNames.push(toolCall.name)
+        if (toolCall.name === 'chrome_ensure_open') {
+          return {
+            ok: true,
+            explore_binding: {
+              browser_binding_id: 'bb-onboarding',
+              run_uid: 'explore:turn-onboarding-deterministic',
+            },
+          }
+        }
+        if (toolCall.name === 'browser_observe') {
+          assert.deepEqual(toolCall.arguments, { run_uid: 'explore:turn-onboarding-deterministic' })
+          return { page: { title: 'Example Seller Center', url: 'https://seller.example.test/products' } }
+        }
+        if (toolCall.name === 'knowledge_search') {
+          assert.match(toolCall.arguments.query, /Example Seller Center|自动导出/)
+          return { items: [] }
+        }
+        if (toolCall.name === 'scripts_search') {
+          assert.match(toolCall.arguments.query, /Example Seller Center|自动导出/)
+          return { search_token: 'search-onboarding', result_count: 0, returned_count: 0, top_hits: [] }
+        }
+        throw new Error(`unexpected tool ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-onboarding-deterministic',
+    messages: [{ role: 'user', content: '这个页面以后要能自动导出' }],
+  })
+
+  assert.equal(result.status, 'awaiting_input')
+  assert.deepEqual(callNames, [
+    'chrome_ensure_open',
+    'browser_observe',
+    'knowledge_search',
+    'scripts_search',
+  ])
+  assert.equal(emits.some(event => event.type === 'capability_match'), true)
+  assert.equal(emits.some(event => event.type === 'message_delta' && /探查结果|选择/.test(event.payload?.delta || '')), true)
+})
+
+test('one-off onboarding continuation completes without rerunning exploration or calling the model', async () => {
+  const emits = []
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-onboarding-one-off',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      goal: { goal_id: 'goal:turn-onboarding-one-off', domain: 'onboarding' },
+      onboarding: { review_state: 'one_off_completed' },
+      explore_review: { review_id: 'review-one-off', state: 'one_off_completed', choice: 'one_off' },
+      tools: [],
+      attachments: [],
+    },
+    provider: {
+      async *stream() {
+        throw new Error('provider must not run after one-off completion')
+      },
+    },
+    gateway: { emit: async event => emits.push(event) },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-onboarding-one-off',
+    messages: [{ role: 'user', content: '本次任务结束' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.toolRounds, 0)
+  assert.equal(emits.some(event => event.type === 'message_delta' && /未创建|未安装/.test(event.payload?.delta || '')), true)
+})
+
+test('solidify onboarding continuation auto-validates the drafted artifact and stops at install approval', async () => {
+  const callNames = []
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-onboarding-solidify',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      goal: { goal_id: 'goal:turn-onboarding-solidify', domain: 'onboarding' },
+      onboarding: { review_state: 'reviewing_adapter' },
+      explore_review: {
+        review_id: 'review-solidify',
+        state: 'reviewing_adapter',
+        choice: 'solidify',
+        target_summary: '没有匹配能力',
+        site_summary: 'Example Seller Center https://seller.example.test/products',
+        observed_constraints: ['日期范围输入', '导出按钮'],
+      },
+      tools: [
+        { name: 'author_draft_adapter', description: 'Draft adapter', parameters: { type: 'object' } },
+        { name: 'author_validate_adapter', description: 'Validate adapter', parameters: { type: 'object' } },
+        { name: 'author_install_adapter', description: 'Install adapter', parameters: { type: 'object' } },
+      ],
+      attachments: [],
+    },
+    provider: {
+      async *stream({ toolResults, tools, toolChoice, systemPrompt }) {
+        assert.deepEqual(tools.map(tool => tool.name), [
+          'author_draft_adapter',
+          'author_validate_adapter',
+          'author_install_adapter',
+        ])
+        if (toolResults.length === 0) {
+          assert.equal(toolChoice, 'required')
+          assert.match(systemPrompt, /Example Seller Center/)
+          assert.match(systemPrompt, /manifest\.yaml/)
+          assert.match(systemPrompt, /scripts\/<task>\.js/)
+          assert.match(systemPrompt, /README\.md.*禁止|禁止.*README\.md/s)
+          yield {
+            type: 'tool_call',
+            id: 'draft-solidified-adapter',
+            name: 'author_draft_adapter',
+            arguments: {
+              files: {
+                'manifest.yaml': 'id: seller-example\nname: Seller Example\nversion: 0.1.0\ntasks: []\n',
+              },
+            },
+          }
+          return
+        }
+        yield { type: 'done' }
+      },
+    },
+    gateway: {
+      emit: async () => {},
+      callTool: async toolCall => {
+        callNames.push(toolCall.name)
+        if (toolCall.name === 'author_draft_adapter') return { artifact_ref: 'artifact-solidify' }
+        if (toolCall.name === 'author_validate_adapter') {
+          assert.equal(toolCall.arguments.artifact_ref, 'artifact-solidify')
+          return { artifact_ref: 'artifact-solidify', valid: true }
+        }
+        if (toolCall.name === 'author_install_adapter') {
+          assert.deepEqual(toolCall.arguments, { artifact_ref: 'artifact-solidify', install_mode: 'copy' })
+          return { status: 'awaiting_approval', approval_id: 'approval-install' }
+        }
+        throw new Error(`unexpected tool ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-onboarding-solidify',
+    messages: [{ role: 'user', content: '固化为抓虾脚本' }],
+  })
+
+  assert.equal(result.status, 'awaiting_approval')
+  assert.deepEqual(callNames, [
+    'author_draft_adapter',
+    'author_validate_adapter',
+    'author_install_adapter',
+  ])
+})
+
 test('scripts_search without model text emits top-hit summary then completes', async () => {
   const emits = []
   let round = 0
@@ -918,6 +1216,74 @@ test('execute intent after search auto-chains inspect and run', async () => {
   assert.ok(names.includes('scripts_search'))
   assert.ok(names.includes('scripts_inspect'))
   assert.ok(names.includes('scripts_run'))
+})
+
+test('execute intent maps natural near-seven-day wording to a goods traffic list parameter', async () => {
+  const callNames = []
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-temu-goods-traffic-list',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      tools: [
+        { name: 'scripts_search', description: 'Search', parameters: { type: 'object' } },
+        { name: 'scripts_inspect', description: 'Inspect', parameters: { type: 'object' } },
+        { name: 'scripts_run', description: 'Run', parameters: { type: 'object' } },
+      ],
+      capability_match: {
+        fit: 'fully_satisfies',
+        capability_id: 'script:temu/goods_traffic_list',
+        matches: [{ capability_id: 'script:temu/goods_traffic_list' }],
+      },
+      attachments: [],
+    },
+    provider: {
+      async *stream({ toolResults }) {
+        if (!toolResults.length) {
+          yield { type: 'tool_call', id: 'call-goods-traffic-search', name: 'scripts_search', arguments: { query: 'Temu 商品流量 导出' } }
+          return
+        }
+        yield { type: 'done' }
+      },
+    },
+    gateway: {
+      emit: async () => {},
+      callTool: async toolCall => {
+        callNames.push(toolCall.name)
+        if (toolCall.name === 'scripts_search') {
+          return {
+            search_token: 'tok-goods-traffic',
+            result_count: 1,
+            returned_count: 1,
+            top_hits: [{
+              adapter_id: 'temu',
+              task_id: 'goods_traffic_list',
+              capability_atom: { capability_id: 'script:temu/goods_traffic_list' },
+            }],
+          }
+        }
+        if (toolCall.name === 'scripts_inspect') {
+          return {
+            capability_ref: 'cap-goods-traffic',
+            params: [{ id: 'list_time_range', default: '' }],
+          }
+        }
+        if (toolCall.name === 'scripts_run') {
+          assert.deepEqual(toolCall.arguments.params, { list_time_range: '近7日' })
+          return { status: 'completed', success: true, terminal: true, run_ref: 'run-goods-traffic' }
+        }
+        throw new Error(`unexpected tool ${toolCall.name}`)
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-temu-goods-traffic-list',
+    messages: [{ role: 'user', content: '导出 Temu 近7天商品流量' }],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(callNames, ['scripts_search', 'scripts_inspect', 'scripts_run'])
 })
 
 test('auto execute delegates missing required params to Gateway input pause', async () => {
@@ -1693,7 +2059,7 @@ test('pending awaiting_approval routes parameter changes to update params withou
   }])
 })
 
-test('gateway capability match is authoritative when search hits disagree', async () => {
+test('worker rebinds a stale bootstrap capability match to the exact search result', async () => {
   const callNames = []
   const emits = []
   const provider = {
@@ -1748,7 +2114,16 @@ test('gateway capability match is authoritative when search hits disagree', asyn
             }],
           }
         }
-        throw new Error(`Gateway-selected capability was not in search hits; worker must not call ${toolCall.name}`)
+        if (toolCall.name === 'scripts_inspect') {
+          assert.equal(toolCall.arguments.adapter_id, 'temu')
+          assert.equal(toolCall.arguments.task_id, 'goods_data')
+          return { capability_ref: 'cap-temu-goods', params: [] }
+        }
+        if (toolCall.name === 'scripts_run') {
+          assert.equal(toolCall.arguments.capability_ref, 'cap-temu-goods')
+          return { status: 'awaiting_approval', run_ref: 'run-temu-goods' }
+        }
+        throw new Error(`unexpected tool ${toolCall.name}`)
       },
     },
   })
@@ -1759,10 +2134,9 @@ test('gateway capability match is authoritative when search hits disagree', asyn
   })
 
   assert.equal(result.status, 'completed')
-  assert.deepEqual(callNames, ['scripts_search'])
-  assert.equal(emits.some(event => event.type === 'tool_call' && event.payload?.name === 'scripts_inspect'), false)
-  assert.equal(emits.some(event => event.type === 'tool_call' && event.payload?.name === 'scripts_run'), false)
-  assert.equal(emits.some(event => event.type === 'message_delta' && /重新搜索|未在搜索结果|Gateway/.test(event.delta || event.payload?.delta || '')), true)
+  assert.deepEqual(callNames, ['scripts_search', 'scripts_inspect', 'scripts_run'])
+  const match = emits.find(event => event.type === 'capability_match')
+  assert.match(match?.payload?.summary || '', /本轮脚本搜索结果/)
 })
 
 test('malformed gateway capability match fails closed instead of local scorer fallback', async () => {

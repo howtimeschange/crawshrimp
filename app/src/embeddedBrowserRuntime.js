@@ -9,6 +9,26 @@ const { WebSocketServer } = require('ws')
 const TOKEN_HEADER = 'x-crawshrimp-browser-token'
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:'])
 const CDP_PROTOCOL_VERSION = '1.3'
+const HIDDEN_CAPTURE_BOUNDS = Object.freeze({ x: 0, y: 0, width: 1280, height: 900 })
+
+function buildChromiumUserAgent(options = {}) {
+  const suppliedVersion = String(options.chromeVersion || process.versions.chrome || '').trim()
+  const chromeVersion = /^\d+(?:\.\d+){0,3}$/.test(suppliedVersion) ? suppliedVersion : '120.0.0.0'
+  const platform = String(options.platform || process.platform || '').trim().toLowerCase()
+  const platformToken = platform === 'darwin'
+    ? 'Macintosh; Intel Mac OS X 10_15_7'
+    : platform === 'win32'
+      ? 'Windows NT 10.0; Win64; x64'
+      : 'X11; Linux x86_64'
+  return `Mozilla/5.0 (${platformToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`
+}
+
+function installChromiumUserAgentFallback(app, options = {}) {
+  if (!app || typeof app !== 'object') throw new Error('Electron app is required')
+  const userAgent = buildChromiumUserAgent(options)
+  app.userAgentFallback = userAgent
+  return userAgent
+}
 
 function sameSenderFrame(left, right) {
   if (!left || !right) return false
@@ -96,6 +116,7 @@ class EmbeddedBrowserRuntime {
     this.pid = Number(options.pid || process.pid)
     this.partition = String(options.partition || 'persist:crawshrimp-embedded-browser')
     this.browserSession = options.browserSession || null
+    this.userAgent = String(options.userAgent || buildChromiumUserAgent()).trim()
     this.downloadPath = String(options.downloadPath || '').trim()
     this.token = String(options.token || crypto.randomBytes(32).toString('hex'))
     this.browserId = `embedded-browser-${crypto.randomUUID()}`
@@ -117,6 +138,7 @@ class EmbeddedBrowserRuntime {
     if (!Number.isInteger(this.pid) || this.pid <= 0) throw new Error('embedded browser PID is required')
     this.window = window
     this.stopping = false
+    this.browserSession?.setUserAgent?.(this.userAgent)
     if (this.downloadPath) fs.mkdirSync(this.downloadPath, { recursive: true })
     this.webSocketServer = new this.WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 })
     this.server = this.http.createServer((request, response) => {
@@ -184,9 +206,12 @@ class EmbeddedBrowserRuntime {
     const url = String(rawUrl || 'about:blank').trim() || 'about:blank'
     if (!isAllowedNavigationUrl(url)) throw new Error('embedded browser navigation URL is not allowed')
     const target = this._createTargetRecord(url, openerId)
+    this._emitBrowserEvent('Target.targetCreated', { targetInfo: this._targetInfo(target) })
     try {
-      await target.webContents.loadURL(url)
-      this._emitBrowserEvent('Target.targetCreated', { targetInfo: this._targetInfo(target) })
+      const navigation = target.webContents.loadURL(url)
+      void Promise.resolve(navigation).catch(async () => {
+        if (!target.closed && !this.stopping) await this.closeTarget(target.id)
+      })
       return this._publicTarget(target)
     } catch (error) {
       await this.closeTarget(target.id, { emitEvent: false })
@@ -194,17 +219,37 @@ class EmbeddedBrowserRuntime {
     }
   }
 
-  _createTargetRecord(url, openerId = '') {
-    if (!this.window || this.window.isDestroyed?.()) throw new Error('embedded browser window is unavailable')
+  _secureWebPreferences(requestedPreferences = {}) {
+    const inheritedPreferences = requestedPreferences && typeof requestedPreferences === 'object'
+      ? requestedPreferences
+      : {}
     const webPreferences = {
+      ...inheritedPreferences,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
       backgroundThrottling: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      webviewTag: false,
     }
+    delete webPreferences.preload
     if (this.browserSession) webPreferences.session = this.browserSession
     else webPreferences.partition = this.partition
-    const view = new this.WebContentsView({ webPreferences })
+    return webPreferences
+  }
+
+  _createTargetRecord(url, openerId = '', constructorOptions = {}) {
+    if (!this.window || this.window.isDestroyed?.()) throw new Error('embedded browser window is unavailable')
+    const providedContents = constructorOptions?.webContents
+    let view
+    if (providedContents) {
+      view = new this.WebContentsView({ webContents: providedContents })
+    } else {
+      view = new this.WebContentsView({
+        webPreferences: this._secureWebPreferences(constructorOptions?.webPreferences),
+      })
+    }
     const id = `target-${crypto.randomUUID()}`
     const target = {
       id,
@@ -220,6 +265,7 @@ class EmbeddedBrowserRuntime {
     }
     this.targets.set(id, target)
     this.window.contentView.addChildView(view)
+    view.setBounds?.(HIDDEN_CAPTURE_BOUNDS)
     view.setVisible?.(false)
     this._configureTarget(target)
     return target
@@ -227,6 +273,7 @@ class EmbeddedBrowserRuntime {
 
   _configureTarget(target) {
     const contents = target.webContents
+    contents.setUserAgent?.(this.userAgent)
     const debug = contents.debugger
     if (!debug?.isAttached?.()) debug?.attach?.(CDP_PROTOCOL_VERSION)
     debug?.on?.('message', (_event, method, params, sessionId) => {
@@ -251,13 +298,19 @@ class EmbeddedBrowserRuntime {
       if (!isAllowedNavigationUrl(url)) event?.preventDefault?.()
     })
     contents.setWindowOpenHandler?.(details => {
-      if (!isAllowedNavigationUrl(details?.url)) return { action: 'deny' }
-      try {
-        const child = this._createTargetRecord(String(details.url), target.id)
-        this._emitBrowserEvent('Target.targetCreated', { targetInfo: this._targetInfo(child) })
-        return { action: 'allow', createWindow: () => child.webContents }
-      } catch {
-        return { action: 'deny' }
+      const popupUrl = String(details?.url || '')
+      if (!isAllowedNavigationUrl(popupUrl)) return { action: 'deny' }
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          webPreferences: this._secureWebPreferences(),
+        },
+        createWindow: options => {
+          const child = this._createTargetRecord(popupUrl, target.id, options)
+          this._emitBrowserEvent('Target.targetCreated', { targetInfo: this._targetInfo(child) })
+          this._moveBindingsToPopup(target, child)
+          return child.webContents
+        },
       }
     })
     const gateNativeInput = event => {
@@ -285,10 +338,25 @@ class EmbeddedBrowserRuntime {
     const target = this.targets.get(String(targetId || ''))
     if (!target) return false
     target.closed = true
+    const childTargetIds = [...this.targets.values()]
+      .filter(candidate => !candidate.closed && candidate.openerId === target.id)
+      .map(candidate => candidate.id)
+    for (const childTargetId of childTargetIds) {
+      await this.closeTarget(childTargetId, options)
+    }
+    const opener = target.openerId ? this.targets.get(target.openerId) : null
     for (const [bindingId, binding] of this.bindings.entries()) {
       if (binding.targetId !== target.id) continue
-      this.bindings.delete(bindingId)
-      if (this.visibleBindingId === bindingId) this.visibleBindingId = ''
+      if (opener && !opener.closed) {
+        binding.targetId = opener.id
+        if (binding.bounds) opener.view.setBounds?.(binding.bounds)
+        const isVisible = this.visibleBindingId === bindingId
+        opener.view.setVisible?.(isVisible)
+        if (isVisible && this._humanControlAllowed(opener.id)) opener.webContents.focus?.()
+      } else {
+        this.bindings.delete(bindingId)
+        if (this.visibleBindingId === bindingId) this.visibleBindingId = ''
+      }
     }
     for (const client of target.clients) {
       try { client.close(1001, 'target closed') } catch {}
@@ -320,7 +388,8 @@ class EmbeddedBrowserRuntime {
     const windowBounds = this.window?.getContentBounds?.() || {}
     const safeBounds = sanitizeEmbeddedBounds(bounds, windowBounds)
     const existing = this.bindings.get(safeBindingId)
-    if (existing && (!sameSenderFrame(existing.senderFrame, senderFrame) || existing.targetId !== target.id)) {
+    const existingRootTargetId = existing?.rootTargetId || existing?.targetId
+    if (existing && (!sameSenderFrame(existing.senderFrame, senderFrame) || existingRootTargetId !== target.id)) {
       throw new Error('embedded browser binding owner or target mismatch')
     }
     if (this.visibleBindingId && this.visibleBindingId !== safeBindingId) {
@@ -332,6 +401,7 @@ class EmbeddedBrowserRuntime {
     const changed = !existing || JSON.stringify(existing.bounds) !== JSON.stringify(safeBounds)
     const binding = existing || {
       bindingId: safeBindingId,
+      rootTargetId: target.id,
       targetId: target.id,
       senderFrame,
       viewportRevision: 0,
@@ -342,8 +412,10 @@ class EmbeddedBrowserRuntime {
     binding.senderFrame = senderFrame
     if (changed) binding.viewportRevision += 1
     this.bindings.set(safeBindingId, binding)
-    target.view.setBounds?.(safeBounds)
-    target.view.setVisible?.(true)
+    const surfaceTarget = this.targets.get(binding.targetId) || target
+    binding.targetId = surfaceTarget.id
+    surfaceTarget.view.setBounds?.(safeBounds)
+    surfaceTarget.view.setVisible?.(true)
     this.visibleBindingId = safeBindingId
     return {
       ok: true,
@@ -401,6 +473,8 @@ class EmbeddedBrowserRuntime {
       throw new Error('embedded browser control lease is invalid')
     }
     binding.control = { leaseId: safeLeaseId, expiresAtMs, senderFrame }
+    const target = this.targets.get(binding.targetId)
+    target?.webContents?.focus?.()
     return true
   }
 
@@ -430,6 +504,18 @@ class EmbeddedBrowserRuntime {
     return false
   }
 
+  _moveBindingsToPopup(opener, child) {
+    for (const binding of this.bindings.values()) {
+      if (binding.targetId !== opener.id) continue
+      opener.view.setVisible?.(false)
+      binding.targetId = child.id
+      if (binding.bounds) child.view.setBounds?.(binding.bounds)
+      const isVisible = this.visibleBindingId === binding.bindingId
+      child.view.setVisible?.(isVisible)
+      if (isVisible && this._humanControlAllowed(child.id)) child.webContents.focus?.()
+    }
+  }
+
   _ownedBinding(bindingId, senderFrame) {
     const binding = this.bindings.get(String(bindingId || '').trim())
     if (!binding) throw new Error('embedded browser binding was not shown')
@@ -450,7 +536,7 @@ class EmbeddedBrowserRuntime {
       title: String(target.title || target.webContents.getTitle?.() || ''),
       url: String(target.url || target.webContents.getURL?.() || 'about:blank'),
       attached: target.clients.size > 0,
-      canAccessOpener: false,
+      canAccessOpener: Boolean(target.openerId),
       openerId: target.openerId || undefined,
     }
   }
@@ -582,7 +668,9 @@ class EmbeddedBrowserRuntime {
       const isInput = method.startsWith('Input.')
       if (isInput) target.automationInputDepth += 1
       try {
-        const result = await target.webContents.debugger.sendCommand(method, message.params || {}, message.sessionId)
+        const result = method === 'Page.captureScreenshot'
+          ? await this._captureTargetScreenshot(target, message.params || {})
+          : await target.webContents.debugger.sendCommand(method, message.params || {}, message.sessionId)
         this._send(client, {
           id: Number(message.id),
           result: result || {},
@@ -594,6 +682,30 @@ class EmbeddedBrowserRuntime {
     } catch (error) {
       if (message?.id !== undefined) this._send(client, { id: Number(message.id), error: cdpError(error?.message || error) })
     }
+  }
+
+  async _captureTargetScreenshot(target, params = {}) {
+    if (typeof target.webContents.capturePage !== 'function') {
+      throw new Error('embedded browser screenshot capture is unavailable')
+    }
+    const rawClip = params?.clip
+    const clip = rawClip && typeof rawClip === 'object'
+      && ['x', 'y', 'width', 'height'].every(key => Number.isFinite(Number(rawClip[key])))
+      && Number(rawClip.width) > 0 && Number(rawClip.height) > 0
+      ? {
+          x: Math.round(Number(rawClip.x)),
+          y: Math.round(Number(rawClip.y)),
+          width: Math.round(Number(rawClip.width)),
+          height: Math.round(Number(rawClip.height)),
+        }
+      : undefined
+    // Electron keeps an offscreen page eligible for a copy-from-surface capture only
+    // while its capture count is active. Explicitly keep it hidden so this evidence
+    // request neither flashes over the renderer nor relies on a visible binding.
+    const image = await target.webContents.capturePage(clip, { stayHidden: true, stayAwake: true })
+    const png = image?.toPNG?.()
+    if (!png?.length) throw new Error('embedded browser screenshot payload is empty')
+    return { data: Buffer.from(png).toString('base64') }
   }
 
   async _handleBrowserCommand(client, raw) {
@@ -674,6 +786,8 @@ class EmbeddedBrowserRuntime {
 
 module.exports = {
   EmbeddedBrowserRuntime,
+  buildChromiumUserAgent,
+  installChromiumUserAgentFallback,
   isAllowedNavigationUrl,
   sameSenderFrame,
   sanitizeEmbeddedBounds,

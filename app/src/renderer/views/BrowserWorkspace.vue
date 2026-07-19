@@ -2,7 +2,7 @@
   <div
     class="browser-workspace"
     :class="{ collapsed: !browserPanelExpanded, 'mobile-browser': mobileView === 'browser' }"
-    data-resize-range="32-55"
+    data-resize-range="32-60"
     :style="workspaceStyle"
   >
     <div class="mobile-switch" role="tablist" aria-label="智能体工作区视图">
@@ -46,6 +46,7 @@ import {
   focusBinding,
   loadBrowserWorkspacePreferences,
   normalizeBrowserBindings,
+  preferredFocusedBindingId,
   publicBindingId,
   saveBrowserWorkspacePreferences,
   setBrowserPanelExpanded,
@@ -97,9 +98,7 @@ watch(normalizedBindings, bindings => {
     activeFocusedBindingId.value = ''
     return
   }
-  if (!bindings.some(binding => publicBindingId(binding) === activeFocusedBindingId.value)) {
-    activeFocusedBindingId.value = publicBindingId(bindings[0])
-  }
+  activeFocusedBindingId.value = preferredFocusedBindingId(bindings, activeFocusedBindingId.value)
 }, { immediate: true })
 
 watch([browserPanelExpanded, leftPanePercent], () => {

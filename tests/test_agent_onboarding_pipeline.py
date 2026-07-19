@@ -1,7 +1,9 @@
+import asyncio
+import json
 import unittest
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from core import data_sink
 from core.agent.models import ModelRef
@@ -105,6 +107,31 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
         self._complete_tool("knowledge.search", 2)
         return self._complete_tool("scripts.search", 3, {"result_count": 0})
 
+    def test_chrome_ensure_open_allocates_a_private_target_to_the_current_onboarding_turn(self):
+        self.service.explore_target_provider = AsyncMock(return_value={
+            "id": "target-onboarding-live",
+            "url": "https://seller.example.test/products",
+            "title": "Example Seller Center",
+        })
+
+        with patch("core.agent.service.ChromeCapabilities.ensure_open", return_value={
+            "ok": True,
+            "available": True,
+            "ui": {"expand_browser_panel": True, "launch_chrome_required": False},
+        }):
+            result = asyncio.run(self.service._dispatch_c1_tool(
+                "chrome.ensure_open",
+                self.session["session_id"],
+                self.turn["turn_id"],
+                "call-ensure-open",
+                {},
+            ))
+
+        self.assertEqual(result["explore_binding"]["run_uid"], f"explore:{self.turn['turn_id']}")
+        self.assertTrue(result["explore_binding"]["browser_binding_id"])
+        self.assertNotIn("target-onboarding-live", json.dumps(result, ensure_ascii=False))
+        self.assertIsNotNone(self.service.onboarding_snapshot(self.turn["turn_id"])["evidence"]["explore_binding"])
+
     def test_observe_alone_does_not_start_explore_review(self):
         self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
         self._complete_tool("browser.observe", 1)
@@ -144,6 +171,48 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
         self.assertTrue(snapshot["ready_for_review"])
         self.assertIsNotNone(review)
         self.assertEqual(snapshot["allowed_choices"], ["one_off", "solidify"])
+
+    def test_review_persists_safe_observed_page_context_for_solidify(self):
+        self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
+        self._complete_tool(
+            "browser.observe",
+            1,
+            {
+                "ok": True,
+                "page": {
+                    "title": "Example Seller Center",
+                    "url": "https://seller.example.test/products?credential=hidden",
+                },
+                "dom": {
+                    "inputs": [{"label": "日期范围"}],
+                    "buttons": [{"text": "导出"}],
+                },
+            },
+        )
+        self._complete_tool("knowledge.search", 2)
+        search_call_id = self._complete_tool("scripts.search", 3, {"result_count": 0})
+        self.store.append_event_once(
+            self.turn["turn_id"],
+            "capability_match_summary",
+            {
+                "fit": "no_match",
+                "matches": [],
+                "summary": "没有匹配能力",
+                "confirmed_after_tool_call_id": search_call_id,
+            },
+            "capability-match:test-observed-context",
+        )
+
+        self.service.record_onboarding_progress(self.turn["turn_id"])
+        review = self.service._public_explore_review(
+            self.store.get_explore_review_for_turn(self.turn["turn_id"])
+        )
+
+        self.assertIn("Example Seller Center", review["site_summary"])
+        self.assertIn("https://seller.example.test/products", review["site_summary"])
+        self.assertNotIn("credential", review["site_summary"])
+        self.assertTrue(any("日期范围" in item for item in review["observed_constraints"]))
+        self.assertTrue(any("导出" in item for item in review["observed_constraints"]))
 
     def _assert_untrusted_review_choices(self, trust_mode: str) -> None:
         search_call_id = self._complete_ordered_chain()
@@ -328,6 +397,16 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
         ]
         self.assertIsNotNone(review)
         self.assertEqual(len(choice_required), 1)
+
+    def test_ready_review_transitions_the_turn_to_awaiting_input(self):
+        search_call_id = self._complete_ordered_chain()
+
+        self.service.ensure_capability_match(
+            self.turn["turn_id"], confirmed_after_tool_call_id=search_call_id,
+        )
+
+        self.assertEqual(self.store.get_turn(self.turn["turn_id"])["status"], "awaiting_input")
+        self.assertIsNotNone(self.store.get_explore_review_for_turn(self.turn["turn_id"]))
 
     def test_latest_acquisition_after_release_is_active_for_readiness(self):
         self.store.append_event(

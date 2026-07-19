@@ -170,16 +170,18 @@ class AgentAuthorToolTests(unittest.TestCase):
         )
 
     def test_author_tools_exist_only_in_development_zone(self):
-        # C1+C2 orchestration surface (incl. chrome.ensure_open) without author.
-        self.assertEqual(len(build_tool_specs("执行", development_zone=False)), 13)
-        self.assertEqual(len(build_tool_specs("auto", development_zone=False)), 13)
+        # C1+C2 orchestration surface (incl. chrome.ensure_open) plus the
+        # low-risk memory pack, without author.
+        self.assertEqual(len(build_tool_specs("执行", development_zone=False)), 16)
+        self.assertEqual(len(build_tool_specs("auto", development_zone=False)), 16)
         self.assertNotIn("author.install_adapter", [t.canonical_id for t in build_tool_specs("auto", development_zone=False)])
-        # Development zone enables C3 on any approval preference; drops chrome.health to stay ≤15.
+        # Development zone enables C3 on any approval preference and still
+        # keeps memory available; chrome.health remains redundant and omitted.
         auto_dz = build_tool_specs("auto", development_zone=True)
-        self.assertEqual(len(auto_dz), 15)
+        self.assertEqual(len(auto_dz), 18)
         self.assertIn("author.install_adapter", [t.canonical_id for t in auto_dz])
         self.assertNotIn("chrome.health", [t.canonical_id for t in auto_dz])
-        self.assertEqual(len(build_tool_specs("编写", development_zone=True)), 15)
+        self.assertEqual(len(build_tool_specs("编写", development_zone=True)), 18)
         self.assertNotIn("author_install_adapter", [t.wire_name for t in build_tool_specs("编写", development_zone=False)])
 
     def test_draft_adapter_writes_only_session_bound_artifact_refs(self):

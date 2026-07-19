@@ -36,6 +36,7 @@ const {
   rememberAiVideoInputDirectory,
 } = require('./aiVideoDirectoryStore')
 const { createSingleFlightRecovery, isOwnedBackendRuntime, classifyBackendHealth } = require('./serviceRecovery')
+const { terminateStaleBackend } = require('./backendTermination')
 const { probeChromeCdp: probeChromeCdpHealth, prepareChromeRecovery } = require('./chromeCdp')
 const { requestBackendHealth } = require('./backendHealth')
 const { configureSingleInstance } = require('./singleInstance')
@@ -46,12 +47,13 @@ const { evaluateUpdatePlatform, resolveUpdateFeedUrl } = require('./updatePlatfo
 const { createAgentWorkerSupervisor } = require('./agentWorkerSupervisor')
 const { buildAgentWorkerEnv } = require('./agentWorkerProcess')
 const { startAgentTurn } = require('./agentStartTurn')
+const { continueExploreChoice } = require('./agentExploreChoice')
 const { createProtectAgentEventsForRenderer } = require('./agentEventsMain')
 const { buildPublicDesktopStatus, buildPublicLaunchChromeResult } = require('./desktopStatus')
 const { BrowserMediaManager, resolveTargetWebSocket } = require('./browserMediaManager')
 const { createCdpSession } = require('./screencastPump')
 const { BrowserInputRelay } = require('./browserInputRelay')
-const { EmbeddedBrowserRuntime } = require('./embeddedBrowserRuntime')
+const { EmbeddedBrowserRuntime, installChromiumUserAgentFallback } = require('./embeddedBrowserRuntime')
 const { createOpaqueTabRefStore } = require('./opaqueTabRefs')
 const {
   protectAgentAttachmentSelectionForRenderer,
@@ -65,6 +67,8 @@ const {
   writeAuthorizedBalaWorkspaceManifest,
 } = require('./balaWorkspaceFiles')
 const APP_METADATA = require('../package.json')
+
+installChromiumUserAgentFallback(app)
 
 const BALA_WORKSPACE_MEDIA_PROTOCOL = 'bala-workspace-media'
 const LOCAL_MEDIA_PROTOCOL = 'crawshrimp-media'
@@ -1344,15 +1348,15 @@ function stopBackendProcess(proc = backendProcess) {
   if (backendProcess === proc) backendProcess = null
 }
 
-function stopProcessTreeByPid(pid, proc = null) {
+function stopProcessTreeByPid(pid, proc = null, signal = 'SIGTERM') {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
     if (process.platform === 'win32') {
       execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)], { timeout: 3000, stdio: 'ignore' })
     } else if (proc && typeof proc.kill === 'function') {
-      proc.kill('SIGTERM')
+      proc.kill(signal)
     } else {
-      process.kill(pid, 'SIGTERM')
+      process.kill(pid, signal)
     }
     return true
   } catch {
@@ -2629,8 +2633,12 @@ async function stopForeignBackendRuntime(runtime = {}) {
   if (!sameRuntimePath(runtimeDataDir, expectedBackendDataDir())) return false
 
   log(`[api] terminating stale crawshrimp backend pid=${runtimePid}`)
-  if (!stopProcessTreeByPid(runtimePid)) return false
-  return await waitForPidExit(runtimePid)
+  return terminateStaleBackend({
+    pid: runtimePid,
+    terminate: (pid, signal) => stopProcessTreeByPid(pid, null, signal),
+    waitForExit: waitForPidExit,
+    log,
+  })
 }
 
 async function switchApiEndpoint() {
@@ -3384,9 +3392,15 @@ secureHandle('agent:choose-explore-review', async (_, turnId, sessionId, reviewI
   const safeReviewId = assertShortText(reviewId, 'reviewId', 160)
   const safeChoice = String(choice || '').trim()
   if (!['one_off', 'solidify'].includes(safeChoice)) throw new Error('explore choice must be one_off or solidify')
-  return apiCall('POST', `/agent/turns/${encodeURIComponent(safeTurnId)}/explore-choice`, {
-    session_id: safeSessionId,
-    review_id: safeReviewId,
+  return continueExploreChoice({
+    apiCall,
+    agentWorkerSupervisor,
+    apiPort,
+    randomUUID: () => crypto.randomUUID(),
+  }, {
+    turnId: safeTurnId,
+    sessionId: safeSessionId,
+    reviewId: safeReviewId,
     choice: safeChoice,
   })
 })
