@@ -62,8 +62,8 @@ export function resolveBalaVersionPreviewSource(version = {}, source = {}, {
 
 export function balaMaterialPanelControl(expanded) {
   return expanded
-    ? { label: '向左收起找图', ariaLabel: '向左收起找图面板', direction: 'left' }
-    : { label: '展开找图', ariaLabel: '向右展开找图面板', direction: 'right' }
+    ? { label: '收起', ariaLabel: '向左收起找图面板', direction: 'left' }
+    : { label: '展开', ariaLabel: '向右展开找图面板', direction: 'right' }
 }
 
 export function resolveBalaVideoPlaybackSource(result = {}, { resolveRemote = value => value } = {}) {
@@ -495,6 +495,20 @@ export function shouldCreateBalaVideoProviderRun(task = {}) {
   if (!providerTaskId) return true
   const status = String(task?.status || '').trim().toLowerCase()
   return /失败|错误|failed|error/.test(status) || /待预检|预检完成/.test(status)
+}
+
+export function isBalaVideoTaskSubmitEligible(task = {}, result = {}) {
+  const status = [task?.status, result?.status, result?.providerStatus]
+    .map(value => String(value || '').trim().toLowerCase())
+    .filter(Boolean)
+    .join(' ')
+  const hasGeneratedOutput = Boolean(
+    String(result?.path || result?.local_video_path || result?.videoUrl || result?.video_url || '').trim(),
+  )
+  if (hasGeneratedOutput || /已下载|已生成|生成完成|已完成|downloaded|completed|succeeded/.test(status)) {
+    return false
+  }
+  return shouldCreateBalaVideoProviderRun(task)
 }
 
 export function parseBalaMaterialBoardUrl(url = '') {
@@ -979,6 +993,7 @@ export function buildBalaVideoAssetPool({ reviewStyle = {}, materialStyle = null
       path,
       sourcePath: compact(asset?.sourcePath || asset?.source_path),
       imageUrl: compact(asset?.imageUrl || asset?.image_url),
+      thumbnailUrl: compact(asset?.thumbnailUrl || asset?.thumbnail_url),
       operationType: normalizeOperationType(asset?.operationType || asset?.operation_type || asset?.action),
       jobUid: compact(asset?.jobUid || asset?.job_uid),
       runUid: compact(asset?.runUid || asset?.run_uid),
@@ -1074,6 +1089,33 @@ export function normalizeBalaVideoResultRows(rows = [], fallbackTask = {}) {
       raw: row,
     }
   })
+}
+
+function balaVideoResultHasOutput(result = {}) {
+  return Boolean(compact(result?.path || result?.videoUrl || result?.video_url))
+}
+
+export function mergeBalaVideoResults(existingResults = [], incomingResults = []) {
+  const merged = [...(existingResults || [])]
+  for (const item of incomingResults || []) {
+    const itemId = compact(item?.id)
+    const taskRefId = compact(item?.taskRefId || itemId)
+    const exactIndex = merged.findIndex(existing => compact(existing?.id) === itemId)
+    if (exactIndex >= 0) {
+      merged.splice(exactIndex, 1, item)
+      continue
+    }
+
+    const loadingIndex = balaVideoResultHasOutput(item)
+      ? merged.findIndex(existing => (
+        compact(existing?.taskRefId || existing?.id) === taskRefId
+        && !balaVideoResultHasOutput(existing)
+      ))
+      : -1
+    if (loadingIndex >= 0) merged.splice(loadingIndex, 1, item)
+    else merged.unshift(item)
+  }
+  return merged
 }
 
 export function qnVideoResultFailure(rows = []) {

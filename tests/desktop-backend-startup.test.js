@@ -289,6 +289,7 @@ test('desktop API helper rejects HTTP error responses with backend detail', () =
   assert.match(main, /function apiCall\(method, urlPath, body = null, options = \{\}\) \{\s*return requestBackendApi\(\{/)
   assert.match(backendApi, /if \(statusCode >= 400\) \{\s*reject\(backendErrorFromResponse\(statusCode, res\.statusMessage, payload\)\)/)
   assert.match(backendApi, /function structuredErrorDetail\(value, seen = new Set\(\)\)/)
+  assert.match(backendApi, /const detail = structuredErrorDetail\(payload\)/)
   assert.match(backendApi, /for \(const key of \['detail', 'error'\]\)/)
   assert.match(backendApi, /const error = new Error\(detail\.message \|\| fallback\)/)
   assert.match(backendApi, /error\.statusCode = statusCode/)

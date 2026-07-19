@@ -14,13 +14,15 @@
       </p>
     </header>
 
-    <nav class="aiv-stepper" aria-label="AI 视频工作流步骤">
+    <nav class="aiv-stepper" role="tablist" aria-label="AI 视频工作流步骤">
       <button
         v-for="step in steps"
         :key="step.id"
         type="button"
+        role="tab"
         :class="['aiv-step', { active: activeStep === step.id, done: step.done }]"
         :aria-pressed="activeStep === step.id ? 'true' : 'false'"
+        :aria-selected="activeStep === step.id"
         @click="selectWorkflowStep(step.id)"
       >
         <span class="aiv-step-index">{{ step.index }}</span>
@@ -34,7 +36,7 @@
     <main
       class="aiv-stage"
       :class="{ 'aiv-stage-material-active': activeStep === 'materials', 'aiv-stage-ai-edit-active': activeStep === 'ai-edit' }"
-      :inert="hasOpenModal ? '' : null"
+      :inert="hasOpenModal || undefined"
       :aria-busy="materialIsRunning ? 'true' : 'false'"
     >
       <section v-if="activeStep === 'materials'" :class="['aiv-stage-grid', 'aiv-material-stage', { 'params-collapsed': !materialPanelExpanded }]">
@@ -43,6 +45,9 @@
             <div v-if="materialPanelExpanded">
               <strong>森马云盘视频素材图下载</strong>
               <span>云盘找图 · 本地规整 · 可恢复任务</span>
+              <span class="aiv-material-task-state" :class="`is-${materialTaskStage.id}`">
+                <i aria-hidden="true"></i>{{ materialTaskStage.label }}
+              </span>
             </div>
             <div v-else class="aiv-collapsed-material-summary">
               <strong>找图</strong>
@@ -129,12 +134,26 @@
         </aside>
 
         <section class="aiv-panel aiv-material-results-panel">
-          <header class="aiv-panel-head">
+          <header class="aiv-panel-head aiv-material-results-head">
             <div>
               <strong>素材回显</strong>
               <span>按款号分组选择进入 AI 改图的模拍图和细节图</span>
             </div>
-            <span class="aiv-badge orange">已选 {{ selectedMaterialCount }} / {{ materialSummary.modelCount + materialSummary.detailCount }}</span>
+            <div class="aiv-material-header-stats" aria-label="找图批次概览">
+              <div class="aiv-material-stat">
+                <strong>{{ materialGroups.length }}</strong>
+                <span>款号</span>
+              </div>
+              <div class="aiv-material-stat">
+                <strong>{{ materialSummary.modelCount + materialSummary.detailCount }}</strong>
+                <span>已回显素材</span>
+              </div>
+              <div class="aiv-material-stat selected">
+                <strong>{{ selectedMaterialCount }}</strong>
+                <span>已选择</span>
+              </div>
+              <p class="aiv-material-selection-summary">{{ materialTaskStage.detail }}</p>
+            </div>
           </header>
           <div class="aiv-material-style-tabs" role="tablist" aria-label="素材款号">
             <button
@@ -155,37 +174,39 @@
           </div>
 
           <div v-if="activeMaterialGroup" class="aiv-material-source-switcher">
-            <div class="aiv-material-source-tabs" role="tablist" :aria-label="`${activeMaterialGroup.styleCode} 素材类型`">
+            <div class="aiv-material-source-actions">
+              <div class="aiv-material-source-tabs" role="tablist" :aria-label="`${activeMaterialGroup.styleCode} 素材类型`">
+                <button
+                  type="button"
+                  role="tab"
+                  :class="{ active: activeMaterialSource === 'model' }"
+                  :aria-selected="activeMaterialSource === 'model'"
+                  :aria-controls="`material-model-panel-${activeMaterialGroup.styleCode}`"
+                  @click="selectMaterialSource('model')"
+                >
+                  模拍图 <strong>{{ activeMaterialGroup.modelPhotos.length }}</strong>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :class="{ active: activeMaterialSource === 'detail' }"
+                  :aria-selected="activeMaterialSource === 'detail'"
+                  :aria-controls="`material-detail-panel-${activeMaterialGroup.styleCode}`"
+                  @click="selectMaterialSource('detail')"
+                >
+                  细节图 <strong>{{ activeMaterialGroup.detailPhotos.length }}</strong>
+                </button>
+              </div>
               <button
                 type="button"
-                role="tab"
-                :class="{ active: activeMaterialSource === 'model' }"
-                :aria-selected="activeMaterialSource === 'model'"
-                :aria-controls="`material-model-panel-${activeMaterialGroup.styleCode}`"
-                @click="selectMaterialSource('model')"
+                class="aiv-ghost small"
+                :class="{ active: materialShowSelectedOnly }"
+                :aria-pressed="materialShowSelectedOnly"
+                @click="materialShowSelectedOnly = !materialShowSelectedOnly"
               >
-                模拍图 <strong>{{ activeMaterialGroup.modelPhotos.length }}</strong>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                :class="{ active: activeMaterialSource === 'detail' }"
-                :aria-selected="activeMaterialSource === 'detail'"
-                :aria-controls="`material-detail-panel-${activeMaterialGroup.styleCode}`"
-                @click="selectMaterialSource('detail')"
-              >
-                细节图 <strong>{{ activeMaterialGroup.detailPhotos.length }}</strong>
+                {{ materialShowSelectedOnly ? '显示全部素材' : '只看已选素材' }}
               </button>
             </div>
-            <button
-              type="button"
-              class="aiv-ghost small"
-              :class="{ active: materialShowSelectedOnly }"
-              :aria-pressed="materialShowSelectedOnly"
-              @click="materialShowSelectedOnly = !materialShowSelectedOnly"
-            >
-              {{ materialShowSelectedOnly ? '显示全部素材' : '只看已选素材' }}
-            </button>
             <span>{{ activeMaterialSource === 'model' ? '默认优先确认模拍图' : '已切换到细节图' }}</span>
           </div>
 
@@ -329,18 +350,27 @@
             </div>
           </header>
           <div class="aiv-panel-body aiv-edit-scroll-body">
-            <div class="aiv-action-grid">
+            <div class="aiv-action-grid" role="tablist" aria-label="AI 改图动作">
               <button
                 v-for="action in aiActions"
                 :key="action.id"
                 type="button"
+                role="tab"
                 :class="['aiv-action-option', { active: activeAction === action.id }]"
+                :aria-selected="activeAction === action.id"
+                :aria-label="`${action.title}：${activeAction === action.id ? '当前已选择' : action.requirement}`"
                 @click="activeAction = action.id"
               >
-                <strong>{{ action.title }}</strong>
-                <span>{{ action.detail }}</span>
+                <component :is="aiActionIcons[action.id]" class="aiv-action-option-icon" aria-hidden="true" />
+                <span class="aiv-action-option-copy">
+                  <strong>{{ action.shortTitle }}</strong>
+                </span>
               </button>
             </div>
+            <p class="aiv-action-grid-hint">
+              <strong>{{ activeAiAction.title }}</strong>
+              <span>{{ activeAiAction.requirement }}</span>
+            </p>
 
             <section v-if="activeAction === 'face_swap'" class="aiv-selected-model-preview" aria-label="AI 换脸模特">
               <div class="aiv-selected-model-thumb">
@@ -468,9 +498,9 @@
                 <div>
                   <span class="aiv-badge orange">原图 {{ editSourcesForStyle(style).length }}</span>
                   <span class="aiv-badge">版本 {{ versionCountForStyle(style) }}</span>
-                  <span class="aiv-collapse-action">
-                    {{ isMaterialExpanded(style.styleCode) ? '收起素材' : '展开素材' }}
-                    <span class="aiv-collapse-chevron" aria-hidden="true"></span>
+                  <span class="aiv-workspace-collapse" :class="{ expanded: isMaterialExpanded(style.styleCode) }">
+                    <span>{{ isMaterialExpanded(style.styleCode) ? '收起图片' : '展开图片' }}</span>
+                    <IconChevronDown class="aiv-workspace-collapse-icon" :size="16" :stroke-width="2.4" aria-hidden="true" />
                   </span>
                 </div>
               </button>
@@ -485,77 +515,96 @@
                   :key="source.name"
                   class="aiv-edit-source-row"
                 >
-                  <article :class="['aiv-media-card', 'aiv-original-card', { selected: source.editSelected }]">
-                    <button
-                      type="button"
-                      class="aiv-media-select"
-                      :aria-pressed="Boolean(source.editSelected)"
-                      :aria-label="`${source.name}：${source.editSelected ? '取消选择' : '选择'}为本次改图输入`"
-                      @click="toggleEditInputSelection(source)"
-                    >
-                      <img
-                        v-if="previewSourceFor(source) && !brokenPreviews[previewSourceFor(source)]"
-                        :src="previewSourceFor(source)"
-                        :alt="source.name"
-                        @error="markPreviewBroken(previewSourceFor(source))"
-                      />
-                      <span v-if="source.editSelected" class="aiv-selected-indicator">已选</span>
-                    </button>
-                    <div class="aiv-media-hover-tools">
-                      <div>
-                        <span class="aiv-origin-label">原图</span>
-                        <strong :title="source.name">{{ shortDisplayName(source.name) }}</strong>
-                        <small>{{ source.role }} · {{ style.styleCode }}</small>
-                      </div>
-                      <button type="button" class="aiv-thumb-zoom" title="大图修改" @click="openImageEditor(source, style.styleCode)">
-                        <span aria-hidden="true">⌕</span>
-                      </button>
+                  <section class="aiv-edit-origin-zone" aria-label="原图区">
+                    <div class="aiv-edit-lane-head">
+                      <strong>原图区</strong>
+                      <span>改图输入</span>
                     </div>
-                  </article>
-                  <div class="aiv-version-rail">
-                    <article
-                      v-for="version in visibleSourceVersions(source, showSelectedVersionsOnly)"
-                      :key="version.id"
-                      :class="['aiv-media-card', 'aiv-version-card', { selected: version.editSelected, loading: version.status === 'running' }]"
-                    >
+                    <article :class="['aiv-media-card', 'aiv-original-card', { selected: source.editSelected }]">
                       <button
                         type="button"
                         class="aiv-media-select"
-                        :aria-pressed="Boolean(version.editSelected)"
-                        :aria-label="`${version.label || 'AI 修改'}：${version.editSelected ? '取消选择' : '选择'}为本次改图输入`"
-                        @click="toggleEditInputSelection(version)"
+                        :aria-pressed="Boolean(source.editSelected)"
+                        :aria-label="`${source.name}：${source.editSelected ? '取消选择' : '选择'}为本次改图输入`"
+                        @click="toggleEditInputSelection(source)"
                       >
                         <img
-                          v-if="versionPreviewSource(version, source) && !brokenPreviews[versionPreviewSource(version, source)]"
-                          :src="versionPreviewSource(version, source)"
-                          :alt="`${version.label || 'AI 修改'}预览`"
-                          @error="markPreviewBroken(versionPreviewSource(version, source))"
+                          v-if="previewSourceFor(source) && !brokenPreviews[previewSourceFor(source)]"
+                          :src="previewSourceFor(source)"
+                          :alt="source.name"
+                          @error="markPreviewBroken(previewSourceFor(source))"
                         />
-                        <span v-if="version.editSelected" class="aiv-selected-indicator">已选</span>
+                        <span v-if="source.editSelected" class="aiv-selected-indicator">已选</span>
                       </button>
                       <div class="aiv-media-hover-tools">
                         <div>
-                          <span>{{ version.action }}</span>
-                          <strong :title="version.label">{{ shortDisplayName(version.label) }}</strong>
-                          <small :title="version.meta">{{ shortDisplayName(version.meta, 36) }}</small>
+                          <span class="aiv-origin-label">原图</span>
+                          <strong :title="source.name">{{ shortDisplayName(source.name) }}</strong>
+                          <small>{{ source.role }} · {{ style.styleCode }}</small>
                         </div>
-                        <i v-if="version.status === 'running'" class="aiv-mini-progress" :style="{ '--progress': `${version.progress || 0}%` }"></i>
-                        <div class="aiv-version-actions">
-                          <button type="button" class="aiv-version-edit" @click="openImageEditor(version, style.styleCode, source)">大图修改</button>
-                          <button type="button" class="aiv-version-delete" @click="requestDeleteGeneratedVersion(style, source, version)">删除</button>
-                        </div>
+                        <button type="button" class="aiv-thumb-zoom" title="大图修改" @click="openImageEditor(source, style.styleCode)">
+                          <span aria-hidden="true">⌕</span>
+                        </button>
                       </div>
                     </article>
-                    <button
-                      type="button"
-                      class="aiv-version-card add"
-                      :title="`将 ${source.name} 选为本次改图输入，再在左侧选择动作后点开始生图`"
-                      @click="continueEditingSource(source)"
-                    >
-                      <strong>继续改这张</strong>
-                      <small>选中本图 · 用左侧动作再生成</small>
-                    </button>
-                  </div>
+                  </section>
+                  <span class="aiv-edit-lane-connector" aria-hidden="true">→</span>
+                  <section class="aiv-edit-ai-zone" aria-label="AI 改图区">
+                    <div class="aiv-edit-lane-head">
+                      <div>
+                        <strong>AI 改图区</strong>
+                        <span>{{ visibleSourceVersions(source, showSelectedVersionsOnly).length }} 个版本</span>
+                      </div>
+                      <small>左右滑动查看</small>
+                    </div>
+                    <div class="aiv-version-rail">
+                      <article
+                        v-for="version in visibleSourceVersions(source, showSelectedVersionsOnly)"
+                        :key="version.id"
+                        :class="['aiv-media-card', 'aiv-version-card', { selected: version.editSelected, loading: version.status === 'running' }]"
+                      >
+                        <button
+                          type="button"
+                          class="aiv-media-select"
+                          :aria-pressed="Boolean(version.editSelected)"
+                          :aria-label="`${version.label || 'AI 修改'}：${version.editSelected ? '取消选择' : '选择'}为本次改图输入`"
+                          @click="toggleEditInputSelection(version)"
+                        >
+                          <img
+                            v-if="versionPreviewSource(version, source) && !brokenPreviews[versionPreviewSource(version, source)]"
+                            :src="versionPreviewSource(version, source)"
+                            :alt="`${version.label || 'AI 修改'}预览`"
+                            @error="markPreviewBroken(versionPreviewSource(version, source))"
+                          />
+                          <span v-if="version.editSelected" class="aiv-selected-indicator">已选</span>
+                        </button>
+                        <div class="aiv-media-hover-tools">
+                          <div>
+                            <span>{{ version.action }}</span>
+                            <strong :title="version.label">{{ shortDisplayName(version.label) }}</strong>
+                            <small :title="version.meta">{{ shortDisplayName(version.meta, 36) }}</small>
+                          </div>
+                          <div v-if="version.status === 'running'" class="aiv-version-generation-status" role="status">
+                            <span>生成中 <strong>{{ version.progress || 0 }}%</strong></span>
+                            <i class="aiv-mini-progress" :style="{ '--progress': `${version.progress || 0}%` }" aria-hidden="true"></i>
+                          </div>
+                          <div class="aiv-version-actions">
+                            <button type="button" class="aiv-version-edit" @click="openImageEditor(version, style.styleCode, source)">大图修改</button>
+                            <button type="button" class="aiv-version-delete" @click="requestDeleteGeneratedVersion(style, source, version)">删除</button>
+                          </div>
+                        </div>
+                      </article>
+                      <button
+                        type="button"
+                        class="aiv-version-card add"
+                        :title="`将 ${source.name} 选为本次改图输入，再在左侧选择动作后点开始生图`"
+                        @click="continueEditingSource(source)"
+                      >
+                        <strong>继续改这张</strong>
+                        <small>选中本图 · 用左侧动作再生成</small>
+                      </button>
+                    </div>
+                  </section>
                 </article>
                 <div v-if="!editSourcesForStyle(style).length" class="aiv-empty-inline">
                   本款还没有选中的模拍原图，可回到找图步骤补选。
@@ -595,6 +644,20 @@
               <button type="button" class="aiv-ghost small" @click="refreshReviewBatch">刷新审核池</button>
             </div>
           </div>
+          <div class="aiv-review-selection-bar" aria-label="批量选择审核图片">
+            <div class="aiv-review-selection-copy">
+              <strong>已选 {{ selectedVisibleReviewAssets.length }} 张</strong>
+              <span>仅作用于当前筛选结果</span>
+            </div>
+            <div class="aiv-review-selection-actions">
+              <button type="button" class="aiv-ghost small" :disabled="!visibleReviewAssetCount" @click="toggleAllVisibleReviewAssetSelections">
+                {{ allVisibleReviewAssetsSelected ? '取消全选' : '全选当前筛选项' }}
+              </button>
+              <button type="button" class="aiv-ghost small" :disabled="!selectedVisibleReviewAssets.length" @click="clearReviewAssetSelection">清空</button>
+              <button type="button" class="aiv-ghost small ok" :disabled="!selectedVisibleReviewAssets.length" @click="requestSelectedReviewStatus('approved')">批量通过</button>
+              <button type="button" class="aiv-ghost small danger" :disabled="!selectedVisibleReviewAssets.length" @click="requestSelectedReviewStatus('rejected')">批量舍弃</button>
+            </div>
+          </div>
           <div v-if="reviewActionError" class="aiv-inline-error aiv-review-action-error" role="alert">{{ reviewActionError }}</div>
           <div v-if="recentReviewBulkAction" class="aiv-review-undo" role="status">
             <span>{{ recentReviewBulkAction.scopeLabel }}已{{ recentReviewBulkAction.status === 'approved' ? '通过' : '舍弃' }} {{ recentReviewBulkAction.entries.length }} 张图片。</span>
@@ -618,7 +681,7 @@
                 <article
                   v-for="asset in style.assets"
                   :key="asset.id"
-                  :class="['aiv-ai-card', asset.status]"
+                  :class="['aiv-ai-card', asset.status, { selected: isReviewAssetSelected(asset), saving: isReviewAssetSaving(asset), 'has-feedback': reviewAssetFeedback[asset.id] }]"
                 >
                   <button type="button" class="aiv-ai-preview" :title="asset.label" @click="openImagePreview(asset, style.styleCode)">
                     <img
@@ -634,16 +697,35 @@
                       <small>{{ asset.action }}</small>
                     </template>
                     <i class="aiv-ai-status-badge">{{ assetStatusLabel(asset.status) }}</i>
+                    <span class="aiv-ai-preview-zoom" aria-hidden="true">
+                      <IconZoomIn />
+                      查看大图
+                    </span>
                   </button>
+                  <span v-if="reviewAssetFeedback[asset.id]" :class="['aiv-review-card-feedback', reviewAssetFeedback[asset.id]]" role="status">
+                    {{ reviewAssetFeedbackLabel(asset) }}
+                  </span>
                   <footer>
                     <div class="aiv-ai-card-copy">
                       <strong :title="asset.label">{{ asset.label }}</strong>
                       <span :title="asset.meta">{{ asset.meta }}</span>
                     </div>
                     <div class="aiv-ai-actions">
-                      <button type="button" class="ok" @click="setReviewAssetStatus(asset, 'approved')">通过</button>
-                      <button type="button" class="danger" @click="setReviewAssetStatus(asset, 'rejected')">舍弃</button>
-                      <button type="button" @click="requestReviewAssetRetry(asset)">重跑</button>
+                      <button type="button" class="ok" :disabled="isReviewAssetSaving(asset)" @click="setReviewAssetStatus(asset, 'approved')">通过</button>
+                      <button type="button" class="danger" :disabled="isReviewAssetSaving(asset)" @click="setReviewAssetStatus(asset, 'rejected')">舍弃</button>
+                      <button type="button" :disabled="isReviewAssetSaving(asset)" @click="requestReviewAssetRetry(asset)">
+                        {{ canRegenerateRemoteReviewAsset(asset) ? '重跑' : '继续改图' }}
+                      </button>
+                      <label :class="['aiv-review-card-select', { selected: isReviewAssetSelected(asset) }]" :title="`${isReviewAssetSelected(asset) ? '取消选择' : '选择'} ${asset.label}`">
+                        <input
+                          type="checkbox"
+                          :checked="isReviewAssetSelected(asset)"
+                          :disabled="isReviewAssetSaving(asset)"
+                          @change="toggleReviewAssetSelection(asset)"
+                        />
+                        <IconCheck class="aiv-review-card-select-icon" :size="14" :stroke-width="3" aria-hidden="true" />
+                        <span class="aiv-sr-only">{{ isReviewAssetSelected(asset) ? '取消选择' : '选择' }} {{ asset.label }}</span>
+                      </label>
                     </div>
                   </footer>
                 </article>
@@ -654,7 +736,7 @@
                     <span>本地上传或继续 AI 改图</span>
                   </button>
                   <div class="aiv-add-menu" v-if="addImageMenuStyle === style.styleCode">
-                    <button type="button">上传本地图</button>
+                    <button type="button" @click="uploadLocalReviewImage(style.styleCode)">上传本地图</button>
                     <button type="button" @click="activeStep = 'ai-edit'; activeAction = 'face_swap'">AI 换脸</button>
                     <button type="button" @click="activeStep = 'ai-edit'; activeAction = 'background_swap'">AI 换背景</button>
                     <button type="button" @click="activeStep = 'ai-edit'; activeAction = 'outfit_swap'">AI 换装</button>
@@ -706,25 +788,49 @@
             <div class="aiv-video-toolbar-actions">
               <button type="button" class="aiv-primary" @click="openVideoTaskDialog()">新增视频任务</button>
               <button type="button" class="aiv-ghost" @click="activeStep = 'results'">查看结果</button>
-              <details class="aiv-batch-actions">
-                <summary>批量操作</summary>
-                <div>
-                  <span>仅作用于当前已创建的视频任务；“授权生成”会创建外部视频任务。</span>
-                  <button type="button" class="aiv-ghost small" :disabled="videoIsRunning || !videoTasks.length" @click="runAllVideoTasks('plan')">批量预检</button>
-                  <button type="button" class="aiv-ghost small" :disabled="videoIsRunning || !videoTasks.length" @click="runAllVideoTasks('live')">授权生成并下载</button>
-                  <button type="button" class="aiv-ghost small" :disabled="!videoResults.length" @click="downloadCompletedVideoResults">只下载已完成视频</button>
-                </div>
-              </details>
+              <button type="button" class="aiv-ghost small" :disabled="videoIsRunning || !selectedVisibleVideoTasks.length" @click="runSelectedVideoTasks('plan')">批量预检{{ selectedVisibleVideoTasks.length ? ` (${selectedVisibleVideoTasks.length})` : '' }}</button>
+              <button type="button" class="aiv-primary small" :disabled="videoIsRunning || !selectedVisibleVideoTasks.length" @click="runSelectedVideoTasks('live')">批量提交{{ selectedVisibleVideoTasks.length ? ` (${selectedVisibleVideoTasks.length})` : '' }}</button>
+              <button type="button" class="aiv-ghost small" :disabled="!videoResults.length" @click="downloadCompletedVideoResults">只下载已完成视频</button>
             </div>
           </header>
+          <div class="aiv-video-task-filterbar">
+            <div class="aiv-video-task-status-tabs" role="tablist" aria-label="视频任务状态筛选">
+              <button
+                v-for="tab in videoTaskStatusTabs"
+                :key="tab.id"
+                type="button"
+                role="tab"
+                :class="{ active: videoTaskStatusFilter === tab.id }"
+                :aria-selected="videoTaskStatusFilter === tab.id"
+                @click="videoTaskStatusFilter = tab.id"
+              >
+                {{ tab.label }} <strong>{{ tab.count }}</strong>
+              </button>
+            </div>
+            <label class="aiv-video-task-select-all">
+              <input
+                type="checkbox"
+                :checked="allVisibleVideoTasksSelected"
+                :indeterminate.prop="selectedVisibleVideoTasks.length > 0 && !allVisibleVideoTasksSelected"
+                :disabled="!selectableVisibleVideoTasks.length"
+                @change="toggleAllVisibleVideoTaskSelection"
+              />
+              <span>全选当前筛选</span>
+            </label>
+            <span class="aiv-video-task-selection-hint">已勾选 {{ selectedVisibleVideoTasks.length }} 条可提交任务；已生成或已下载的视频不会重复提交。</span>
+          </div>
           <div v-if="videoStageState.error" class="aiv-inline-error aiv-video-stage-feedback" role="alert">{{ videoStageState.error }}</div>
           <div v-else-if="videoStageState.message && videoStageState.status !== 'idle'" class="aiv-stage-feedback" role="status">{{ videoStageState.message }}</div>
         </section>
 
         <section class="aiv-video-task-list">
-          <article v-for="task in videoTasks" :key="task.id" class="aiv-panel aiv-video-task-card">
+          <article v-for="task in filteredVideoTasks" :key="task.id" :class="['aiv-panel', 'aiv-video-task-card', { selected: isVideoTaskSelected(task) }]">
             <div class="aiv-video-task-row">
               <div class="aiv-video-task-assets compact">
+                <label class="aiv-video-task-check" :title="videoTaskSelectionLabel(task)">
+                  <input type="checkbox" :checked="isVideoTaskSelected(task)" :disabled="!isVideoTaskSubmittable(task)" @change="toggleVideoTaskSelection(task)" />
+                  <span class="aiv-sr-only">{{ videoTaskSelectionLabel(task) }}</span>
+                </label>
                 <button
                   v-for="asset in task.assets.slice(0, 4)"
                   :key="asset.id"
@@ -746,16 +852,17 @@
               <div class="aiv-video-task-main">
                 <div class="aiv-video-task-title-line">
                   <strong :title="`${task.styleCode} · ${task.title}`">{{ task.styleCode }} · {{ task.title }}</strong>
+                  <span class="aiv-video-task-stage" :class="`is-${videoTaskStage(task).id}`" :title="videoTaskStage(task).message"><i></i>{{ videoTaskStage(task).label }}</span>
                   <span class="aiv-video-task-status">{{ task.assets.length }} 张素材 · {{ approvedVideoTaskAssetCount(task) }} 已审核 · {{ task.status }}</span>
                   <span :class="['aiv-badge', task.provider !== 'qn' ? 'orange' : '']">{{ providerLabel(task.provider) }}</span>
                   <span :class="['aiv-badge', task.template ? 'orange' : '']">
-                    {{ task.provider === 'happyhorse' ? happyHorseModeLabel(task.happyhorseMode) : (task.template ? task.template.title : '不选模板') }}
+                    {{ videoTaskResultTemplateLabel(task) }}
                   </span>
                 </div>
                 <div class="aiv-video-task-meta-line">
                   <span><strong>素材</strong>{{ task.assets.length }} 张组成一条视频</span>
                   <span
-                    v-if="task.provider === 'seedance' || task.provider === 'happyhorse'"
+                    v-if="isApiVideoProvider(task.provider)"
                     :title="videoTaskParamSummary(task)"
                   ><strong>参数</strong>{{ videoTaskParamSummary(task) }}</span>
                   <span :title="task.prompt || '生意管家页面生成可不填写 Prompt'"><strong>Prompt</strong>{{ task.prompt || '可不填写' }}</span>
@@ -763,17 +870,20 @@
                 </div>
               </div>
               <div class="aiv-video-task-actions">
-                <button type="button" class="aiv-ghost small" :disabled="videoIsRunning" @click="openVideoTaskDialog('', task, 'edit')">编辑</button>
+                <button type="button" class="aiv-ghost small" :disabled="isVideoTaskBusy(task)" @click="openVideoTaskDialog('', task, 'edit')">编辑</button>
                 <button type="button" class="aiv-ghost small" @click="openVideoTaskDialog('', task, 'copy')">复制</button>
                 <button v-if="task.provider === 'qn'" type="button" class="aiv-ghost small" @click="openTemplateLibrary(task.styleCode)">模板</button>
                 <button v-if="task.provider !== 'qn'" type="button" class="aiv-ghost small" @click="openAiCapabilitySettings(task.provider)">配置</button>
-                <button type="button" class="aiv-ghost small" :disabled="videoIsRunning" @click="runVideoTask(task, 'plan')">预检</button>
-                <button type="button" class="aiv-primary small" :disabled="videoIsRunning" @click="runVideoTask(task, 'live')">授权生成并下载</button>
+                <button type="button" class="aiv-ghost small" :disabled="isVideoTaskBusy(task) || !isVideoTaskSubmittable(task)" @click="runVideoTask(task, 'plan')">预检</button>
+                <button type="button" class="aiv-primary small" :disabled="isVideoTaskBusy(task) || (!isVideoTaskSubmittable(task) && !videoTaskHasViewableResult(task))" @click="handleVideoTaskAction(task)">{{ videoTaskActionLabel(task) }}</button>
               </div>
             </div>
           </article>
           <div v-if="!videoTasks.length" class="aiv-empty-inline">
             先点击“新增视频任务”，为单个款号选择图片、供应商和 Prompt。
+          </div>
+          <div v-else-if="!filteredVideoTasks.length" class="aiv-empty-inline">
+            当前状态下没有视频任务，请切换状态筛选查看。
           </div>
         </section>
       </section>
@@ -787,6 +897,7 @@
             </div>
             <div class="aiv-inline-actions">
               <button type="button" class="aiv-ghost small" :disabled="videoIsRunning || !hasRefreshableVideoTask" @click="refreshVideoResults">刷新状态</button>
+              <button type="button" class="aiv-ghost small" :disabled="!clearableVideoResults.length" @click="requestClearVideoHistory">清理历史</button>
               <button type="button" class="aiv-ghost small" :disabled="!videoOutputDir" @click="openOutputDir">打开输出目录</button>
             </div>
           </header>
@@ -809,19 +920,28 @@
             <div class="aiv-result-card-grid">
               <div v-if="!videoResults.length" class="aiv-result-empty">
                 <strong>还没有视频结果</strong>
-                <span>先回到“生视频”创建视频任务，完成预检后再明确授权生成。</span>
+                <span>先回到“生视频”创建视频任务，完成预检后再点击“生成视频”。</span>
                 <button type="button" class="aiv-primary small" @click="activeStep = 'templates'">去创建视频任务</button>
               </div>
               <article v-for="item in videoResults" :key="item.id" class="aiv-result-card">
                 <div class="aiv-result-preview">
-              <video
-                v-if="videoPlaybackSource(item) && !brokenPreviews[videoPlaybackSource(item)]"
-                :src="videoPlaybackSource(item)"
+                  <video
+                    :ref="element => setVideoResultElement(item, element)"
+                    v-if="videoPlaybackSource(item) && !brokenPreviews[videoPlaybackSource(item)]"
+                    :src="videoPlaybackSource(item)"
+                    :autoplay="videoResultToPlayId === item.id"
+                    :muted="videoResultToPlayId === item.id"
                     controls
                     playsinline
                     preload="metadata"
+                    @canplay="handleVideoResultCanPlay(item)"
                     @error="markPreviewBroken(videoPlaybackSource(item))"
                   ></video>
+                  <div v-else-if="videoResultIsLoading(item)" class="aiv-result-preview-loading" role="status" aria-live="polite">
+                    <div class="aiv-result-spinner" aria-hidden="true"></div>
+                    <strong>{{ item.styleCode }}</strong>
+                    <span>{{ videoResultStage(item).message }}</span>
+                  </div>
                   <div v-else class="aiv-result-preview-empty">
                     <strong>{{ item.styleCode }}</strong>
                     <span>{{ videoPlaybackLoading(item) ? '正在载入本地视频预览' : item.status === '已完成' ? '视频文件暂不可播放' : '等待视频生成结果' }}</span>
@@ -843,6 +963,7 @@
                     <button v-else-if="canRefreshVideoResult(item)" type="button" class="aiv-ghost small" @click="refreshSingleVideoResult(item)">刷新状态</button>
                     <button v-else-if="canDownloadVideoResult(item)" type="button" class="aiv-ghost small" @click="downloadVideoResult(item)">下载视频</button>
                     <button v-if="videoResultHasOutput(item)" type="button" class="aiv-primary small" @click="openVideoResult(item)">打开文件</button>
+                    <button v-if="isClearableVideoResult(item)" type="button" class="aiv-ghost small aiv-result-clear" @click="requestClearVideoResult(item)">清除</button>
                     <button
                       v-if="!videoResultHasOutput(item) && !canRefreshVideoResult(item) && !canDownloadVideoResult(item)"
                       type="button"
@@ -877,7 +998,10 @@
       >
         <header class="aiv-modal-head">
           <div class="aiv-preview-title-block">
-            <strong id="aiv-preview-title" :title="previewImage.title">{{ shortDisplayName(previewImage.title, 42) }}</strong>
+            <div class="aiv-preview-title-main">
+              <strong id="aiv-preview-title" :title="previewImage.title">{{ shortDisplayName(previewImage.title, 42) }}</strong>
+              <span class="aiv-preview-version-count">版本 {{ previewHistoryIndex + 1 }} / {{ previewHistoryItems.length }}</span>
+            </div>
             <span :title="previewImage.meta">{{ previewImage.meta }}</span>
           </div>
           <button type="button" class="aiv-ghost small" @click="closePreview">关闭</button>
@@ -886,6 +1010,10 @@
           <section class="aiv-image-editor-stage">
             <div class="aiv-big-preview">
               <div class="aiv-big-preview-frame">
+                <div class="aiv-preview-canvas-status" aria-live="polite">
+                  <strong>{{ activePreviewHistoryItem?.action || '原图' }}</strong>
+                  <span>当前编辑版本</span>
+                </div>
                 <img
                   v-if="activePreviewHistoryItem?.src && !brokenPreviews[activePreviewHistoryItem.src]"
                   class="aiv-big-preview-image"
@@ -926,25 +1054,45 @@
               </div>
             </div>
             <div class="aiv-preview-history-strip" aria-label="生成历史">
-              <strong>生成历史</strong>
-              <button
-                v-for="(item, index) in previewHistoryItems"
-                :key="item.id || item.src || index"
-                type="button"
-                :class="{ active: previewHistoryIndex === index }"
-                @click="previewHistoryIndex = index"
-              >
-                <img v-if="item.src" :src="item.src" :alt="item.label" />
-                <span>{{ item.label }}</span>
-              </button>
+              <div class="aiv-preview-history-title">
+                <strong>生成历史</strong>
+                <span>{{ previewHistoryItems.length }} 个版本</span>
+              </div>
+              <div class="aiv-preview-history-list">
+                <button
+                  v-for="(item, index) in previewHistoryItems"
+                  :key="item.id || item.src || index"
+                  type="button"
+                  :class="{ active: previewHistoryIndex === index }"
+                  :aria-label="`查看版本 ${index + 1}：${item.label}`"
+                  @click="previewHistoryIndex = index"
+                >
+                  <img v-if="item.src" :src="item.src" :alt="item.label" />
+                  <span>{{ item.label }}</span>
+                </button>
+              </div>
             </div>
           </section>
           <aside class="aiv-image-editor-tools">
-            <strong>大图修改</strong>
-            <span>Prompt 和精确标注只作用于当前图片</span>
-            <div class="aiv-image-editor-actions">
-              <button v-for="action in aiActions" :key="action.id" type="button" :class="{ active: previewEditAction === action.id }" @click="previewEditAction = action.id">
-                {{ action.title }}
+            <header class="aiv-image-editor-tools-head">
+              <div>
+                <strong>大图修改</strong>
+                <span>修改只作用于当前历史版本</span>
+              </div>
+              <span class="aiv-editor-current-action">{{ previewEditActionConfig.title }}</span>
+            </header>
+            <div class="aiv-image-editor-actions" role="tablist" aria-label="大图修改动作">
+              <button
+                v-for="action in aiActions"
+                :key="action.id"
+                type="button"
+                role="tab"
+                :aria-selected="previewEditAction === action.id"
+                :class="{ active: previewEditAction === action.id }"
+                @click="previewEditAction = action.id"
+              >
+                <component :is="aiActionIcons[action.id]" aria-hidden="true" />
+                <span>{{ action.shortTitle }}</span>
               </button>
             </div>
             <label class="aiv-field">
@@ -1004,14 +1152,20 @@
               </div>
             </section>
             <label class="aiv-field">
-              <span>Prompt 修改</span>
+              <span class="aiv-field-heading">
+                <span>当前图片修改 Prompt</span>
+                <small>{{ previewEditPrompt.length }} 字</small>
+              </span>
               <textarea v-model="previewEditPrompt" rows="6" placeholder="描述只针对当前图片的修改要求"></textarea>
             </label>
             <button v-if="previewEditAction === 'pose_swap'" type="button" class="aiv-ghost wide" @click="promptLibraryTarget = 'preview'; promptLibraryOpen = true">从 Prompt 库选择</button>
             <div v-if="previewEditError" class="aiv-inline-error">{{ previewEditError }}</div>
-            <button type="button" class="aiv-primary wide" :disabled="previewEditBusy || !configuredAiImageModels.length" @click="runPreviewImageEdit">
-              {{ previewEditBusy ? '修改图生成中...' : '生成当前修改' }}
-            </button>
+            <footer class="aiv-image-editor-tools-foot">
+              <span>输出将作为当前图片的新版本加入历史</span>
+              <button type="button" class="aiv-primary wide" :disabled="previewEditBusy || !configuredAiImageModels.length" @click="runPreviewImageEdit">
+                {{ previewEditBusy ? '修改图生成中...' : '生成当前修改' }}
+              </button>
+            </footer>
           </aside>
         </div>
       </section>
@@ -1051,6 +1205,42 @@
       </section>
     </div>
 
+    <div v-if="pendingVideoHistoryCleanup" class="aiv-modal" @click.self="closeVideoHistoryCleanup">
+      <section
+        class="aiv-modal-panel aiv-confirm-panel"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="aiv-video-cleanup-title"
+        aria-describedby="aiv-video-cleanup-description"
+        tabindex="-1"
+        data-aiv-dialog
+        @keydown.esc.prevent="closeVideoHistoryCleanup"
+        @keydown="trapDialogFocus"
+      >
+        <header class="aiv-modal-head">
+          <div>
+            <strong id="aiv-video-cleanup-title">清理视频历史</strong>
+            <span>失败任务只会清除记录；已完成视频可选择是否删除本地文件。</span>
+          </div>
+        </header>
+        <div class="aiv-confirm-copy">
+          <strong>{{ pendingVideoHistoryCleanup.items.length }} 条历史记录将被清除</strong>
+          <span id="aiv-video-cleanup-description">“仅清除记录”会保留本地 MP4；删除文件仅作用于抓虾登记的任务输出视频。</span>
+          <div v-if="videoHistoryCleanupError" class="aiv-inline-error" role="alert">{{ videoHistoryCleanupError }}</div>
+        </div>
+        <footer class="aiv-modal-foot">
+          <span>删除本地视频后无法恢复</span>
+          <div class="aiv-modal-foot-actions">
+            <button type="button" class="aiv-ghost" :disabled="videoHistoryCleanupBusy" @click="closeVideoHistoryCleanup">取消</button>
+            <button type="button" class="aiv-ghost" :disabled="videoHistoryCleanupBusy" @click="confirmVideoHistoryCleanup(false)">仅清除记录</button>
+            <button type="button" class="aiv-danger" :disabled="videoHistoryCleanupBusy || !pendingVideoHistoryCleanup.localPaths.length" @click="confirmVideoHistoryCleanup(true)">
+              {{ videoHistoryCleanupBusy ? '正在清理...' : '同时删除本地视频' }}
+            </button>
+          </div>
+        </footer>
+      </section>
+    </div>
+
     <PromptLibraryPickerModal
       :open="promptLibraryOpen"
       title="从 Prompt 库选择"
@@ -1061,7 +1251,7 @@
 
     <div v-if="localMaterialLibraryOpen" class="aiv-modal aiv-modal-stacked" @click.self="closeLocalMaterialLibrary">
       <section
-        class="aiv-modal-panel wide aiv-local-material-modal-panel"
+        class="aiv-modal-panel wide aiv-local-material-modal-panel aiv-picker-modal-panel"
         role="dialog"
         aria-modal="true"
         aria-labelledby="aiv-local-material-title"
@@ -1157,7 +1347,7 @@
           </div>
         </div>
         <footer class="aiv-modal-foot">
-          <span>{{ activeLocalReferenceLabel }}已选择 {{ selectedLocalReferenceCount }} 张</span>
+          <span class="aiv-picker-selection-summary">{{ activeLocalReferenceLabel }}已选择 {{ selectedLocalReferenceCount }} 张</span>
           <button type="button" class="aiv-primary" @click="closeLocalMaterialLibrary">完成选择</button>
         </footer>
       </section>
@@ -1165,7 +1355,7 @@
 
     <div v-if="modelLibraryOpen" class="aiv-modal" @click.self="closeModelLibrary">
       <section
-        class="aiv-modal-panel aiv-model-library-modal-panel"
+        class="aiv-modal-panel aiv-model-library-modal-panel aiv-picker-modal-panel"
         role="dialog"
         aria-modal="true"
         aria-labelledby="aiv-model-title"
@@ -1182,19 +1372,24 @@
           <button type="button" class="aiv-ghost small" @click="closeModelLibrary">关闭</button>
         </header>
         <div class="aiv-modal-body model-library">
-          <aside class="aiv-modal-filter">
-            <strong>年龄段</strong>
-            <div class="aiv-filter-chip-row">
-              <button type="button" :class="['aiv-chip', { active: !modelAgeFilter }]" @click="modelAgeFilter = ''">全部</button>
-              <button v-for="age in modelAgeOptions" :key="age" type="button" :class="['aiv-chip', { active: modelAgeFilter === age }]" @click="modelAgeFilter = age">{{ age }}</button>
+          <aside class="aiv-modal-filter aiv-model-filter-rail">
+            <div class="aiv-picker-filter-group">
+              <strong>年龄段</strong>
+              <div class="aiv-filter-chip-row">
+                <button type="button" :class="['aiv-chip', { active: !modelAgeFilter }]" @click="modelAgeFilter = ''">全部</button>
+                <button v-for="age in modelAgeOptions" :key="age" type="button" :class="['aiv-chip', { active: modelAgeFilter === age }]" @click="modelAgeFilter = age">{{ age }}</button>
+              </div>
             </div>
-            <strong>性别</strong>
-            <div class="aiv-filter-chip-row">
-              <button type="button" :class="['aiv-chip', { active: !modelGenderFilter }]" @click="modelGenderFilter = ''">全部</button>
-              <button v-for="gender in modelGenderOptions" :key="gender" type="button" :class="['aiv-chip', { active: modelGenderFilter === gender }]" @click="modelGenderFilter = gender">{{ gender }}</button>
+            <div class="aiv-picker-filter-group">
+              <strong>性别</strong>
+              <div class="aiv-filter-chip-row">
+                <button type="button" :class="['aiv-chip', { active: !modelGenderFilter }]" @click="modelGenderFilter = ''">全部</button>
+                <button v-for="gender in modelGenderOptions" :key="gender" type="button" :class="['aiv-chip', { active: modelGenderFilter === gender }]" @click="modelGenderFilter = gender">{{ gender }}</button>
+              </div>
             </div>
             <span v-if="modelLibraryState.loading" class="aiv-filter-note">加载模特库...</span>
-            <span v-if="modelLibraryState.error" class="aiv-filter-note error">{{ modelLibraryState.error }}</span>
+            <span v-if="modelLibraryState.error" class="aiv-filter-note error">{{ modelLibraryErrorMessage }}</span>
+            <button v-if="modelLibraryState.error" type="button" class="aiv-ghost small aiv-model-retry" @click="loadModelLibrary">重新加载</button>
           </aside>
           <div class="aiv-model-grid-scroll">
             <div class="aiv-model-grid">
@@ -1232,7 +1427,7 @@
           </div>
         </div>
         <footer class="aiv-modal-foot">
-          <span>{{ selectedModel ? `已选 ${selectedModel.label}` : '请选择一个模特素材' }}</span>
+          <span class="aiv-picker-selection-summary">{{ selectedModel ? `已选 ${selectedModel.label}` : '请选择一个模特素材' }}</span>
           <button type="button" class="aiv-primary" @click="closeModelLibrary">确认选择</button>
         </footer>
       </section>
@@ -1406,7 +1601,7 @@
             </div>
 
             <section
-              v-if="videoTaskDraft.provider === 'seedance' || videoTaskDraft.provider === 'happyhorse'"
+              v-if="isApiVideoProvider(videoTaskDraft.provider)"
               class="aiv-video-gen-params"
               aria-label="生成参数"
             >
@@ -1427,7 +1622,14 @@
                     <option v-for="ratio in videoTaskRatioOptions" :key="ratio" :value="ratio">{{ ratio }}</option>
                   </select>
                 </label>
-                <label class="aiv-field compact">
+                <label v-if="videoTaskShowKlingMode" class="aiv-field compact">
+                  <span>模式</span>
+                  <select v-model="videoTaskDraft.klingMode">
+                    <option value="std">std · 720P</option>
+                    <option value="pro">pro · 1080P</option>
+                  </select>
+                </label>
+                <label v-else class="aiv-field compact">
                   <span>清晰度</span>
                   <select v-model="videoTaskDraft.resolution">
                     <option v-for="item in videoTaskResolutionOptions" :key="item" :value="item">{{ item }}</option>
@@ -1451,7 +1653,46 @@
               <p class="aiv-video-gen-params-hint">{{ videoTaskParamHint }}</p>
             </section>
 
-            <label :class="['aiv-field', { 'aiv-field-invalid': !videoTaskDraftRequirement('prompt')?.complete }]">
+            <section
+              v-if="videoTaskDraft.provider === 'pixverse-motioncontrol'"
+              class="aiv-video-gen-params"
+              aria-label="PixVerse 动作模仿素材"
+            >
+              <header class="aiv-video-gen-params-head">
+                <strong>PixVerse 动作模仿素材</strong>
+                <span>本地优先 · 自动上传临时 OSS</span>
+              </header>
+              <div class="aiv-video-gen-params-grid">
+                <div class="aiv-field compact">
+                  <span>角色图</span>
+                  <strong class="aiv-local-media-summary">{{ selectedVideoTaskAssetCount === 1 ? '已选择 1 张本地角色图' : videoTaskDraft.pixverseImageUrl ? '已使用角色图 URL' : '请在右侧选择 1 张图片' }}</strong>
+                </div>
+                <div class="aiv-field compact">
+                  <span>动作视频（本地）</span>
+                  <button type="button" class="aiv-directory-picker compact" @click="pickPixVerseMotionVideo">
+                    <span class="aiv-directory-picker-path" :title="videoTaskDraft.pixverseVideoPath">
+                      {{ videoTaskDraft.pixverseVideoPath ? fileNameFromPath(videoTaskDraft.pixverseVideoPath) : '选择 MP4 / MOV / WEBM' }}
+                    </span>
+                  </button>
+                </div>
+              </div>
+              <details class="aiv-video-advanced-urls">
+                <summary>高级：使用素材 URL</summary>
+                <div class="aiv-video-gen-params-grid">
+                  <label class="aiv-field compact">
+                    <span>角色图 URL</span>
+                    <input v-model="videoTaskDraft.pixverseImageUrl" placeholder="https://.../character.png" />
+                  </label>
+                  <label class="aiv-field compact">
+                    <span>动作视频 URL</span>
+                    <input v-model="videoTaskDraft.pixverseVideoUrl" placeholder="https://.../motion.mp4" />
+                  </label>
+                </div>
+              </details>
+              <p class="aiv-video-gen-params-hint">优先使用本地角色图和动作视频；提交时会用百炼官方临时 OSS 转成模型可访问地址。</p>
+            </section>
+
+            <label v-if="!isPixVerseVideoProvider(videoTaskDraft.provider)" :class="['aiv-field', { 'aiv-field-invalid': !videoTaskDraftRequirement('prompt')?.complete }]">
               <span>Prompt</span>
               <textarea
                 v-model="videoTaskDraft.prompt"
@@ -1478,6 +1719,8 @@
               <strong>{{ providerLabel(videoTaskDraft.provider) }}</strong>
               <span>凭据状态：{{ providerStatusLabel(videoTaskDraft.provider) }}；预检通过后仍需明确授权才会生成。</span>
               <small v-if="videoTaskDraft.provider === 'seedance'">如触发隐私保护，改用服装、场景和动作文字描述生成原创人物版本。</small>
+              <small v-else-if="videoTaskDraft.provider === 'kling-v3' || videoTaskDraft.provider === 'kling-omni'">Kling 可直接选择本地图片；提交时自动上传百炼临时 OSS。</small>
+              <small v-else-if="videoTaskDraft.provider === 'pixverse-motioncontrol'">PixVerse 需要 1 张角色图和 1 条动作视频；优先本地选择，提交时自动上传临时 OSS。</small>
               <small v-else-if="videoTaskDraft.happyhorseMode === 't2v'">文生视频不需要图片，使用原创人物和场景描述。</small>
               <small v-else-if="videoTaskDraft.happyhorseMode === 'i2v'">图生视频只允许选择 1 张首帧图，画幅跟随图片。</small>
               <small v-else>参考生视频支持 1-9 张图片，可组合模拍图和细节图。</small>
@@ -1604,7 +1847,7 @@
           </section>
         </div>
         <footer class="aiv-modal-foot">
-          <span>{{ videoTaskDraft.provider === 'qn' ? '生意管家 Prompt 可空，模板可选；输出目录必填' : `${providerLabel(videoTaskDraft.provider)} 需要明确 Prompt 和输出目录` }}</span>
+          <span>{{ videoTaskDraft.provider === 'qn' ? '生意管家 Prompt 可空，模板可选；输出目录必填' : isPixVerseVideoProvider(videoTaskDraft.provider) ? 'PixVerse 需要角色图、动作视频和输出目录' : `${providerLabel(videoTaskDraft.provider)} 需要明确 Prompt 和输出目录` }}</span>
           <div class="aiv-modal-foot-actions">
             <button type="button" class="aiv-ghost" @click="closeVideoTaskDialog">取消</button>
             <button type="button" class="aiv-primary" :disabled="!canCreateVideoTask" @click="createVideoTaskFromDraft">{{ editingVideoTaskId ? '保存任务修改' : '创建视频任务' }}</button>
@@ -1638,8 +1881,10 @@
         </div>
         <footer class="aiv-modal-foot">
           <span>请确认影响范围后继续</span>
-          <button type="button" class="aiv-ghost" @click="cancelReviewBulkAction">取消</button>
-          <button type="button" class="aiv-primary" @click="confirmReviewBulkAction">确认{{ reviewBulkConfirmation.status === 'approved' ? '通过' : '舍弃' }}</button>
+          <div class="aiv-modal-foot-actions">
+            <button type="button" class="aiv-ghost" @click="cancelReviewBulkAction">取消</button>
+            <button type="button" class="aiv-primary" @click="confirmReviewBulkAction">确认{{ reviewBulkConfirmation.status === 'approved' ? '通过' : '舍弃' }}</button>
+          </div>
         </footer>
       </section>
     </div>
@@ -1648,6 +1893,7 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { IconCheck, IconChevronDown, IconFaceId, IconPhoto, IconRun, IconShirt, IconZoomIn } from '@tabler/icons-vue'
 import PromptLibraryPickerModal from '../components/PromptLibraryPickerModal.vue'
 import TldrawAnnotationLayer from '../components/TldrawAnnotationLayer.js'
 import volcengineMark from '../assets/ai-video-generation/volcengine-mark.png'
@@ -1674,6 +1920,7 @@ import {
   isSeedancePrivacyProtectionError,
   isActiveWorkflowStatus,
   latestRunForTaskData,
+  mergeBalaVideoResults,
   mergeBalaReviewWorkspaceStyles,
   mergeBalaWorkspaceVersions,
   migrateBalaBusinessManagerText,
@@ -1681,6 +1928,7 @@ import {
   normalizeBalaMaterialProgress,
   normalizeBalaReviewBatchStyles,
   normalizeBalaReviewStatus,
+  normalizeOperationType,
   normalizeStyleCodeLines,
   normalizeBalaTemplateCatalog,
   normalizeBalaVideoTaskProvider,
@@ -1698,7 +1946,7 @@ import {
   selectEditableSourcesForStyle,
   selectNewTaskRun,
   selectVisibleEditableVersions,
-  shouldCreateBalaVideoProviderRun,
+  isBalaVideoTaskSubmitEligible,
   summarizeBalaMaterialGroups,
   toBalaBridgeStringArray,
   waitForNewTaskRun,
@@ -1762,6 +2010,10 @@ const videoTaskKindFilter = ref('all')
 const reviewBulkConfirmation = ref(null)
 const recentReviewBulkAction = ref(null)
 const reviewActionError = ref('')
+const selectedReviewAssetIds = reactive(new Set())
+const reviewAssetFeedback = reactive({})
+const reviewAssetSavingIds = reactive(new Set())
+const reviewFeedbackTimers = new Map()
 const promptLibraryOpen = ref(false)
 const promptLibraryTarget = ref('workspace')
 const activeLocalReferenceKind = ref('garment')
@@ -1782,6 +2034,8 @@ const localImagePreviews = reactive({})
 const localImagePreviewLoading = new Set()
 const localVideoPreviews = reactive({})
 const localVideoPreviewLoading = new Set()
+const videoResultToPlayId = ref('')
+const videoResultElements = new Map()
 const materialBatch = ref(null)
 const materialBoardUrl = ref('')
 const reviewBatch = ref(null)
@@ -1789,6 +2043,8 @@ const reviewBoardUrl = ref('')
 const aiStageRequest = ref(null)
 const SEEDANCE_RATIOS = ['16:9', '9:16', '1:1', '3:4', '4:3', '21:9', 'adaptive']
 const HAPPYHORSE_RATIOS = ['16:9', '9:16', '1:1', '4:3', '3:4', '4:5', '5:4', '9:21', '21:9']
+const KLING_RATIOS = ['16:9', '9:16', '1:1']
+const BAILIAN_VIDEO_PROVIDERS = ['happyhorse', 'kling-v3', 'kling-omni', 'pixverse-motioncontrol']
 
 /** 简写按钮卡：与 AI 生视频工作台同风格，侧栏三列紧凑展示 */
 const videoTaskProviderOptions = [
@@ -1813,6 +2069,27 @@ const videoTaskProviderOptions = [
     mark: aliyunMark,
     markAlt: '阿里云',
   },
+  {
+    id: 'kling-v3',
+    shortLabel: 'Kling v3',
+    title: '百炼 Kling v3 · 阿里云',
+    mark: aliyunMark,
+    markAlt: '阿里云',
+  },
+  {
+    id: 'kling-omni',
+    shortLabel: 'Kling Omni',
+    title: '百炼 Kling Omni · 阿里云',
+    mark: aliyunMark,
+    markAlt: '阿里云',
+  },
+  {
+    id: 'pixverse-motioncontrol',
+    shortLabel: 'PixVerse',
+    title: '百炼 PixVerse Motion Control · 阿里云',
+    mark: aliyunMark,
+    markAlt: '阿里云',
+  },
 ]
 
 const videoTaskDraft = reactive({
@@ -1828,6 +2105,11 @@ const videoTaskDraft = reactive({
   resolution: '720p',
   ratio: '9:16',
   generateAudio: true,
+  klingMode: 'std',
+  pixverseImageUrl: '',
+  pixverseImagePath: '',
+  pixverseVideoUrl: '',
+  pixverseVideoPath: '',
   watermark: false,
 })
 const materialExpanded = reactive({
@@ -1875,10 +2157,14 @@ const aiTaskState = reactive({
 })
 const videoStageState = reactive({
   status: 'idle',
-  message: '先创建视频任务，再做预检或等待授权生成',
+  message: '先创建视频任务，再做预检或生成视频',
   error: '',
   progress: 0,
 })
+const videoTaskBusyIds = reactive(new Set())
+const pendingVideoHistoryCleanup = ref(null)
+const videoHistoryCleanupBusy = ref(false)
+const videoHistoryCleanupError = ref('')
 const modelLibraryState = reactive({
   loading: false,
   error: '',
@@ -1914,11 +2200,21 @@ const steps = computed(() => stepDefinitions.map(step => ({
 })))
 
 const aiActions = [
-  { id: 'face_swap', title: 'AI 换脸', detail: '选择模特素材库，保留服装版型' },
-  { id: 'background_swap', title: 'AI 换背景', detail: '输入背景 Prompt' },
-  { id: 'outfit_swap', title: 'AI 换装', detail: '服装图、搭配图、同款不同色参考' },
-  { id: 'pose_swap', title: 'AI 换姿势', detail: '输入姿势 Prompt' },
+  { id: 'face_swap', title: 'AI 换脸', shortTitle: '换脸', detail: '替换人物面部，保留服装版型', requirement: '选择模特' },
+  { id: 'background_swap', title: 'AI 换背景', shortTitle: '换背景', detail: '只改场景，不改变人物与服装', requirement: '填写背景 Prompt' },
+  { id: 'outfit_swap', title: 'AI 换装', shortTitle: '换装', detail: '按服装与搭配参考完成替换', requirement: '选择服装图' },
+  { id: 'pose_swap', title: 'AI 换姿势', shortTitle: '换姿势', detail: '调整人物姿势，保留人物与服装', requirement: '填写姿势 Prompt' },
 ]
+
+const activeAiAction = computed(() => aiActions.find(action => action.id === activeAction.value) || aiActions[0])
+const previewEditActionConfig = computed(() => aiActions.find(action => action.id === previewEditAction.value) || aiActions[0])
+
+const aiActionIcons = {
+  face_swap: IconFaceId,
+  background_swap: IconPhoto,
+  outfit_swap: IconShirt,
+  pose_swap: IconRun,
+}
 
 const activeActionConfig = computed(() => aiActions.find(action => action.id === activeAction.value) || aiActions[0])
 const activeActionTitle = computed(() => activeActionConfig.value.title)
@@ -1944,6 +2240,18 @@ const activeMaterialGroup = computed(() => (
 ))
 const materialSummary = computed(() => summarizeBalaMaterialGroups(materialGroups))
 const selectedMaterialCount = computed(() => materialSummary.value.selectedCount)
+const materialTaskStage = computed(() => {
+  if (materialTask.error || materialTask.status === 'failed') {
+    return { id: 'failed', label: '需要处理', detail: '找图失败，可查看提示后重试。' }
+  }
+  if (materialIsRunning.value) {
+    return { id: 'running', label: '正在找图', detail: materialTask.message || '正在读取并规整素材。' }
+  }
+  if (materialGroups.length) {
+    return { id: 'ready', label: '素材已就绪', detail: '可继续筛选素材并进入 AI 改图。' }
+  }
+  return { id: 'idle', label: '等待找图', detail: '输入款号后开始从云盘获取素材。' }
+})
 const selectedEditSourceCount = computed(() => (
   styleWorkspaces.reduce((sum, style) => sum + (style.modelPhotos || []).reduce((inner, source) => (
     inner + (source.editSelected ? 1 : 0) + visibleSourceVersions(source).filter(version => version.editSelected).length
@@ -1960,6 +2268,12 @@ const modelSamples = computed(() => filterBalaModelLibraryItems(modelLibraryStat
   age: modelAgeFilter.value,
   gender: modelGenderFilter.value,
 }))
+const modelLibraryErrorMessage = computed(() => {
+  const message = String(modelLibraryState.error || '').trim()
+  if (!message) return ''
+  if (/failed to fetch|networkerror|network request failed/i.test(message)) return '模特库暂时无法加载，请检查网络后重试。'
+  return message
+})
 const modelAgeOptions = computed(() => [...new Set([
   ...modelLibraryState.groups.map(group => group.ageLabel),
   ...modelLibraryState.items.map(item => item.ageLabel),
@@ -2040,6 +2354,8 @@ const reviewStyles = reactive([])
 const videoJobs = reactive([])
 const videoTasks = reactive([])
 const videoResults = reactive([])
+const selectedVideoTaskIds = reactive(new Set())
+const videoTaskStatusFilter = ref('all')
 
 function cloneWorkspaceValue(value, fallback = null) {
   try {
@@ -2059,12 +2375,23 @@ function workspaceStateRegistry() {
   return { version: 2, activeWorkspace: '', workspaces: {} }
 }
 
+function workspaceSnapshotStep() {
+  return activeStep.value === 'results' ? 'templates' : activeStep.value
+}
+
+function restoreWorkspaceActiveStep(snapshot = {}) {
+  const restoredStep = String(snapshot.activeStep || '') === 'results' ? 'templates' : String(snapshot.activeStep || '')
+  if (!stepDefinitions.some(step => step.id === restoredStep)) return false
+  activeStep.value = restoredStep
+  return true
+}
+
 function workspaceSnapshot() {
   return {
     version: 2,
     workspaceDir: workspaceDir.value,
     updatedAt: new Date().toISOString(),
-    activeStep: activeStep.value,
+    activeStep: workspaceSnapshotStep(),
     input: {
       styleCodes: styleCodes.value,
       cloudPath: cloudPath.value,
@@ -2116,8 +2443,7 @@ function restoreWorkspaceVideoManifest(snapshot = {}, workspace = workspaceDir.v
   if (!tasks.length && !results.length) return false
   videoTasks.splice(0, videoTasks.length, ...tasks)
   videoResults.splice(0, videoResults.length, ...results)
-  const restoredStep = String(snapshot.activeStep || '')
-  if (stepDefinitions.some(step => step.id === restoredStep)) activeStep.value = restoredStep
+  restoreWorkspaceActiveStep(snapshot)
   return true
 }
 
@@ -2223,8 +2549,7 @@ function restoreWorkspaceSnapshot(path = workspaceDir.value) {
   videoTasks.splice(0, videoTasks.length, ...tasks)
   videoResults.splice(0, videoResults.length, ...results)
   videoTaskDraft.outputDir = workspace
-  const restoredStep = String(snapshot.activeStep || '')
-  if (stepDefinitions.some(step => step.id === restoredStep)) activeStep.value = restoredStep
+  restoreWorkspaceActiveStep(snapshot)
   if (reviewStyles.length) buildVideoJobsFromReview()
   return true
 }
@@ -2279,7 +2604,13 @@ function persistedVideoTask(task = {}) {
     duration: Number(task.duration ?? gen.duration ?? 5),
     resolution: String(task.resolution || gen.resolution || ''),
     ratio: String(task.ratio ?? gen.ratio ?? ''),
+    klingMode: String(task.klingMode || gen.mode || 'std'),
+    pixverseImagePath: String(task.pixverseImagePath || gen.imagePath || ''),
+    pixverseImageUrl: String(task.pixverseImageUrl || gen.imageUrl || ''),
+    pixverseVideoPath: String(task.pixverseVideoPath || gen.videoPath || ''),
+    pixverseVideoUrl: String(task.pixverseVideoUrl || gen.videoUrl || ''),
     generateAudio: normalizeBalaVideoTaskProvider(task.provider) === 'seedance'
+      || isKlingVideoProvider(normalizeBalaVideoTaskProvider(task.provider))
       ? task.generateAudio !== false && task.generateAudio !== 0
       : Boolean(task.generateAudio),
     watermark: Boolean(task.watermark),
@@ -2334,8 +2665,38 @@ const videoResultStageSummary = computed(() => {
     { id: 'failed', label: '失败', count: counts.failed },
   ].filter(stage => stage.count)
 })
+const clearableVideoResults = computed(() => videoResults.filter(isClearableVideoResult))
 const totalVideoAssetCount = computed(() => (
   videoJobs.reduce((sum, job) => sum + (job.assets || []).length, 0)
+))
+const videoTaskStatusTabs = computed(() => {
+  const counts = { pending: 0, authorization: 0, submitted: 0, queued: 0, generating: 0, ready: 0, downloaded: 0, failed: 0 }
+  for (const task of videoTasks) counts[videoTaskStage(task).id] += 1
+  return [
+    { id: 'all', label: '全部', count: videoTasks.length },
+    { id: 'pending', label: '待生成', count: counts.pending },
+    { id: 'authorization', label: '待授权', count: counts.authorization },
+    { id: 'submitted', label: '已提交', count: counts.submitted },
+    { id: 'queued', label: '排队中', count: counts.queued },
+    { id: 'generating', label: '生成中', count: counts.generating },
+    { id: 'ready', label: '待下载', count: counts.ready },
+    { id: 'downloaded', label: '已下载', count: counts.downloaded },
+    { id: 'failed', label: '失败', count: counts.failed },
+  ]
+})
+const filteredVideoTasks = computed(() => {
+  const status = videoTaskStatusFilter.value
+  if (status === 'all') return videoTasks
+  return videoTasks.filter(task => videoTaskStage(task).id === status)
+})
+const selectableVisibleVideoTasks = computed(() => (
+  filteredVideoTasks.value.filter(task => isVideoTaskSubmittable(task))
+))
+const selectedVisibleVideoTasks = computed(() => (
+  selectableVisibleVideoTasks.value.filter(task => selectedVideoTaskIds.has(String(task.id || '')))
+))
+const allVisibleVideoTasksSelected = computed(() => (
+  selectableVisibleVideoTasks.value.length > 0 && selectedVisibleVideoTasks.value.length === selectableVisibleVideoTasks.value.length
 ))
 const activeVideoAssetPool = computed(() => (
   videoJobs.find(job => job.styleCode === videoTaskDraft.styleCode) || videoJobs[0] || { assets: [] }
@@ -2408,13 +2769,50 @@ const selectedVideoTaskAssetCount = computed(() => videoTaskDraft.assetIds.lengt
 const selectedVideoTaskDraftAssets = computed(() => videoTaskSelectableAssets.value.filter(asset => (
   asset.selectable && videoTaskDraft.assetIds.includes(asset.id)
 )))
+function isBailianVideoProvider(provider = '') {
+  return BAILIAN_VIDEO_PROVIDERS.includes(String(provider || '').trim())
+}
+function isKlingVideoProvider(provider = '') {
+  return ['kling-v3', 'kling-omni'].includes(String(provider || '').trim())
+}
+function isPixVerseVideoProvider(provider = '') {
+  return String(provider || '').trim() === 'pixverse-motioncontrol'
+}
+function isApiVideoProvider(provider = '') {
+  const key = String(provider || '').trim()
+  return key === 'seedance' || isBailianVideoProvider(key)
+}
+function providerUsesLocalImages(provider = '', mode = '') {
+  if (provider === 'qn') return true
+  if (provider === 'seedance') return true
+  if (provider === 'happyhorse') return mode !== 't2v'
+  if (isKlingVideoProvider(provider)) return true
+  if (isPixVerseVideoProvider(provider)) return true
+  return false
+}
+function videoTaskResultTemplateLabel(task = {}) {
+  const provider = String(task?.provider || '').trim()
+  if (provider === 'seedance') return 'Seedance'
+  if (provider === 'happyhorse') return happyHorseModeLabel(task?.happyhorseMode)
+  if (provider === 'kling-v3') return 'Kling v3'
+  if (provider === 'kling-omni') return 'Kling Omni'
+  if (provider === 'pixverse-motioncontrol') return 'PixVerse Motion'
+  return task?.template?.title || '不选模板'
+}
 const videoTaskDraftRequirements = computed(() => {
   const provider = videoTaskDraft.provider
   const happyHorseMode = videoTaskDraft.happyhorseMode
   const textOnly = provider === 'happyhorse' && happyHorseMode === 't2v'
+  const pixverse = isPixVerseVideoProvider(provider)
   const assets = selectedVideoTaskDraftAssets.value
+  const pixverseImageReady = !pixverse || assets.length === 1 || /^https?:\/\//i.test(String(videoTaskDraft.pixverseImageUrl || '').trim())
+  const pixverseMotionReady = !pixverse || Boolean(String(videoTaskDraft.pixverseVideoPath || '').trim()) || /^https?:\/\//i.test(String(videoTaskDraft.pixverseVideoUrl || '').trim())
   const assetRequirement = textOnly
     ? { id: 'assets', label: '素材（文生视频无需图片）', complete: true, message: '' }
+    : isKlingVideoProvider(provider)
+      ? { id: 'assets', label: '本地参考图（可选，最多 2 张）', complete: assets.length <= 2, message: 'Kling 本地参考图最多选择 2 张（首帧 / 尾帧）' }
+      : pixverse
+        ? { id: 'assets', label: '角色图（恰好 1 张）', complete: pixverseImageReady, message: 'PixVerse 需要选择 1 张本地角色图，或在高级配置里填写角色图 URL' }
     : provider === 'happyhorse' && happyHorseMode === 'i2v'
       ? { id: 'assets', label: '首帧图（恰好 1 张）', complete: assets.length === 1, message: 'HappyHorse 图生视频需要恰好选择 1 张首帧图' }
       : provider === 'happyhorse' && happyHorseMode === 'r2v'
@@ -2423,17 +2821,20 @@ const videoTaskDraftRequirements = computed(() => {
   return [
     { id: 'style', label: '款号素材库', complete: Boolean(videoTaskDraft.styleCode), message: '请先选择一个款号素材库' },
     assetRequirement,
-    { id: 'prompt', label: provider === 'qn' ? 'Prompt（可选）' : 'Prompt', complete: provider === 'qn' || Boolean(videoTaskDraft.prompt.trim()), message: `${providerLabel(provider)} 任务需要填写 Prompt` },
+    { id: 'prompt', label: provider === 'qn' || pixverse ? 'Prompt（可选）' : 'Prompt', complete: provider === 'qn' || pixverse || Boolean(videoTaskDraft.prompt.trim()), message: `${providerLabel(provider)} 任务需要填写 Prompt` },
+    { id: 'pixverse', label: '动作视频', complete: pixverseMotionReady, message: 'PixVerse 需要选择 1 条本地动作视频，或在高级配置里填写动作视频 URL' },
     { id: 'output', label: '输出目录', complete: Boolean(videoTaskDraft.outputDir.trim()), message: '请选择视频结果输出目录' },
-  ]
+  ].filter(item => item.id !== 'pixverse' || pixverse)
 })
 const videoTaskDraftCompletedCount = computed(() => videoTaskDraftRequirements.value.filter(item => item.complete).length)
 const canCreateVideoTask = computed(() => videoTaskDraftRequirements.value.every(item => item.complete))
 
 const videoTaskShowRatio = computed(() => !(
-  videoTaskDraft.provider === 'happyhorse' && videoTaskDraft.happyhorseMode === 'i2v'
+  (videoTaskDraft.provider === 'happyhorse' && videoTaskDraft.happyhorseMode === 'i2v')
+  || isPixVerseVideoProvider(videoTaskDraft.provider)
 ))
-const videoTaskShowAudio = computed(() => videoTaskDraft.provider === 'seedance')
+const videoTaskShowAudio = computed(() => videoTaskDraft.provider === 'seedance' || isKlingVideoProvider(videoTaskDraft.provider))
+const videoTaskShowKlingMode = computed(() => isKlingVideoProvider(videoTaskDraft.provider))
 const videoTaskDurationOptions = computed(() => {
   const min = videoTaskDraft.provider === 'seedance' ? 4 : 3
   const options = []
@@ -2441,13 +2842,22 @@ const videoTaskDurationOptions = computed(() => {
   return options
 })
 const videoTaskRatioOptions = computed(() => (
-  videoTaskDraft.provider === 'seedance' ? SEEDANCE_RATIOS : HAPPYHORSE_RATIOS
+  videoTaskDraft.provider === 'seedance'
+    ? SEEDANCE_RATIOS
+    : isKlingVideoProvider(videoTaskDraft.provider)
+      ? KLING_RATIOS
+      : HAPPYHORSE_RATIOS
 ))
-const videoTaskResolutionOptions = computed(() => (
-  videoTaskDraft.provider === 'seedance' ? ['480p', '720p', '1080p'] : ['720P', '1080P']
-))
+const videoTaskResolutionOptions = computed(() => {
+  if (videoTaskDraft.provider === 'seedance') return ['480p', '720p', '1080p']
+  if (isPixVerseVideoProvider(videoTaskDraft.provider)) return ['360P', '540P', '720P']
+  return ['720P', '1080P']
+})
 const videoTaskParamBadge = computed(() => {
   if (videoTaskDraft.provider === 'seedance') return 'Seedance 2.0'
+  if (videoTaskDraft.provider === 'kling-v3') return 'Kling v3'
+  if (videoTaskDraft.provider === 'kling-omni') return 'Kling Omni'
+  if (isPixVerseVideoProvider(videoTaskDraft.provider)) return 'PixVerse Motion'
   return `HH · ${happyHorseModeLabel(videoTaskDraft.happyhorseMode)}`
 })
 const happyHorseAutoModeHint = computed(() => {
@@ -2459,6 +2869,12 @@ const happyHorseAutoModeHint = computed(() => {
 const videoTaskParamHint = computed(() => {
   if (videoTaskDraft.provider === 'seedance') {
     return `Seedance 默认 720p / 5 秒 / 9:16 / 音频开 / 水印关。当前：${videoTaskDraft.resolution} · ${videoTaskDraft.duration}s · ${videoTaskDraft.ratio} · 音频${videoTaskDraft.generateAudio ? '开' : '关'} · 水印${videoTaskDraft.watermark ? '开' : '关'}`
+  }
+  if (isKlingVideoProvider(videoTaskDraft.provider)) {
+    return `Kling 默认 std / 5 秒 / 16:9 / 音频开 / 水印关。当前：${videoTaskDraft.klingMode || 'std'} · ${videoTaskDraft.duration}s · ${videoTaskDraft.ratio || '16:9'} · 音频${videoTaskDraft.generateAudio ? '开' : '关'} · 水印${videoTaskDraft.watermark ? '开' : '关'}`
+  }
+  if (isPixVerseVideoProvider(videoTaskDraft.provider)) {
+    return `PixVerse 默认 720P / 水印关；输出时长跟随动作参考视频。当前：${videoTaskDraft.resolution || '720P'} · 水印${videoTaskDraft.watermark ? '开' : '关'}`
   }
   if (videoTaskDraft.happyhorseMode === 'i2v') {
     return `图生视频默认 720P / 5 秒 / 比例随首帧 / 水印关。当前：${videoTaskDraft.resolution} · ${videoTaskDraft.duration}s · 水印${videoTaskDraft.watermark ? '开' : '关'}`
@@ -2475,6 +2891,7 @@ function applyVideoTaskProviderDefaults(provider = videoTaskDraft.provider) {
     videoTaskDraft.resolution = '720p'
     videoTaskDraft.duration = 5
     videoTaskDraft.generateAudio = true
+    videoTaskDraft.klingMode = 'std'
     videoTaskDraft.watermark = false
     return
   }
@@ -2484,6 +2901,24 @@ function applyVideoTaskProviderDefaults(provider = videoTaskDraft.provider) {
     videoTaskDraft.generateAudio = false
     videoTaskDraft.watermark = false
     syncHappyHorseModeFromAssetCount()
+    return
+  }
+  if (isKlingVideoProvider(provider)) {
+    videoTaskDraft.ratio = '16:9'
+    videoTaskDraft.resolution = '720P'
+    videoTaskDraft.duration = 5
+    videoTaskDraft.generateAudio = true
+    videoTaskDraft.klingMode = 'std'
+    videoTaskDraft.watermark = false
+    return
+  }
+  if (isPixVerseVideoProvider(provider)) {
+    videoTaskDraft.ratio = ''
+    videoTaskDraft.resolution = '720P'
+    videoTaskDraft.duration = 5
+    videoTaskDraft.generateAudio = false
+    videoTaskDraft.klingMode = 'std'
+    videoTaskDraft.watermark = false
   }
 }
 
@@ -2543,12 +2978,47 @@ function videoTaskGenerationParams(task = videoTaskDraft) {
     }
     return params
   }
+  if (isKlingVideoProvider(provider)) {
+    return {
+      duration: Number.isFinite(duration) ? Math.max(3, Math.min(15, duration)) : 5,
+      mode: String(task?.klingMode || task?.mode || 'std').trim() || 'std',
+      aspect_ratio: String(task?.ratio || task?.aspect_ratio || '16:9').trim() || '16:9',
+      audio: task?.generateAudio !== false,
+      watermark,
+    }
+  }
+  if (isPixVerseVideoProvider(provider)) {
+    return {
+      resolution: String(task?.resolution || '720P').trim().toUpperCase() || '720P',
+      imagePath: String(task?.pixverseImagePath || task?.imagePath || '').trim(),
+      imageUrl: String(task?.pixverseImageUrl || task?.imageUrl || '').trim(),
+      videoPath: String(task?.pixverseVideoPath || task?.videoPath || '').trim(),
+      videoUrl: String(task?.pixverseVideoUrl || task?.videoUrl || '').trim(),
+      watermark,
+    }
+  }
   return {}
 }
 
 function videoTaskParamSummary(task = {}) {
   const gen = videoTaskGenerationParams(task)
   if (!gen || !Object.keys(gen).length) return ''
+  if (isKlingVideoProvider(task.provider)) {
+    return [
+      gen.mode || 'std',
+      gen.duration != null ? `${gen.duration}s` : '',
+      gen.aspect_ratio || '16:9',
+      `音频${gen.audio !== false ? '开' : '关'}`,
+      `水印${gen.watermark ? '开' : '关'}`,
+    ].filter(Boolean).join(' · ')
+  }
+  if (isPixVerseVideoProvider(task.provider)) {
+    return [
+      gen.resolution || '720P',
+      `水印${gen.watermark ? '开' : '关'}`,
+      (gen.imagePath || gen.imageUrl) && (gen.videoPath || gen.videoUrl) ? '角色图 + 动作视频' : '素材待补齐',
+    ].filter(Boolean).join(' · ')
+  }
   const parts = [
     gen.resolution,
     gen.duration != null ? `${gen.duration}s` : '',
@@ -2564,8 +3034,46 @@ const hasRefreshableVideoTask = computed(() => videoTasks.some(task => String(ta
 const materialIsRunning = computed(() => isActiveWorkflowStatus(materialTask.status))
 const aiIsRunning = computed(() => isActiveWorkflowStatus(aiTaskState.status))
 const videoIsRunning = computed(() => isActiveWorkflowStatus(videoStageState.status))
+function isVideoTaskBusy(task = {}) {
+  return videoTaskBusyIds.has(String(task?.id || ''))
+}
+
+function isVideoTaskSelected(task = {}) {
+  return isVideoTaskSubmittable(task) && selectedVideoTaskIds.has(String(task?.id || ''))
+}
+
+function isVideoTaskSubmittable(task = {}) {
+  return isBalaVideoTaskSubmitEligible(task, videoResultForTask(task))
+}
+
+function videoTaskSelectionLabel(task = {}) {
+  if (!isVideoTaskSubmittable(task)) return `${task.styleCode} 视频已生成或已下载，不可重复提交`
+  return `${isVideoTaskSelected(task) ? '取消勾选' : '勾选'} ${task.styleCode} 视频任务`
+}
+
+function toggleVideoTaskSelection(task = {}) {
+  const id = String(task?.id || '').trim()
+  if (!id) return
+  if (!isVideoTaskSubmittable(task)) {
+    selectedVideoTaskIds.delete(id)
+    return
+  }
+  if (selectedVideoTaskIds.has(id)) selectedVideoTaskIds.delete(id)
+  else selectedVideoTaskIds.add(id)
+}
+
+function toggleAllVisibleVideoTaskSelection() {
+  if (allVisibleVideoTasksSelected.value) {
+    for (const task of selectableVisibleVideoTasks.value) selectedVideoTaskIds.delete(String(task.id || ''))
+    return
+  }
+  for (const task of selectableVisibleVideoTasks.value) {
+    const id = String(task.id || '').trim()
+    if (id) selectedVideoTaskIds.add(id)
+  }
+}
 const hasOpenModal = computed(() => Boolean(
-  previewImage.value || pendingVersionDeletion.value || localMaterialLibraryOpen.value || modelLibraryOpen.value || templateLibraryOpen.value || videoTaskDialogOpen.value || reviewBulkConfirmation.value || promptLibraryOpen.value,
+  previewImage.value || pendingVersionDeletion.value || pendingVideoHistoryCleanup.value || localMaterialLibraryOpen.value || modelLibraryOpen.value || templateLibraryOpen.value || videoTaskDialogOpen.value || reviewBulkConfirmation.value || promptLibraryOpen.value,
 ))
 const templateCategories = computed(() => {
   const names = [...new Set(templateSamples.map(item => item.title).filter(Boolean))]
@@ -2592,6 +3100,18 @@ const filteredReviewStyles = computed(() => {
     })
     return { ...style, assets }
   }).filter(style => style.assets.length || !status)
+})
+const selectedVisibleReviewAssets = computed(() => filteredReviewStyles.value
+  .flatMap(style => style.assets || [])
+  .filter(asset => selectedReviewAssetIds.has(reviewAssetFeedbackKey(asset))))
+const visibleReviewAssetCount = computed(() => filteredReviewStyles.value
+  .reduce((total, style) => total + (style.assets || []).length, 0))
+const allVisibleReviewAssetsSelected = computed(() => (
+  visibleReviewAssetCount.value > 0 && selectedVisibleReviewAssets.value.length === visibleReviewAssetCount.value
+))
+
+watch([reviewFilter, reviewStatusFilter], () => {
+  selectedReviewAssetIds.clear()
 })
 
 let materialPollTimer = null
@@ -2758,19 +3278,28 @@ function previewSourceFor(asset = {}) {
   return imagePreviewSource(asset, { thumbnail: false })
 }
 
-/**
- * Video-task grid thumbs: ONLY local compressed JPEG (never full imageUrl / remote full-res).
- * Full-size remote/local previews are reserved for lightbox.
- */
 function videoTaskThumbLocalPath(asset = {}) {
   return String(asset?.path || asset?.previewPath || '').trim()
 }
 
+// Material batches provide a signed, generated thumbnail. Prefer it over raw local paths,
+// which are intentionally unavailable unless their directory was explicitly authorized.
+function videoTaskThumbRemoteSource(asset = {}) {
+  return resolveRemoteImageUrl(asset.thumbnailUrl || asset.thumbnail_url)
+}
+
 function enqueueVideoTaskThumb(asset = {}) {
   const id = String(asset?.id || '').trim()
+  if (!id) return
+  if (videoTaskThumbSrcMap[id] || videoTaskThumbLoading[id]) return
+  const remoteSrc = videoTaskThumbRemoteSource(asset)
+  if (remoteSrc) {
+    videoTaskThumbSrcMap[id] = remoteSrc
+    return
+  }
   const path = videoTaskThumbLocalPath(asset)
-  if (!id || !path) return
-  if (videoTaskThumbSrcMap[id] || videoTaskThumbLoading[id] || brokenPreviews[localImageCacheKey(path, true)]) return
+  if (!path) return
+  if (brokenPreviews[localImageCacheKey(path, true)]) return
   if (videoTaskThumbQueue.some(item => item.id === id)) return
   videoTaskThumbQueue.push({ id, path })
   pumpVideoTaskThumbQueue()
@@ -3136,6 +3665,34 @@ async function pickVideoTaskOutputDirectory() {
   }
 }
 
+async function pickPixVerseMotionVideo() {
+  if (typeof window.cs?.browseFile !== 'function') {
+    videoTaskDraftError.value = '当前环境不支持系统文件选择器，请在抓虾桌面端使用'
+    return
+  }
+  try {
+    const selected = await window.cs.browseFile({
+      title: '选择 PixVerse 动作视频',
+      filters: [
+        { name: '视频文件', extensions: ['mp4', 'mov', 'm4v', 'webm'] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    })
+    const path = Array.isArray(selected) ? selected[0] : selected
+    if (String(path || '').trim()) {
+      if (!isSupportedLocalVideoPath(path)) {
+        videoTaskDraftError.value = 'PixVerse 动作视频仅支持 MP4、MOV、M4V、WEBM'
+        return
+      }
+      videoTaskDraft.pixverseVideoPath = String(path).trim()
+      videoTaskDraft.pixverseVideoUrl = ''
+      videoTaskDraftError.value = ''
+    }
+  } catch (error) {
+    videoTaskDraftError.value = error?.message || String(error)
+  }
+}
+
 function materialRunParams() {
   return {
     ...buildBalaMaterialPrepareParams({
@@ -3480,6 +4037,91 @@ function openAddImageMenu(styleCode) {
   addImageMenuStyle.value = addImageMenuStyle.value === styleCode ? '' : styleCode
 }
 
+function normalizeSelectedFilePaths(selected) {
+  if (Array.isArray(selected)) {
+    return selected.map(item => String(item || '').trim()).filter(Boolean)
+  }
+  return String(selected || '').split(',').map(item => item.trim()).filter(Boolean)
+}
+
+function isSupportedLocalImagePath(path = '') {
+  return /\.(?:png|jpe?g|webp)$/i.test(String(path || '').trim())
+}
+
+function isSupportedLocalVideoPath(path = '') {
+  return /\.(?:mp4|mov|m4v|webm)$/i.test(String(path || '').trim())
+}
+
+async function uploadLocalReviewImage(styleCode = '') {
+  const targetStyleCode = String(styleCode || '').trim()
+  if (!targetStyleCode) return
+  if (typeof window.cs?.browseFile !== 'function') {
+    reviewActionError.value = '当前环境不支持系统文件选择器，请在抓虾桌面端使用'
+    aiTaskState.status = 'failed'
+    aiTaskState.error = reviewActionError.value
+    aiTaskState.message = reviewActionError.value
+    return
+  }
+  try {
+    const selected = await window.cs.browseFile({
+      title: '上传本地图到审图池',
+      images: true,
+      multi: true,
+    })
+    const pickedPaths = normalizeSelectedFilePaths(selected)
+    const paths = pickedPaths.filter(isSupportedLocalImagePath)
+    if (!paths.length) {
+      if (pickedPaths.length) {
+        reviewActionError.value = '请选择 JPG、PNG 或 WEBP 图片'
+        aiTaskState.status = 'failed'
+        aiTaskState.error = reviewActionError.value
+        aiTaskState.message = reviewActionError.value
+      }
+      return
+    }
+    let style = reviewStyles.find(item => item.styleCode === targetStyleCode)
+    if (!style) {
+      style = { styleCode: targetStyleCode, assets: [], sourceAssets: [] }
+      reviewStyles.push(style)
+    }
+    style.assets = Array.isArray(style.assets) ? style.assets : []
+    const now = Date.now()
+    paths.forEach((path, index) => {
+      const name = fileNameFromPath(path) || `本地图 ${index + 1}`
+      style.assets.push({
+        id: `local-review-${targetStyleCode}-${now}-${index}`,
+        label: name,
+        action: '本地上传',
+        operationType: 'local_upload',
+        status: 'pending',
+        meta: '本地上传 · 待审核',
+        path,
+        previewPath: path,
+        sourcePath: path,
+        sourceAssetId: '',
+        imageUrl: '',
+        jobUid: '',
+        runUid: '',
+        reviewBoardUrl: '',
+        kind: 'ai',
+      })
+    })
+    addImageMenuStyle.value = ''
+    reviewActionError.value = ''
+    aiTaskState.status = 'done'
+    aiTaskState.error = ''
+    const ignoredCount = pickedPaths.length - paths.length
+    aiTaskState.message = `已上传 ${paths.length} 张本地图到 ${targetStyleCode} 审图池${ignoredCount ? `，已忽略 ${ignoredCount} 个非图片文件` : ''}`
+    persistAiImageWorkspaceState()
+    buildVideoJobsFromReview()
+  } catch (error) {
+    reviewActionError.value = error?.message || String(error)
+    aiTaskState.status = 'failed'
+    aiTaskState.error = reviewActionError.value
+    aiTaskState.message = reviewActionError.value
+  }
+}
+
 function isMaterialExpanded(styleCode) {
   return materialExpanded[styleCode] !== false
 }
@@ -3633,7 +4275,7 @@ function selectedMaterialAssetIds(options = {}) {
   return styleWorkspaces.flatMap(style => [
     ...(style.modelPhotos || []),
     ...(options.modelOnly ? [] : (style.detailPhotos || [])),
-  ]).filter(asset => asset.selected && asset.id).map(asset => asset.id)
+  ]).filter(asset => asset.selected && asset.id && !asset.localReviewOnly).map(asset => asset.id)
 }
 
 function selectedSourceAssetsForAi() {
@@ -3643,6 +4285,206 @@ function selectedSourceAssetsForAi() {
       .filter(version => version.editSelected)
       .map(version => ({ style, asset, version })),
   ]))
+}
+
+function compactText(value = '') {
+  return String(value || '').trim()
+}
+
+function reviewAssetLocalPath(asset = {}) {
+  return compactText(asset?.path || asset?.previewPath || asset?.sourcePath)
+}
+
+function reviewAssetPathCandidates(asset = {}) {
+  return [
+    asset?.path,
+    asset?.previewPath,
+    asset?.sourcePath,
+  ].map(compactText).filter(Boolean)
+}
+
+function reviewAssetRemoteId(asset = {}) {
+  return compactText(asset?.remoteAssetId || asset?.remote_asset_id)
+}
+
+function canRegenerateRemoteReviewAsset(asset = {}) {
+  return Boolean(reviewAssetRemoteId(asset) && parseBalaReviewBoardUrl(asset?.reviewBoardUrl))
+}
+
+function reviewAssetIdentityMatches(left = {}, right = {}) {
+  if (!left || !right) return false
+  if (left === right) return true
+  const leftRemoteId = reviewAssetRemoteId(left)
+  const rightRemoteId = reviewAssetRemoteId(right)
+  if (leftRemoteId && rightRemoteId && leftRemoteId === rightRemoteId) return true
+  const leftId = compactText(left.id)
+  const rightId = compactText(right.id)
+  if (leftId && rightId && leftId === rightId) return true
+  const rightPaths = new Set(reviewAssetPathCandidates(right))
+  return reviewAssetPathCandidates(left).some(path => rightPaths.has(path))
+}
+
+function reviewStyleCodeForAsset(asset = {}) {
+  const direct = compactText(asset?.styleCode || asset?.style_code || asset?.itemCode || asset?.item_code)
+  if (direct) return direct
+  const owner = reviewStyles.find(style => (style.assets || []).some(candidate => reviewAssetIdentityMatches(candidate, asset)))
+  return compactText(owner?.styleCode)
+}
+
+function workspaceStylesForReviewAsset(asset = {}) {
+  const styleCode = reviewStyleCodeForAsset(asset)
+  const exact = styleCode ? styleWorkspaces.filter(style => style.styleCode === styleCode) : []
+  const others = styleWorkspaces.filter(style => !styleCode || style.styleCode !== styleCode)
+  return [...exact, ...others]
+}
+
+function findAiEditInputForReviewAsset(asset = {}) {
+  const paths = new Set(reviewAssetPathCandidates(asset))
+  const remoteId = reviewAssetRemoteId(asset)
+  const sourceAssetId = compactText(asset?.sourceAssetId || asset?.source_asset_id)
+  const jobUid = compactText(asset?.jobUid || asset?.job_uid)
+  const runUid = compactText(asset?.runUid || asset?.run_uid)
+  for (const style of workspaceStylesForReviewAsset(asset)) {
+    for (const source of style.modelPhotos || []) {
+      const sourcePath = compactText(source.path)
+      const sourceId = compactText(source.id)
+      if (
+        asset.kind === 'origin'
+        && (
+          (sourceAssetId && sourceId === sourceAssetId)
+          || (sourcePath && paths.has(sourcePath))
+        )
+      ) {
+        return { style, source, version: null }
+      }
+      const version = (source.versions || []).find(candidate => (
+        (jobUid && compactText(candidate.jobUid || candidate.job_uid) === jobUid)
+        || (runUid && compactText(candidate.runUid || candidate.run_uid) === runUid)
+        || (remoteId && compactText(candidate.remoteAssetId || candidate.remote_asset_id) === remoteId)
+        || paths.has(compactText(candidate.previewPath || candidate.path))
+      ))
+      if (version) return { style, source, version }
+      if (sourcePath && paths.has(sourcePath)) return { style, source, version: null }
+    }
+  }
+  return null
+}
+
+function findParentAiEditSourceForReviewAsset(asset = {}) {
+  const sourceAssetId = compactText(asset?.sourceAssetId || asset?.source_asset_id)
+  const sourcePath = compactText(asset?.sourcePath || asset?.source_path)
+  for (const style of workspaceStylesForReviewAsset(asset)) {
+    for (const source of style.modelPhotos || []) {
+      const sourceId = compactText(source.id)
+      const path = compactText(source.path)
+      if ((sourceAssetId && sourceId === sourceAssetId) || (sourcePath && path === sourcePath)) {
+        return { style, source }
+      }
+    }
+  }
+  return null
+}
+
+function ensureAiEditStyleForReviewAsset(asset = {}) {
+  const styleCode = reviewStyleCodeForAsset(asset)
+  let style = styleWorkspaces.find(item => item.styleCode === styleCode)
+  if (!style && styleCode) {
+    style = { styleCode, modelPhotos: [], detailPhotos: [], skippedRows: [] }
+    styleWorkspaces.push(style)
+  }
+  return style || styleWorkspaces[0] || null
+}
+
+function createAiEditVersionFromReviewAsset(asset = {}) {
+  const path = reviewAssetLocalPath(asset)
+  if (!path || asset?.kind === 'origin') return null
+  const parent = findParentAiEditSourceForReviewAsset(asset)
+  if (!parent?.source) return null
+  parent.source.versions = Array.isArray(parent.source.versions) ? parent.source.versions : []
+  const operationType = normalizeOperationType(compactText(asset.operationType || asset.operation_type || asset.action).replace(/\s+/g, ''))
+  const version = {
+    id: compactText(asset.id || path),
+    remoteAssetId: reviewAssetRemoteId(asset),
+    action: compactText(asset.action || activeActionTitle.value),
+    operationType,
+    label: compactText(asset.label || fileNameFromPath(path) || 'AI 结果'),
+    meta: compactText(asset.meta || ''),
+    selected: normalizeBalaReviewStatus(asset.status) === 'approved',
+    status: normalizeBalaReviewStatus(asset.status),
+    progress: 100,
+    sourceAssetId: compactText(parent.source.id),
+    sourcePath: compactText(parent.source.path),
+    previewPath: path,
+    imageUrl: '',
+    jobUid: compactText(asset.jobUid || asset.job_uid),
+    runUid: compactText(asset.runUid || asset.run_uid),
+    reviewBoardUrl: compactText(asset.reviewBoardUrl),
+    editSelected: true,
+  }
+  parent.source.versions.push(version)
+  return { ...parent, version }
+}
+
+function createAiEditSourceFromReviewAsset(asset = {}) {
+  const path = reviewAssetLocalPath(asset)
+  if (!path) return null
+  const style = ensureAiEditStyleForReviewAsset(asset)
+  if (!style) return null
+  style.modelPhotos = Array.isArray(style.modelPhotos) ? style.modelPhotos : []
+  const id = compactText(asset.kind === 'origin' ? (asset.sourceAssetId || asset.id || path) : (asset.id || path)) || `review-local-${Date.now()}`
+  const source = {
+    id,
+    role: '审图图片',
+    sourceType: 'model',
+    name: compactText(asset.label || asset.name || fileNameFromPath(path) || '本地审图图片'),
+    filename: fileNameFromPath(path),
+    path,
+    imageUrl: '',
+    thumbnailUrl: '',
+    selected: true,
+    editSelected: true,
+    localReviewOnly: true,
+    downloadResult: '本地审图图片',
+    action: compactText(asset.action || '继续改图'),
+    note: compactText(asset.meta || ''),
+    reviewStatus: normalizeBalaReviewStatus(asset.status),
+    remoteAssetId: reviewAssetRemoteId(asset),
+    reviewBoardUrl: compactText(asset.reviewBoardUrl),
+    versions: [],
+  }
+  style.modelPhotos.push(source)
+  return { style, source, version: null }
+}
+
+function activateAiEditInputForReviewAsset(match, asset = {}) {
+  if (!match?.source) return false
+  if (match.version) match.version.editSelected = true
+  else match.source.editSelected = true
+  const rawOperation = compactText(asset?.operationType || asset?.operation_type || asset?.action)
+  if (rawOperation && asset?.kind !== 'origin') activeAction.value = normalizeOperationType(rawOperation.replace(/\s+/g, ''))
+  activeStep.value = 'ai-edit'
+  reviewActionError.value = ''
+  addImageMenuStyle.value = ''
+  updateAiTaskState({
+    status: 'idle',
+    error: '',
+    message: '已选中这张图，请在左侧选择动作后点击开始生图',
+  })
+  persistAiImageWorkspaceState()
+  return true
+}
+
+function queueLocalReviewAssetForAiEdit(asset = {}) {
+  const match = findAiEditInputForReviewAsset(asset) || createAiEditVersionFromReviewAsset(asset) || createAiEditSourceFromReviewAsset(asset)
+  if (match) return activateAiEditInputForReviewAsset(match, asset)
+  const message = '这张图片没有可用的本地文件，无法继续改图。请先上传本地图，或回到找图步骤补选素材。'
+  reviewActionError.value = message
+  updateAiTaskState({
+    status: 'failed',
+    error: message,
+    message,
+  })
+  return false
 }
 
 function buildReviewWorkspaceStyles() {
@@ -4327,8 +5169,84 @@ function applyLocalReviewDecision(asset, status) {
   syncWorkspaceReviewDecision(asset, normalized)
 }
 
+function reviewAssetFeedbackKey(asset = {}) {
+  return String(asset?.id || asset?.remoteAssetId || '').trim()
+}
+
+function isReviewAssetSelected(asset = {}) {
+  const key = reviewAssetFeedbackKey(asset)
+  return Boolean(key && selectedReviewAssetIds.has(key))
+}
+
+function toggleReviewAssetSelection(asset = {}) {
+  const key = reviewAssetFeedbackKey(asset)
+  if (!key || isReviewAssetSaving(asset)) return
+  if (selectedReviewAssetIds.has(key)) selectedReviewAssetIds.delete(key)
+  else selectedReviewAssetIds.add(key)
+}
+
+function clearReviewAssetSelection(assets = []) {
+  if (!assets.length) {
+    selectedReviewAssetIds.clear()
+    return
+  }
+  for (const asset of assets) {
+    const key = reviewAssetFeedbackKey(asset)
+    if (key) selectedReviewAssetIds.delete(key)
+  }
+}
+
+function toggleAllVisibleReviewAssetSelections() {
+  const assets = filteredReviewStyles.value.flatMap(style => style.assets || [])
+  if (!assets.length) return
+  if (allVisibleReviewAssetsSelected.value) {
+    clearReviewAssetSelection(assets)
+    return
+  }
+  for (const asset of assets) {
+    const key = reviewAssetFeedbackKey(asset)
+    if (key && !isReviewAssetSaving(asset)) selectedReviewAssetIds.add(key)
+  }
+}
+
+function isReviewAssetSaving(asset = {}) {
+  const key = reviewAssetFeedbackKey(asset)
+  return Boolean(key && reviewAssetSavingIds.has(key))
+}
+
+function reviewAssetFeedbackLabel(asset = {}) {
+  const status = reviewAssetFeedback[reviewAssetFeedbackKey(asset)]
+  if (status === 'approved') return '已通过'
+  if (status === 'rejected') return '已舍弃'
+  if (status === 'retry') return '已加入重跑队列'
+  return ''
+}
+
+function flashReviewAssetFeedback(asset = {}, status = '') {
+  const key = reviewAssetFeedbackKey(asset)
+  if (!key || !status) return
+  const previousTimer = reviewFeedbackTimers.get(key)
+  if (previousTimer) clearTimeout(previousTimer)
+  reviewAssetFeedback[key] = status
+  reviewFeedbackTimers.set(key, setTimeout(() => {
+    delete reviewAssetFeedback[key]
+    reviewFeedbackTimers.delete(key)
+  }, 900))
+}
+
 async function setReviewAssetStatus(asset, status) {
-  await saveReviewAssetDecisions([{ asset, status }])
+  const key = reviewAssetFeedbackKey(asset)
+  if (!key || reviewAssetSavingIds.has(key)) return
+  reviewAssetSavingIds.add(key)
+  try {
+    const saved = await saveReviewAssetDecisions([{ asset, status }])
+    if (saved) {
+      clearReviewAssetSelection([asset])
+      flashReviewAssetFeedback(asset, status)
+    }
+  } finally {
+    reviewAssetSavingIds.delete(key)
+  }
 }
 
 function requestStyleReviewStatus(style, status) {
@@ -4339,6 +5257,15 @@ function requestStyleReviewStatus(style, status) {
 function requestPendingReviewStatus(status) {
   const assets = reviewStyles.flatMap(style => style.assets || []).filter(asset => asset.status === 'pending')
   requestReviewBulkAction(assets, status, '当前筛选范围内的待审图片')
+}
+
+function requestSelectedReviewStatus(status) {
+  const assets = selectedVisibleReviewAssets.value
+  if (!assets.length) {
+    reviewActionError.value = '请先选择需要处理的图片'
+    return
+  }
+  requestReviewBulkAction(assets, status, '已选图片')
 }
 
 function requestReviewBulkAction(assets = [], status = 'pending', scopeLabel = '批量审核') {
@@ -4371,6 +5298,7 @@ async function confirmReviewBulkAction() {
     status: confirmation.status,
     entries: confirmation.entries.map(entry => ({ ...entry })),
   }
+  clearReviewAssetSelection(confirmation.entries.map(entry => entry.asset))
   reviewBulkConfirmation.value = null
 }
 
@@ -4456,15 +5384,28 @@ async function refreshReviewBatch() {
 }
 
 async function requestReviewAssetRetry(asset) {
+  if (!asset) return
   const retryPrompt = String(asset.prompt || '').trim()
+  if (!canRegenerateRemoteReviewAsset(asset)) {
+    queueLocalReviewAssetForAiEdit(asset)
+    return
+  }
+  const key = reviewAssetFeedbackKey(asset)
+  if (!key || reviewAssetSavingIds.has(key)) return
+  reviewAssetSavingIds.add(key)
+  const previousStatus = asset.status
+  const previousMeta = asset.meta
+  clearReviewAssetSelection([asset])
   asset.status = 'retry'
   asset.meta = `${asset.meta || asset.action} · 已请求重跑`
+  flashReviewAssetFeedback(asset, 'retry')
   try {
-    const boardUrl = asset.reviewBoardUrl || reviewBoardUrl.value
+    const boardUrl = asset.reviewBoardUrl
     const ref = parseBalaReviewBoardUrl(boardUrl)
     if (!ref) return
+    const remoteAssetId = reviewAssetRemoteId(asset)
     const result = await window.cs.regenerateBalaReviewAsset(ref.batchId, ref.token, {
-      asset_id: asset.remoteAssetId || asset.id,
+      asset_id: remoteAssetId,
       prompt: retryPrompt,
       submit_async: true,
     })
@@ -4473,9 +5414,22 @@ async function requestReviewAssetRetry(asset) {
     const styles = normalizeBalaReviewBatchStyles(batch, { reviewBoardUrl: boardUrl })
     applyReviewBatchStyles(styles)
   } catch (error) {
+    const detail = error?.message || String(error)
+    if (/Bala review asset not found/i.test(detail)) {
+      asset.status = previousStatus
+      asset.meta = previousMeta
+      if (queueLocalReviewAssetForAiEdit(asset)) return
+      const message = '这张图不在当前审核批次里，请先上传本地图，或回到 AI 改图重新生成。'
+      aiTaskState.status = 'failed'
+      aiTaskState.error = message
+      aiTaskState.message = message
+      return
+    }
     aiTaskState.status = 'failed'
-    aiTaskState.error = error?.message || String(error)
+    aiTaskState.error = detail
     aiTaskState.message = aiTaskState.error
+  } finally {
+    reviewAssetSavingIds.delete(key)
   }
 }
 
@@ -4530,6 +5484,70 @@ function videoTaskForResult(item = {}) {
   return videoTasks.find(task => task.id === taskRefId || String(item.id || '').startsWith(`${task.id}-`)) || null
 }
 
+function videoResultForTask(task = {}) {
+  const taskId = String(task?.id || '').trim()
+  if (!taskId) return null
+  return videoResults.find(item => {
+    const itemId = String(item?.id || '')
+    return String(item?.taskRefId || '') === taskId || itemId === taskId || itemId.startsWith(`${taskId}-`)
+  }) || null
+}
+
+function videoTaskHasViewableResult(task = {}) {
+  const result = videoResultForTask(task)
+  return Boolean(
+    result
+      && videoResultHasOutput(result)
+      && ['downloaded', 'ready'].includes(videoResultStage(result).id),
+  )
+}
+
+function videoTaskActionLabel(task = {}) {
+  return videoTaskHasViewableResult(task) ? '查看视频' : '生成视频'
+}
+
+function setVideoResultElement(item = {}, element = null) {
+  const id = String(item?.id || '').trim()
+  if (!id) return
+  if (element) videoResultElements.set(id, element)
+  else videoResultElements.delete(id)
+}
+
+async function playVideoResult(item = {}) {
+  const id = String(item?.id || '').trim()
+  if (!id) return
+  activeStep.value = 'results'
+  videoResultToPlayId.value = id
+  await nextTick()
+  const element = videoResultElements.get(id)
+  if (!element) return
+  try {
+    await element.play()
+  } catch {
+    // The native controls remain available when autoplay is blocked by the runtime.
+  }
+}
+
+async function handleVideoResultCanPlay(item = {}) {
+  if (videoResultToPlayId.value !== String(item?.id || '').trim()) return
+  const element = videoResultElements.get(videoResultToPlayId.value)
+  if (!element) return
+  try {
+    await element.play()
+  } catch {
+    // The native controls remain available when autoplay is blocked by the runtime.
+  }
+}
+
+async function handleVideoTaskAction(task = {}) {
+  const result = videoResultForTask(task)
+  if (result && videoTaskHasViewableResult(task)) {
+    await playVideoResult(result)
+    return
+  }
+  await runVideoTask(task, 'live')
+}
+
 function videoTaskDraftRequirement(id = '') {
   return videoTaskDraftRequirements.value.find(item => item.id === id) || null
 }
@@ -4561,7 +5579,19 @@ function videoResultStage(item = {}) {
   if (/已提交/.test(status) || item.providerTaskId || item.taskId) {
     return { id: 'submitted', label: '已提交', message: '任务已提交，供应商尚未返回排队或生成状态；可刷新状态。' }
   }
-  return { id: 'pending', label: '待生成', message: '尚未创建外部视频任务，请返回生视频完成预检并明确授权生成。' }
+  return { id: 'pending', label: '待生成', message: '尚未创建外部视频任务，请返回生视频完成预检并点击“生成视频”。' }
+}
+
+function videoTaskStage(task = {}) {
+  const result = videoResultForTask(task)
+  if (result) return videoResultStage(result)
+  return videoResultStage({
+    status: task.status,
+    providerStatus: task.providerStatus,
+    providerTaskId: task.providerTaskId,
+    taskId: task.runId,
+    error: task.error,
+  })
 }
 
 function videoResultHasLiveProgress(item = {}) {
@@ -4571,6 +5601,10 @@ function videoResultHasLiveProgress(item = {}) {
     && Number.isFinite(progress)
     && progress >= 0
     && progress <= 100
+}
+
+function videoResultIsLoading(item = {}) {
+  return ['submitted', 'queued', 'generating'].includes(videoResultStage(item).id)
 }
 
 function extractLiveVideoProgress(payload = {}) {
@@ -4608,7 +5642,7 @@ async function refreshProviderVideoResult(item, { download = false } = {}) {
   const task = videoTaskForResult(item)
   const provider = String(task?.provider || item?.providerKey || '').trim()
   const providerTaskId = String(task?.providerTaskId || item?.providerTaskId || item?.taskId || '').trim()
-  if (!['seedance', 'happyhorse'].includes(provider) || !providerTaskId) {
+  if (!isApiVideoProvider(provider) || !providerTaskId) {
     throw new Error('缺少可刷新的 provider task ID')
   }
   const existingLocalPath = /\.mp4$/i.test(String(item?.path || '').trim()) ? String(item.path).trim() : ''
@@ -4626,6 +5660,7 @@ async function refreshProviderVideoResult(item, { download = false } = {}) {
   const localPath = String(result.local_video_path || existingLocalPath || '').trim()
   if (task) {
     task.providerTaskId = String(result.task_id || providerTaskId)
+    task.providerStatus = String(result.status || '')
     task.status = providerTaskDisplayStatus(provider, result.status, localPath)
   }
   const displayStatus = providerTaskDisplayStatus(provider, result.status, localPath)
@@ -4635,7 +5670,7 @@ async function refreshProviderVideoResult(item, { download = false } = {}) {
     id: item?.id || task?.id || `video-result-${providerTaskId}`,
     taskRefId: item?.taskRefId || task?.id || '',
     styleCode: item?.styleCode || task?.styleCode || '',
-    template: item?.template || (provider === 'seedance' ? 'Seedance' : happyHorseModeLabel(task?.happyhorseMode)),
+    template: item?.template || videoTaskResultTemplateLabel(task),
     provider: providerLabel(provider),
     providerKey: provider,
     providerTaskId: String(result.task_id || providerTaskId),
@@ -4686,18 +5721,47 @@ async function refreshQnVideoTask(task) {
   }])
 }
 
-async function refreshVideoResults() {
-  activeStep.value = 'results'
+function resetVideoResultPoll() {
+  if (videoPollTimer) clearTimeout(videoPollTimer)
+  videoPollTimer = null
+}
+
+function videoTaskNeedsResultPoll(task = {}) {
+  if (!String(task?.providerTaskId || task?.runId || '').trim()) return false
+  if (task.provider === 'qn') return !['已完成', '失败'].includes(String(task.status || '').trim())
+  const providerStatus = String(task?.providerStatus || '').trim().toLowerCase()
+  return !['succeeded', 'failed', 'error', 'canceled', 'cancelled', 'unknown'].includes(providerStatus)
+}
+
+function scheduleVideoResultPoll() {
+  resetVideoResultPoll()
+  if (!videoTasks.some(videoTaskNeedsResultPoll)) return
+  videoPollTimer = setTimeout(async () => {
+    videoPollTimer = null
+    try {
+      await refreshVideoResults({ silent: true })
+    } finally {
+      scheduleVideoResultPoll()
+    }
+  }, 5000)
+}
+
+async function refreshVideoResults({ silent = false } = {}) {
+  if (!silent) activeStep.value = 'results'
   const refreshable = videoTasks.filter(task => String(task.providerTaskId || task.runId || '').trim())
   if (!refreshable.length) {
-    videoStageState.status = 'failed'
-    videoStageState.error = '当前没有可刷新的视频任务 ID'
-    videoStageState.message = videoStageState.error
+    if (!silent) {
+      videoStageState.status = 'failed'
+      videoStageState.error = '当前没有可刷新的视频任务 ID'
+      videoStageState.message = videoStageState.error
+    }
     return
   }
-  videoStageState.status = 'running'
-  videoStageState.error = ''
-  videoStageState.message = `正在刷新 ${refreshable.length} 条视频任务...`
+  if (!silent) {
+    videoStageState.status = 'running'
+    videoStageState.error = ''
+    videoStageState.message = `正在刷新 ${refreshable.length} 条视频任务...`
+  }
   const errors = []
   for (const task of refreshable) {
     try {
@@ -4716,16 +5780,18 @@ async function refreshVideoResults() {
       errors.push(`${task.styleCode}: ${error?.message || String(error)}`)
     }
   }
-  videoStageState.status = errors.length ? 'partial' : 'done'
-  videoStageState.error = errors.join('；')
-  videoStageState.message = errors.length
-    ? `状态刷新完成，${errors.length} 条失败：${errors.join('；')}`
-    : `已刷新 ${refreshable.length} 条视频任务。`
+  if (!silent) {
+    videoStageState.status = errors.length ? 'partial' : 'done'
+    videoStageState.error = errors.join('；')
+    videoStageState.message = errors.length
+      ? `状态刷新完成，${errors.length} 条失败：${errors.join('；')}`
+      : `已刷新 ${refreshable.length} 条视频任务。`
+  }
 }
 
 async function downloadCompletedVideoResults() {
   activeStep.value = 'results'
-  const providerResults = videoResults.filter(item => ['seedance', 'happyhorse'].includes(String(item.providerKey || videoTaskForResult(item)?.provider || '')))
+  const providerResults = videoResults.filter(item => isApiVideoProvider(String(item.providerKey || videoTaskForResult(item)?.provider || '')))
   let downloaded = 0
   const errors = []
   for (const item of providerResults) {
@@ -4761,6 +5827,12 @@ function videoTaskImagePaths(task) {
     .filter(Boolean)
 }
 
+function videoTaskVideoPaths(task) {
+  return [task?.pixverseVideoPath, ...(task?.videoPaths || [])]
+    .map(item => String(item || '').trim())
+    .filter(Boolean)
+}
+
 function buildQnVideoTaskParams(task, mode = 'plan') {
   return {
     execute_mode: mode,
@@ -4782,11 +5854,7 @@ function buildQnVideoTaskParams(task, mode = 'plan') {
 }
 
 function upsertVideoResults(results = []) {
-  for (const item of results) {
-    const index = videoResults.findIndex(existing => existing.id === item.id)
-    if (index >= 0) videoResults.splice(index, 1, item)
-    else videoResults.unshift(item)
-  }
+  videoResults.splice(0, videoResults.length, ...mergeBalaVideoResults(videoResults, results))
 }
 
 async function readVideoRowsFromOutputFiles(files = []) {
@@ -4897,23 +5965,32 @@ async function waitForQnVideoTask(task, runId = '', mode = 'plan') {
 
 async function preflightVideoProviderTask(task) {
   const gen = videoTaskGenerationParams(task)
+  const provider = String(task?.provider || '').trim()
+  const usesLocalImages = providerUsesLocalImages(provider, task?.happyhorseMode)
+  const imagePaths = isPixVerseVideoProvider(provider) && (gen.imageUrl || task.pixverseImageUrl)
+    ? []
+    : (usesLocalImages ? videoTaskImagePaths(task) : [])
   const payload = {
-    provider: task.provider,
+    provider,
     style_code: task.styleCode,
     mode: task.happyhorseMode || 'i2v',
     prompt: String(task.prompt || '').trim(),
-    image_paths: task.provider === 'happyhorse' && task.happyhorseMode === 't2v'
-      ? []
-      : videoTaskImagePaths(task),
+    image_paths: imagePaths,
+    video_paths: videoTaskVideoPaths(task),
     output_dir: task.outputDir || videoOutputDir.value,
-    resolution: gen.resolution || (task.provider === 'seedance' ? '720p' : '720P'),
+    resolution: gen.resolution || (provider === 'seedance' ? '720p' : '720P'),
     duration: gen.duration || 5,
-    generate_audio: gen.generateAudio !== false,
+    generate_audio: isKlingVideoProvider(provider) ? gen.audio !== false : gen.generateAudio !== false,
+    kling_mode: gen.mode || task.klingMode || 'std',
+    pixverse_image_path: gen.imagePath || task.pixverseImagePath || '',
+    pixverse_image_url: gen.imageUrl || task.pixverseImageUrl || '',
+    pixverse_video_path: gen.videoPath || task.pixverseVideoPath || '',
+    pixverse_video_url: gen.videoUrl || task.pixverseVideoUrl || '',
     watermark: Boolean(gen.watermark),
   }
-  // HappyHorse 图生不允许 ratio
-  if (!(task.provider === 'happyhorse' && task.happyhorseMode === 'i2v')) {
-    payload.ratio = gen.ratio || '9:16'
+  // HappyHorse 图生不允许 ratio；PixVerse 不接受 ratio/duration 类 Kling 参数。
+  if (!(provider === 'happyhorse' && task.happyhorseMode === 'i2v') && !isPixVerseVideoProvider(provider)) {
+    payload.ratio = gen.aspect_ratio || gen.ratio || '9:16'
   }
   const result = await window.cs.preflightBalaVideoProvider(payload)
   if (!result?.ok) throw new Error(result?.error || `${providerLabel(task.provider)} 预检失败`)
@@ -4952,7 +6029,7 @@ async function runSeedanceVideoTask(task, mode = 'plan') {
     duration: gen.duration || 5,
     generate_audio: gen.generateAudio !== false,
     watermark: Boolean(gen.watermark),
-    wait: true,
+    wait: false,
   }
   let result
   let usedTextOnlyFallback = false
@@ -4994,6 +6071,8 @@ async function runSeedanceVideoTask(task, mode = 'plan') {
 }
 
 async function runHappyHorseVideoTask(task, mode = 'plan') {
+  const provider = String(task?.provider || 'happyhorse').trim()
+  const templateLabel = videoTaskResultTemplateLabel(task)
   if (mode !== 'live') {
     await preflightVideoProviderTask(task)
     task.status = '预检完成，等待授权生成'
@@ -5001,9 +6080,9 @@ async function runHappyHorseVideoTask(task, mode = 'plan') {
       id: task.id,
       taskRefId: task.id,
       styleCode: task.styleCode,
-      template: happyHorseModeLabel(task.happyhorseMode),
-      provider: providerLabel(task.provider),
-      providerKey: task.provider,
+      template: templateLabel,
+      provider: providerLabel(provider),
+      providerKey: provider,
       providerTaskId: task.providerTaskId || '',
       taskId: '预检草稿',
       status: '待授权',
@@ -5013,33 +6092,46 @@ async function runHappyHorseVideoTask(task, mode = 'plan') {
     return
   }
   const prompt = String(task.prompt || '').trim()
-  if (!prompt) throw new Error('HappyHorse 任务需要填写 Prompt')
+  if (!prompt && !isPixVerseVideoProvider(provider)) throw new Error(`${providerLabel(provider)} 任务需要填写 Prompt`)
   const gen = videoTaskGenerationParams(task)
+  const imagePaths = isPixVerseVideoProvider(provider) && (gen.imageUrl || task.pixverseImageUrl)
+    ? []
+    : (providerUsesLocalImages(provider, task.happyhorseMode) ? videoTaskImagePaths(task) : [])
   const payload = {
+    provider,
     style_code: task.styleCode,
     mode: task.happyhorseMode || 'i2v',
     prompt,
-    image_paths: videoTaskImagePaths(task),
+    image_paths: imagePaths,
+    video_paths: videoTaskVideoPaths(task),
     output_dir: task.outputDir || videoOutputDir.value,
     resolution: gen.resolution || '720P',
     duration: gen.duration || 5,
+    generate_audio: isKlingVideoProvider(provider) ? gen.audio !== false : false,
+    kling_mode: gen.mode || task.klingMode || 'std',
+    pixverse_image_path: gen.imagePath || task.pixverseImagePath || '',
+    pixverse_image_url: gen.imageUrl || task.pixverseImageUrl || '',
+    pixverse_video_path: gen.videoPath || task.pixverseVideoPath || '',
+    pixverse_video_url: gen.videoUrl || task.pixverseVideoUrl || '',
     watermark: Boolean(gen.watermark),
-    wait: true,
+    wait: false,
   }
-  if (gen.ratio) payload.ratio = gen.ratio
+  if (!isPixVerseVideoProvider(provider) && !(provider === 'happyhorse' && task.happyhorseMode === 'i2v')) {
+    payload.ratio = gen.aspect_ratio || gen.ratio || '9:16'
+  }
   const result = await window.cs.runBalaHappyHorseVideo(payload)
-  if (!result?.ok) throw new Error(result?.error || 'HappyHorse 视频任务未能启动')
+  if (!result?.ok) throw new Error(result?.error || `${providerLabel(provider)} 视频任务未能启动`)
   task.providerTaskId = String(result?.task_id || task.providerTaskId || '')
-  const displayStatus = providerTaskDisplayStatus(task.provider, result?.status, result?.local_video_path)
+  const displayStatus = providerTaskDisplayStatus(provider, result?.status, result?.local_video_path)
   const liveProgress = displayStatus === '生成中' ? extractLiveVideoProgress(result) : null
   task.status = displayStatus
   upsertVideoResults([{
     id: task.id,
     taskRefId: task.id,
     styleCode: task.styleCode,
-    template: happyHorseModeLabel(task.happyhorseMode),
-    provider: providerLabel(task.provider),
-    providerKey: task.provider,
+    template: templateLabel,
+    provider: providerLabel(provider),
+    providerKey: provider,
     providerTaskId: task.providerTaskId,
     taskId: result?.task_id || '',
     providerStatus: result?.status || '',
@@ -5053,36 +6145,40 @@ async function runHappyHorseVideoTask(task, mode = 'plan') {
   activeStep.value = 'results'
 }
 
-async function runVideoTask(task, mode = 'plan') {
-  if (!shouldCreateBalaVideoProviderRun(task)) {
-    videoStageState.status = 'done'
-    videoStageState.error = ''
-    videoStageState.message = `${task.styleCode} 这条视频任务已提交，请到结果页刷新或复制新建后再次生成。`
-    activeStep.value = 'results'
-    return
-  }
-  const textOnlyHappyHorse = task?.provider === 'happyhorse' && task?.happyhorseMode === 't2v'
-  if (!textOnlyHappyHorse && !task?.assets?.length) {
+async function runVideoTaskInternal(task, mode = 'plan') {
+  const provider = String(task?.provider || '').trim()
+  const pixverseUsesImageUrl = isPixVerseVideoProvider(provider) && /^https?:\/\//i.test(String(task?.pixverseImageUrl || '').trim())
+  const requiresLocalImages = provider === 'qn'
+    || provider === 'seedance'
+    || (provider === 'happyhorse' && task?.happyhorseMode !== 't2v')
+    || (isPixVerseVideoProvider(provider) && !pixverseUsesImageUrl)
+  if (requiresLocalImages && !task?.assets?.length) {
     videoStageState.status = 'failed'
     videoStageState.error = '视频任务缺少素材图片'
     videoStageState.message = videoStageState.error
     return
   }
-  if (!textOnlyHappyHorse && !videoTaskImagePaths(task).length) {
+  if (requiresLocalImages && !videoTaskImagePaths(task).length) {
     videoStageState.status = 'failed'
     videoStageState.error = '视频任务缺少可用的本地图片文件'
+    videoStageState.message = videoStageState.error
+    return
+  }
+  if (isPixVerseVideoProvider(provider) && !videoTaskVideoPaths(task).length && !/^https?:\/\//i.test(String(task?.pixverseVideoUrl || '').trim())) {
+    videoStageState.status = 'failed'
+    videoStageState.error = 'PixVerse 任务缺少本地动作视频或动作视频 URL'
     videoStageState.message = videoStageState.error
     return
   }
   videoStageState.status = 'running'
   videoStageState.error = ''
   videoStageState.progress = 0
-  videoStageState.message = `${task.styleCode} 正在${mode === 'live' ? '生成并下载视频' : '预检视频任务'}...`
+  videoStageState.message = `${task.styleCode} 正在${mode === 'live' ? '提交视频生成任务' : '预检视频任务'}...`
   task.status = mode === 'live' ? '生成中' : '预检中'
   try {
     if (task.provider === 'seedance') {
       await runSeedanceVideoTask(task, mode)
-    } else if (task.provider === 'happyhorse') {
+    } else if (isBailianVideoProvider(task.provider)) {
       await runHappyHorseVideoTask(task, mode)
     } else {
       const params = buildQnVideoTaskParams(task, mode)
@@ -5102,9 +6198,33 @@ async function runVideoTask(task, mode = 'plan') {
       if (launch.status === 'failed') {
         throw new Error(launch.snapshot?.error || '生意管家视频任务未成功启动，请重试。')
       }
-      await waitForQnVideoTask(task, runId, mode)
-      task.status = mode === 'live' ? '已提交 / 查看结果' : '预检完成，等待授权生成'
+      const launchStatus = normalizeWorkflowStageStatus(launch.status)
+      if (mode === 'live' && !['done', 'failed', 'stopped', 'partial'].includes(launchStatus)) {
+        const liveProgress = launchStatus === 'running' ? workflowRunProgress(launch.snapshot) : null
+        task.status = liveProgress !== null ? '生成中' : '已提交'
+        upsertVideoResults([{
+          id: task.id,
+          taskRefId: task.id,
+          styleCode: task.styleCode,
+          template: task.template?.title || '不选模板',
+          provider: providerLabel(task.provider),
+          providerKey: task.provider,
+          providerTaskId: runId,
+          taskId: runId,
+          providerStatus: launchStatus,
+          status: task.status,
+          progress: liveProgress ?? 0,
+          progressSource: liveProgress === null ? '' : 'workflow',
+          path: '',
+          error: '',
+        }])
+        activeStep.value = 'results'
+      } else {
+        await waitForQnVideoTask(task, runId, mode)
+        task.status = mode === 'live' ? '已提交 / 查看结果' : '预检完成，等待授权生成'
+      }
     }
+    if (mode === 'live') scheduleVideoResultPoll()
     videoStageState.status = 'done'
     videoStageState.progress = 100
     videoStageState.message = `${task.styleCode} 视频任务${mode === 'live' ? '已完成提交链路' : '预检完成'}。`
@@ -5130,8 +6250,39 @@ async function runVideoTask(task, mode = 'plan') {
   }
 }
 
-async function runAllVideoTasks(mode = 'plan') {
-  for (const task of videoTasks) {
+async function runVideoTask(task, mode = 'plan') {
+  if (!isVideoTaskSubmittable(task)) {
+    const stage = videoTaskStage(task)
+    videoStageState.status = 'done'
+    videoStageState.error = ''
+    videoStageState.message = ['ready', 'downloaded'].includes(stage.id)
+      ? `${task.styleCode} 视频已${stage.label}，不能重复提交；如需新版本请复制任务后生成。`
+      : `${task.styleCode} 这条视频任务已提交，请到结果页刷新或复制新建后再次生成。`
+    activeStep.value = 'results'
+    return
+  }
+  const taskId = String(task?.id || '').trim()
+  if (!taskId || videoTaskBusyIds.has(taskId)) return
+  videoTaskBusyIds.add(taskId)
+  try {
+    await runVideoTaskInternal(task, mode)
+  } finally {
+    videoTaskBusyIds.delete(taskId)
+  }
+}
+
+async function runSelectedVideoTasks(mode = 'plan') {
+  const tasks = selectedVisibleVideoTasks.value.slice()
+  if (!tasks.length) {
+    videoStageState.status = 'idle'
+    videoStageState.error = '请先勾选当前状态筛选中的视频任务。'
+    videoStageState.message = videoStageState.error
+    return
+  }
+  videoStageState.error = ''
+  videoStageState.status = 'running'
+  videoStageState.message = `正在${mode === 'live' ? '提交' : '预检'}已勾选的 ${tasks.length} 条视频任务。`
+  for (const task of tasks) {
     await runVideoTask(task, mode)
   }
 }
@@ -5417,6 +6568,9 @@ async function runPreviewImageEdit() {
 function providerLabel(provider) {
   if (provider === 'seedance') return 'Seedance 2.0'
   if (provider === 'happyhorse') return '百炼 HappyHorse'
+  if (provider === 'kling-v3') return '百炼 Kling v3'
+  if (provider === 'kling-omni') return '百炼 Kling Omni'
+  if (provider === 'pixverse-motioncontrol') return '百炼 PixVerse'
   return '生意管家'
 }
 
@@ -5427,7 +6581,8 @@ function happyHorseModeLabel(mode) {
 }
 
 function providerStatusLabel(provider) {
-  const status = videoProviderStatus[provider]
+  const statusKey = isBailianVideoProvider(provider) ? 'happyhorse' : provider
+  const status = videoProviderStatus[statusKey]
   if (!status) return '无需单独配置'
   return status.configured ? `已配置（${status.source || '本机'}）` : '未配置'
 }
@@ -5456,6 +6611,11 @@ function clearTemplateSelection() {
 
 function resetVideoTaskDraftAssets() {
   const assets = videoTaskSelectableAssets.value || []
+  if (!providerUsesLocalImages(videoTaskDraft.provider, videoTaskDraft.happyhorseMode)) {
+    videoTaskDraft.assetIds = []
+    syncHappyHorseModeFromAssetCount()
+    return
+  }
   // 默认勾选已审核图；HappyHorse 再按数量自动切模式（不强制清空）
   videoTaskDraft.assetIds = assets.filter(asset => asset.selectable).map(asset => asset.id)
   if (videoTaskDraft.provider === 'happyhorse' && videoTaskDraft.assetIds.length > 9) {
@@ -5463,6 +6623,12 @@ function resetVideoTaskDraftAssets() {
   }
   if (videoTaskDraft.provider === 'seedance' && videoTaskDraft.assetIds.length > 4) {
     videoTaskDraft.assetIds = videoTaskDraft.assetIds.slice(0, 4)
+  }
+  if (isKlingVideoProvider(videoTaskDraft.provider) && videoTaskDraft.assetIds.length > 2) {
+    videoTaskDraft.assetIds = videoTaskDraft.assetIds.slice(0, 2)
+  }
+  if (isPixVerseVideoProvider(videoTaskDraft.provider) && videoTaskDraft.assetIds.length > 1) {
+    videoTaskDraft.assetIds = videoTaskDraft.assetIds.slice(0, 1)
   }
   syncHappyHorseModeFromAssetCount()
 }
@@ -5483,18 +6649,28 @@ function openVideoTaskDialog(styleCode = '', sourceTask = null, mode = 'new') {
   videoTaskDraft.prompt = task?.prompt || ''
   videoTaskDraft.outputDir = task?.outputDir || videoOutputDir.value
   videoTaskDraft.templateId = task?.template?.id || ''
+  videoTaskDraft.pixverseImagePath = ''
+  videoTaskDraft.pixverseImageUrl = ''
+  videoTaskDraft.pixverseVideoPath = ''
+  videoTaskDraft.pixverseVideoUrl = ''
   selectedTemplateId.value = videoTaskDraft.templateId
   if (task) {
     videoTaskDraft.assetIds = (task.assets || []).map(asset => asset?.id).filter(Boolean)
     const gen = videoTaskGenerationParams(task)
     videoTaskDraft.duration = Number(task.duration ?? gen.duration ?? 5)
     videoTaskDraft.resolution = String(task.resolution || gen.resolution || '')
-    videoTaskDraft.ratio = String(task.ratio ?? gen.ratio ?? '')
+    videoTaskDraft.ratio = String(task.ratio ?? gen.ratio ?? gen.aspect_ratio ?? '')
+    videoTaskDraft.klingMode = String(task.klingMode || gen.mode || 'std')
+    videoTaskDraft.pixverseImagePath = String(task.pixverseImagePath || gen.imagePath || '')
+    videoTaskDraft.pixverseImageUrl = String(task.pixverseImageUrl || gen.imageUrl || '')
+    videoTaskDraft.pixverseVideoPath = String(task.pixverseVideoPath || gen.videoPath || '')
+    videoTaskDraft.pixverseVideoUrl = String(task.pixverseVideoUrl || gen.videoUrl || '')
     videoTaskDraft.generateAudio = videoTaskDraft.provider === 'seedance'
+      || isKlingVideoProvider(videoTaskDraft.provider)
       ? task.generateAudio !== false && task.generateAudio !== 0
       : Boolean(task.generateAudio)
     videoTaskDraft.watermark = Boolean(task.watermark)
-    if (videoTaskDraft.provider === 'seedance' || videoTaskDraft.provider === 'happyhorse') {
+    if (videoTaskDraft.provider === 'seedance' || isBailianVideoProvider(videoTaskDraft.provider)) {
       if (!videoTaskDraft.resolution) applyVideoTaskProviderDefaults(videoTaskDraft.provider)
     }
     // 编辑/复制时也按当前勾选图数量重算 HH 模式
@@ -5573,6 +6749,10 @@ function moveVideoTaskAssetTab(direction) {
 function toggleVideoTaskDraftAsset(asset) {
   if (!asset?.selectable) return
   videoTaskDraftError.value = ''
+  if (!providerUsesLocalImages(videoTaskDraft.provider, videoTaskDraft.happyhorseMode)) {
+    videoTaskDraftError.value = `${providerLabel(videoTaskDraft.provider)} 当前不使用本地图片素材`
+    return
+  }
   const assetId = asset.id
   const index = videoTaskDraft.assetIds.indexOf(assetId)
   if (index >= 0) {
@@ -5580,13 +6760,21 @@ function toggleVideoTaskDraftAsset(asset) {
     syncHappyHorseModeFromAssetCount()
     return
   }
-  // Seedance 最多 4 张；HappyHorse 最多 9 张（模式由数量自动决定）
+  // Seedance 最多 4 张；HappyHorse 最多 9 张；Kling/PixVerse 按模型角色限制
   if (videoTaskDraft.provider === 'happyhorse' && videoTaskDraft.assetIds.length >= 9) {
     videoTaskDraftError.value = 'HappyHorse 最多选择 9 张图片'
     return
   }
   if (videoTaskDraft.provider === 'seedance' && videoTaskDraft.assetIds.length >= 4) {
     videoTaskDraftError.value = 'Seedance 最多选择 4 张参考图'
+    return
+  }
+  if (isKlingVideoProvider(videoTaskDraft.provider) && videoTaskDraft.assetIds.length >= 2) {
+    videoTaskDraftError.value = 'Kling 最多选择 2 张图片（首帧 / 尾帧）'
+    return
+  }
+  if (isPixVerseVideoProvider(videoTaskDraft.provider) && videoTaskDraft.assetIds.length >= 1) {
+    videoTaskDraftError.value = 'PixVerse 只能选择 1 张角色图'
     return
   }
   videoTaskDraft.assetIds.push(assetId)
@@ -5623,8 +6811,15 @@ function createVideoTaskFromDraft() {
     assets: assets.map(asset => ({ ...asset })),
     duration: gen.duration ?? videoTaskDraft.duration,
     resolution: gen.resolution || videoTaskDraft.resolution,
-    ratio: gen.ratio ?? videoTaskDraft.ratio,
-    generateAudio: gen.generateAudio !== false,
+    ratio: gen.ratio ?? gen.aspect_ratio ?? videoTaskDraft.ratio,
+    klingMode: gen.mode || videoTaskDraft.klingMode,
+    pixverseImagePath: gen.imagePath || videoTaskDraft.pixverseImagePath,
+    pixverseImageUrl: gen.imageUrl || videoTaskDraft.pixverseImageUrl,
+    pixverseVideoPath: gen.videoPath || videoTaskDraft.pixverseVideoPath,
+    pixverseVideoUrl: gen.videoUrl || videoTaskDraft.pixverseVideoUrl,
+    generateAudio: isKlingVideoProvider(videoTaskDraft.provider)
+      ? gen.audio !== false
+      : gen.generateAudio !== false,
     watermark: Boolean(gen.watermark),
   }
   if (currentTask) {
@@ -5685,6 +6880,94 @@ function videoResultHasOutput(item) {
   return Boolean(localTarget || remoteTarget)
 }
 
+function isClearableVideoResult(item = {}) {
+  return ['failed', 'ready', 'downloaded'].includes(videoResultStage(item).id)
+}
+
+function videoResultLocalPath(item = {}) {
+  return String(localVideoPathFor(item) || '').trim()
+}
+
+function requestClearVideoResult(item = {}) {
+  if (!isClearableVideoResult(item)) return
+  if (videoResultStage(item).id === 'failed') {
+    void clearVideoHistoryRecords([item])
+    return
+  }
+  openVideoHistoryCleanup([item])
+}
+
+function requestClearVideoHistory() {
+  const items = clearableVideoResults.value
+  if (!items.length) return
+  const successful = items.filter(item => videoResultStage(item).id !== 'failed')
+  if (!successful.length) {
+    void clearVideoHistoryRecords(items)
+    return
+  }
+  openVideoHistoryCleanup(items)
+}
+
+function openVideoHistoryCleanup(items = []) {
+  const localPaths = [...new Set(items.map(videoResultLocalPath).filter(Boolean))]
+  pendingVideoHistoryCleanup.value = { items: [...items], localPaths }
+  videoHistoryCleanupBusy.value = false
+  videoHistoryCleanupError.value = ''
+}
+
+function closeVideoHistoryCleanup() {
+  if (videoHistoryCleanupBusy.value) return
+  pendingVideoHistoryCleanup.value = null
+  videoHistoryCleanupError.value = ''
+}
+
+function removeClearedVideoTasks(removedResults = []) {
+  const removedTaskIds = new Set(removedResults.map(item => String(item.taskRefId || item.id || '').trim()).filter(Boolean))
+  for (let index = videoTasks.length - 1; index >= 0; index -= 1) {
+    const task = videoTasks[index]
+    if (!removedTaskIds.has(String(task?.id || '').trim())) continue
+    const stillTracked = videoResults.some(item => String(item?.taskRefId || item?.id || '').trim() === String(task.id || '').trim())
+    if (!stillTracked) videoTasks.splice(index, 1)
+  }
+}
+
+async function clearVideoHistoryRecords(items = []) {
+  const ids = new Set(items.map(item => String(item?.id || '').trim()).filter(Boolean))
+  if (!ids.size) return
+  const removed = videoResults.filter(item => ids.has(String(item?.id || '').trim()))
+  videoResults.splice(0, videoResults.length, ...videoResults.filter(item => !ids.has(String(item?.id || '').trim())))
+  removeClearedVideoTasks(removed)
+  for (const item of removed) {
+    delete videoResultElements[String(item.id || '')]
+    if (videoResultToPlayId.value === item.id) videoResultToPlayId.value = ''
+  }
+  videoStageState.status = 'done'
+  videoStageState.error = ''
+  videoStageState.message = `已清除 ${removed.length} 条视频历史记录。`
+}
+
+async function confirmVideoHistoryCleanup(deleteFiles = false) {
+  const target = pendingVideoHistoryCleanup.value
+  if (!target || videoHistoryCleanupBusy.value) return
+  const localPaths = deleteFiles ? target.localPaths : []
+  videoHistoryCleanupBusy.value = true
+  videoHistoryCleanupError.value = ''
+  try {
+    if (localPaths.length) {
+      const result = await window.cs.deleteFiles(localPaths)
+      if (!result?.ok || Number(result.failed_count || 0) > 0) {
+        throw new Error(result?.error || '本地视频删除失败，历史记录未清除')
+      }
+    }
+    await clearVideoHistoryRecords(target.items)
+    pendingVideoHistoryCleanup.value = null
+  } catch (error) {
+    videoHistoryCleanupError.value = error?.message || String(error)
+  } finally {
+    videoHistoryCleanupBusy.value = false
+  }
+}
+
 function canRefreshVideoResult(item) {
   const stage = videoResultStage(item).id
   if (!['submitted', 'queued', 'generating'].includes(stage)) return false
@@ -5703,7 +6986,7 @@ async function refreshSingleVideoResult(item) {
   const task = videoTaskForResult(item)
   if (!task) return
   try {
-    if (['seedance', 'happyhorse'].includes(task.provider)) {
+    if (isApiVideoProvider(task.provider)) {
       await refreshProviderVideoResult(item)
     } else {
       await refreshQnVideoTask(task)
@@ -5722,7 +7005,7 @@ async function downloadVideoResult(item) {
   const task = videoTaskForResult(item)
   if (!task) return
   try {
-    if (['seedance', 'happyhorse'].includes(task.provider)) {
+    if (isApiVideoProvider(task.provider)) {
       await refreshProviderVideoResult(item, { download: true })
     } else {
       await refreshQnVideoTask(task)
@@ -5956,6 +7239,7 @@ onMounted(() => {
     }
     if (restoredManifest && !restoredWorkspace) videoStageState.message = '已从当前工作区恢复视频任务和结果。'
     persistWorkspaceState()
+    scheduleVideoResultPoll()
   })()
   void loadAiImageSettings()
   void loadModelLibrary()
@@ -5978,10 +7262,12 @@ onBeforeUnmount(() => {
   resetMaterialPoll()
   resetAiPoll()
   aiReviewPollToken += 1
-  if (videoPollTimer) clearTimeout(videoPollTimer)
+  resetVideoResultPoll()
   if (workspaceManifestWriteTimer) clearTimeout(workspaceManifestWriteTimer)
   clearPreviewAnnotationRequest()
   disconnectVideoTaskThumbObserver()
+  for (const timer of reviewFeedbackTimers.values()) clearTimeout(timer)
+  reviewFeedbackTimers.clear()
   void flushWorkspaceManifest()
 })
 
@@ -6166,31 +7452,45 @@ function localFileUrl(path) {
 .aiv-stepper {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 8px;
-  padding: 12px 22px;
+  gap: 6px;
+  padding: 8px 22px;
   background: var(--bg2);
   border-bottom: 1px solid var(--border);
 }
 
 .aiv-step {
   min-width: 0;
-  height: 58px;
-  padding: 9px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--bg3);
+  height: 46px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, .10);
+  background: rgba(255, 255, 255, .025);
   color: var(--text2);
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr);
+  grid-template-columns: 24px minmax(0, 1fr);
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   text-align: left;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .025);
+  transition: border-color .16s ease, background-color .16s ease, color .16s ease, box-shadow .16s ease, transform .16s ease;
+}
+
+.aiv-step:hover:not(.active),
+.aiv-step:focus-visible:not(.active) {
+  border-color: rgba(255, 107, 43, .38);
+  color: var(--text);
+  background: rgba(255, 107, 43, .06);
+  box-shadow: 0 5px 14px rgba(0, 0, 0, .14);
+  outline: none;
+  transform: translateY(-1px);
 }
 
 .aiv-step.active {
   border-color: var(--orange);
-  background: var(--orange-bg);
+  background: linear-gradient(90deg, rgba(255, 107, 43, .16), rgba(255, 107, 43, .06));
   color: var(--text);
+  box-shadow: inset 0 0 0 1px rgba(255, 107, 43, .14), 0 5px 14px rgba(0, 0, 0, .16);
 }
 
 .aiv-step.done .aiv-step-index {
@@ -6198,9 +7498,9 @@ function localFileUrl(path) {
 }
 
 .aiv-step-index {
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
   display: grid;
   place-items: center;
   background: var(--bg);
@@ -6222,12 +7522,16 @@ function localFileUrl(path) {
 }
 
 .aiv-step-copy strong {
-  margin-bottom: 3px;
+  margin-bottom: 1px;
   color: inherit;
+  font-size: 12px;
+  line-height: 1.15;
 }
 
 .aiv-step-copy small {
   color: var(--text3);
+  font-size: 10px;
+  line-height: 1.15;
 }
 
 .aiv-stage {
@@ -6309,6 +7613,38 @@ function localFileUrl(path) {
   font-size: 10px;
 }
 
+.aiv-material-task-state {
+  width: fit-content;
+  min-height: 22px;
+  margin-top: 8px !important;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  display: inline-flex !important;
+  align-items: center;
+  gap: 6px;
+  color: var(--text2) !important;
+  background: var(--bg3);
+  font-size: 10px !important;
+  font-weight: 750;
+  line-height: 1;
+  letter-spacing: .01em;
+}
+
+.aiv-material-task-state i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 16%, transparent);
+}
+
+.aiv-material-task-state.is-idle { color: var(--text3) !important; }
+.aiv-material-task-state.is-running { border-color: rgba(96, 165, 250, .48); color: #60a5fa; background: rgba(96, 165, 250, .10); }
+.aiv-material-task-state.is-running i { animation: aiv-status-pulse 1.2s ease-in-out infinite; }
+.aiv-material-task-state.is-ready { border-color: rgba(74, 222, 128, .42); color: var(--green) !important; background: rgba(74, 222, 128, .09); }
+.aiv-material-task-state.is-failed { border-color: rgba(248, 113, 113, .5); color: #f87171 !important; background: rgba(248, 113, 113, .10); }
+
 .aiv-params-panel.collapsed .aiv-collapse-action {
   order: -1;
   width: 40px;
@@ -6330,6 +7666,59 @@ function localFileUrl(path) {
   grid-template-rows: auto auto auto minmax(0, 1fr) auto;
 }
 
+.aiv-material-results-head {
+  min-height: 66px;
+}
+
+.aiv-material-header-stats {
+  min-width: 0;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 0;
+}
+
+.aiv-material-stat {
+  min-width: 72px;
+  padding: 0 12px;
+  border-left: 1px solid var(--border);
+  display: grid;
+  align-content: center;
+  gap: 2px;
+}
+
+.aiv-material-stat strong {
+  color: var(--text);
+  font-size: 16px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.aiv-material-stat span,
+.aiv-material-selection-summary {
+  margin: 0;
+  color: var(--text3);
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.aiv-material-stat.selected strong { color: var(--orange); }
+
+.aiv-material-selection-summary {
+  max-width: 250px;
+  padding-left: 12px;
+  color: var(--text2);
+}
+
+.aiv-material-results-head .aiv-material-stat span,
+.aiv-material-results-head .aiv-material-selection-summary {
+  margin-top: 0;
+}
+
+.aiv-material-results-head .aiv-material-stat span {
+  white-space: nowrap;
+}
+
 .aiv-params-panel .aiv-panel-body,
 .aiv-material-results-panel .aiv-style-list {
   min-height: 0;
@@ -6343,6 +7732,95 @@ function localFileUrl(path) {
   flex: 0 0 auto;
   background: var(--bg2);
   box-shadow: 0 -10px 24px rgba(0, 0, 0, 0.18);
+}
+
+/* 找图页保持运营台密度，但将表单、标签、媒体卡统一为同一套精致的表面语言。 */
+.aiv-material-stage .aiv-panel {
+  border-color: rgba(255, 255, 255, .10);
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .022), transparent 76px), var(--bg2);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, .16);
+}
+
+.aiv-material-stage .aiv-panel-head {
+  padding: 13px 14px;
+  background: rgba(255, 255, 255, .012);
+}
+
+.aiv-material-stage .aiv-panel-body {
+  gap: 11px;
+}
+
+.aiv-material-stage .aiv-field {
+  gap: 5px;
+}
+
+.aiv-material-stage .aiv-field input,
+.aiv-material-stage .aiv-field textarea {
+  border-color: rgba(255, 255, 255, .11);
+  border-radius: 9px;
+  background: rgba(7, 8, 12, .42);
+  transition: border-color .16s ease, background-color .16s ease, box-shadow .16s ease;
+}
+
+.aiv-material-stage .aiv-field input:hover,
+.aiv-material-stage .aiv-field textarea:hover,
+.aiv-material-stage .aiv-field input:focus,
+.aiv-material-stage .aiv-field textarea:focus {
+  border-color: rgba(255, 107, 43, .58);
+  background: rgba(12, 12, 17, .78);
+  box-shadow: 0 0 0 3px rgba(255, 107, 43, .08);
+}
+
+.aiv-material-stage .aiv-directory-picker,
+.aiv-material-stage .aiv-progress-overview {
+  border-color: rgba(255, 255, 255, .11);
+  border-radius: 10px;
+  background: rgba(7, 8, 12, .34);
+}
+
+.aiv-material-stage .aiv-material-style-tabs {
+  padding: 10px 14px 11px;
+  background: rgba(255, 255, 255, .012);
+}
+
+.aiv-material-stage .aiv-material-style-tabs button {
+  min-height: 54px;
+  padding: 9px 11px;
+  border-color: rgba(255, 255, 255, .09);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, .026);
+  transition: border-color .16s ease, background-color .16s ease, box-shadow .16s ease, transform .16s ease;
+}
+
+.aiv-material-stage .aiv-material-style-tabs button:hover {
+  border-color: rgba(255, 107, 43, .48);
+  background: rgba(255, 107, 43, .065);
+  transform: translateY(-1px);
+}
+
+.aiv-material-stage .aiv-material-source-switcher {
+  min-height: 56px;
+  background: linear-gradient(90deg, rgba(255, 107, 43, .035), transparent 35%), rgba(255, 255, 255, .018);
+}
+
+.aiv-material-stage .aiv-material-source-tabs {
+  border-color: rgba(255, 255, 255, .11);
+  border-radius: 9px;
+  background: rgba(7, 8, 12, .46);
+}
+
+.aiv-material-stage .aiv-thumb {
+  border-color: rgba(255, 255, 255, .11);
+  border-radius: 10px;
+  background: var(--bg3);
+  transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease;
+}
+
+.aiv-material-stage .aiv-thumb:hover,
+.aiv-material-stage .aiv-thumb:focus-within {
+  border-color: rgba(255, 107, 43, .48);
+  transform: translateY(-2px);
 }
 
 .aiv-edit-workbench {
@@ -6512,6 +7990,50 @@ function localFileUrl(path) {
   font-size: 11px;
 }
 
+.aiv-directory-picker.compact {
+  min-height: 32px;
+  padding: 0 9px;
+  justify-content: flex-start;
+}
+
+.aiv-local-media-summary {
+  min-height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--text2);
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.aiv-video-advanced-urls {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.aiv-video-advanced-urls summary {
+  min-height: 34px;
+  padding: 0 10px;
+  color: var(--text2);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.aiv-video-advanced-urls[open] {
+  padding-bottom: 10px;
+}
+
+.aiv-video-advanced-urls[open] .aiv-video-gen-params-grid {
+  padding: 0 10px;
+}
+
 .aiv-default-grid,
 .aiv-batch-summary {
   display: grid;
@@ -6604,7 +8126,7 @@ function localFileUrl(path) {
   border-color: var(--orange);
   color: var(--text);
   background: var(--orange-bg);
-  box-shadow: inset 0 -2px 0 var(--orange);
+  box-shadow: inset 0 -2px 0 var(--orange), 0 6px 16px rgba(255, 107, 43, .12);
 }
 
 .aiv-material-style-tabs strong,
@@ -6638,21 +8160,29 @@ function localFileUrl(path) {
   background: var(--bg3);
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 10px;
 }
 
 .aiv-material-source-switcher > span {
+  margin-left: auto;
   color: var(--text3);
   font-size: 11px;
   white-space: nowrap;
+}
+
+.aiv-material-source-actions {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .aiv-material-source-tabs {
   padding: 3px;
   display: inline-grid;
   grid-template-columns: repeat(2, minmax(112px, auto));
-  gap: 3px;
+  gap: 4px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--bg);
@@ -6795,6 +8325,20 @@ function localFileUrl(path) {
   white-space: nowrap;
 }
 
+.aiv-params-panel:not(.collapsed) .aiv-collapse-action {
+  min-height: 30px;
+  padding: 4px 7px 4px 9px;
+  border-radius: 7px;
+  box-shadow: inset 0 0 0 1px rgba(255, 107, 43, .08);
+  font-size: 11px;
+  font-weight: 750;
+}
+
+.aiv-params-panel:not(.collapsed) .aiv-collapse-action:hover {
+  border-color: rgba(255, 107, 43, .62);
+  background: rgba(255, 107, 43, .14);
+}
+
 .aiv-collapse-chevron {
   width: 7px;
   height: 7px;
@@ -6830,6 +8374,62 @@ function localFileUrl(path) {
   margin-top: 3px;
   color: var(--text3);
   font-size: 11px;
+}
+
+.aiv-workspace-collapse {
+  min-height: 30px;
+  margin-top: 0 !important;
+  padding: 0 6px 0 9px;
+  border: 1px solid rgba(255, 255, 255, .12);
+  border-radius: 7px;
+  color: var(--text2) !important;
+  background: rgba(255, 255, 255, .025);
+  display: inline-flex !important;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px !important;
+  font-weight: 750;
+  line-height: 1;
+  white-space: nowrap;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .035);
+  transition: border-color .16s ease, color .16s ease, background-color .16s ease, box-shadow .16s ease, transform .14s ease;
+}
+
+.aiv-workspace-collapse > span {
+  margin: 0 !important;
+  color: inherit !important;
+  font: inherit !important;
+}
+
+.aiv-workspace-collapse-icon {
+  flex: 0 0 auto;
+  color: currentColor;
+  transition: transform .2s cubic-bezier(.16, 1, .3, 1);
+}
+
+.aiv-workspace-collapse.expanded {
+  border-color: rgba(255, 107, 43, .46);
+  color: var(--orange) !important;
+  background: rgba(255, 107, 43, .095);
+  box-shadow: inset 0 0 0 1px rgba(255, 107, 43, .08), 0 4px 10px rgba(0, 0, 0, .1);
+}
+
+.aiv-workspace-collapse.expanded .aiv-workspace-collapse-icon {
+  transform: rotate(180deg);
+}
+
+.aiv-collapse-head:hover .aiv-workspace-collapse {
+  border-color: rgba(255, 107, 43, .58);
+  color: var(--text) !important;
+  background: rgba(255, 107, 43, .11);
+}
+
+.aiv-collapse-head:hover .aiv-workspace-collapse.expanded {
+  color: var(--orange) !important;
+}
+
+.aiv-collapse-head:active .aiv-workspace-collapse {
+  transform: scale(.97);
 }
 
 .aiv-badge,
@@ -6910,6 +8510,11 @@ function localFileUrl(path) {
   gap: 8px;
 }
 
+.aiv-material-tab-panel .aiv-thumb-grid {
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+
 .aiv-large-thumb-grid,
 .aiv-video-images {
   display: grid;
@@ -6961,11 +8566,16 @@ function localFileUrl(path) {
   background: var(--orange-bg);
 }
 
-.aiv-thumb.selected,
+.aiv-thumb.selected {
+  border-color: var(--orange);
+  color: var(--text);
+  box-shadow: inset 0 0 0 2px var(--orange), 0 0 0 3px rgba(255, 107, 43, .16);
+}
+
 .aiv-large-thumb.selected {
   border-color: var(--orange);
   color: var(--text);
-  box-shadow: inset 0 0 0 1px var(--orange);
+  box-shadow: inset 0 0 0 2px var(--orange), 0 0 0 3px rgba(255, 107, 43, .16);
 }
 
 .aiv-thumb.muted {
@@ -7158,50 +8768,106 @@ function localFileUrl(path) {
   align-self: start;
 }
 
-.aiv-action-grid {
+.aiv-edit-workbench .aiv-action-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
   flex: 0 0 auto;
   align-content: start;
 }
 
-.aiv-action-option {
+.aiv-edit-workbench .aiv-action-option {
   min-width: 0;
-  min-height: 76px;
+  min-height: 48px;
   max-width: 100%;
-  padding: 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  padding: 7px 4px 8px;
+  border: 1px solid transparent;
+  border-bottom-color: var(--border);
+  border-radius: 7px 7px 3px 3px;
   color: var(--text2);
-  background: var(--bg3);
-  text-align: left;
+  background: rgba(255, 255, 255, .018);
+  text-align: center;
   overflow: hidden;
+  cursor: pointer;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 3px;
+  transition: border-color .16s ease, background-color .16s ease, color .16s ease, box-shadow .16s ease, transform .16s ease;
 }
 
-.aiv-action-option.active {
-  border-color: var(--orange);
-  color: var(--orange);
-  background: var(--orange-bg);
-  box-shadow: inset 0 0 0 1px var(--orange);
+.aiv-edit-workbench .aiv-action-option.active {
+  border-color: rgba(255, 107, 43, .44);
+  border-bottom-color: var(--orange);
+  color: var(--text);
+  background: linear-gradient(180deg, rgba(255, 107, 43, .12), rgba(255, 107, 43, .035));
+  box-shadow: inset 0 -2px 0 var(--orange), inset 0 0 0 1px rgba(255, 107, 43, .08);
 }
 
-.aiv-action-option strong,
-.aiv-action-option span {
+.aiv-edit-workbench .aiv-action-option:hover:not(.active) {
+  border-bottom-color: rgba(255, 107, 43, .54);
+  color: var(--text);
+  background: rgba(255, 255, 255, .05);
+  transform: translateY(-1px);
+}
+
+.aiv-edit-workbench .aiv-action-option:focus-visible {
+  outline: 2px solid rgba(255, 107, 43, .78);
+  outline-offset: 2px;
+}
+
+.aiv-edit-workbench .aiv-action-option-copy,
+.aiv-edit-workbench .aiv-action-option-copy strong {
   display: block;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.aiv-action-option span {
-  margin-top: 5px;
+.aiv-edit-workbench .aiv-action-option-copy strong {
+  font-size: 12px;
+  font-weight: 750;
+  line-height: 1.25;
+}
+
+.aiv-edit-workbench .aiv-action-option-icon {
+  width: 18px;
+  height: 18px;
+  stroke-width: 1.9;
   color: var(--text3);
+}
+
+.aiv-edit-workbench .aiv-action-option.active .aiv-action-option-icon {
+  color: var(--orange);
+}
+
+.aiv-action-grid-hint {
+  min-height: 28px;
+  margin: 7px 0 0;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-left: 2px solid var(--orange);
+  border-radius: 0 6px 6px 0;
+  color: var(--text3);
+  background: rgba(255, 107, 43, .06);
   font-size: 11px;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  white-space: normal;
+  line-height: 1.2;
+}
+
+.aiv-action-grid-hint strong {
+  flex: 0 0 auto;
+  color: var(--orange);
+  font-size: 11px;
+}
+
+.aiv-action-grid-hint span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Face-swap model picker: compact strip, never let model photo expand the rail */
@@ -7317,8 +8983,72 @@ function localFileUrl(path) {
   border-radius: 8px;
   background: var(--bg);
   display: grid;
-  grid-template-columns: 132px minmax(0, 1fr);
+  grid-template-columns: 148px 24px minmax(0, 1fr);
   gap: 10px;
+}
+
+.aiv-edit-origin-zone,
+.aiv-edit-ai-zone {
+  min-width: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 7px;
+}
+
+.aiv-edit-lane-head {
+  min-height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+}
+
+.aiv-edit-lane-head > div {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.aiv-edit-lane-head strong {
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.aiv-edit-lane-head span,
+.aiv-edit-lane-head small {
+  color: var(--text3);
+  font-size: 10px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.aiv-edit-origin-zone .aiv-edit-lane-head {
+  padding: 0 3px;
+}
+
+.aiv-edit-origin-zone .aiv-edit-lane-head strong {
+  color: var(--orange);
+}
+
+.aiv-edit-ai-zone .aiv-edit-lane-head {
+  padding: 0 2px 0 4px;
+}
+
+.aiv-edit-lane-connector {
+  align-self: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid rgba(255, 107, 43, .28);
+  border-radius: 999px;
+  color: var(--orange);
+  background: var(--orange-bg);
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  line-height: 1;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, .14);
 }
 
 .aiv-original-card,
@@ -7364,13 +9094,22 @@ function localFileUrl(path) {
 
 .aiv-version-rail {
   min-width: 0;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(112px, 1fr));
+  padding: 2px 3px 7px;
+  display: flex;
+  align-items: flex-start;
   gap: 8px;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-gutter: stable;
+}
+
+.aiv-version-rail > .aiv-version-card {
+  flex: 0 0 144px;
 }
 
 .aiv-version-card {
-  min-height: 208px;
+  aspect-ratio: 3 / 4;
+  min-height: 0;
   text-align: left;
   overflow: hidden;
 }
@@ -7453,11 +9192,20 @@ function localFileUrl(path) {
   min-height: 24px;
   padding: 3px 8px;
   border-radius: 999px;
-  color: var(--on-orange);
-  background: var(--orange);
+  border: 1px solid rgba(255, 255, 255, .34);
+  color: #fff !important;
+  background: #f26322;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, .28);
   font-size: 11px;
   font-weight: 800;
   line-height: 18px;
+  letter-spacing: .01em;
+  text-shadow: 0 1px 1px rgba(91, 28, 4, .36);
+}
+
+.aiv-version-card .aiv-selected-indicator {
+  color: #fff !important;
+  font-size: 11px;
 }
 
 .aiv-media-hover-tools {
@@ -7525,6 +9273,60 @@ function localFileUrl(path) {
   box-shadow: inset 0 0 0 3px var(--orange);
 }
 
+/* 改图工作台：画面默认保持干净，悬浮时再显露信息与操作。 */
+.aiv-edit-workbench .aiv-edit-source-row {
+  padding: 11px;
+  border-color: rgba(255, 255, 255, .09);
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgba(255, 255, 255, .018), transparent 42%), var(--bg);
+}
+
+.aiv-edit-workbench .aiv-media-card {
+  border-color: rgba(255, 255, 255, .11);
+  border-radius: 10px;
+  background: var(--bg3);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, .11);
+  transition: border-color .18s ease, box-shadow .18s ease, transform .18s ease;
+}
+
+.aiv-edit-workbench .aiv-media-card:hover,
+.aiv-edit-workbench .aiv-media-card:focus-within {
+  border-color: rgba(255, 107, 43, .58);
+  box-shadow: 0 12px 22px rgba(0, 0, 0, .22), 0 0 0 1px rgba(255, 107, 43, .14);
+  transform: translateY(-2px);
+}
+
+.aiv-edit-workbench .aiv-media-select img {
+  transition: transform .24s ease, filter .24s ease;
+}
+
+.aiv-edit-workbench .aiv-media-card:hover .aiv-media-select img,
+.aiv-edit-workbench .aiv-media-card:focus-within .aiv-media-select img {
+  filter: brightness(.86) saturate(.94);
+  transform: scale(1.018);
+}
+
+.aiv-edit-workbench .aiv-media-hover-tools {
+  padding: 42px 10px 10px;
+  background: linear-gradient(180deg, transparent, rgba(8, 8, 12, .95) 46%);
+  transition: opacity .18s ease-out, transform .18s ease-out, backdrop-filter .18s ease-out;
+}
+
+.aiv-edit-workbench .aiv-media-card:hover .aiv-media-hover-tools,
+.aiv-edit-workbench .aiv-media-card:focus-within .aiv-media-hover-tools {
+  backdrop-filter: blur(3px);
+}
+
+.aiv-edit-workbench .aiv-media-card.selected {
+  border-color: var(--orange);
+  box-shadow: inset 0 0 0 2px var(--orange), 0 0 0 2px rgba(255, 107, 43, .14);
+}
+
+.aiv-edit-workbench .aiv-media-card.selected:hover,
+.aiv-edit-workbench .aiv-media-card.selected:focus-within {
+  box-shadow: inset 0 0 0 2px var(--orange), 0 12px 22px rgba(0, 0, 0, .24), 0 0 0 3px rgba(255, 107, 43, .18);
+}
+
 .aiv-media-card .aiv-thumb-zoom {
   position: absolute;
   inset: auto 10px 10px auto;
@@ -7538,6 +9340,29 @@ function localFileUrl(path) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 6px;
+}
+
+.aiv-version-generation-status {
+  display: grid;
+  gap: 5px;
+  padding: 6px 7px;
+  border: 1px solid rgba(255, 107, 43, .32);
+  border-radius: 6px;
+  background: rgba(255, 107, 43, .1);
+}
+
+.aiv-version-generation-status > span {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  color: rgba(255, 236, 226, .9) !important;
+  font-size: 10px !important;
+  font-weight: 700;
+}
+
+.aiv-version-generation-status > span strong {
+  color: var(--orange);
+  font-size: 10px;
 }
 
 .aiv-version-actions .aiv-version-delete {
@@ -7752,13 +9577,27 @@ function localFileUrl(path) {
   gap: 6px;
 }
 
+.aiv-review-workbench .aiv-review-summary-badges .aiv-badge {
+  min-height: 26px;
+  padding-right: 9px;
+  padding-left: 9px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .05);
+  font-variant-numeric: tabular-nums;
+  transition: transform .16s ease, border-color .16s ease, background-color .16s ease;
+}
+
+.aiv-review-workbench .aiv-review-summary-badges .aiv-badge:hover {
+  transform: translateY(-1px);
+}
+
 .aiv-review-toolbar {
   padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid rgba(255, 255, 255, .09);
   display: grid;
   grid-template-columns: minmax(160px, 1fr) 128px auto;
   gap: 8px;
   align-items: center;
+  background: linear-gradient(90deg, rgba(255, 255, 255, .012), transparent 65%);
 }
 
 .aiv-review-toolbar-actions {
@@ -7767,6 +9606,58 @@ function localFileUrl(path) {
   flex-wrap: wrap;
   gap: 6px;
   justify-content: flex-end;
+}
+
+.aiv-review-selection-bar {
+  min-height: 44px;
+  padding: 7px 12px;
+  border-bottom: 1px solid rgba(255, 107, 43, .17);
+  background: linear-gradient(90deg, rgba(255, 107, 43, .08), rgba(255, 107, 43, .018) 48%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.aiv-review-selection-copy {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+
+.aiv-review-selection-copy strong {
+  color: var(--text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.aiv-review-selection-copy span {
+  overflow: hidden;
+  color: var(--text3);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aiv-review-selection-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.aiv-review-selection-actions .ok:not(:disabled) {
+  border-color: rgba(74, 222, 128, .36);
+  color: var(--green);
+}
+
+.aiv-review-selection-actions .ok:hover:not(:disabled),
+.aiv-review-selection-actions .ok:focus-visible:not(:disabled) {
+  border-color: rgba(74, 222, 128, .58);
+  color: #78e7a1;
+  background: rgba(74, 222, 128, .09);
 }
 
 .aiv-ai-asset-board {
@@ -7779,6 +9670,7 @@ function localFileUrl(path) {
 }
 
 .aiv-ai-card {
+  position: relative;
   min-width: 0;
   overflow: hidden;
   border: 1px solid var(--border);
@@ -7786,19 +9678,47 @@ function localFileUrl(path) {
   background: var(--bg3);
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, .12);
+  transition: border-color .18s ease, box-shadow .18s ease, transform .18s ease, opacity .18s ease;
+}
+
+.aiv-ai-card:hover,
+.aiv-ai-card:focus-within {
+  border-color: rgba(255, 107, 43, .5);
+  box-shadow: 0 12px 24px rgba(0, 0, 0, .26), 0 0 0 1px rgba(255, 107, 43, .12);
+  transform: translateY(-2px);
 }
 
 .aiv-ai-card.approved {
   border-color: rgba(74, 222, 128, 0.45);
+  box-shadow: inset 0 0 0 1px rgba(74, 222, 128, .08), 0 4px 12px rgba(0, 0, 0, .12);
 }
 
 .aiv-ai-card.retry {
   border-color: rgba(255, 107, 43, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(255, 107, 43, .1), 0 4px 12px rgba(0, 0, 0, .12);
 }
 
 .aiv-ai-card.rejected {
   border-color: rgba(248, 113, 113, 0.4);
   opacity: 0.88;
+}
+
+.aiv-ai-card.selected {
+  border-color: rgba(255, 107, 43, .62);
+  box-shadow: 0 0 0 2px rgba(255, 107, 43, .18), 0 9px 20px rgba(0, 0, 0, .2);
+}
+
+.aiv-ai-card.saving {
+  pointer-events: none;
+}
+
+.aiv-ai-card.saving .aiv-ai-preview {
+  opacity: .72;
+}
+
+.aiv-ai-card.has-feedback {
+  animation: aiv-review-card-feedback .9s cubic-bezier(.16, 1, .3, 1);
 }
 
 .aiv-ai-card.add {
@@ -7820,6 +9740,77 @@ function localFileUrl(path) {
   border: 0;
   border-radius: 0;
   background: var(--bg);
+}
+
+.aiv-ai-actions .aiv-review-card-select {
+  position: relative;
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  margin-left: auto;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(255, 255, 255, .26);
+  border-radius: 6px;
+  color: var(--text3);
+  background: rgba(255, 255, 255, .035);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .035);
+  cursor: pointer;
+  transition: border-color .16s ease, color .16s ease, background-color .16s ease, box-shadow .16s ease, transform .16s ease;
+}
+
+.aiv-ai-actions .aiv-review-card-select:hover,
+.aiv-ai-actions .aiv-review-card-select:focus-within {
+  border-color: rgba(255, 107, 43, .62);
+  color: #ffd4c1;
+  background: rgba(255, 107, 43, .11);
+  transform: translateY(-1px);
+}
+
+.aiv-review-card-select.selected {
+  border-color: rgba(255, 107, 43, .82);
+  color: #fff;
+  background: var(--orange);
+  box-shadow: 0 3px 9px rgba(255, 107, 43, .22), inset 0 1px 0 rgba(255, 255, 255, .2);
+}
+
+.aiv-review-card-select input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+
+.aiv-review-card-select input:disabled {
+  cursor: default;
+}
+
+.aiv-review-card-select-icon {
+  opacity: 0;
+  transform: scale(.72);
+  transition: opacity .14s ease, transform .16s cubic-bezier(.16, 1, .3, 1);
+}
+
+.aiv-review-card-select.selected .aiv-review-card-select-icon {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.aiv-ai-card .aiv-ai-preview img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+  transition: filter .22s ease, transform .26s cubic-bezier(.16, 1, .3, 1);
+}
+
+.aiv-ai-card:hover .aiv-ai-preview img,
+.aiv-ai-card:focus-within .aiv-ai-preview img {
+  filter: brightness(.88) saturate(.94);
+  transform: scale(1.035);
 }
 
 .aiv-ai-card .aiv-add-image {
@@ -7858,6 +9849,40 @@ function localFileUrl(path) {
   pointer-events: none;
 }
 
+.aiv-ai-preview-zoom {
+  position: absolute;
+  z-index: 2;
+  right: 6px;
+  bottom: 6px;
+  min-height: 24px;
+  padding: 3px 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid rgba(255, 255, 255, .22);
+  border-radius: 6px;
+  color: #fff;
+  background: rgba(12, 12, 16, .72);
+  font-size: 10px;
+  font-weight: 700;
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity .16s ease, transform .16s ease, background-color .16s ease;
+  pointer-events: none;
+}
+
+.aiv-ai-preview-zoom svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 2;
+}
+
+.aiv-ai-card:hover .aiv-ai-preview-zoom,
+.aiv-ai-card:focus-within .aiv-ai-preview-zoom {
+  opacity: 1;
+  transform: translateY(0);
+}
+
 .aiv-ai-card.approved .aiv-ai-status-badge {
   color: #102016;
   background: rgba(74, 222, 128, 0.92);
@@ -7878,6 +9903,41 @@ function localFileUrl(path) {
   display: grid;
   gap: 6px;
   align-content: start;
+}
+
+.aiv-review-card-feedback {
+  position: absolute;
+  z-index: 4;
+  top: 50%;
+  left: 50%;
+  min-width: 78px;
+  padding: 7px 9px;
+  border: 1px solid rgba(255, 255, 255, .24);
+  border-radius: 7px;
+  color: #fff;
+  background: rgba(15, 17, 22, .82);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, .28);
+  font-size: 11px;
+  font-weight: 800;
+  text-align: center;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  animation: aiv-review-feedback-label .9s cubic-bezier(.16, 1, .3, 1) both;
+}
+
+.aiv-review-card-feedback.approved {
+  border-color: rgba(74, 222, 128, .56);
+  background: rgba(24, 92, 53, .9);
+}
+
+.aiv-review-card-feedback.rejected {
+  border-color: rgba(248, 113, 113, .56);
+  background: rgba(130, 42, 42, .9);
+}
+
+.aiv-review-card-feedback.retry {
+  border-color: rgba(255, 107, 43, .56);
+  background: rgba(136, 62, 29, .9);
 }
 
 .aiv-ai-card-copy {
@@ -7925,10 +9985,50 @@ function localFileUrl(path) {
   color: var(--text2);
   background: var(--bg);
   font-size: 10px;
+  transition: border-color .15s ease, color .15s ease, background-color .15s ease, transform .15s ease;
 }
 
 .aiv-ai-actions .ok {
   color: var(--green);
+}
+
+.aiv-ai-actions button:hover:not(:disabled),
+.aiv-ai-actions button:focus-visible:not(:disabled) {
+  border-color: rgba(255, 107, 43, .45);
+  color: var(--text);
+  background: rgba(255, 255, 255, .07);
+  outline: none;
+  transform: translateY(-1px);
+}
+
+.aiv-ai-actions .ok:hover:not(:disabled),
+.aiv-ai-actions .ok:focus-visible:not(:disabled) {
+  border-color: rgba(74, 222, 128, .5);
+  color: #78e7a1;
+  background: rgba(74, 222, 128, .09);
+}
+
+.aiv-ai-actions .danger:hover:not(:disabled),
+.aiv-ai-actions .danger:focus-visible:not(:disabled) {
+  border-color: rgba(248, 113, 113, .52);
+  color: #f99a9a;
+  background: rgba(248, 113, 113, .09);
+}
+
+.aiv-ai-actions button:active:not(:disabled) {
+  transform: translateY(0) scale(.96);
+}
+
+@keyframes aiv-review-card-feedback {
+  0% { transform: scale(.98); }
+  32% { transform: scale(1.018); }
+  100% { transform: scale(1); }
+}
+
+@keyframes aiv-review-feedback-label {
+  0% { opacity: 0; transform: translate(-50%, -42%) scale(.92); }
+  18%, 72% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -58%) scale(.98); }
 }
 
 .aiv-add-menu {
@@ -8039,6 +10139,13 @@ function localFileUrl(path) {
 
 .aiv-video-task-card {
   overflow: hidden;
+  border-left: 3px solid transparent;
+  transition: border-color .2s ease, background-color .2s ease;
+}
+
+.aiv-video-task-card.selected {
+  border-left-color: var(--orange);
+  background: linear-gradient(90deg, rgba(255, 107, 43, .08), transparent 22%);
 }
 
 .aiv-video-task-row {
@@ -8055,6 +10162,36 @@ function localFileUrl(path) {
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
+}
+
+.aiv-video-task-check {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.aiv-video-task-check input,
+.aiv-video-task-select-all input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--orange);
+  cursor: pointer;
+}
+
+.aiv-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .aiv-video-task-assets.compact .aiv-video-asset-card.thumb-only {
@@ -8113,6 +10250,44 @@ function localFileUrl(path) {
 .aiv-video-task-status {
   color: var(--text3);
   font-size: 11px;
+}
+
+.aiv-video-task-stage {
+  min-height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text2);
+  background: var(--bg3);
+  font-size: 11px;
+  font-weight: 750;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.aiv-video-task-stage i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 16%, transparent);
+}
+
+.aiv-video-task-stage.is-pending { color: var(--text3); }
+.aiv-video-task-stage.is-authorization,
+.aiv-video-task-stage.is-ready { border-color: rgba(251, 191, 36, .48); color: #fbbf24; background: rgba(251, 191, 36, .10); }
+.aiv-video-task-stage.is-submitted,
+.aiv-video-task-stage.is-queued { border-color: rgba(96, 165, 250, .48); color: #60a5fa; background: rgba(96, 165, 250, .10); }
+.aiv-video-task-stage.is-generating { border-color: rgba(192, 132, 252, .52); color: #c084fc; background: rgba(192, 132, 252, .10); }
+.aiv-video-task-stage.is-generating i { animation: aiv-status-pulse 1.2s ease-in-out infinite; }
+.aiv-video-task-stage.is-downloaded { border-color: rgba(74, 222, 128, .48); color: var(--green); background: rgba(74, 222, 128, .10); }
+.aiv-video-task-stage.is-failed { border-color: rgba(248, 113, 113, .5); color: #f87171; background: rgba(248, 113, 113, .10); }
+
+@keyframes aiv-status-pulse {
+  50% { transform: scale(1.45); opacity: .55; }
 }
 
 .aiv-video-task-meta-line {
@@ -8175,6 +10350,69 @@ function localFileUrl(path) {
   justify-content: flex-end;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.aiv-video-task-filterbar {
+  min-height: 46px;
+  padding: 0 14px 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.aiv-video-task-status-tabs {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.aiv-video-task-status-tabs button {
+  min-height: 28px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--text3);
+  background: transparent;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.aiv-video-task-status-tabs button strong {
+  margin-left: 3px;
+  color: var(--text2);
+  font-variant-numeric: tabular-nums;
+}
+
+.aiv-video-task-status-tabs button:hover,
+.aiv-video-task-status-tabs button.active {
+  border-color: rgba(255, 107, 43, .42);
+  color: var(--orange);
+  background: var(--orange-bg);
+}
+
+.aiv-video-task-status-tabs button.active strong { color: inherit; }
+
+.aiv-video-task-select-all {
+  min-height: 28px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text2);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.aiv-video-task-selection-hint {
+  color: var(--text3);
+  font-size: 11px;
 }
 
 .aiv-batch-actions {
@@ -8675,8 +10913,9 @@ function localFileUrl(path) {
 
 .aiv-result-card-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(228px, 280px));
+  justify-content: start;
+  gap: 18px;
 }
 
 .aiv-result-empty {
@@ -8707,16 +10946,24 @@ function localFileUrl(path) {
 
 .aiv-result-card {
   min-width: 0;
+  aspect-ratio: 9 / 16;
   overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg3);
+  border-radius: 12px;
+  background: #111116;
   display: grid;
-  grid-template-rows: auto 1fr;
+  grid-template-rows: minmax(0, 1fr) auto;
+  box-shadow: 0 16px 34px rgba(0, 0, 0, 0.22);
 }
 
 .aiv-result-preview {
-  aspect-ratio: 16 / 9;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  overflow: hidden;
+  aspect-ratio: 9 / 16;
   display: grid;
   align-content: center;
   justify-items: center;
@@ -8726,10 +10973,14 @@ function localFileUrl(path) {
 }
 
 .aiv-result-preview video {
+  min-width: 0;
+  min-height: 0;
   width: 100%;
   height: 100%;
+  max-width: 100%;
+  max-height: 100%;
   display: block;
-  object-fit: contain;
+  object-fit: cover;
   background: #09090b;
 }
 
@@ -8738,6 +10989,38 @@ function localFileUrl(path) {
   align-content: center;
   justify-items: center;
   gap: 6px;
+}
+
+.aiv-result-preview-loading {
+  min-width: 0;
+  max-width: 100%;
+  padding: 16px;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 8px;
+  text-align: center;
+}
+
+.aiv-result-preview-loading strong,
+.aiv-result-preview-loading span {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aiv-result-spinner {
+  width: 28px;
+  height: 28px;
+  border: 2px solid rgba(255, 255, 255, 0.12);
+  border-top-color: var(--orange);
+  border-radius: 50%;
+  animation: aiv-result-spin 0.8s linear infinite;
+}
+
+@keyframes aiv-result-spin {
+  to { transform: rotate(360deg); }
 }
 
 .aiv-result-preview strong,
@@ -8754,9 +11037,11 @@ function localFileUrl(path) {
 }
 
 .aiv-result-copy {
-  padding: 10px;
+  padding: 11px 12px 12px;
   display: grid;
-  gap: 9px;
+  gap: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  background: linear-gradient(180deg, rgba(30, 30, 38, 0.98), rgba(18, 18, 23, 0.98));
 }
 
 .aiv-result-copy header,
@@ -8784,9 +11069,15 @@ function localFileUrl(path) {
   color: #f87171;
 }
 
+.aiv-result-clear {
+  margin-left: auto;
+  color: #f6b29f;
+  border-color: rgba(244, 118, 74, 0.42);
+}
+
 .aiv-preview-modal-panel {
-  width: min(1360px, calc(100vw - 48px));
-  height: min(900px, calc(100vh - 48px));
+  width: min(1440px, calc(100vw - 48px));
+  height: min(920px, calc(100vh - 48px));
   max-height: none;
   min-height: 0;
   display: grid;
@@ -8804,6 +11095,30 @@ function localFileUrl(path) {
   gap: 2px;
 }
 
+.aiv-preview-title-main {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.aiv-preview-title-main > strong {
+  flex: 0 1 auto;
+}
+
+.aiv-preview-version-count,
+.aiv-editor-current-action {
+  flex: 0 0 auto;
+  padding: 3px 7px;
+  border: 1px solid rgba(255, 107, 43, .34);
+  border-radius: 999px;
+  color: var(--orange);
+  background: rgba(255, 107, 43, .08);
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
 .aiv-preview-title-block strong,
 .aiv-preview-title-block span {
   min-width: 0;
@@ -8816,7 +11131,7 @@ function localFileUrl(path) {
   min-width: 0;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(320px, 360px);
+  grid-template-columns: minmax(0, 1fr) minmax(340px, 380px);
   overflow: hidden;
 }
 
@@ -8826,7 +11141,7 @@ function localFileUrl(path) {
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;
   overflow: hidden;
-  background: var(--bg);
+  background: linear-gradient(135deg, rgba(255, 255, 255, .018), transparent 42%), var(--bg);
 }
 
 .aiv-big-preview {
@@ -8836,20 +11151,24 @@ function localFileUrl(path) {
   height: 100%;
   padding: 0;
   overflow: hidden;
-  background: var(--bg);
+  background: linear-gradient(135deg, rgba(255, 255, 255, .018), transparent 54%), var(--bg);
 }
 
 .aiv-big-preview-frame {
   position: absolute;
-  inset: 16px;
+  inset: 14px 18px;
   min-width: 0;
   min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  border-radius: 8px;
-  background: #0f1016;
+  border: 1px solid rgba(255, 255, 255, .08);
+  border-radius: 10px;
+  background:
+    radial-gradient(circle at 50% 42%, rgba(255, 255, 255, .035), transparent 48%),
+    #0f1016;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .035);
 }
 
 .aiv-big-preview-image,
@@ -8861,6 +11180,41 @@ function localFileUrl(path) {
   height: auto;
   object-fit: contain;
   border-radius: 8px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, .22);
+}
+
+.aiv-preview-canvas-status {
+  position: absolute;
+  z-index: 4;
+  top: 12px;
+  left: 12px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid rgba(255, 255, 255, .13);
+  border-radius: 7px;
+  background: rgba(11, 12, 18, .7);
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+.aiv-preview-canvas-status strong,
+.aiv-preview-canvas-status span {
+  display: block;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aiv-preview-canvas-status strong {
+  color: var(--text);
+  font-size: 11px;
+}
+
+.aiv-preview-canvas-status span {
+  margin-top: 2px;
+  color: var(--text3);
+  font-size: 10px;
 }
 
 .aiv-big-preview-placeholder {
@@ -8910,8 +11264,8 @@ function localFileUrl(path) {
 .aiv-image-annotation-toolbar {
   position: absolute;
   z-index: 5;
-  right: 28px;
-  top: 28px;
+  right: 30px;
+  top: 30px;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -8954,46 +11308,69 @@ function localFileUrl(path) {
 }
 
 .aiv-preview-history-strip {
-  min-height: 86px;
+  min-height: 98px;
   padding: 10px 14px;
-  border-top: 1px solid var(--border);
-  display: flex;
+  border-top: 1px solid rgba(255, 255, 255, .08);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
-  overflow-x: auto;
+  gap: 12px;
+  background: rgba(255, 255, 255, .012);
 }
 
-.aiv-preview-history-strip > strong {
+.aiv-preview-history-title {
   flex: 0 0 auto;
+  display: grid;
+  gap: 3px;
+  padding-right: 2px;
+}
+
+.aiv-preview-history-title strong {
   color: var(--text2);
   font-size: 11px;
 }
 
+.aiv-preview-history-title span {
+  color: var(--text3);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.aiv-preview-history-list {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 1px 1px 3px;
+}
+
 .aiv-preview-history-strip button {
-  flex: 0 0 52px;
-  height: 62px;
+  flex: 0 0 58px;
+  height: 70px;
   overflow: hidden;
   padding: 0;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 7px;
   color: var(--text3);
   background: var(--bg3);
 }
 
 .aiv-preview-history-strip button.active {
   border-color: var(--orange);
+  box-shadow: 0 0 0 1px rgba(255, 107, 43, .22);
 }
 
 .aiv-preview-history-strip img {
   width: 100%;
-  height: 42px;
+  height: 48px;
   display: block;
   object-fit: cover;
 }
 
-.aiv-preview-history-strip span {
+.aiv-preview-history-list button span {
   display: block;
-  padding: 2px 4px;
+  padding: 3px 4px;
   overflow: hidden;
   font-size: 9px;
   text-overflow: ellipsis;
@@ -9002,21 +11379,32 @@ function localFileUrl(path) {
 
 .aiv-image-editor-tools {
   min-width: 0;
-  padding: 16px;
-  border-left: 1px solid var(--border);
-  background: var(--bg2);
+  padding: 14px;
+  border-left: 1px solid rgba(255, 255, 255, .1);
+  background: linear-gradient(180deg, rgba(255, 255, 255, .018), transparent 160px), var(--bg2);
   display: grid;
   align-content: start;
   gap: 10px;
   overflow-y: auto;
 }
 
-.aiv-image-editor-tools > strong,
-.aiv-image-editor-tools > span {
+.aiv-image-editor-tools-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.aiv-image-editor-tools-head > div {
+  min-width: 0;
+}
+
+.aiv-image-editor-tools-head strong,
+.aiv-image-editor-tools-head span {
   display: block;
 }
 
-.aiv-image-editor-tools > span {
+.aiv-image-editor-tools-head > div > span {
   color: var(--text3);
   font-size: 11px;
   line-height: 1.45;
@@ -9026,6 +11414,54 @@ function localFileUrl(path) {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
+}
+
+.aiv-image-editor-actions button {
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: rgba(255, 255, 255, .018);
+  transition: border-color .16s ease, color .16s ease, background-color .16s ease, transform .16s ease;
+}
+
+.aiv-image-editor-actions button:hover:not(.active) {
+  border-color: rgba(255, 107, 43, .48);
+  color: var(--text);
+  background: rgba(255, 255, 255, .05);
+  transform: translateY(-1px);
+}
+
+.aiv-image-editor-actions button svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.9;
+}
+
+.aiv-image-editor-actions button span {
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.aiv-image-editor-tools .aiv-field-heading small {
+  color: var(--text3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.aiv-image-editor-tools-foot {
+  margin-top: 2px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, .08);
+  display: grid;
+  gap: 8px;
+}
+
+.aiv-image-editor-tools-foot > span {
+  color: var(--text3);
+  font-size: 10px;
+  line-height: 1.4;
 }
 
 .aiv-preview-model-picker {
@@ -9105,6 +11541,37 @@ function localFileUrl(path) {
   height: min(780px, calc(100vh - 56px));
 }
 
+/* 两类改图选择器共享层级：标题与选择状态固定，筛选与素材区各自滚动。 */
+.aiv-picker-modal-panel {
+  border-color: rgba(255, 255, 255, .12);
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .025), transparent 100px), var(--bg2);
+  box-shadow: 0 26px 90px rgba(0, 0, 0, .52);
+}
+
+.aiv-picker-modal-panel .aiv-modal-head {
+  min-height: 64px;
+  padding: 14px 16px;
+  background: rgba(255, 255, 255, .014);
+}
+
+.aiv-picker-modal-panel .aiv-modal-foot {
+  min-height: 58px;
+  padding: 11px 16px;
+  background: rgba(7, 8, 12, .46);
+}
+
+.aiv-picker-selection-summary {
+  min-height: 26px;
+  margin-top: 0 !important;
+  padding: 4px 8px;
+  border: 1px solid rgba(255, 107, 43, .30);
+  border-radius: 6px;
+  color: var(--text2) !important;
+  background: rgba(255, 107, 43, .065);
+  font-variant-numeric: tabular-nums;
+}
+
 .aiv-local-material-modal-body {
   min-height: 0;
   display: grid;
@@ -9175,6 +11642,18 @@ function localFileUrl(path) {
   gap: 8px;
 }
 
+.aiv-picker-modal-panel .aiv-local-material-modal-toolbar {
+  padding-right: 16px;
+  padding-left: 16px;
+  background: rgba(255, 255, 255, .012);
+}
+
+.aiv-picker-modal-panel .aiv-local-material-style-search:focus {
+  border-color: rgba(255, 107, 43, .64);
+  box-shadow: 0 0 0 3px rgba(255, 107, 43, .09);
+  outline: none;
+}
+
 .aiv-reference-kind-switcher {
   min-width: 0;
   display: flex;
@@ -9216,17 +11695,21 @@ function localFileUrl(path) {
   display: block;
   position: relative;
   isolation: isolate;
+  box-shadow: 0 5px 14px rgba(0, 0, 0, .12);
+  transition: border-color .18s ease, box-shadow .18s ease, transform .18s ease;
 }
 
 .aiv-local-material-card:hover,
 .aiv-local-material-card:focus-visible {
   border-color: rgba(255, 107, 43, .56);
+  box-shadow: 0 12px 22px rgba(0, 0, 0, .24), 0 0 0 1px rgba(255, 107, 43, .14);
   outline: none;
+  transform: translateY(-2px);
 }
 
 .aiv-local-material-card.selected {
   border-color: var(--orange);
-  box-shadow: inset 0 0 0 1px var(--orange);
+  box-shadow: inset 0 0 0 2px var(--orange), 0 0 0 2px rgba(255, 107, 43, .14);
 }
 
 /* padding-top % is relative to width — reliable 3:4 thumbnail height */
@@ -9251,6 +11734,13 @@ function localFileUrl(path) {
   display: block;
   object-fit: cover;
   object-position: center center;
+  transition: transform .24s ease, filter .24s ease;
+}
+
+.aiv-local-material-card:hover .aiv-local-material-card-preview img,
+.aiv-local-material-card:focus-visible .aiv-local-material-card-preview img {
+  filter: brightness(.92);
+  transform: scale(1.025);
 }
 
 .aiv-local-material-card-fallback {
@@ -9499,6 +11989,45 @@ function localFileUrl(path) {
 .aiv-modal-body.model-library {
   grid-template-columns: 190px minmax(0, 1fr);
   overflow: hidden;
+  background: rgba(7, 8, 12, .20);
+}
+
+.aiv-model-filter-rail {
+  padding: 16px 14px;
+  border-right: 1px solid var(--border);
+  background: linear-gradient(180deg, rgba(255, 255, 255, .018), transparent 46%), var(--bg2);
+  gap: 14px;
+}
+
+.aiv-picker-filter-group {
+  display: grid;
+  gap: 7px;
+}
+
+.aiv-picker-filter-group > strong {
+  color: var(--text2);
+  font-size: 11px;
+  font-weight: 750;
+}
+
+.aiv-model-filter-rail .aiv-filter-chip-row {
+  gap: 6px;
+}
+
+.aiv-model-filter-rail .aiv-chip {
+  min-height: 26px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  transition: border-color .16s ease, background-color .16s ease, color .16s ease;
+}
+
+.aiv-model-filter-rail .aiv-filter-note {
+  margin-top: 2px;
+  line-height: 1.45;
+}
+
+.aiv-model-retry {
+  justify-self: start;
 }
 
 .aiv-task-readiness {
@@ -10105,7 +12634,7 @@ function localFileUrl(path) {
 .aiv-model-grid-scroll {
   min-width: 0;
   min-height: 0;
-  padding-right: 4px;
+  padding: 16px;
   overflow-y: auto;
   scrollbar-gutter: stable;
 }
@@ -10113,8 +12642,8 @@ function localFileUrl(path) {
 .aiv-model-grid,
 .aiv-template-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 12px;
 }
 
 .aiv-template-grid {
@@ -10126,14 +12655,25 @@ function localFileUrl(path) {
   min-width: 0;
   overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--bg3);
+  cursor: pointer;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, .12);
+  transition: border-color .18s ease, box-shadow .18s ease, transform .18s ease;
+}
+
+.aiv-model-card:hover,
+.aiv-model-card:focus-visible {
+  border-color: rgba(255, 107, 43, .56);
+  box-shadow: 0 12px 24px rgba(0, 0, 0, .24), 0 0 0 1px rgba(255, 107, 43, .14);
+  outline: none;
+  transform: translateY(-2px);
 }
 
 .aiv-model-card.selected,
 .aiv-template-card.selected {
   border-color: var(--orange);
-  box-shadow: inset 0 0 0 1px var(--orange);
+  box-shadow: inset 0 0 0 2px var(--orange), 0 0 0 2px rgba(255, 107, 43, .14);
 }
 
 .aiv-model-image,
@@ -10152,6 +12692,13 @@ function localFileUrl(path) {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  transition: transform .24s ease, filter .24s ease;
+}
+
+.aiv-model-card:hover .aiv-model-image img,
+.aiv-model-card:focus-visible .aiv-model-image img {
+  filter: brightness(.93);
+  transform: scale(1.025);
 }
 
 .aiv-model-card div:last-child,
@@ -10234,9 +12781,17 @@ function localFileUrl(path) {
   .aiv-video-toolbar,
   .aiv-video-task-config,
   .aiv-video-task-meta,
-  .aiv-workspace-body,
-  .aiv-edit-source-row {
+  .aiv-workspace-body {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .aiv-edit-workbench .aiv-edit-source-row {
+    grid-template-columns: 128px 20px minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .aiv-edit-workbench .aiv-version-rail > .aiv-version-card {
+    flex-basis: 132px;
   }
 
   .aiv-review-preview {
@@ -10341,6 +12896,31 @@ function localFileUrl(path) {
     grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));
   }
 
+  .aiv-edit-workbench .aiv-edit-source-row {
+    grid-template-columns: 112px 16px minmax(0, 1fr);
+    padding: 8px;
+    gap: 6px;
+  }
+
+  .aiv-edit-workbench .aiv-version-rail {
+    gap: 6px;
+  }
+
+  .aiv-edit-workbench .aiv-version-rail > .aiv-version-card {
+    flex-basis: 120px;
+  }
+
+  .aiv-edit-workbench .aiv-edit-lane-connector {
+    width: 16px;
+    height: 16px;
+    font-size: 10px;
+  }
+
+  .aiv-result-card-grid {
+    grid-template-columns: minmax(0, 360px);
+    justify-content: center;
+  }
+
   .aiv-style-head,
   .aiv-section-head {
     align-items: flex-start;
@@ -10370,7 +12950,13 @@ function localFileUrl(path) {
   }
 
   .aiv-material-source-switcher > span {
+    margin-left: 0;
     white-space: normal;
+  }
+
+  .aiv-material-source-actions {
+    width: 100%;
+    flex-wrap: wrap;
   }
 
   .aiv-material-source-tabs {

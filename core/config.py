@@ -34,6 +34,8 @@ DEFAULT_CONFIG = {
             "bailian_workspace_id": "",
             "bailian_region": "cn-beijing",
             "bailian_base_url": "",
+            "bailian_upload_api_key": "",
+            "bailian_uploads_url": "https://dashscope.aliyuncs.com/api/v1/uploads",
         },
     },
     "agent": {
@@ -84,6 +86,7 @@ DEFAULT_CONFIG = {
         "idle_heartbeat_seconds": 60,
         "busy_heartbeat_seconds": 10,
     },
+    "script_favorites": {},
     "api_port": 18765,
 }
 

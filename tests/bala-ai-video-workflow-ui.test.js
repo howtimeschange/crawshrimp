@@ -7,6 +7,7 @@ import {
   buildBalaAiStageRequest,
   buildBalaVideoStageRequest,
   latestRunForTaskData,
+  mergeBalaVideoResults,
   normalizeBalaMaterialGroups,
   normalizeBalaReviewBatchStyles,
   normalizeBalaTemplateCatalog,
@@ -412,7 +413,7 @@ test('AI video workflow wires outfit references and settings handoff in the fixe
   const source = fs.readFileSync('app/src/renderer/views/AiVideoWorkflow.vue', 'utf8')
   const appSource = fs.readFileSync('app/src/renderer/App.vue', 'utf8')
 
-  assert.match(source, /pickOutfitImages/)
+  assert.match(source, /openLocalMaterialLibrary\('outfit'\)/)
   assert.match(source, /garment_images/)
   assert.match(source, /outfit_reference_images/)
   assert.match(source, /variant_reference_images/)
@@ -467,9 +468,9 @@ test('AI video image workbench groups expose an obvious accessible accordion act
 
   assert.match(source, /:aria-expanded="isMaterialExpanded\(/)
   assert.match(source, /:aria-controls="`image-workbench-\$\{style\.styleCode\}`"/)
-  assert.match(source, /class="aiv-collapse-action"/)
-  assert.match(source, /展开素材/)
-  assert.match(source, /收起素材/)
+  assert.match(source, /:class="\['aiv-collapse-action', `direction-\$\{balaMaterialPanelControl\(materialPanelExpanded\)\.direction\}`\]"/)
+  assert.match(source, /展开图片/)
+  assert.match(source, /收起图片/)
   assert.match(source, /\.aiv-collapse-head:hover/)
   assert.match(source, /\.aiv-collapse-head:focus-visible/)
   assert.match(source, /\.aiv-collapse-head:active/)
@@ -513,12 +514,8 @@ test('AI video material tabs stay in fixed rows above the independently scrollin
   assert.doesNotMatch(source, /\.aiv-material-style-tabs\s*\{[^}]*position:\s*sticky/)
   assert.doesNotMatch(source, /\.aiv-material-source-switcher\s*\{[^}]*position:\s*sticky/)
 
-  const switcherCssStart = source.indexOf('.aiv-material-source-switcher {')
-  const switcherCss = source.slice(switcherCssStart, source.indexOf('}', switcherCssStart) + 1)
-  assert.match(switcherCss, /margin:\s*0/)
-  assert.match(switcherCss, /border-left:\s*0/)
-  assert.match(switcherCss, /border-right:\s*0/)
-  assert.match(switcherCss, /border-radius:\s*0/)
+  assert.match(source, /\.aiv-material-source-switcher\s*\{[\s\S]*?display:\s*flex/)
+  assert.match(source, /\.aiv-material-source-switcher > span\s*\{[\s\S]*?margin-left:\s*auto/)
 })
 
 test('AI video review step restores all persisted review batches with a latest-run fallback after remount', () => {
@@ -578,6 +575,34 @@ test('AI video workflow normalizes local template catalog and qn result rows', (
   assert.equal(results[0].path, '/tmp/out.mp4')
 })
 
+test('completed business-manager result replaces the same task loading placeholder', () => {
+  const merged = mergeBalaVideoResults([
+    {
+      id: 'video-task-42',
+      taskRefId: 'video-task-42',
+      status: '生成中',
+      path: '',
+      videoUrl: '',
+    },
+  ], [
+    {
+      id: 'video-task-42-provider-result-7',
+      taskRefId: 'video-task-42',
+      status: '已完成',
+      path: '/tmp/finished.mp4',
+      videoUrl: '',
+    },
+  ])
+
+  assert.deepEqual(merged, [{
+    id: 'video-task-42-provider-result-7',
+    taskRefId: 'video-task-42',
+    status: '已完成',
+    path: '/tmp/finished.mp4',
+    videoUrl: '',
+  }])
+})
+
 test('Bala image review drawer exposes approval, retry, refresh, and video handoff actions', () => {
   const source = fs.readFileSync('app/src/renderer/views/BalaAiImageReviewDrawer.vue', 'utf8')
 
@@ -604,27 +629,41 @@ test('review retry keeps display status out of the generation prompt', () => {
   assert.doesNotMatch(retrySource, /asset\.prompt\s*\|\|\s*asset\.meta/)
 })
 
+test('workflow review retry never sends local-only assets to the remote review regenerate API', () => {
+  const source = fs.readFileSync('app/src/renderer/views/AiVideoWorkflow.vue', 'utf8')
+  const start = source.indexOf('async function requestReviewAssetRetry')
+  const end = source.indexOf('function reviewSummaryCounts', start)
+  const retrySource = source.slice(start, end)
+
+  assert.match(source, /function canRegenerateRemoteReviewAsset\(/)
+  assert.match(retrySource, /if \(!canRegenerateRemoteReviewAsset\(asset\)\)/)
+  assert.match(retrySource, /queueLocalReviewAssetForAiEdit\(asset\)/)
+  assert.doesNotMatch(retrySource, /asset\.reviewBoardUrl\s*\|\|\s*reviewBoardUrl\.value/)
+  assert.doesNotMatch(retrySource, /asset_id:\s*asset\.remoteAssetId\s*\|\|\s*asset\.id/)
+  assert.match(retrySource, /asset_id:\s*remoteAssetId/)
+})
+
 test('review approvals become video-selectable only after the durable save succeeds', () => {
   const source = fs.readFileSync('app/src/renderer/views/AiVideoWorkflow.vue', 'utf8')
   const singleStart = source.indexOf('async function setReviewAssetStatus')
-  const singleEnd = source.indexOf('async function setStyleReviewStatus', singleStart)
-  const bulkStart = source.indexOf('async function saveReviewAssetsStatus')
-  const bulkEnd = source.indexOf('async function refreshReviewBatch', bulkStart)
+  const singleEnd = source.indexOf('function requestStyleReviewStatus', singleStart)
+  const bulkStart = source.indexOf('async function saveReviewAssetDecisions')
+  const bulkEnd = source.indexOf('function visibleReviewSourceAssets', bulkStart)
   const singleSource = source.slice(singleStart, singleEnd)
   const bulkSource = source.slice(bulkStart, bulkEnd)
 
-  assert.doesNotMatch(singleSource, /asset\.status\s*=\s*normalized/)
-  assert.doesNotMatch(singleSource, /syncWorkspaceReviewDecision\(asset, normalized\)/)
-  assert.doesNotMatch(singleSource, /asset\.reviewBoardUrl\s*\|\|\s*reviewBoardUrl\.value/)
-  assert.doesNotMatch(bulkSource, /asset\.status\s*=\s*status/)
-  assert.doesNotMatch(bulkSource, /syncWorkspaceReviewDecision\(asset, status\)/)
+  assert.match(singleSource, /await saveReviewAssetDecisions\(\[\{ asset, status \}\]\)/)
   assert.doesNotMatch(bulkSource, /asset\.reviewBoardUrl\s*\|\|\s*reviewBoardUrl\.value/)
-  assert.match(singleSource, /await window\.cs\.saveBalaReviewDecisions/)
+  assert.match(bulkSource, /const grouped = new Map\(\)/)
+  assert.match(bulkSource, /const localEntries = \[\]/)
+  assert.match(bulkSource, /const boardUrl = asset\.reviewBoardUrl/)
   assert.match(bulkSource, /await window\.cs\.saveBalaReviewDecisions/)
-  assert.match(singleSource, /if \(!ref\) \{[\s\S]*?applyLocalReviewDecision\(asset, normalized\)[\s\S]*?return/)
-  assert.match(bulkSource, /const localAssets = \[\]/)
-  assert.match(bulkSource, /localAssets\.push\(asset\)/)
-  assert.match(bulkSource, /for \(const asset of localAssets\) applyLocalReviewDecision\(asset, status\)/)
+  assert.match(bulkSource, /applyReviewBatchStyles\(styles\)/)
+  assert.match(bulkSource, /for \(const entry of localEntries\) applyLocalReviewDecision\(entry\.asset, entry\.status\)/)
+  assert.ok(
+    bulkSource.indexOf('await window.cs.saveBalaReviewDecisions') < bulkSource.indexOf('for (const entry of localEntries) applyLocalReviewDecision'),
+    'local review decisions should apply only after every durable board save succeeds',
+  )
 })
 
 test('video tasks and provider results persist across reloads with real refresh and download actions', () => {
@@ -634,10 +673,11 @@ test('video tasks and provider results persist across reloads with real refresh 
   const devBridge = fs.readFileSync('app/src/renderer/utils/devCsBridge.js', 'utf8')
   const main = fs.readFileSync('app/src/main.js', 'utf8')
 
-  assert.match(source, /BALA_AI_VIDEO_STATE_STORAGE_KEY/)
+  assert.match(source, /function workspaceRecoveryManifest/)
+  assert.match(source, /function restoreWorkspaceVideoManifest/)
   assert.match(source, /function persistVideoWorkflowState/)
   assert.match(source, /function restoreVideoWorkflowState/)
-  assert.match(source, /onMounted\(\(\) => \{[\s\S]*?restoreVideoWorkflowState\(\)/)
+  assert.match(source, /onMounted\(\(\) => \{[\s\S]*?restoreWorkspaceManifest\(workspaceDir\.value\)/)
   assert.match(source, /providerTaskId/)
   assert.match(templateSource, /@click="refreshVideoResults"/)
   assert.match(templateSource, /@click="downloadCompletedVideoResults"/)
@@ -645,8 +685,77 @@ test('video tasks and provider results persist across reloads with real refresh 
   assert.match(source, /async function downloadCompletedVideoResults/)
   assert.match(source, /refreshBalaVideoProviderTask/)
   assert.match(preload, /refreshBalaVideoProviderTask/)
+  assert.match(preload, /readBalaWorkspaceManifest/)
+  assert.match(preload, /writeBalaWorkspaceManifest/)
   assert.match(devBridge, /refreshBalaVideoProviderTask/)
   assert.match(main, /refresh-bala-video-provider-task/)
+  assert.match(main, /read-bala-workspace-manifest/)
+  assert.match(main, /write-bala-workspace-manifest/)
+})
+
+test('video generation keeps task controls independent, submits asynchronously, and labels the action as generate video', () => {
+  const source = fs.readFileSync('app/src/renderer/views/AiVideoWorkflow.vue', 'utf8')
+  const templateSource = source.split('<script setup>')[0]
+
+  assert.match(source, /const videoTaskBusyIds = reactive\(new Set\(\)\)/)
+  assert.match(templateSource, /:disabled="isVideoTaskBusy\(task\) \|\| \(!isVideoTaskSubmittable\(task\) && !videoTaskHasViewableResult\(task\)\)"[^>]*@click="handleVideoTaskAction\(task\)">\{\{ videoTaskActionLabel\(task\) \}\}/)
+  assert.doesNotMatch(templateSource, /@click="runVideoTask\(task, 'live'\)">授权生成并下载<\/button>/)
+  assert.match(source, /wait:\s*false/)
+  assert.match(source, /finally\s*\{[\s\S]*?videoTaskBusyIds\.delete\(/)
+})
+
+test('submitted video tasks automatically poll until their provider result becomes terminal', () => {
+  const source = fs.readFileSync('app/src/renderer/views/AiVideoWorkflow.vue', 'utf8')
+  const runStart = source.indexOf('async function runVideoTaskInternal')
+  const runEnd = source.indexOf('async function runVideoTask(', runStart)
+  const runSource = source.slice(runStart, runEnd)
+
+  assert.match(source, /function resetVideoResultPoll\(\)/)
+  assert.match(source, /function scheduleVideoResultPoll\(\)/)
+  assert.match(source, /await refreshVideoResults\(\{ silent: true \}\)/)
+  assert.match(source, /scheduleVideoResultPoll\(\)/)
+  assert.match(runSource, /scheduleVideoResultPoll\(\)/)
+  assert.match(source, /restoreWorkspaceManifest\(workspaceDir\.value\)[\s\S]*?scheduleVideoResultPoll\(\)/)
+  assert.match(source, /onBeforeUnmount\(\(\) => \{[\s\S]*?resetVideoResultPoll\(\)/)
+})
+
+test('video results support safe history cleanup in a 9:16 feed layout', () => {
+  const source = fs.readFileSync('app/src/renderer/views/AiVideoWorkflow.vue', 'utf8')
+  const templateSource = source.split('<script setup>')[0]
+
+  assert.match(templateSource, /@click="requestClearVideoHistory"/)
+  assert.match(templateSource, /@click="requestClearVideoResult\(item\)"/)
+  assert.match(templateSource, /仅清除记录/)
+  assert.match(templateSource, /同时删除本地视频/)
+  assert.match(source, /async function confirmVideoHistoryCleanup\(deleteFiles = false\)/)
+  assert.match(source, /await window\.cs\.deleteFiles\(localPaths\)/)
+  assert.match(source, /function isClearableVideoResult\(item = \{\}\)/)
+  assert.match(source, /\.aiv-result-card\s*\{[\s\S]*?aspect-ratio:\s*9\s*\/\s*16;/)
+  assert.match(source, /\.aiv-result-preview\s*\{[\s\S]*?aspect-ratio:\s*9\s*\/\s*16;/)
+})
+
+test('video result cards show a bounded loading state for submitted async tasks', () => {
+  const source = fs.readFileSync('app/src/renderer/views/AiVideoWorkflow.vue', 'utf8')
+
+  assert.match(source, /function videoResultIsLoading\(item = \{\}\)/)
+  assert.match(source, /v-else-if="videoResultIsLoading\(item\)" class="aiv-result-preview-loading"/)
+  assert.match(source, /class="aiv-result-spinner"/)
+  assert.match(source, /\.aiv-result-preview\s*\{[\s\S]*?min-height:\s*0;[\s\S]*?aspect-ratio:\s*9\s*\/\s*16;[\s\S]*?overflow:\s*hidden;/)
+  assert.match(source, /\.aiv-result-preview video\s*\{[\s\S]*?min-height:\s*0;[\s\S]*?object-fit:\s*cover;/)
+})
+
+test('completed video tasks switch to view action and autoplay their result', () => {
+  const source = fs.readFileSync('app/src/renderer/views/AiVideoWorkflow.vue', 'utf8')
+  const templateSource = source.split('<script setup>')[0]
+
+  assert.match(templateSource, /@click="handleVideoTaskAction\(task\)">\{\{ videoTaskActionLabel\(task\) \}\}/)
+  assert.doesNotMatch(templateSource, /@click="runVideoTask\(task, 'live'\)">生成视频<\/button>/)
+  assert.match(source, /function videoTaskHasViewableResult\(task = \{\}\)/)
+  assert.match(source, /async function handleVideoTaskAction\(task(?: = \{\})?\)/)
+  assert.match(source, /const videoResultToPlayId = ref\(''\)/)
+  assert.match(source, /:autoplay="videoResultToPlayId === item\.id"/)
+  assert.match(source, /@canplay="handleVideoResultCanPlay\(item\)"/)
+  assert.match(source, /await element\.play\(\)/)
 })
 
 test('TaskRunner opens Bala image review drawer after AI generation', () => {
@@ -681,7 +790,8 @@ test('AI video workflow exposes HappyHorse as an explicit video task provider', 
   const source = fs.readFileSync('app/src/renderer/views/AiVideoWorkflow.vue', 'utf8')
   const templateSource = source.split('<script setup>')[0]
 
-  assert.match(templateSource, /百炼 HappyHorse/)
+  assert.match(source, /title: '百炼 HappyHorse 1\.1 · 阿里云'/)
+  assert.match(templateSource, /v-for="option in videoTaskProviderOptions"/)
   assert.match(templateSource, /文生视频/)
   assert.match(templateSource, /图生视频/)
   assert.match(templateSource, /参考生视频/)
@@ -824,8 +934,9 @@ test('failed video results without an output hide file actions and return to gen
   const templateSource = source.split('<script setup>')[0]
 
   assert.match(templateSource, /v-if="videoResultHasOutput\(item\)"[^>]*@click="openVideoResult\(item\)"/)
-  assert.match(templateSource, /v-if="canRetryVideoResult\(item\)"[^>]*@click="retryVideoResult\(item\)"/)
-  assert.match(templateSource, /v-if="!videoResultHasOutput\(item\) && !canRetryVideoResult\(item\)"[^>]*@click="activeStep = 'templates'"/)
+  assert.match(templateSource, /v-else-if="canRefreshVideoResult\(item\)"[^>]*@click="refreshSingleVideoResult\(item\)"/)
+  assert.match(templateSource, /v-else-if="canDownloadVideoResult\(item\)"[^>]*@click="downloadVideoResult\(item\)"/)
+  assert.match(templateSource, /v-if="!videoResultHasOutput\(item\) && !canRefreshVideoResult\(item\) && !canDownloadVideoResult\(item\)"[\s\S]{0,180}@click="activeStep = 'templates'"/)
 })
 
 test('video task directory and image pickers use accessible explicit controls', () => {
@@ -839,7 +950,7 @@ test('video task directory and image pickers use accessible explicit controls', 
   assert.match(templateSource, /:aria-pressed="asset\.selected"/)
   assert.match(templateSource, /:aria-pressed="selectedModel\?\.id === model\.id"/)
   assert.match(templateSource, /:aria-pressed="selectedTemplateId === template\.id"/)
-  assert.match(templateSource, /class="aiv-video-asset-zoom"/)
+  assert.match(templateSource, /class="aiv-vtask-card-zoom"/)
 })
 
 test('HappyHorse bridge is exposed in preload and browser fallback', () => {
@@ -882,11 +993,11 @@ test('AI edit workspace treats selection as operation scope and exposes shared e
 
   assert.match(source, /PromptLibraryPickerModal/)
   assert.match(source, /TldrawAnnotationLayer/)
-  assert.match(templateSource, /本地素材库/)
+  assert.match(templateSource, /openLocalMaterialLibrary\('garment'\)/)
   assert.match(templateSource, /从 Prompt 库选择/)
   assert.match(templateSource, /aiv-selected-model-preview/)
   assert.match(templateSource, /aiv-edit-sticky-actions/)
-  assert.match(templateSource, /删除生成结果/)
+  assert.match(templateSource, /class="aiv-version-delete"[^>]*>删除<\/button>/)
   assert.match(templateSource, /生成历史/)
   assert.doesNotMatch(templateSource, /选中的版本会进入审核池/)
   assert.doesNotMatch(finalizeSource, /activeStep\.value = 'review'/)
@@ -1111,11 +1222,12 @@ test('workflow restores all persisted review batches and routes decisions throug
   const preload = fs.readFileSync('app/src/preload.js', 'utf8')
   const main = fs.readFileSync('app/src/main.js', 'utf8')
 
-  assert.match(source, /BALA_AI_IMAGE_WORKSPACE_STATE_STORAGE_KEY/)
+  assert.match(source, /async function restoreWorkspaceManifest\(/)
+  assert.match(source, /async function flushWorkspaceManifest\(/)
   assert.match(source, /async function restoreReviewWorkspaceBatches\(/)
   assert.match(source, /window\.cs\.listBalaReviewWorkspaceBatches/)
   assert.match(source, /normalizeBalaReviewBatchStyles\(batch,\s*\{\s*reviewBoardUrl/)
-  assert.match(source, /const boardUrl = asset\.reviewBoardUrl \|\| reviewBoardUrl\.value/)
+  assert.match(source, /const boardUrl = asset\.reviewBoardUrl/)
   assert.match(preload, /listBalaReviewWorkspaceBatches/)
   assert.match(main, /list-bala-review-workspace-batches/)
 })
@@ -1126,7 +1238,7 @@ test('video asset pool enforces the review gate and keeps business source labels
     reviewStyle: {
       styleCode: '208326102205',
       assets: [
-        { id: 'approved-face', label: '正面', operationType: 'face_swap', status: 'approved', path: '/tmp/face.png' },
+        { id: 'approved-face', label: '正面', operationType: 'face_swap', status: 'approved', path: '/tmp/face.png', thumbnailUrl: 'http://127.0.0.1:18765/thumbnail/approved-face' },
         { id: 'pending-outfit', label: '侧面', operationType: 'outfit_swap', status: 'pending', path: '/tmp/outfit.png' },
         { id: 'retry-pose', label: '背面', operationType: 'pose_swap', status: 'retry', path: '/tmp/pose.png' },
         { id: 'rejected-bg', label: '背景', operationType: 'background_swap', status: 'rejected', path: '/tmp/bg.png' },
@@ -1138,12 +1250,20 @@ test('video asset pool enforces the review gate and keeps business source labels
     },
   })
 
-  assert.deepEqual(assets.map(asset => [asset.id, asset.kind, asset.status, asset.selectable]), [
-    ['vasset-approved-face', 'AI 换脸', 'approved', true],
-    ['vasset-pending-outfit', 'AI 换装', 'pending', false],
-    ['vasset-retry-pose', 'AI 换姿势', 'retry', false],
-    ['vasset-208326102205-source-approved-origin', '模拍', 'approved', true],
+  assert.deepEqual(assets.map(asset => [
+    asset.id,
+    asset.kind,
+    asset.businessKind,
+    asset.displayKind,
+    asset.status,
+    asset.selectable,
+  ]), [
+    ['vasset-approved-face', 'ai', '模拍', 'AI·模拍', 'approved', true],
+    ['vasset-pending-outfit', 'ai', '模拍', 'AI·模拍', 'pending', false],
+    ['vasset-retry-pose', 'ai', '模拍', 'AI·模拍', 'retry', false],
+    ['vasset-208326102205-source-approved-origin', 'origin', '模拍', '模特图', 'approved', true],
   ])
+  assert.equal(assets[0].thumbnailUrl, 'http://127.0.0.1:18765/thumbnail/approved-face')
 })
 
 test('video stage only exposes styles that contain an approved asset', () => {
@@ -1186,11 +1306,14 @@ test('a submitted video task cannot be reset by preflight or create a duplicate 
   assert.equal(balaWorkflow.shouldCreateBalaVideoProviderRun({ providerTaskId: 'failed-run', status: '失败' }), true)
   assert.equal(balaWorkflow.shouldCreateBalaVideoProviderRun({ providerTaskId: 'live-run', status: '已提交 / 查看结果' }), false)
   assert.equal(balaWorkflow.shouldCreateBalaVideoProviderRun({ providerTaskId: 'provider-task', status: '已下载' }), false)
+  assert.equal(balaWorkflow.isBalaVideoTaskSubmitEligible({ status: '已生成' }), false)
+  assert.equal(balaWorkflow.isBalaVideoTaskSubmitEligible({ status: '已下载' }), false)
+  assert.equal(balaWorkflow.isBalaVideoTaskSubmitEligible({ status: '待预检' }), true)
 
   const source = fs.readFileSync('app/src/renderer/views/AiVideoWorkflow.vue', 'utf8')
   assert.match(
     source,
-    /async function runVideoTask\(task, mode = 'plan'\) \{\s*if \(!shouldCreateBalaVideoProviderRun\(task\)\)[\s\S]*?return/,
+    /async function runVideoTask\(task, mode = 'plan'\) \{\s*if \(!isVideoTaskSubmittable\(task\)\)[\s\S]*?不能重复提交[\s\S]*?return/,
   )
 })
 
@@ -1199,7 +1322,7 @@ test('new video task uses a tiled style library, approved-only assets, and no sp
   const templateSource = source.split('<script setup>')[0]
 
   assert.match(templateSource, /aiv-video-style-library/)
-  assert.match(templateSource, /选择款号素材库/)
+  assert.match(templateSource, /<strong>选择款号<\/strong>/)
   assert.doesNotMatch(templateSource, /v-model="videoTaskDraft\.styleCode"[\s\S]{0,120}<option/)
   assert.doesNotMatch(templateSource, /成片拆分/)
   assert.doesNotMatch(source, /videoTaskDraft\.groupMode/)

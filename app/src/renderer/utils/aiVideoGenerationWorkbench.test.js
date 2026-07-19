@@ -279,6 +279,36 @@ test('deactivation during an in-flight refresh cannot restart background polling
   assert.equal(workbench.pollTimer.value, null)
 })
 
+test('four-second polling keeps job reloads single-flight', async () => {
+  const jobsRequest = deferred()
+  let listCalls = 0
+  let pollCallback
+  const workbench = await setupWorkbench({
+    listAiVideoJobs() {
+      listCalls += 1
+      return jobsRequest.promise
+    },
+  }, {
+    windowOverrides: {
+      setInterval(callback) {
+        pollCallback = callback
+        return 1
+      },
+      clearInterval() {},
+    },
+  })
+  workbench.jobs.value = [{ id: 'job-running', status: 'running' }]
+  workbench.startPolling()
+
+  pollCallback()
+  pollCallback()
+
+  assert.equal(listCalls, 1)
+  jobsRequest.resolve({ data: { jobs: [] } })
+  await jobsRequest.promise
+  await nextTick()
+})
+
 test('secure picker and output-folder IPC failures are surfaced inline', async () => {
   const workbench = await setupWorkbench({
     async selectAiVideoImages() { throw new Error('图片选择失败') },
@@ -349,6 +379,33 @@ test('queued cancellation reuses record deletion and refuses submitted jobs', as
   assert.equal(reloads, 1)
 })
 
+test('deleting a job waits for an explicit record-only or local-file choice', async () => {
+  const deleted = []
+  const workbench = await setupWorkbench({
+    async deleteAiVideoJobRecord(jobId, options) {
+      deleted.push([jobId, options])
+      return { ok: true }
+    },
+    async listAiVideoJobs() { return { data: { jobs: [] } } },
+  })
+  const job = { id: 'job-delete-confirmed', status: 'completed', title: '成片任务' }
+
+  workbench.requestDeleteJob(job)
+  assert.equal(workbench.pendingDeleteJob.value?.id, job.id)
+  assert.deepEqual(deleted, [])
+
+  await workbench.confirmDeleteJob()
+  assert.deepEqual(deleted, [[job.id, { deleteLocalFile: false }]])
+  assert.equal(workbench.pendingDeleteJob.value, null)
+
+  workbench.requestDeleteJob(job)
+  await workbench.confirmDeleteJob(true)
+  assert.deepEqual(deleted, [
+    [job.id, { deleteLocalFile: false }],
+    [job.id, { deleteLocalFile: true }],
+  ])
+})
+
 test('provider retry is single-flight per job', async () => {
   const pending = deferred()
   let retryCalls = 0
@@ -368,43 +425,6 @@ test('provider retry is single-flight per job', async () => {
   pending.resolve({ data: { job: { ...job, status: 'queued' } } })
   await Promise.all([first, second])
   assert.equal(retryCalls, 1)
-})
-
-test('duplicate creates a persisted draft and loads it for editing without starting a run', async () => {
-  const calls = []
-  const draft = {
-    id: 'job-draft-copy',
-    status: 'draft',
-    provider: 'happyhorse',
-    model: 'happyhorse-1.1-i2v',
-    prompt: '复制后的提示词',
-    parameters: { resolution: '720P', duration: 5, watermark: false },
-    outputDirToken: 'directory-token-output',
-    outputDirName: '视频输出',
-    assets: [{ fileToken: 'draft-image-token', name: '首帧.png', role: 'first_frame' }],
-  }
-  const workbench = await setupWorkbench({
-    async duplicateAiVideoJob(jobId) {
-      calls.push(['duplicate', jobId])
-      return { data: { job: draft } }
-    },
-    async createAiVideoJob() {
-      calls.push(['create'])
-      throw new Error('duplicate must not create a run')
-    },
-    async retryAiVideoJob() {
-      calls.push(['retry'])
-      throw new Error('duplicate must not retry a run')
-    },
-  })
-
-  await workbench.duplicateJob({ id: 'job-source', status: 'completed' })
-
-  assert.deepEqual(calls, [['duplicate', 'job-source']])
-  assert.equal(workbench.editingDraftJobId.value, 'job-draft-copy')
-  assert.equal(workbench.form.prompt, '复制后的提示词')
-  assert.equal(workbench.form.assets[0].fileToken, 'draft-image-token')
-  assert.equal(workbench.form.outputDirToken, 'directory-token-output')
 })
 
 test('reusing a job blocks silent HappyHorse mode changes when an input capability is unavailable', async () => {
@@ -551,6 +571,137 @@ test('image selection stores opaque file tokens and sends no local paths', async
   assert.deepEqual(payload.map(({ fileToken }) => fileToken), ['file-token-1', 'file-token-2'])
   assert.equal(JSON.stringify(payload).includes('localPath'), false)
   assert.equal(JSON.stringify(payload).includes('/Users/'), false)
+})
+
+test('model selection uses the current model card as an expandable dropdown', async () => {
+  const source = fs.readFileSync(
+    path.join(appRoot, 'src/renderer/views/AiVideoGenerationWorkbench.vue'),
+    'utf8',
+  )
+  assert.doesNotMatch(source, /<label class="avg-model-select-label"[^>]*>视频模型<\/label>/)
+  assert.doesNotMatch(source, /id="avg-video-model-select"/)
+  assert.doesNotMatch(source, /class="avg-model-select"/)
+  assert.match(source, /<button[^>]*class="avg-model-select-current"[^>]*type="button"/)
+  assert.match(source, /:aria-expanded="modelPickerOpen"/)
+  assert.match(source, /role="listbox"/)
+  assert.match(source, /v-for="model in modelOptions"/)
+  assert.match(source, /@click="selectProvider\(model\.id\)"/)
+  assert.match(source, /<img class="avg-provider-mark" :src="activeMeta\.mark"/)
+  assert.match(source, /<img class="avg-provider-mark" :src="model\.mark"/)
+  assert.match(source, /import volcengineMark from '\.\.\/assets\/ai-video-generation\/volcengine-mark\.png'/)
+  assert.match(source, /import aliyunMark from '\.\.\/assets\/ai-video-generation\/aliyun-mark\.png'/)
+  assert.match(source, /const modelPickerOpen = ref\(false\)/)
+  assert.match(source, /function toggleModelPicker\(\)/)
+  assert.doesNotMatch(source, /v-model="form\.provider"/)
+})
+
+test('provider-specific media sections keep advanced URL inputs collapsed by default', async () => {
+  const source = fs.readFileSync(
+    path.join(appRoot, 'src/renderer/views/AiVideoGenerationWorkbench.vue'),
+    'utf8',
+  )
+  assert.match(source, /v-if="showPromptInput"/)
+  assert.match(source, /<section v-if="!isPixVerse" class="avg-section">/)
+  assert.match(source, /<details class="avg-advanced-panel">/)
+  assert.match(source, /Kling 素材 URL/)
+  assert.match(source, /URL \/ oss URL 输入/)
+  assert.doesNotMatch(source, /<details[^>]*open/)
+})
+
+test('Semir Bailian gateway hides local cost estimate', async () => {
+  const workbench = await setupWorkbench()
+  workbench.config.value = {
+    providers: {
+      happyhorse: {
+        configured: true,
+        cliReady: true,
+        pricingEstimateAvailable: false,
+      },
+    },
+  }
+
+  workbench.selectProvider('happyhorse')
+  assert.equal(workbench.costEstimate.value.known, true)
+  assert.equal(workbench.showCostEstimate.value, false)
+})
+
+test('switching video models clears model-specific media inputs', async () => {
+  const workbench = await setupWorkbench()
+
+  workbench.selectProvider('pixverse-motioncontrol')
+  workbench.form.pixverseImageUrl = 'https://example.com/character.png'
+  workbench.form.pixverseVideoUrl = 'https://example.com/motion.mp4'
+  workbench.addAssetItems({ fileToken: 'pix-image-token', name: 'character.png', role: 'image_url' })
+
+  workbench.selectProvider('kling-v3')
+  workbench.setKlingMediaUrl('first_frame', 'oss://dashscope-instant/demo/start.jpg')
+
+  assert.equal(workbench.form.pixverseImageUrl, '')
+  assert.equal(workbench.form.pixverseVideoUrl, '')
+  assert.deepEqual(workbench.form.assets, [])
+  assert.deepEqual(workbench.form.klingMedia, [
+    { type: 'first_frame', url: 'oss://dashscope-instant/demo/start.jpg' },
+  ])
+
+  workbench.selectProvider('seedance')
+  assert.deepEqual(workbench.form.klingMedia, [])
+})
+
+test('PixVerse local image and video are submitted as opaque assets', async () => {
+  const selected = [
+    { fileToken: 'pix-image-token', name: 'character.png', kind: 'image', mimeType: 'image/png' },
+    { fileToken: 'pix-video-token', name: 'motion.mp4', kind: 'video', mimeType: 'video/mp4' },
+  ]
+  const workbench = await setupWorkbench({
+    async selectAiVideoMedia(options) {
+      return { items: [options.mediaKind === 'video' ? selected[1] : selected[0]] }
+    },
+    async getAiVideoMediaUrl(fileToken) {
+      return { ok: true, media_url: `crawshrimp-media://local/${fileToken}` }
+    },
+  })
+
+  workbench.selectProvider('pixverse-motioncontrol')
+  await workbench.choosePixverseAsset('image')
+  await workbench.choosePixverseAsset('video')
+
+  assert.equal(workbench.pixverseImageAsset.value.fileToken, 'pix-image-token')
+  assert.equal(workbench.pixverseVideoAsset.value.fileToken, 'pix-video-token')
+  assert.deepEqual(workbench.buildAssetsPayload(), [
+    { role: 'image_url', sourceType: 'local_file', fileToken: 'pix-image-token', sortOrder: 0 },
+    { role: 'video_url', sourceType: 'local_file', fileToken: 'pix-video-token', sortOrder: 1 },
+  ])
+  assert.equal(workbench.buildParameters().imageUrl, '')
+  assert.equal(workbench.buildParameters().videoUrl, '')
+})
+
+test('Kling Omni local videos get feature and base roles by default', async () => {
+  const workbench = await setupWorkbench()
+  workbench.selectProvider('kling-omni')
+  workbench.addAssetItems([
+    { fileToken: 'feature-video-token', name: 'feature.mp4', kind: 'video', mimeType: 'video/mp4' },
+    { fileToken: 'base-video-token', name: 'base.mov', kind: 'video', mimeType: 'video/quicktime' },
+  ])
+
+  assert.deepEqual(workbench.form.assets.map(asset => asset.role), ['feature', 'base'])
+  assert.deepEqual(workbench.buildAssetsPayload(), [
+    { role: 'feature', sourceType: 'local_file', fileToken: 'feature-video-token', sortOrder: 0 },
+    { role: 'base', sourceType: 'local_file', fileToken: 'base-video-token', sortOrder: 1 },
+  ])
+})
+
+test('Kling URL media is included in parameters without local paths', async () => {
+  const workbench = await setupWorkbench()
+  workbench.selectProvider('kling-v3')
+  workbench.setKlingMediaUrl('first_frame', 'oss://dashscope-instant/demo/start.jpg')
+  workbench.setKlingMediaUrl('last_frame', 'https://example.com/end.jpg')
+
+  const params = workbench.buildParameters()
+  assert.deepEqual(params.media, [
+    { type: 'first_frame', url: 'oss://dashscope-instant/demo/start.jpg' },
+    { type: 'last_frame', url: 'https://example.com/end.jpg' },
+  ])
+  assert.equal(JSON.stringify(params).includes('/Users/'), false)
 })
 
 test('output selection stores an opaque directory token separately from its display name', async () => {
@@ -859,6 +1010,28 @@ test('completed detail video loads from the run output media token', async () =>
 
   assert.deepEqual(requested, ['video-token-1'])
   assert.equal(workbench.detailVideoSrc.value, 'crawshrimp-media://local/video-token-1')
+})
+
+test('playing a completed card loads only that card video without opening its details', async () => {
+  const requested = []
+  const workbench = await setupWorkbench({
+    async getAiVideoMediaUrl(fileToken) {
+      requested.push(fileToken)
+      return { ok: true, media_url: `crawshrimp-media://local/${fileToken}` }
+    },
+  })
+  const job = {
+    id: 'job-inline-video',
+    status: 'completed',
+    currentRun: { output: { localVideoToken: 'inline-video-token' } },
+  }
+
+  await workbench.playInlineVideo(job)
+
+  assert.deepEqual(requested, ['inline-video-token'])
+  assert.equal(workbench.inlinePlayingJobId.value, job.id)
+  assert.equal(workbench.inlineVideoSrc[job.id], 'crawshrimp-media://local/inline-video-token')
+  assert.equal(workbench.detailJob.value, null)
 })
 
 test('opening a completed video delegates its media capability to token-only IPC', async () => {
@@ -1325,4 +1498,28 @@ test('modal and history surfaces make background and hidden drawer controls iner
   assert.match(source, /class="avg-page-head"\s+:inert="backgroundInert \|\| undefined"/)
   assert.match(source, /class="avg-main"\s+:inert="backgroundInert \|\| undefined"/)
   assert.match(source, /class="avg-drawer"[\s\S]*?:inert="openHistory \? undefined : true"/)
+})
+
+test('video task covers use a fixed 3:4 portrait frame', () => {
+  const source = fs.readFileSync(
+    path.join(appRoot, 'src/renderer/views/AiVideoGenerationWorkbench.vue'),
+    'utf8',
+  )
+
+  assert.match(source, /\.avg-thumb\s*\{[\s\S]*?aspect-ratio:\s*3\s*\/\s*4;/)
+  assert.doesNotMatch(source, /\.avg-thumb\s*\{[\s\S]*?height:\s*168px;/)
+})
+
+test('task cards omit duplication and keep actions in one horizontal row', () => {
+  const source = fs.readFileSync(
+    path.join(appRoot, 'src/renderer/views/AiVideoGenerationWorkbench.vue'),
+    'utf8',
+  )
+
+  assert.doesNotMatch(source, /复制为新任务|duplicateJob|canDuplicate|duplicateAiVideoJob/)
+  assert.match(source, /@click\.stop="requestDeleteJob\(job\)"/)
+  assert.match(source, /@click="confirmDeleteJob\(false\)"[\s\S]*?仅删除记录/)
+  assert.match(source, /@click="confirmDeleteJob\(true\)"[\s\S]*?删除本地文件/)
+  assert.match(source, /\.avg-task-actions\s*\{[\s\S]*?flex-wrap:\s*nowrap;/)
+  assert.match(source, /\.avg-task-actions\s*\{[\s\S]*?overflow-x:\s*auto;/)
 })

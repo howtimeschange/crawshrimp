@@ -1,3 +1,5 @@
+import hashlib
+import io
 import json
 import os
 import subprocess
@@ -6,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -33,6 +36,27 @@ class _ImmediateThread:
             self.target(*self.args, **self.kwargs)
 
     def is_alive(self):
+        return False
+
+
+class _FakeHttpResponse:
+    def __init__(self, body: bytes, headers: dict[str, str] | None = None, status: int = 200):
+        self._stream = io.BytesIO(body)
+        self.headers = headers or {}
+        self.status = status
+        self.read_calls = 0
+
+    def read(self, size: int = -1):
+        self.read_calls += 1
+        return self._stream.read(size)
+
+    def getcode(self):
+        return self.status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _exc_type, _exc, _traceback):
         return False
 
 
@@ -166,6 +190,14 @@ class AiVideoGenerationServiceTests(unittest.TestCase):
             svc.resolve_model("happyhorse", "happyhorse-1.1-t2v"),
             ("happyhorse", "happyhorse-1.1-t2v"),
         )
+        self.assertEqual(
+            svc.resolve_model("happyhorse", svc.KLING_V3_MODEL),
+            ("happyhorse", svc.KLING_V3_MODEL),
+        )
+        self.assertEqual(
+            svc.resolve_model("happyhorse", "pixverse-motioncontrol"),
+            ("happyhorse", svc.PIXVERSE_MOTIONCONTROL_MODEL),
+        )
         for provider, model in (
             ("seedance", "happyhorse-1.1-t2v"),
             ("happyhorse", "seedance-2.0"),
@@ -174,6 +206,350 @@ class AiVideoGenerationServiceTests(unittest.TestCase):
             with self.subTest(provider=provider, model=model):
                 with self.assertRaises(svc.AiVideoError):
                     svc.resolve_model(provider, model)
+
+    def test_bailian_gateway_models_validate_and_build_payloads(self):
+        output_token = self._capability("directory", "output", self.output_dir)
+        with patch.object(svc, "provider_status", return_value=READY_PROVIDER_STATUS):
+            kling = svc.validate_input({
+                "provider": "happyhorse",
+                "model": svc.KLING_V3_MODEL,
+                "prompt": "在火车里吃火锅唱歌",
+                "parameters": {
+                    "mode": "std",
+                    "aspect_ratio": "16:9",
+                    "duration": 5,
+                    "audio": True,
+                    "watermark": False,
+                },
+                "assets": [],
+                "outputDirToken": output_token,
+            })
+            self.assertEqual(kling["model"], svc.KLING_V3_MODEL)
+            self.assertEqual(kling["parameters"]["aspect_ratio"], "16:9")
+            self.assertEqual(svc.build_provider_payload(kling), {
+                "model": svc.KLING_V3_MODEL,
+                "input": {"prompt": "在火车里吃火锅唱歌"},
+                "parameters": {
+                    "mode": "std",
+                    "aspect_ratio": "16:9",
+                    "duration": 5,
+                    "audio": True,
+                    "watermark": False,
+                },
+            })
+
+            kling_i2v = svc.validate_input({
+                "provider": "happyhorse",
+                "model": svc.KLING_V3_MODEL,
+                "prompt": "从车厢窗边推近到火锅桌，人物开口唱歌",
+                "parameters": {
+                    "mode": "std",
+                    "aspect_ratio": "16:9",
+                    "duration": 5,
+                    "audio": True,
+                    "watermark": False,
+                    "media": [
+                        {"type": "first_frame", "url": "https://example.com/train-start.jpg"},
+                        {"type": "last_frame", "url": "https://example.com/train-end.jpg"},
+                    ],
+                },
+                "assets": [],
+                "outputDirToken": output_token,
+            })
+            self.assertEqual(kling_i2v["parameters"]["media"], [
+                {"type": "first_frame", "url": "https://example.com/train-start.jpg"},
+                {"type": "last_frame", "url": "https://example.com/train-end.jpg"},
+            ])
+            self.assertEqual(svc.build_provider_payload(kling_i2v), {
+                "model": svc.KLING_V3_MODEL,
+                "input": {
+                    "prompt": "从车厢窗边推近到火锅桌，人物开口唱歌",
+                    "media": [
+                        {"type": "first_frame", "url": "https://example.com/train-start.jpg"},
+                        {"type": "last_frame", "url": "https://example.com/train-end.jpg"},
+                    ],
+                },
+                "parameters": {
+                    "mode": "std",
+                    "duration": 5,
+                    "audio": True,
+                    "watermark": False,
+                },
+            })
+
+            kling_omni = svc.validate_input({
+                "provider": "happyhorse",
+                "model": svc.KLING_OMNI_MODEL,
+                "prompt": "参考人物主体，在火车里吃火锅唱歌",
+                "parameters": {
+                    "mode": "std",
+                    "aspect_ratio": "16:9",
+                    "duration": 5,
+                    "audio": False,
+                    "watermark": False,
+                    "media": [
+                        {"type": "refer", "url": "https://example.com/person.png"},
+                        {
+                            "type": "feature",
+                            "url": "https://example.com/motion.mp4",
+                            "keep_original_sound": "no",
+                        },
+                    ],
+                },
+                "assets": [],
+                "outputDirToken": output_token,
+            })
+            self.assertEqual(svc.build_provider_payload(kling_omni)["input"]["media"], [
+                {"type": "refer", "url": "https://example.com/person.png"},
+                {"type": "feature", "url": "https://example.com/motion.mp4", "keep_original_sound": "no"},
+            ])
+
+            pixverse = svc.validate_input({
+                "provider": "happyhorse",
+                "model": svc.PIXVERSE_MOTIONCONTROL_MODEL,
+                "prompt": "",
+                "parameters": {
+                    "imageUrl": "https://example.com/character.png",
+                    "videoUrl": "https://example.com/motion.mp4",
+                    "resolution": "720P",
+                    "watermark": False,
+                },
+                "assets": [],
+                "outputDirToken": output_token,
+            })
+            self.assertEqual(svc.build_provider_payload(pixverse), {
+                "model": svc.PIXVERSE_MOTIONCONTROL_MODEL,
+                "input": {
+                    "media": [
+                        {"type": "image_url", "url": "https://example.com/character.png"},
+                        {"type": "video_url", "url": "https://example.com/motion.mp4"},
+                    ],
+                },
+                "parameters": {"resolution": "720P", "watermark": False},
+            })
+
+    def test_bailian_gateway_models_reject_wrong_input_shapes(self):
+        img = self._write_image("kling-local-ref.jpg")
+        image_token = self._capability("file", "input", img)
+        output_token = self._capability("directory", "output", self.output_dir)
+        local_kling = svc.validate_input({
+            "provider": "happyhorse",
+            "model": svc.KLING_V3_MODEL,
+            "prompt": "local image should be uploaded before provider submission",
+            "parameters": {"aspect_ratio": "16:9", "duration": 5},
+            "assets": [{"fileToken": image_token, "role": "first_frame"}],
+            "outputDirToken": output_token,
+        })
+        self.assertEqual(local_kling["assets"][0]["role"], "first_frame")
+        self.assertEqual(local_kling["assets"][0]["kind"], "image")
+        with self.assertRaises(svc.AiVideoError):
+            svc.validate_input({
+                "provider": "happyhorse",
+                "model": svc.KLING_V3_MODEL,
+                "prompt": "file URL should be rejected",
+                "parameters": {
+                    "aspect_ratio": "16:9",
+                    "duration": 5,
+                    "media": [{"type": "first_frame", "url": "file:///tmp/frame.jpg"}],
+                },
+                "assets": [],
+                "outputDirToken": output_token,
+            })
+        with self.assertRaises(svc.AiVideoError):
+            svc.validate_input({
+                "provider": "happyhorse",
+                "model": svc.KLING_V3_MODEL,
+                "prompt": "unsupported media type for v3",
+                "parameters": {
+                    "aspect_ratio": "16:9",
+                    "duration": 5,
+                    "media": [{"type": "refer", "url": "https://example.com/ref.jpg"}],
+                },
+                "assets": [],
+                "outputDirToken": output_token,
+            })
+        with self.assertRaises(svc.AiVideoError):
+            svc.validate_input({
+                "provider": "happyhorse",
+                "model": svc.PIXVERSE_MOTIONCONTROL_MODEL,
+                "prompt": "",
+                "parameters": {
+                    "imageUrl": "file:///tmp/character.png",
+                    "videoUrl": "https://example.com/motion.mp4",
+                    "resolution": "720P",
+                },
+                "assets": [],
+                "outputDirToken": output_token,
+            })
+
+    def test_pixverse_local_assets_are_uploaded_to_bailian_temp_urls_before_payload(self):
+        image = self._write_image("pixverse-character.jpg")
+        video = self.root / "pixverse-motion.mp4"
+        video.write_bytes(b"\x00\x00\x00\x18ftypmp42demo-video")
+        output_token = self._capability("directory", "output", self.output_dir)
+        normalized = svc.validate_input({
+            "provider": "happyhorse",
+            "model": svc.PIXVERSE_MOTIONCONTROL_MODEL,
+            "prompt": "",
+            "parameters": {"resolution": "720P", "watermark": False},
+            "assets": [
+                {"fileToken": self._capability("file", "input", image), "role": "image_url", "sortOrder": 0},
+                {"fileToken": self._capability("file", "input", video), "role": "video_url", "sortOrder": 1},
+            ],
+            "outputDirToken": output_token,
+        })
+        self.assertEqual([asset["kind"] for asset in normalized["assets"]], ["image", "video"])
+
+        def fake_upload(*, api_key, model, path):
+            self.assertEqual(api_key, "runtime-key")
+            self.assertEqual(model, svc.PIXVERSE_MOTIONCONTROL_MODEL)
+            return f"oss://dashscope-instant/test/{Path(path).name}"
+
+        with patch.object(svc, "provider_secrets", return_value={"happyhorse": "runtime-key"}), \
+                patch.object(svc, "_upload_file_to_bailian_temp_storage", side_effect=fake_upload):
+            prepared = svc._with_bailian_temp_uploaded_assets(normalized)
+
+        self.assertEqual(svc.build_provider_payload(prepared), {
+            "model": svc.PIXVERSE_MOTIONCONTROL_MODEL,
+            "input": {
+                "media": [
+                    {"type": "image_url", "url": "oss://dashscope-instant/test/pixverse-character.jpg"},
+                    {"type": "video_url", "url": "oss://dashscope-instant/test/pixverse-motion.mp4"},
+                ],
+            },
+            "parameters": {"resolution": "720P", "watermark": False},
+        })
+
+    def test_bailian_temp_upload_prefers_dedicated_upload_key(self):
+        image = self._write_image("kling-first-frame.jpg")
+        output_token = self._capability("directory", "output", self.output_dir)
+        normalized = svc.validate_input({
+            "provider": "happyhorse",
+            "model": svc.KLING_V3_MODEL,
+            "prompt": "在火车里吃火锅唱歌",
+            "parameters": {"aspect_ratio": "16:9", "duration": 5, "media": []},
+            "assets": [
+                {"fileToken": self._capability("file", "input", image), "role": "first_frame", "sortOrder": 0},
+            ],
+            "outputDirToken": output_token,
+        })
+
+        used_keys = []
+
+        def fake_upload(*, api_key, model, path):
+            used_keys.append(api_key)
+            self.assertEqual(model, svc.KLING_V3_MODEL)
+            self.assertEqual(Path(path).name, "kling-first-frame.jpg")
+            return "oss://dashscope-instant/test/kling-first-frame.jpg"
+
+        with patch.object(svc, "provider_secrets", return_value={
+            "happyhorse": "video-generation-key",
+            "bailian_upload": "official-upload-key",
+        }), patch.object(svc, "_upload_file_to_bailian_temp_storage", side_effect=fake_upload):
+            prepared = svc._with_bailian_temp_uploaded_assets(normalized)
+
+        self.assertEqual(used_keys, ["official-upload-key"])
+        self.assertEqual(prepared["parameters"]["media"][0]["url"], "oss://dashscope-instant/test/kling-first-frame.jpg")
+
+    def test_bailian_multipart_upload_streams_file_with_explicit_content_length(self):
+        video = self.root / "stream-upload.mp4"
+        file_bytes = b"\x00\x00\x00\x18ftypmp42streamed-video"
+        video.write_bytes(file_bytes)
+        captured = {}
+        policy = {
+            "upload_dir": "dashscope-instant/test",
+            "upload_host": "https://upload.example.invalid",
+            "oss_access_key_id": "access-key",
+            "signature": "signature",
+            "policy": "policy",
+            "x_oss_object_acl": "private",
+            "x_oss_forbid_overwrite": "true",
+            "max_file_size_mb": 200,
+        }
+
+        def fake_urlopen(request, timeout):
+            captured["timeout"] = timeout
+            captured["headers"] = {key.lower(): value for key, value in request.header_items()}
+            captured["data"] = request.data
+            captured["payload"] = b"".join(request.data)
+            return _FakeHttpResponse(b"{}")
+
+        with patch.object(svc, "_request_bailian_upload_policy", return_value=policy), \
+                patch.object(svc.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                patch.object(Path, "read_bytes", side_effect=AssertionError("multipart must stream")):
+            result = svc._upload_file_to_bailian_temp_storage(
+                api_key="runtime-key",
+                model=svc.KLING_V3_MODEL,
+                path=video,
+            )
+
+        self.assertTrue(result.startswith("oss://dashscope-instant/test/"))
+        self.assertNotIsInstance(captured["data"], (bytes, bytearray))
+        self.assertIn(file_bytes, captured["payload"])
+        self.assertEqual(int(captured["headers"]["content-length"]), len(captured["payload"]))
+
+    def test_bailian_multipart_stream_rejects_file_growth_after_length_is_declared(self):
+        video = self.root / "growing-upload.mp4"
+        original = b"original-upload-bytes"
+        video.write_bytes(original)
+
+        body, _boundary = svc._multipart_form_body({}, file_path=video)
+        declared_length = len(body)
+        self.assertGreater(declared_length, len(original))
+        with video.open("ab") as handle:
+            handle.write(b"growth-after-body-created")
+
+        with self.assertRaises(svc.AiVideoError) as captured:
+            b"".join(body)
+
+        self.assertEqual(captured.exception.code, "PROVIDER_UPLOAD_FAILED")
+
+    def test_video_inspection_hashes_in_chunks_without_read_bytes(self):
+        video = self.root / "stream-hash.mp4"
+        content = b"\x00\x00\x00\x18ftypmp42hash-in-chunks"
+        video.write_bytes(content)
+
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("video hash must stream")):
+            inspected = svc._inspect_video(video)
+
+        self.assertEqual(inspected["sha256"], hashlib.sha256(content).hexdigest())
+
+    def test_bailian_upload_policy_url_can_be_overridden_without_exposing_it_to_ui(self):
+        with patch.dict(os.environ, {"BAILIAN_UPLOADS_URL": "https://gateway.example.com/uploads"}), \
+                patch.object(svc, "load_config", return_value={}):
+            self.assertEqual(svc.bailian_upload_policy_url(), "https://gateway.example.com/uploads")
+        with patch.dict(os.environ, {"BAILIAN_UPLOADS_URL": "https://env.example.com/uploads"}), \
+                patch.object(svc, "load_config", return_value={"ai": {"video": {"bailian_uploads_url": "https://cfg.example.com/uploads"}}}):
+            self.assertEqual(svc.bailian_upload_policy_url(), "https://cfg.example.com/uploads")
+
+    def test_semir_bailian_gateway_disables_local_pricing_estimate(self):
+        cfg = {
+            "ai": {
+                "video": {
+                    "bailian_api_key": "runtime-key",
+                    "bailian_base_url": "https://ai-aigw.semir.com/bailian-vedio/api/v1",
+                },
+            },
+        }
+        with patch.object(svc, "load_config", return_value=cfg):
+            status = svc.provider_status()
+        self.assertTrue(status["happyhorse"]["configured"])
+        self.assertFalse(status["happyhorse"]["pricingEstimateAvailable"])
+
+    def test_provider_status_reports_dedicated_bailian_upload_configuration(self):
+        cfg = {
+            "ai": {
+                "video": {
+                    "bailian_upload_api_key": "official-upload-key",
+                    "bailian_uploads_url": "https://dashscope.example.com/api/v1/uploads",
+                },
+            },
+        }
+        with patch.object(svc, "load_config", return_value=cfg):
+            status = svc.provider_status()
+        self.assertTrue(status["bailianUpload"]["configured"])
+        self.assertEqual(status["bailianUpload"]["source"], "AI 能力")
+        self.assertTrue(status["bailianUpload"]["policyUrlConfigured"])
 
     def test_provider_env_uses_minimal_allowlist_and_selected_provider_only(self):
         allowed = {
@@ -558,6 +934,36 @@ class AiVideoGenerationServiceTests(unittest.TestCase):
         self.assertEqual(run["output"]["videoFileName"], video.name)
         self.assertEqual(run["output"]["posterFileName"], poster.name)
 
+    def test_list_and_get_job_never_backfill_posters_on_read(self):
+        video = self.output_dir / "read-only.mp4"
+        video.write_bytes(b"video")
+        created = data_sink.create_ai_video_job_with_run(
+            job_payload={
+                "requestUid": "read-only-poster",
+                "status": "completed",
+                "provider": "seedance",
+                "model": svc.SEEDANCE_MODEL,
+                "prompt": "read-only list and detail",
+                "outputDir": str(self.output_dir),
+            },
+            run_payload={
+                "requestUid": "read-only-poster",
+                "status": "completed",
+                "provider": "seedance",
+                "model": svc.SEEDANCE_MODEL,
+                "archiveStatus": "archived",
+                "output": {"localVideoPath": str(video)},
+            },
+        )
+
+        with patch.object(svc, "ensure_run_poster") as ensure_poster:
+            listed = svc.list_jobs(limit=50)
+            detailed = svc.get_job(created["job"]["id"])
+
+        self.assertEqual(listed["data"]["jobs"][0]["id"], created["job"]["id"])
+        self.assertEqual(detailed["data"]["job"]["id"], created["job"]["id"])
+        ensure_poster.assert_not_called()
+
     def test_request_uid_idempotent_create_and_mock_provider_flow(self):
         state = {"create_calls": 0, "get_calls": 0}
 
@@ -653,48 +1059,39 @@ class AiVideoGenerationServiceTests(unittest.TestCase):
             self.assertTrue(local.is_file())
             self.assertTrue(local.stat().st_size > 0)
 
-    def test_duplicate_creates_persistent_draft_without_provider_calls(self):
-        original = data_sink.create_ai_video_job_with_run(
+    def test_delete_job_can_remove_its_archived_local_mp4_before_soft_deleting_the_record(self):
+        video = self.output_dir / "delete-me.mp4"
+        video.write_bytes(b"local video")
+        created = data_sink.create_ai_video_job_with_run(
             job_payload={
-                "requestUid": "duplicate-source",
-                "title": "source",
+                "requestUid": "delete-local-video",
                 "status": "completed",
                 "provider": "seedance",
                 "model": svc.SEEDANCE_MODEL,
-                "prompt": "duplicate source prompt",
+                "prompt": "delete local video",
                 "parameters": {"ratio": "9:16", "resolution": "720p", "duration": 5},
                 "outputDir": str(self.output_dir),
             },
             assets=[],
             run_payload={
-                "requestUid": "duplicate-source",
+                "requestUid": "delete-local-video",
                 "status": "completed",
                 "provider": "seedance",
                 "model": svc.SEEDANCE_MODEL,
                 "inputSnapshot": {},
                 "archiveStatus": "archived",
+                "output": {
+                    "localVideoPath": str(video),
+                    "archiveDir": str(self.output_dir),
+                },
             },
         )
-        cli_calls = []
 
-        def fake_cli(*, provider, args, cwd, timeout_seconds):
-            cli_calls.append((provider, list(args)))
-            if args[1] == "create":
-                return {"objects": [{"id": "unexpected-task", "status": "queued"}]}
-            return {"objects": [{"id": "unexpected-task", "status": "failed"}]}
+        result = svc.delete_job(created["job"]["id"], delete_local_file=True)
 
-        svc.set_cli_runner(fake_cli)
-        with patch.object(svc, "provider_status", return_value=READY_PROVIDER_STATUS), \
-                patch.object(svc, "ensure_worker_started", return_value=None), \
-                patch.object(svc.threading, "Thread", _ImmediateThread):
-            duplicated = svc.duplicate_job(original["job"]["id"])
-
-        job = data_sink.get_ai_video_job(duplicated["data"]["job"]["id"])
-        self.assertEqual(job["status"], "draft")
-        self.assertEqual(len(job["runs"]), 1)
-        self.assertEqual(job["runs"][0]["status"], "draft")
-        self.assertIsNone(job["runs"][0]["providerTaskId"])
-        self.assertEqual(cli_calls, [])
+        self.assertTrue(result["ok"])
+        self.assertFalse(video.exists())
+        self.assertIsNotNone(data_sink.get_ai_video_job(created["job"]["id"])["deletedAt"])
 
     def test_raw_provider_payload_is_deleted_after_submit(self):
         created = data_sink.create_ai_video_job_with_run(
@@ -1524,7 +1921,7 @@ class AiVideoGenerationServiceTests(unittest.TestCase):
         target.with_suffix(".mp4.part").symlink_to(outside)
 
         with patch.object(svc.shutil, "which", return_value=None), \
-                patch.object(svc.urllib.request, "urlopen") as urlopen:
+                patch.object(svc, "_open_download_url") as urlopen:
             with self.assertRaises(svc.AiVideoError) as captured:
                 svc._download_file("https://example.invalid/output.mp4", target)
 
@@ -1542,13 +1939,147 @@ class AiVideoGenerationServiceTests(unittest.TestCase):
         target = archive_dir / "output.mp4"
 
         with patch.object(svc.shutil, "which", return_value=None), \
-                patch.object(svc.urllib.request, "urlopen") as urlopen:
+                patch.object(svc, "_open_download_url") as urlopen:
             with self.assertRaises(svc.AiVideoError) as captured:
                 svc._download_file("https://example.invalid/output.mp4", target)
 
         urlopen.assert_not_called()
         self.assertEqual(captured.exception.code, "ARCHIVE_WRITE_FAILED")
         self.assertFalse((outside / "output.mp4").exists())
+
+    def test_download_rejects_non_http_url_before_transport(self):
+        target = self.output_dir / "non-http.mp4"
+
+        with patch.object(svc.shutil, "which", return_value=None), \
+                patch.object(svc, "_open_download_url", side_effect=AssertionError("transport must not run")) as urlopen:
+            with self.assertRaises(svc.AiVideoError):
+                svc._download_file("file:///private/tmp/provider-output.mp4", target)
+
+        urlopen.assert_not_called()
+        self.assertFalse(target.exists())
+        self.assertFalse(target.with_suffix(".mp4.part").exists())
+
+    def test_download_does_not_follow_http_redirect_to_ftp(self):
+        class RedirectToFtpHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "ftp://127.0.0.1/provider-output.mp4")
+                self.end_headers()
+
+            def log_message(self, _format, *_args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectToFtpHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        target = self.output_dir / "redirected-to-ftp.mp4"
+        url = f"http://127.0.0.1:{server.server_port}/output.mp4"
+        try:
+            with patch.object(svc.shutil, "which", return_value=None), \
+                    patch.object(
+                        svc.urllib.request.FTPHandler,
+                        "ftp_open",
+                        side_effect=AssertionError("FTP transport must not run"),
+                    ) as ftp_open:
+                with self.assertRaises(svc.AiVideoError):
+                    svc._download_file(url, target)
+
+            ftp_open.assert_not_called()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+        self.assertFalse(target.exists())
+        self.assertFalse(target.with_suffix(".mp4.part").exists())
+
+    def test_download_rejects_explicit_non_video_content_type_and_cleans_partial(self):
+        target = self.output_dir / "html-response.mp4"
+        response = _FakeHttpResponse(
+            b"<html>provider error</html>",
+            {"Content-Type": "text/html; charset=utf-8", "Content-Length": "27"},
+        )
+
+        with patch.object(svc.shutil, "which", return_value=None), \
+                patch.object(svc, "_open_download_url", return_value=response):
+            with self.assertRaises(svc.AiVideoError):
+                svc._download_file("https://example.invalid/output.mp4", target)
+
+        self.assertFalse(target.exists())
+        self.assertFalse(target.with_suffix(".mp4.part").exists())
+
+    def test_download_rejects_declared_size_before_reading_body(self):
+        target = self.output_dir / "declared-too-large.mp4"
+        response = _FakeHttpResponse(
+            b"123456789",
+            {"Content-Type": "video/mp4", "Content-Length": "9"},
+        )
+
+        with patch.object(svc, "MAX_VIDEO_DOWNLOAD_BYTES", 8, create=True), \
+                patch.object(svc.shutil, "which", return_value=None), \
+                patch.object(svc, "_open_download_url", return_value=response):
+            with self.assertRaises(svc.AiVideoError):
+                svc._download_file("https://example.invalid/output.mp4", target)
+
+        self.assertEqual(response.read_calls, 0)
+        self.assertFalse(target.exists())
+        self.assertFalse(target.with_suffix(".mp4.part").exists())
+
+    def test_download_enforces_streamed_byte_limit_and_cleans_partial(self):
+        target = self.output_dir / "stream-too-large.mp4"
+        response = _FakeHttpResponse(b"123456789", {"Content-Type": "video/mp4"})
+
+        with patch.object(svc, "MAX_VIDEO_DOWNLOAD_BYTES", 8, create=True), \
+                patch.object(svc.shutil, "which", return_value=None), \
+                patch.object(svc, "_open_download_url", return_value=response):
+            with self.assertRaises(svc.AiVideoError):
+                svc._download_file("https://example.invalid/output.mp4", target)
+
+        self.assertFalse(target.exists())
+        self.assertFalse(target.with_suffix(".mp4.part").exists())
+
+    def test_curl_download_restricts_protocol_and_size(self):
+        target = self.output_dir / "curl-guarded.mp4"
+        commands = []
+
+        def fake_run(command, **_kwargs):
+            commands.append(command)
+            Path(command[command.index("-o") + 1]).write_bytes(b"video")
+            return subprocess.CompletedProcess(command, 0, stdout="video/mp4", stderr="")
+
+        with patch.object(svc, "MAX_VIDEO_DOWNLOAD_BYTES", 8, create=True), \
+                patch.object(svc.shutil, "which", return_value="/usr/bin/curl"), \
+                patch.object(svc.subprocess, "run", side_effect=fake_run):
+            downloaded = svc._download_file("https://example.invalid/output.mp4", target)
+
+        self.assertEqual(downloaded, target)
+        command = commands[0]
+        self.assertIn("--max-filesize", command)
+        self.assertEqual(command[command.index("--max-filesize") + 1], "8")
+        self.assertIn("--proto", command)
+        self.assertIn("--proto-redir", command)
+
+    def test_curl_download_rejects_non_video_response_and_oversized_final_file(self):
+        for label, content_type, body in [
+            ("html", "text/html", b"<html>bad</html>"),
+            ("oversized", "video/mp4", b"123456789"),
+        ]:
+            with self.subTest(label=label):
+                target = self.output_dir / f"curl-{label}.mp4"
+
+                def fake_run(command, **_kwargs):
+                    Path(command[command.index("-o") + 1]).write_bytes(body)
+                    return subprocess.CompletedProcess(command, 0, stdout=content_type, stderr="")
+
+                with patch.object(svc, "MAX_VIDEO_DOWNLOAD_BYTES", 8, create=True), \
+                        patch.object(svc.shutil, "which", return_value="/usr/bin/curl"), \
+                        patch.object(svc.subprocess, "run", side_effect=fake_run), \
+                        patch.object(svc, "_open_download_url", side_effect=AssertionError("unsafe curl result must not retry")):
+                    with self.assertRaises(svc.AiVideoError):
+                        svc._download_file("https://example.invalid/output.mp4", target)
+
+                self.assertFalse(target.exists())
+                self.assertFalse(target.with_suffix(".mp4.part").exists())
 
     def test_concurrent_create_request_uid_returns_same_job(self):
         start_gate = threading.Barrier(2)

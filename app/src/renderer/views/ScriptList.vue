@@ -7,7 +7,7 @@
       </div>
     </header>
 
-    <div class="script-grid">
+    <div class="script-content">
       <div v-if="loading" class="placeholder">加载中…</div>
       <div v-else-if="loadError && !groups.length" class="placeholder placeholder-stack">
         <span>{{ loadError }}</span>
@@ -17,66 +17,85 @@
         还没有脚本。点击「导入脚本」安装你的第一个适配包。
       </div>
 
-      <div
-        v-for="entry in displayGroups" :key="entry.group.adapter_id"
-        class="script-card"
-        :class="{ disabled: !entry.group.enabled }"
-        @click="$emit('open-script', entry.group)"
-      >
-        <span v-if="entry.group.adapter_version" class="adapter-version">v{{ entry.group.adapter_version }}</span>
-        <div class="card-top">
-          <span class="card-icon">🦐</span>
-          <div class="card-info">
-            <div class="card-title-row">
-              <strong>{{ entry.group.adapter_name }}</strong>
+      <template v-else>
+        <p v-if="favoriteError" class="favorite-error" role="status">{{ favoriteError }}</p>
+        <section v-for="section in scriptSections" :key="section.id" class="script-section">
+          <h3 class="script-section-title">{{ section.title }}</h3>
+          <div class="script-grid">
+            <div
+              v-for="entry in section.entries" :key="entry.group.adapter_id"
+              class="script-card"
+              :class="{ disabled: !entry.group.enabled }"
+              @click="$emit('open-script', entry.group)"
+            >
+              <button
+                class="favorite-btn"
+                type="button"
+                :class="{ active: isFavorite(entry.group.adapter_id) }"
+                :aria-label="isFavorite(entry.group.adapter_id) ? `取消收藏 ${entry.group.adapter_name}` : `收藏 ${entry.group.adapter_name}`"
+                :aria-pressed="isFavorite(entry.group.adapter_id)"
+                :disabled="favoritePendingIds.has(entry.group.adapter_id)"
+                @click.stop="toggleFavorite(entry.group.adapter_id)"
+              >
+                <IconBookmark class="favorite-icon" :size="17" :stroke-width="2" aria-hidden="true" />
+              </button>
+              <div class="card-top">
+                <span class="card-icon">🦐</span>
+                <div class="card-info">
+                  <div class="card-title-row">
+                    <strong>{{ entry.group.adapter_name }}</strong>
+                    <span v-if="entry.group.adapter_version" class="adapter-version">v{{ entry.group.adapter_version }}</span>
+                  </div>
+                  <span class="task-count">{{ entry.group.tasks.length }} 个任务</span>
+                </div>
+              </div>
+              <div class="task-chips">
+                <div class="task-chips-list" :style="{ maxHeight: `${entry.preview.maxHeight}px` }">
+                  <span v-for="t in entry.group.tasks" :key="t.task_id" class="chip">{{ t.task_name }}</span>
+                </div>
+                <button
+                  v-if="entry.preview.isOverflowing"
+                  class="more-btn"
+                  @click.stop="$emit('open-script', entry.group)"
+                >
+                  还有 {{ entry.preview.hiddenTaskCount }} 个任务，点击查看
+                </button>
+              </div>
+              <div v-if="entry.isEnhancedProgress && entry.progress" class="card-progress">
+                <div class="card-progress-head">
+                  <span class="running-badge">运行中</span>
+                  <span class="card-progress-task">{{ entry.runningTask.task_name }}</span>
+                  <span class="card-progress-percent">{{ entry.progress.percentLabel }}</span>
+                </div>
+                <div
+                  v-if="entry.progress.overall"
+                  class="card-progress-bar"
+                  role="progressbar"
+                  :aria-label="entry.progress.overall.ariaLabel"
+                  :aria-valuenow="entry.progress.overall.percentValue"
+                  aria-valuemin="0"
+                  aria-valuemax="100"
+                >
+                  <div class="card-progress-fill" :style="{ width: `${entry.progress.overall.percentValue}%` }"></div>
+                </div>
+                <div v-if="entry.progress.batch" class="card-progress-sub">
+                  {{ entry.progress.batch.main }}
+                </div>
+                <div v-if="entry.progress.metaLine" class="card-progress-sub muted">
+                  {{ entry.progress.metaLine }}
+                </div>
+              </div>
+              <div class="card-bottom">
+                <span v-if="entry.runningTask" class="running-badge">运行中</span>
+                <span v-else-if="lastStatus(entry.group)" :class="['status-badge', lastStatus(entry.group)]">
+                  {{ lastStatusLabel(lastStatus(entry.group)) }}
+                </span>
+                <button class="remove-btn" @click.stop="removeAdapter(entry.group.adapter_id)">移除</button>
+              </div>
             </div>
-            <span class="task-count">{{ entry.group.tasks.length }} 个任务</span>
           </div>
-        </div>
-        <div class="task-chips">
-          <div class="task-chips-list" :style="{ maxHeight: `${entry.preview.maxHeight}px` }">
-            <span v-for="t in entry.group.tasks" :key="t.task_id" class="chip">{{ t.task_name }}</span>
-          </div>
-          <button
-            v-if="entry.preview.isOverflowing"
-            class="more-btn"
-            @click.stop="$emit('open-script', entry.group)"
-          >
-            还有 {{ entry.preview.hiddenTaskCount }} 个任务，点击查看
-          </button>
-        </div>
-        <div v-if="entry.isEnhancedProgress && entry.progress" class="card-progress">
-          <div class="card-progress-head">
-            <span class="running-badge">运行中</span>
-            <span class="card-progress-task">{{ entry.runningTask.task_name }}</span>
-            <span class="card-progress-percent">{{ entry.progress.percentLabel }}</span>
-          </div>
-          <div
-            v-if="entry.progress.overall"
-            class="card-progress-bar"
-            role="progressbar"
-            :aria-label="entry.progress.overall.ariaLabel"
-            :aria-valuenow="entry.progress.overall.percentValue"
-            aria-valuemin="0"
-            aria-valuemax="100"
-          >
-            <div class="card-progress-fill" :style="{ width: `${entry.progress.overall.percentValue}%` }"></div>
-          </div>
-          <div v-if="entry.progress.batch" class="card-progress-sub">
-            {{ entry.progress.batch.main }}
-          </div>
-          <div v-if="entry.progress.metaLine" class="card-progress-sub muted">
-            {{ entry.progress.metaLine }}
-          </div>
-        </div>
-        <div class="card-bottom">
-          <span v-if="entry.runningTask" class="running-badge">运行中</span>
-          <span v-else-if="lastStatus(entry.group)" :class="['status-badge', lastStatus(entry.group)]">
-            {{ lastStatusLabel(lastStatus(entry.group)) }}
-          </span>
-          <button class="remove-btn" @click.stop="removeAdapter(entry.group.adapter_id)">移除</button>
-        </div>
-      </div>
+        </section>
+      </template>
     </div>
 
     <!-- 导入弹窗 -->
@@ -156,7 +175,9 @@
 
 <script setup>
 import { computed, ref, inject, onMounted, onUnmounted } from 'vue'
+import { IconBookmark } from '@tabler/icons-vue'
 import { getScriptCardTaskPreviewMeta } from '../utils/scriptCardPreview'
+import { partitionScriptGroups, shouldApplyScriptFavoritesSnapshot } from '../utils/scriptFavorites'
 import { buildTaskOverviewProgress, isTaskLiveActive, resolveTaskProgressConfig } from '../utils/taskProgress'
 
 const emit = defineEmits(['open-script', 'reload'])
@@ -166,6 +187,9 @@ const repairCoreService = inject('repairCoreService')
 
 const loading = ref(false)
 const loadError = ref('')
+const favoriteError = ref('')
+const favorites = ref({})
+const favoritePendingIds = ref(new Set())
 const showInstall = ref(false)
 const installPath = ref('')
 const installType = ref('')
@@ -181,31 +205,79 @@ const successAdapterVersion = ref('')
 const successDetail = ref('')
 const successCloseTimer = ref(null)
 let pollTimer = null
+let favoriteMutationVersion = 0
 
 const groups = scriptGroups
 
-const displayGroups = computed(() =>
-  (groups.value || []).map(group => {
-    const runningTask = group.tasks.find(task => isTaskLiveActive(task.live?.status)) || null
-    const isEnhancedProgress = !!runningTask &&
-      resolveTaskProgressConfig(group.adapter_id, runningTask.task_id).usage.scriptList === 'enhanced'
-    const preview = getScriptCardTaskPreviewMeta(group)
-    return {
-      group,
-      runningTask,
-      preview,
-      isEnhancedProgress,
-      progress: isEnhancedProgress
-        ? buildTaskOverviewProgress(group.adapter_id, runningTask.task_id, runningTask.live || {})
-        : null,
-    }
-  })
-)
+function buildDisplayEntry(group) {
+  const runningTask = group.tasks.find(task => isTaskLiveActive(task.live?.status)) || null
+  const isEnhancedProgress = !!runningTask &&
+    resolveTaskProgressConfig(group.adapter_id, runningTask.task_id).usage.scriptList === 'enhanced'
+  const preview = getScriptCardTaskPreviewMeta(group)
+  return {
+    group,
+    runningTask,
+    preview,
+    isEnhancedProgress,
+    progress: isEnhancedProgress
+      ? buildTaskOverviewProgress(group.adapter_id, runningTask.task_id, runningTask.live || {})
+      : null,
+  }
+}
+
+const scriptSections = computed(() => {
+  const partition = partitionScriptGroups(groups.value, favorites.value)
+  const sections = []
+  if (partition.favorites.length) {
+    sections.push({ id: 'favorites', title: '我的收藏', entries: partition.favorites.map(buildDisplayEntry) })
+  }
+  if (partition.scripts.length) {
+    sections.push({ id: 'scripts', title: '全部脚本', entries: partition.scripts.map(buildDisplayEntry) })
+  }
+  return sections
+})
+
+function isFavorite(adapterId) {
+  return Object.prototype.hasOwnProperty.call(favorites.value, adapterId)
+}
+
+async function loadFavorites({ quiet = false, force = false } = {}) {
+  if (quiet && !force && favoritePendingIds.value.size) return
+  const favoriteReadVersion = favoriteMutationVersion
+  try {
+    const response = await window.cs.getScriptFavorites()
+    if (!shouldApplyScriptFavoritesSnapshot(favoriteReadVersion, favoriteMutationVersion)) return
+    favorites.value = response?.favorites && typeof response.favorites === 'object' ? response.favorites : {}
+    if (!quiet) favoriteError.value = ''
+  } catch (error) {
+    if (!quiet) favoriteError.value = error?.message || '收藏列表加载失败，请稍后重试'
+  }
+}
+
+async function toggleFavorite(adapterId) {
+  if (favoritePendingIds.value.has(adapterId)) return
+  favoriteMutationVersion += 1
+  favoritePendingIds.value = new Set(favoritePendingIds.value).add(adapterId)
+  try {
+    const response = isFavorite(adapterId)
+      ? await window.cs.unfavoriteScript(adapterId)
+      : await window.cs.favoriteScript(adapterId)
+    favorites.value = response?.favorites && typeof response.favorites === 'object' ? response.favorites : favorites.value
+    favoriteError.value = ''
+  } catch (error) {
+    favoriteError.value = error?.message || '收藏操作失败，请重试'
+  } finally {
+    const next = new Set(favoritePendingIds.value)
+    next.delete(adapterId)
+    favoritePendingIds.value = next
+    if (!favoritePendingIds.value.size) await loadFavorites({ quiet: true, force: true })
+  }
+}
 
 onMounted(async () => {
-  await loadGroups()
+  await Promise.all([loadGroups(), loadFavorites()])
   pollTimer = window.setInterval(() => {
-    loadGroups({ quiet: true }).catch(() => {})
+    Promise.all([loadGroups({ quiet: true }), loadFavorites({ quiet: true })]).catch(() => {})
   }, 2000)
 })
 
@@ -275,7 +347,7 @@ const installSummary = computed(() => {
 async function removeAdapter(id) {
   if (!confirm(`确认移除「${id}」？相关数据不会删除。`)) return
   await window.cs.uninstallAdapter(id)
-  await loadScriptGroups()
+  await Promise.all([loadScriptGroups(), loadFavorites()])
 }
 
 function resetDragState() {
@@ -493,8 +565,14 @@ onUnmounted(() => {
 .placeholder { color: var(--text3); text-align: center; padding: 60px; font-size: 14px; grid-column: 1/-1; }
 .placeholder-stack { display: flex; flex-direction: column; align-items: center; gap: 12px; }
 
-.script-grid {
+.script-content {
   flex: 1; overflow-y: auto; padding: 20px 24px;
+  display: flex; flex-direction: column; gap: 28px;
+}
+.script-section { display: flex; flex-direction: column; gap: 12px; }
+.script-section-title { font-size: 15px; font-weight: 700; color: var(--text); }
+.favorite-error { margin: 0; color: var(--orange); font-size: 13px; }
+.script-grid {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 16px; align-content: start;
 }
@@ -506,16 +584,18 @@ onUnmounted(() => {
 }
 .script-card:hover { border-color: var(--orange); background: var(--bg3); }
 .script-card.disabled { opacity: 0.5; }
-.card-top { display: flex; align-items: center; gap: 12px; padding-right: 88px; }
+.card-top { display: flex; align-items: center; gap: 12px; padding-right: 48px; }
 .card-icon { font-size: 26px; }
 .card-info { flex: 1; }
 .card-title-row {
   display: flex;
   align-items: center;
+  gap: 8px;
   min-width: 0;
 }
 .card-info strong {
   display: block;
+  flex: 0 1 auto;
   min-width: 0;
   font-size: 15px;
   font-weight: 700;
@@ -525,9 +605,7 @@ onUnmounted(() => {
   text-overflow: ellipsis;
 }
 .adapter-version {
-  position: absolute;
-  top: 18px;
-  right: 18px;
+  flex-shrink: 0;
   padding: 2px 8px;
   border-radius: 999px;
   background: rgba(22, 24, 32, 0.92);
@@ -537,6 +615,46 @@ onUnmounted(() => {
   font-weight: 700;
   letter-spacing: 0.02em;
 }
+.favorite-btn {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, .12);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .025);
+  color: #a7a5b8;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .035);
+  transition: border-color 0.16s ease, color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease, opacity 0.16s ease;
+}
+.favorite-icon {
+  fill: transparent;
+  stroke: currentColor;
+  transition: fill 0.16s ease, transform 0.16s cubic-bezier(.16, 1, .3, 1);
+}
+.favorite-btn:hover:not(:disabled),
+.favorite-btn:focus-visible:not(:disabled) {
+  border-color: rgba(255, 107, 43, .56);
+  color: #ffb28d;
+  background: rgba(255, 107, 43, .10);
+  box-shadow: 0 5px 12px rgba(0, 0, 0, .16), inset 0 1px 0 rgba(255, 255, 255, .07);
+  outline: none;
+  transform: translateY(-1px);
+}
+.favorite-btn:active:not(:disabled) { transform: translateY(0) scale(.94); }
+.favorite-btn.active {
+  border-color: rgba(255, 107, 43, .58);
+  color: var(--orange);
+  background: rgba(255, 107, 43, .16);
+  box-shadow: 0 4px 12px rgba(255, 107, 43, .12), inset 0 1px 0 rgba(255, 255, 255, .10);
+}
+.favorite-btn.active .favorite-icon { fill: currentColor; transform: translateY(-.5px); }
+.favorite-btn:disabled { cursor: wait; opacity: 0.55; }
 .task-count { font-size: 12px; color: var(--text3); }
 .task-chips {
   display: flex;
