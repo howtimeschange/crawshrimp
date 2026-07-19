@@ -70,6 +70,17 @@ def _goal_list(goal: dict | str, key: str) -> list[str]:
     return _unique([value]) if value else []
 
 
+def _operation_classification_text(text: str) -> str:
+    source = str(text or "")
+    patterns = (
+        r"(?:不要|别|不必|不用|无需|禁止|不)\s*(?:继续|执行|开始|运行)[^,，;；。．.!！?？\n]*",
+        r"(?:不要|别|不必|不用|无需|禁止)\s*(?:导出|export|下载|download|上传|upload|发布|publish|生成|分析|汇总)[^,，;；。．.!！?？\n]*",
+    )
+    for pattern in patterns:
+        source = re.sub(pattern, "", source, flags=re.IGNORECASE)
+    return source
+
+
 def _infer_actions(text: str) -> list[str]:
     rules = [
         ("download", r"下载|download"),
@@ -366,11 +377,15 @@ class CapabilityGraph:
         nodes = self.store.list_capabilities(limit=5000)
         revision = self.catalog_revision()
         text = _goal_text(goal)
+        operation_text = _operation_classification_text(text)
         platforms = _goal_list(goal, "target_platforms")
         topics = _unique([*_goal_list(goal, "target_topics"), *_infer_topics(text, default_goods_traffic_list=True)])
-        actions = _unique([*_goal_list(goal, "actions"), *_infer_actions(text)])
+        actions = _unique([*_goal_list(goal, "actions"), *_infer_actions(operation_text)])
         objects = _unique([*_goal_list(goal, "target_objects"), *_infer_objects(text)])
-        outputs = _infer_outputs(" ".join([text, *(_goal_list(goal, "success_criteria"))]))
+        outputs = _infer_outputs(" ".join([
+            operation_text,
+            *(_goal_list(goal, "success_criteria")),
+        ]))
         if (
             isinstance(goal, dict)
             and str(goal.get("domain") or "") == "onboarding"

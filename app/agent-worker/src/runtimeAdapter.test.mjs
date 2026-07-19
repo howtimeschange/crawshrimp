@@ -891,6 +891,64 @@ test('empty provider stream settles as empty_completion and emits error', async 
   assert.equal(emits.some((event) => event.type === 'error'), true)
 })
 
+test('explicit browser handoff keeps the turn awaiting input after opening a bound page', async () => {
+  const calls = []
+  const emits = []
+  const runtime = createWorkerRuntime({
+    bootstrap: {
+      turnId: 'turn-browser-handoff',
+      session_id: 'session-browser-handoff',
+      provider: { id: '1xm', model: 'gpt-5.6-terra' },
+      credentials: [],
+      goal: { goal_id: 'goal:turn-browser-handoff', domain: 'general' },
+      tools: [
+        { name: 'chrome_ensure_open', description: 'Open browser', parameters: { type: 'object' } },
+      ],
+      attachments: [],
+    },
+    provider: {
+      async *stream({ toolResults }) {
+        if (toolResults.length === 0) {
+          yield {
+            type: 'tool_call',
+            id: 'model-open-login-page',
+            name: 'chrome_ensure_open',
+            arguments: { url: 'https://seller.example.test/login' },
+          }
+          return
+        }
+        yield { type: 'done' }
+      },
+    },
+    gateway: {
+      emit: async event => emits.push(event),
+      callTool: async toolCall => {
+        calls.push(toolCall)
+        return {
+          ok: true,
+          explore_binding: {
+            browser_binding_id: 'bb-browser-handoff',
+            run_uid: 'explore:turn-browser-handoff',
+          },
+        }
+      },
+    },
+  })
+
+  const result = await runtime.startTurn({
+    turnId: 'turn-browser-handoff',
+    messages: [{ role: 'user', content: '打开 Temu 商家中心登录页，我要在抓虾内手动登录。只打开页面并等待我操作，不执行导出或提交。' }],
+  })
+
+  assert.equal(result.status, 'awaiting_input')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, 'chrome_ensure_open')
+  assert.equal(
+    emits.some(event => event.type === 'message_delta' && /等待你操作/.test(event.payload?.delta || '')),
+    true,
+  )
+})
+
 test('onboarding goal deterministically completes observe knowledge and script search when the model stops after opening the browser', async () => {
   const callNames = []
   const emits = []

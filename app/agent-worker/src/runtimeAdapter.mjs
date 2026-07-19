@@ -122,12 +122,25 @@ function collectUserText(messages) {
 }
 
 function isExecuteIntent(messages) {
-  const text = collectUserText(messages)
+  const rawText = collectUserText(messages)
   // Search-only requests should not auto-continue into run.
-  if (/(只搜索|仅搜索|列出脚本|有哪些脚本|不要执行|不要\s*run|only\s*search)/i.test(text)) {
+  if (/(只搜索|仅搜索|列出脚本|有哪些脚本|only\s*search)/i.test(rawText)) {
     return false
   }
+  const text = rawText
+    .replace(/(?:不要|别|不必|不用|无需|禁止|不)\s*(?:继续|执行|开始|运行)[^,，;；。．.!！?？\n]*/gi, '')
+    .replace(/(?:不要|别|不必|不用|无需|禁止)\s*(?:导出|export|下载|download|上传|upload|发布|publish|生成|分析|汇总)[^,，;；。．.!！?？\n]*/gi, '')
   return /(执行|导出|抓取|运行|跑|下载|同步|开始任务|scripts_run|goods_data)/i.test(text)
+}
+
+function isExplicitBrowserHandoff(messages, executeIntent) {
+  if (executeIntent) return false
+  const text = collectUserText(messages)
+  return (
+    /(?:打开|进入|前往|open|navigate).{0,48}(?:浏览器|页面|登录页|商家中心)/i.test(text)
+    || /(?:手动|人工).{0,24}(?:登录|操作|接管)/i.test(text)
+    || /(?:等待|等我).{0,24}(?:操作|登录)/i.test(text)
+  )
 }
 
 function unwrapToolOutput(result) {
@@ -697,6 +710,7 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
     let messageDeltaSequence = 0
     let sawAssistantText = false
     const executeIntent = isExecuteIntent(messages)
+    const explicitBrowserHandoff = isExplicitBrowserHandoff(messages, executeIntent)
     const gatewayCapabilityMatch = safeBootstrap.capabilityMatch
     const onboardingGoal = String(safeBootstrap.goal?.domain || '').trim() === 'onboarding'
     const onboardingReviewState = String(
@@ -1339,6 +1353,16 @@ export function createWorkerRuntime({ bootstrap, provider, gateway }) {
               toolRounds: orchestration.toolRounds,
               error: EMPTY_COMPLETION_MESSAGE,
             }
+          }
+
+          const browserOpenResult = latestToolResult('chrome_ensure_open')
+          const browserOpenBody = unwrapToolOutput(browserOpenResult)
+          const browserBindingId = String(browserOpenBody?.explore_binding?.browser_binding_id || '').trim()
+          if (explicitBrowserHandoff && browserBindingId) {
+            if (!sawAssistantText) {
+              await emitAssistantText('页面已在右侧内嵌浏览器打开，正在等待你操作；不会读取或记录登录凭据。')
+            }
+            return { turnId, status: 'awaiting_input', toolRounds: orchestration.toolRounds }
           }
 
           // Execute intent: after search, auto-chain inspect→run when the model stalls.

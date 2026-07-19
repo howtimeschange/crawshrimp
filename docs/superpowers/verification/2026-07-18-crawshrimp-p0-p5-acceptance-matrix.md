@@ -15,6 +15,7 @@ the isolated development runtime.
 | Observe -> knowledge -> search -> review -> one_off | `tests.test_agent_onboarding_pipeline` | Complete one-off choice with a real embedded page | Passed 2026-07-19 (`turn-fadcc77f1bf44a12ac9b25652e3dd181`) |
 | Solidify -> draft -> validate -> install approval | `tests.test_agent_onboarding_pipeline`, `tests.test_agent_author_tools` | Exercise through install-approval pending, without installing an unreviewed adapter | Passed 2026-07-19 (`turn-5de4bfebb3aa4c6488717494e504470f`; approval cancelled, no install) |
 | Approval evidence is real and fail-closed | `tests.test_agent_approval_screenshot`; Electron Temu evidence PNG | Run a browser-backed approval and inspect the screenshot/card | Passed 2026-07-18 |
+| A general login-page handoff owns a real binding and waits for the operator | `tests.test_agent_onboarding_pipeline`, `tests.test_agent_capability_graph`, Worker intent/runtime tests | Open Temu login without requesting export; keep the embedded page and turn alive for manual control | Partially passed 2026-07-19 (`turn-c6182e306e7b4b579f5b0abdbbb3fc50` is running and the Temu seller login page is visible; login/userInfo and a fresh post-restart capability summary remain pending) |
 
 ## P1: Workspace autonomy
 
@@ -93,3 +94,35 @@ node --test app/agent-worker/src/runtimeAdapter.test.mjs \
   app/src/renderer/components/AgentInlineHeartbeatCard.test.js \
   app/src/renderer/components/AgentThread.source.test.js
 ```
+
+## 2026-07-19 checkpoint verification
+
+The latest continuation also proved the explicit browser-handoff contract and
+fixed negative operation phrases such as `不要执行数据导出` at both the Worker
+intent layer and the Gateway capability-match layer. This is contract evidence;
+the already-running turn keeps its historical pre-fix capability event, so a
+fresh application-shell turn after the next full desktop restart is still
+required before marking the summary itself live-passed.
+
+```bash
+node --test tests/*.test.js
+# 986 passed, 0 failed
+
+cd app && npm test
+# 803 passed, 0 failed
+
+cd .. && PYTHONPATH=. venv/bin/python -m unittest discover -s tests -p 'test*.py' -q
+# Ran 1343 tests, OK, skipped=1
+
+cd app && npm run vite:build
+# exit 0
+
+npm run agent-worker:build
+# exit 0, dist/agent-worker/index.cjs 730706 bytes
+
+cd .. && node --test integrations/bailianCLI/test/*.test.js
+# 13 passed, 0 failed
+```
+
+Temu login success and a real Excel export remain unverified and must not be
+reported as complete.

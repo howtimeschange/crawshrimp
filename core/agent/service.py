@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from core.agent.approvals import ApprovalExpired, ApprovalService
 from core.agent.attachments import AttachmentService, AttachmentValidationError
-from core.agent.capabilities.chrome import ChromeCapabilities
+from core.agent.capabilities.chrome import ChromeCapabilities, normalize_browser_open_url
 from core.agent.capabilities.data import DataCapabilities
 from core.agent.capabilities.author import AuthorCapabilities
 from core.agent.capabilities.browser import BrowserCapabilities
@@ -1739,16 +1739,15 @@ class AgentService:
         if canonical == "chrome.health":
             return ChromeCapabilities().health(session_id)
         if canonical == "chrome.ensure_open":
-            result = ChromeCapabilities().ensure_open(session_id, url=str(args.get("url") or ""))
-            self._emit_browser_workspace_request(
-                turn_id,
-                tool_call_id,
-                expand=True,
-                launch_required=bool((result.get("ui") or {}).get("launch_chrome_required")),
-                message=str(result.get("message") or ""),
-            )
+            requested_url = normalize_browser_open_url(args.get("url") or "")
+            result = ChromeCapabilities().ensure_open(session_id, url=requested_url)
             context = self._ensure_turn_product_context(turn_id)
-            if str((context.get("goal") or {}).get("domain") or "") == "onboarding":
+            should_bind_page = (
+                str((context.get("goal") or {}).get("domain") or "") == "onboarding"
+                or bool(requested_url)
+            )
+            explore_binding = None
+            if should_bind_page:
                 run_uid = self._explore_run_uid(turn_id)
                 try:
                     row = self._browser_workspace().get_current_private_row_for_run(run_uid)
@@ -1756,7 +1755,7 @@ class AgentService:
                 except BindingNotFound:
                     if self.explore_target_provider is None:
                         raise RuntimeError("onboarding browser target provider is unavailable")
-                    target = await self._maybe_await(self.explore_target_provider(str(args.get("url") or "")))
+                    target = await self._maybe_await(self.explore_target_provider(requested_url))
                     if not isinstance(target, dict) or not str(target.get("id") or "").strip():
                         raise RuntimeError("onboarding browser target provider returned no target")
                     explore_binding = self.acquire_explore_binding(
@@ -1766,6 +1765,14 @@ class AgentService:
                         title=str(target.get("title") or ""),
                     )
                 result = {**result, "explore_binding": explore_binding}
+            self._emit_browser_workspace_request(
+                turn_id,
+                tool_call_id,
+                expand=True,
+                launch_required=bool((result.get("ui") or {}).get("launch_chrome_required")),
+                message=str(result.get("message") or ""),
+                browser_binding_id=str((explore_binding or {}).get("browser_binding_id") or ""),
+            )
             return result
         if canonical == "chrome.list_tabs":
             return ChromeCapabilities().list_tabs(session_id)

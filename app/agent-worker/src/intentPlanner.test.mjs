@@ -56,6 +56,17 @@ test('parseTaskIntent extracts Temu goods export intent', () => {
   assert.equal(intent.outputs[0].type, 'spreadsheet')
 })
 
+test('parseTaskIntent ignores an export action that the user explicitly forbids', () => {
+  const intent = parseTaskIntent(
+    '打开 Temu 商家中心登录页，只等待我操作，不要执行数据导出。',
+  )
+
+  assert.deepEqual(intent.platforms, ['temu'])
+  assert.deepEqual(intent.actions, [])
+  assert.deepEqual(intent.outputs, [])
+  assert.equal(intent.risk.side_effect, 'read_only')
+})
+
 test('parseTaskIntent classifies only explicit platform aliases', () => {
   const cases = [
     ['MOP 云盘下载文件夹', ['mop-ops-assistant'], ['download']],

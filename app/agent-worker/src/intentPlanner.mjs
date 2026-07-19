@@ -76,14 +76,21 @@ function classifyPlatform(text) {
   return unique(platforms)
 }
 
+function actionClassificationText(text) {
+  return String(text || '')
+    .replace(/(?:不要|别|不必|不用|无需|禁止|不)\s*(?:继续|执行|开始|运行)[^,，;；。．.!！?？\n]*/gi, '')
+    .replace(/(?:不要|别|不必|不用|无需|禁止)\s*(?:导出|export|下载|download|上传|upload|发布|publish|生成|分析|汇总)[^,，;；。．.!！?？\n]*/gi, '')
+}
+
 function classifyActions(text) {
+  const source = actionClassificationText(text)
   const actions = []
-  if (/(搜索|检索|查找|找款号|找款|查询|search)/i.test(text)) actions.push('search')
-  if (/(下载|打包|保存|download)/i.test(text)) actions.push('download')
-  if (/(导出|export|报表|excel|xlsx)/i.test(text)) actions.push('export')
-  if (/(上传|发布|upload|publish)/i.test(text)) actions.push('upload')
-  if (/(生图|生成图片|生成图像|ai\s*generate)/i.test(text)) actions.push('generate')
-  if (/(分析|汇总|报告|诊断)/i.test(text)) actions.push('analyze')
+  if (/(搜索|检索|查找|找款号|找款|查询|search)/i.test(source)) actions.push('search')
+  if (/(下载|打包|保存|download)/i.test(source)) actions.push('download')
+  if (/(导出|export|报表|excel|xlsx)/i.test(source)) actions.push('export')
+  if (/(上传|发布|upload|publish)/i.test(source)) actions.push('upload')
+  if (/(生图|生成图片|生成图像|ai\s*generate)/i.test(source)) actions.push('generate')
+  if (/(分析|汇总|报告|诊断)/i.test(source)) actions.push('analyze')
   return unique(actions)
 }
 

@@ -330,6 +330,28 @@ class AgentCapabilityGraphTests(unittest.TestCase):
         self.assertEqual(match["matches"][0]["capability_id"], "script:temu/goods_traffic_list")
         self.assertEqual(match["matches"][0]["matched_platforms"], ["temu"])
 
+    def test_match_ignores_export_and_spreadsheet_signals_inside_an_explicit_prohibition(self):
+        self.store.replace_capability_catalog([
+            _catalog_node(
+                "script:temu/goods_data",
+                platform="temu",
+                platform_aliases=["temu", "Temu 运营助手"],
+                actions=["export"],
+                object_types=["product"],
+                outputs=["spreadsheet"],
+            ),
+        ])
+
+        match = CapabilityGraph(self.store).match(classify_goal(
+            "打开 Temu 商家中心登录页，只等待我操作，不要执行数据导出。",
+        ))
+
+        self.assertEqual(match["matches"][0]["matched_platforms"], ["temu"])
+        self.assertEqual(match["matches"][0]["matched_actions"], [])
+        self.assertEqual(match["matches"][0]["matched_outputs"], [])
+        self.assertNotIn("export", match["summary"])
+        self.assertNotIn("spreadsheet", match["summary"])
+
     def test_match_prefers_goods_traffic_list_over_other_temu_exports(self):
         self.store.replace_capability_catalog([
             _catalog_node(

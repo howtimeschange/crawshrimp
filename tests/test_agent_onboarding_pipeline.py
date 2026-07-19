@@ -132,6 +132,67 @@ class AgentOnboardingCoordinatorTests(unittest.TestCase):
         self.assertNotIn("target-onboarding-live", json.dumps(result, ensure_ascii=False))
         self.assertIsNotNone(self.service.onboarding_snapshot(self.turn["turn_id"])["evidence"]["explore_binding"])
 
+    def test_chrome_ensure_open_with_url_allocates_binding_for_general_browser_handoff(self):
+        turn = self.service.create_turn(
+            self.session["session_id"],
+            "打开 Temu 商家中心登录页，只等待我操作",
+            "auto",
+            self.session["model_ref"],
+        )
+        self.service.explore_target_provider = AsyncMock(return_value={
+            "id": "target-general-login",
+            "url": "https://seller.example.test/login",
+            "title": "Seller Login",
+        })
+
+        with patch("core.agent.service.ChromeCapabilities.ensure_open", return_value={
+            "ok": True,
+            "available": True,
+            "ui": {"expand_browser_panel": True, "launch_chrome_required": False},
+        }):
+            result = asyncio.run(self.service._dispatch_c1_tool(
+                "chrome.ensure_open",
+                self.session["session_id"],
+                turn["turn_id"],
+                "call-general-ensure-open",
+                {"url": "https://seller.example.test/login"},
+            ))
+
+        binding = result["explore_binding"]
+        self.assertEqual(binding["run_uid"], f"explore:{turn['turn_id']}")
+        request = self.store.get_latest_event(turn["turn_id"], "browser_workspace_request")
+        self.assertEqual(request["payload"]["browser_binding_id"], binding["browser_binding_id"])
+
+    def test_chrome_ensure_open_rewrites_retired_temu_host_to_current_login(self):
+        turn = self.service.create_turn(
+            self.session["session_id"],
+            "打开 Temu 商家中心登录页，只等待我操作",
+            "auto",
+            self.session["model_ref"],
+        )
+        self.service.explore_target_provider = AsyncMock(return_value={
+            "id": "target-current-temu-login",
+            "url": "https://seller.kuajingmaihuo.com/mms/login",
+            "title": "Temu Seller Login",
+        })
+
+        with patch("core.agent.service.ChromeCapabilities.ensure_open", return_value={
+            "ok": True,
+            "available": True,
+            "ui": {"expand_browser_panel": True, "launch_chrome_required": False},
+        }):
+            asyncio.run(self.service._dispatch_c1_tool(
+                "chrome.ensure_open",
+                self.session["session_id"],
+                turn["turn_id"],
+                "call-retired-temu-host",
+                {"url": "https://kuajing.pinduoduo.com/"},
+            ))
+
+        self.service.explore_target_provider.assert_awaited_once_with(
+            "https://seller.kuajingmaihuo.com/mms/login",
+        )
+
     def test_observe_alone_does_not_start_explore_review(self):
         self.service.acquire_explore_binding(self.turn["turn_id"], "target-selected")
         self._complete_tool("browser.observe", 1)

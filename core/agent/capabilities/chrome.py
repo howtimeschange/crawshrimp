@@ -1,6 +1,21 @@
 from __future__ import annotations
 
+from urllib.parse import urlparse
+
 from core.cdp_bridge import get_bridge
+
+
+def normalize_browser_open_url(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        host = (urlparse(raw).hostname or "").lower()
+    except ValueError:
+        return raw
+    if host == "kuajing.pinduoduo.com":
+        return "https://seller.kuajingmaihuo.com/mms/login"
+    return raw
 
 
 class ChromeCapabilities:
