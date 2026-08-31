@@ -855,6 +855,95 @@
             </div>
           </div>
         </section>
+        <section v-else-if="activePanelId === 'digital-employee'" key="digital-employee" class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="panel-kicker">数字员工</p>
+              <h3>岗位数字员工</h3>
+            </div>
+            <span :class="['badge', digitalEmployeeStatus?.reportReady ? 'on' : 'off']">
+              {{ digitalEmployeeStatus?.reportReady ? '可上报' : '待配置' }}
+            </span>
+          </div>
+
+          <div class="panel-layout">
+            <div class="form-stack">
+              <div class="field-grid">
+                <label class="check-row">
+                  <input v-model="cfg['digital_employee.enabled']" type="checkbox" />
+                  <span>启用数字员工</span>
+                </label>
+                <label class="check-row">
+                  <input v-model="cfg['digital_employee.report_enabled']" type="checkbox" />
+                  <span>启用执行上报</span>
+                </label>
+              </div>
+              <div class="field">
+                <label>API Key</label>
+                <input
+                  v-model="cfg['digital_employee.api_key']"
+                  class="input"
+                  type="password"
+                  autocomplete="off"
+                  placeholder="留空保持当前密钥"
+                  @focus="selectInputText"
+                />
+              </div>
+              <div class="field-grid">
+                <div class="field">
+                  <label>一级组织</label>
+                  <input v-model="cfg['digital_employee.user_first_org_code']" class="input" placeholder="可留空使用表格匹配组织" />
+                </div>
+                <div class="field">
+                  <label>二级组织</label>
+                  <input v-model="cfg['digital_employee.user_second_org_code']" class="input" placeholder="可留空使用表格匹配组织" />
+                </div>
+              </div>
+              <div class="field">
+                <label>平台 ID 映射</label>
+                <textarea
+                  v-model="cfg['digital_employee.platform_id_map_json']"
+                  class="input textarea-input"
+                  rows="8"
+                  spellcheck="false"
+                  placeholder='{"lx3M1q7kMd":{"externalWorkItemId":"页面工作项ID","externalAiAssetId":"页面数字员工ID"}}'
+                ></textarea>
+              </div>
+              <PanelActions panel-id="digital-employee" @save="savePanel('digital-employee')" />
+              <div class="action-strip cloud-actions">
+                <button class="btn-orange" :disabled="digitalEmployeeBusy.login" @click="openDigitalEmployeeIamLogin">
+                  {{ digitalEmployeeBusy.login ? '打开中...' : '打开 IAM 登录' }}
+                </button>
+                <button class="btn-ghost" :disabled="digitalEmployeeBusy.profile" @click="readDigitalEmployeeIamProfile">
+                  {{ digitalEmployeeBusy.profile ? '读取中...' : '读取 IAM 用户' }}
+                </button>
+                <button class="btn-ghost" :disabled="digitalEmployeeBusy.sync" @click="dryRunDigitalEmployeeSync">
+                  {{ digitalEmployeeBusy.sync ? '生成中...' : '生成 ID 模板' }}
+                </button>
+                <button class="btn-ghost" :disabled="digitalEmployeeBusy.flush" @click="flushDigitalEmployeeReports">
+                  {{ digitalEmployeeBusy.flush ? '上报中...' : '补报待发事件' }}
+                </button>
+              </div>
+              <p v-if="digitalEmployeeMsg" :class="['inline-msg', digitalEmployeeMsgOk ? 'ok' : 'err']">{{ digitalEmployeeMsg }}</p>
+            </div>
+            <div class="side-note">
+              <strong>当前状态</strong>
+              <div class="key-states">
+                <span :class="['key-pill', digitalEmployeeStatus?.apiKeyConfigured ? 'on' : 'off']">
+                  {{ digitalEmployeeStatus?.apiKeyConfigured ? 'Key' : 'No Key' }}
+                </span>
+                <span :class="['key-pill', digitalEmployeeStatus?.profile?.userId ? 'on' : 'off']">
+                  {{ digitalEmployeeStatus?.profile?.userId ? 'IAM' : '未登录' }}
+                </span>
+                <span class="key-pill neutral">{{ digitalEmployeeStatus?.catalogCount || 0 }} 个员工</span>
+              </div>
+              <p v-if="digitalEmployeeStatus?.profile?.userId">IAM 用户：{{ digitalEmployeeStatus.profile.userId }}</p>
+              <p v-if="digitalEmployeeStatus?.profile?.deptName">部门：{{ digitalEmployeeStatus.profile.deptName }}</p>
+              <p>平台 ID：{{ digitalEmployeeStatus?.platformIdConfiguredCount || 0 }}/{{ digitalEmployeeStatus?.catalogCount || 0 }}</p>
+              <p v-if="digitalEmployeeStatus?.missingReport?.length">上报缺少：{{ digitalEmployeeStatus.missingReport.join(', ') }}</p>
+            </div>
+          </div>
+        </section>
         </Transition>
       </main>
     </div>
@@ -922,6 +1011,10 @@ const cloudStatus = ref(null)
 const cloudBusy = reactive({ config: false, enroll: false, start: false, stop: false })
 const cloudMsg = ref('')
 const cloudMsgOk = ref(true)
+const digitalEmployeeStatus = ref(null)
+const digitalEmployeeBusy = reactive({ login: false, profile: false, sync: false, flush: false })
+const digitalEmployeeMsg = ref('')
+const digitalEmployeeMsgOk = ref(true)
 const cloudServiceErrorMessages = {
   invalid_environment_override: '开发环境变量中的云端审批地址无效',
   unreachable: '云端审批服务暂时无法访问',
@@ -947,6 +1040,13 @@ const aiVideoKeyFields = [
   'ai.video.bailian_upload_api_key',
 ]
 const llmKeyFields = [LLM_API_KEY_FIELD, DEEPSEEK_API_KEY_FIELD, GLM_API_KEY_FIELD]
+const digitalEmployeeKeyFields = [
+  'digital_employee.enabled',
+  'digital_employee.report_enabled',
+  'digital_employee.api_key',
+  'digital_employee.platform_id_map_json',
+]
+const DIGITAL_EMPLOYEE_MASKED_CREDENTIAL_VALUE = '••••••••'
 const aiVideoConnectionHints = {
   'ai.video.seedance_base_url': `默认：${AI_VIDEO_CONNECTION_DEFAULTS['ai.video.seedance_base_url']}；森马网关可填 https://ai-aigw.semir.com/doubao-seedance/api/v3。`,
   'ai.video.bailian_region': `默认：${AI_VIDEO_CONNECTION_DEFAULTS['ai.video.bailian_region']}；输入新值才会覆盖。`,
@@ -1028,6 +1128,13 @@ const menuGroups = [
     desc: '审批入口 / 任务机',
     children: [{ id: 'cloud-approval', label: '云端审批', statusKey: 'cloud_approval.base_url' }],
   },
+  {
+    id: 'digital',
+    icon: '●',
+    label: '数字员工',
+    desc: 'IAM / 上报',
+    children: [{ id: 'digital-employee', label: '岗位数字员工', statusKeys: digitalEmployeeKeyFields }],
+  },
 ]
 
 const panelFields = {
@@ -1040,6 +1147,7 @@ const panelFields = {
   'ai-llm': [...LLM_PANEL_FIELDS],
   'ai-video': ['ai.video.seedance_api_key', 'ai.video.seedance_base_url', 'ai.video.bailian_api_key', 'ai.video.bailian_workspace_id', 'ai.video.bailian_region', 'ai.video.bailian_base_url', 'ai.video.bailian_upload_api_key', 'ai.video.bailian_uploads_url'],
   'cloud-approval': ['cloud_approval.registration_token', 'cloud_approval.machine_name', 'cloud_approval.machine_enabled', 'cloud_approval.capabilities'],
+  'digital-employee': ['digital_employee.enabled', 'digital_employee.report_enabled', 'digital_employee.api_key', 'digital_employee.platform_id_map_json', 'digital_employee.user_first_org_code', 'digital_employee.user_second_org_code'],
 }
 
 const notifyPanelByChannel = {
@@ -1158,6 +1266,12 @@ function normalizedSettings(raw) {
   flat[LLM_API_KEY_FIELD] = isLlmConfigured(flat) ? LLM_MASKED_CREDENTIAL_VALUE : ''
   flat[DEEPSEEK_API_KEY_FIELD] = isDeepSeekConfigured(flat) ? LLM_MASKED_CREDENTIAL_VALUE : ''
   flat[GLM_API_KEY_FIELD] = isGlmConfigured(flat) ? LLM_MASKED_CREDENTIAL_VALUE : ''
+  flat['digital_employee.api_key'] = flat['digital_employee.api_key_configured'] ? DIGITAL_EMPLOYEE_MASKED_CREDENTIAL_VALUE : ''
+  flat['digital_employee.enabled'] = Boolean(flat['digital_employee.enabled'])
+  flat['digital_employee.report_enabled'] = Boolean(flat['digital_employee.report_enabled'])
+  if (!String(flat['digital_employee.platform_id_map_json'] || '').trim()) {
+    flat['digital_employee.platform_id_map_json'] = '{}'
+  }
   // Provider connection fields are write-only. Never retain a value returned
   // by an older backend, and never synthesize defaults that could overwrite it.
   for (const key of AI_VIDEO_WRITE_ONLY_FIELDS) flat[key] = ''
@@ -1174,6 +1288,7 @@ async function load() {
   cfg.value = { ...flat }
   savedCfg.value = { ...flat }
   await loadCloudStatus()
+  await loadDigitalEmployeeStatus()
 }
 
 function selectGroup(groupId) {
@@ -1208,6 +1323,7 @@ function isFieldConfigured(key) {
   if (key === LLM_API_KEY_FIELD) return isLlmConfigured(cfg.value)
   if (key === DEEPSEEK_API_KEY_FIELD) return isDeepSeekConfigured(cfg.value)
   if (key === GLM_API_KEY_FIELD) return isGlmConfigured(cfg.value)
+  if (key === 'digital_employee.api_key') return Boolean(cfg.value['digital_employee.api_key_configured'])
   return String(cfg.value[key] || '').trim().length > 0
 }
 
@@ -1237,11 +1353,24 @@ async function browseDir() {
 function buildPatch(panelId) {
   if (panelId === 'ai-video') return buildWriteOnlyAiVideoPatch(cfg.value)
   if (panelId === 'ai-llm') return buildLlmSettingsPatch(cfg.value)
+  if (panelId === 'digital-employee') return buildDigitalEmployeePatch(cfg.value)
   const keys = panelFields[panelId] || []
   return keys.reduce((patch, key) => {
     patch[key] = key === 'cloud_approval.capabilities'
       ? selectedCloudCapabilities()
       : cfg.value[key] ?? ''
+    return patch
+  }, {})
+}
+
+function buildDigitalEmployeePatch(source) {
+  const keys = panelFields['digital-employee'] || []
+  return keys.reduce((patch, key) => {
+    const value = source[key]
+    if (key === 'digital_employee.api_key') {
+      if (!String(value || '').trim() || value === DIGITAL_EMPLOYEE_MASKED_CREDENTIAL_VALUE) return patch
+    }
+    patch[key] = value ?? ''
     return patch
   }, {})
 }
@@ -1284,6 +1413,12 @@ async function savePanel(panelId, options = {}) {
       clearWrittenLlmSettings(savedCfg.value, patch)
       savedCfg.value = { ...savedCfg.value, ...patch }
       clearWrittenLlmSettings(savedCfg.value, patch)
+    } else if (panelId === 'digital-employee') {
+      cfg.value['digital_employee.api_key'] = digitalEmployeeStatus.value?.apiKeyConfigured || patch['digital_employee.api_key']
+        ? DIGITAL_EMPLOYEE_MASKED_CREDENTIAL_VALUE
+        : ''
+      savedCfg.value = { ...savedCfg.value, ...patch, 'digital_employee.api_key': cfg.value['digital_employee.api_key'] }
+      await loadDigitalEmployeeStatus()
     } else {
       savedCfg.value = { ...savedCfg.value, ...patch }
     }
@@ -1394,6 +1529,85 @@ async function stopCloudMachine() {
     cloudMsgOk.value = false
   } finally {
     cloudBusy.stop = false
+  }
+}
+
+function applyDigitalEmployeeStatus(status) {
+  digitalEmployeeStatus.value = status || null
+  cfg.value['digital_employee.api_key_configured'] = Boolean(status?.apiKeyConfigured)
+}
+
+async function loadDigitalEmployeeStatus() {
+  if (typeof window.cs.getDigitalEmployeeStatus !== 'function') return
+  try {
+    applyDigitalEmployeeStatus(await window.cs.getDigitalEmployeeStatus())
+  } catch (e) {
+    digitalEmployeeMsg.value = e?.message || '读取数字员工状态失败'
+    digitalEmployeeMsgOk.value = false
+  }
+}
+
+async function openDigitalEmployeeIamLogin() {
+  digitalEmployeeBusy.login = true
+  digitalEmployeeMsg.value = ''
+  try {
+    await window.cs.openDigitalEmployeeIamLogin()
+    digitalEmployeeMsg.value = '已打开 IAM 登录页'
+    digitalEmployeeMsgOk.value = true
+  } catch (e) {
+    digitalEmployeeMsg.value = e?.message || '打开 IAM 失败'
+    digitalEmployeeMsgOk.value = false
+  } finally {
+    digitalEmployeeBusy.login = false
+  }
+}
+
+async function readDigitalEmployeeIamProfile() {
+  digitalEmployeeBusy.profile = true
+  digitalEmployeeMsg.value = ''
+  try {
+    const result = await window.cs.readDigitalEmployeeIamProfile()
+    await loadDigitalEmployeeStatus()
+    digitalEmployeeMsg.value = result?.profile?.userId ? '已读取 IAM 用户' : '未读到 IAM 用户'
+    digitalEmployeeMsgOk.value = Boolean(result?.profile?.userId)
+  } catch (e) {
+    digitalEmployeeMsg.value = e?.message || '读取 IAM 用户失败'
+    digitalEmployeeMsgOk.value = false
+  } finally {
+    digitalEmployeeBusy.profile = false
+  }
+}
+
+async function dryRunDigitalEmployeeSync() {
+  digitalEmployeeBusy.sync = true
+  digitalEmployeeMsg.value = ''
+  try {
+    const result = await window.cs.syncDigitalEmployees({ dry_run: true })
+    const rows = result?.platformIdTemplate?.length || 0
+    digitalEmployeeMsg.value = result?.message || `已生成 ${rows} 条平台 ID 模板`
+    digitalEmployeeMsgOk.value = true
+    await loadDigitalEmployeeStatus()
+  } catch (e) {
+    digitalEmployeeMsg.value = e?.message || '生成同步预览失败'
+    digitalEmployeeMsgOk.value = false
+  } finally {
+    digitalEmployeeBusy.sync = false
+  }
+}
+
+async function flushDigitalEmployeeReports() {
+  digitalEmployeeBusy.flush = true
+  digitalEmployeeMsg.value = ''
+  try {
+    const result = await window.cs.flushDigitalEmployeeReports({ limit: 20 })
+    digitalEmployeeMsg.value = `补报完成：成功 ${result?.sent || 0}，失败 ${result?.failed || 0}`
+    digitalEmployeeMsgOk.value = !result?.failed
+    await loadDigitalEmployeeStatus()
+  } catch (e) {
+    digitalEmployeeMsg.value = e?.message || '补报失败'
+    digitalEmployeeMsgOk.value = false
+  } finally {
+    digitalEmployeeBusy.flush = false
   }
 }
 

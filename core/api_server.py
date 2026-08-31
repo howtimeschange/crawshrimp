@@ -46,6 +46,7 @@ from core import bala_ai_video_materials
 from core import bala_ai_video_review
 from core import buyer_show_service
 from core.config import load_config, patch_config, save_config
+from core import digital_employee_service
 from core.cloud_approval_client import CloudApprovalClient, CloudApprovalError
 from core.cloud_approval_url import (
     invalidate_cloud_approval_url_cache,
@@ -7667,6 +7668,15 @@ def _serialize_task_param(adapter_id: str, param) -> dict:
     return data
 
 
+def _capture_digital_employee_report(run_id: int, adapter_id: str, task_id: str, status: str) -> None:
+    try:
+        result = digital_employee_service.capture_task_run_report(run_id, adapter_id, task_id, status)
+        if result.get("skipped") and result.get("reason") not in {"disabled", "unmapped_task"}:
+            logger.info("Digital employee report skipped for run %s: %s", run_id, result.get("reason"))
+    except Exception as exc:
+        logger.warning("Digital employee report capture failed for run %s: %s", run_id, exc)
+
+
 async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = None, runtime_options: Optional[dict] = None, run_control: Optional[dict] = None):
     """
     Core task execution pipeline:
@@ -8807,6 +8817,7 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
         if tmall_chain_create_summary.get("status") == "failed":
             err = str(tmall_chain_create_summary.get("error") or "自动审批链路未创建测图任务")
             data_sink.fail_run(run_id, err, records_count=len(data), output_files=output_files)
+            _capture_digital_employee_report(run_id, adapter_id, task_id, "error")
             if instance_uid:
                 _sync_task_instance_artifacts(instance_uid, output_files, run_id)
                 data_sink.update_task_instance(
@@ -8851,6 +8862,7 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
             log(f"[{adapter_id}/{task_id}] Failed closed. {err}")
             return
         data_sink.finish_run(run_id, len(data), output_files)
+        _capture_digital_employee_report(run_id, adapter_id, task_id, "done")
         if instance_uid:
             _sync_task_instance_artifacts(instance_uid, output_files, run_id)
         terminal_shared = {}
@@ -8961,6 +8973,7 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
             log(f"[warn] 停止任务时导出部分结果失败: {export_error}")
 
         data_sink.stop_run(run_id, len(data), output_files, err)
+        _capture_digital_employee_report(run_id, adapter_id, task_id, "stopped")
         stopped_status = {
             'status': 'stopped',
             'run_id': run_id,
@@ -9022,6 +9035,7 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
             output_files = []
             log(f"[warn] 停止任务时导出部分结果失败: {export_error}")
         data_sink.stop_run(run_id, len(data), output_files, err)
+        _capture_digital_employee_report(run_id, adapter_id, task_id, "stopped")
         stopped_status = {
             'status': 'stopped',
             'run_id': run_id,
@@ -9081,6 +9095,7 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
                 log(f"[warn] 鞋品异常收尾导出失败: {export_error}")
 
         data_sink.fail_run(run_id, err, records_count=len(data), output_files=output_files)
+        _capture_digital_employee_report(run_id, adapter_id, task_id, "error")
         error_status = {
             'status': 'error',
             'run_id': run_id,
@@ -13794,6 +13809,7 @@ _AI_VIDEO_PRIVATE_SETTING_FIELDS = frozenset({
     "bailian_uploads_url",
 })
 _LLM_PRIVATE_SETTING_FIELDS = frozenset({"api_key", "deepseek_api_key", "glm_api_key"})
+_DIGITAL_EMPLOYEE_PRIVATE_SETTING_FIELDS = frozenset({"api_key"})
 
 
 def _public_settings() -> dict:
@@ -13819,6 +13835,14 @@ def _public_settings() -> dict:
     public_llm["glm_configured"] = bool(str(source_llm.get("glm_api_key") or "").strip())
     ai["llm"] = public_llm
     public["ai"] = ai
+    source_digital = saved.get("digital_employee") if isinstance(saved.get("digital_employee"), dict) else {}
+    public_digital = {
+        key: value
+        for key, value in source_digital.items()
+        if key not in _DIGITAL_EMPLOYEE_PRIVATE_SETTING_FIELDS
+    }
+    public_digital["api_key_configured"] = bool(str(source_digital.get("api_key") or "").strip())
+    public["digital_employee"] = public_digital
     return public
 
 
@@ -13833,9 +13857,14 @@ def _safe_settings_write_patch(cfg: dict) -> dict:
         dotted = f"ai.llm.{field}"
         if dotted in patch and not str(patch.get(dotted) or "").strip():
             patch.pop(dotted, None)
+    for field in _DIGITAL_EMPLOYEE_PRIVATE_SETTING_FIELDS:
+        dotted = f"digital_employee.{field}"
+        if dotted in patch and not str(patch.get(dotted) or "").strip():
+            patch.pop(dotted, None)
     patch.pop("ai.llm.configured", None)
     patch.pop("ai.llm.deepseek_configured", None)
     patch.pop("ai.llm.glm_configured", None)
+    patch.pop("digital_employee.api_key_configured", None)
     ai = patch.get("ai") if isinstance(patch.get("ai"), dict) else None
     video = ai.get("video") if isinstance(ai, dict) and isinstance(ai.get("video"), dict) else None
     if isinstance(video, dict):
@@ -13854,6 +13883,12 @@ def _safe_settings_write_patch(cfg: dict) -> dict:
         llm.pop("configured", None)
         llm.pop("deepseek_configured", None)
         llm.pop("glm_configured", None)
+    digital_employee = patch.get("digital_employee") if isinstance(patch.get("digital_employee"), dict) else None
+    if isinstance(digital_employee, dict):
+        for field in _DIGITAL_EMPLOYEE_PRIVATE_SETTING_FIELDS:
+            if field in digital_employee and not str(digital_employee.get(field) or "").strip():
+                digital_employee.pop(field, None)
+        digital_employee.pop("api_key_configured", None)
     return patch
 
 
@@ -13882,6 +13917,14 @@ class TestNotifyRequest(BaseModel):
     channel: str  # dingtalk | feishu | webhook
 
 
+class DigitalEmployeeSyncRequest(BaseModel):
+    dry_run: bool = True
+
+
+class DigitalEmployeeFlushRequest(BaseModel):
+    limit: int = 20
+
+
 @app.post("/settings/test-notify")
 def test_notify(req: TestNotifyRequest):
     try:
@@ -13906,6 +13949,53 @@ def chrome_tabs():
                 for t in tabs if t.get('type') == 'page']
     except ConnectionError as e:
         raise HTTPException(503, str(e))
+
+
+@app.get("/digital-employee/status")
+def digital_employee_status():
+    return digital_employee_service.get_public_status()
+
+
+@app.get("/digital-employee/catalog")
+def digital_employee_catalog():
+    return {"ok": True, "items": digital_employee_service.list_catalog()}
+
+
+@app.post("/digital-employee/iam/open-login")
+def digital_employee_open_iam_login():
+    try:
+        return digital_employee_service.open_iam_login()
+    except Exception as e:
+        raise HTTPException(503, str(e))
+
+
+@app.post("/digital-employee/iam/read-profile")
+async def digital_employee_read_iam_profile():
+    try:
+        return await digital_employee_service.read_iam_profile()
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/digital-employee/sync")
+def digital_employee_sync(req: DigitalEmployeeSyncRequest):
+    try:
+        return digital_employee_service.sync_catalog(dry_run=bool(req.dry_run))
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/digital-employee/reports/flush")
+def digital_employee_reports_flush(req: DigitalEmployeeFlushRequest):
+    try:
+        return digital_employee_service.flush_pending_reports(limit=max(1, int(req.limit or 20)))
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/digital-employee/reports")
+def digital_employee_reports(limit: int = 20):
+    return {"ok": True, "items": data_sink.list_digital_employee_reports(limit=limit)}
 
 
 if __name__ == "__main__":

@@ -3208,6 +3208,16 @@ secureHandle('stop-cloud-machine', async () =>
   apiCall('POST', '/cloud-approval/machine/stop', {}))
 secureHandle('sync-cloud-approval-batch', async (_, payload) =>
   apiCall('POST', '/cloud-approval/sync-batch', payload || {}, { timeoutMs: 20 * 60 * 1000 }))
+secureHandle('get-digital-employee-status', async () =>
+  apiCall('GET', '/digital-employee/status'))
+secureHandle('open-digital-employee-iam-login', async () =>
+  apiCall('POST', '/digital-employee/iam/open-login', {}))
+secureHandle('read-digital-employee-iam-profile', async () =>
+  apiCall('POST', '/digital-employee/iam/read-profile', {}))
+secureHandle('sync-digital-employees', async (_, payload) =>
+  apiCall('POST', '/digital-employee/sync', payload || { dry_run: true }, { timeoutMs: 5 * 60 * 1000 }))
+secureHandle('flush-digital-employee-reports', async (_, payload) =>
+  apiCall('POST', '/digital-employee/reports/flush', payload || {}, { timeoutMs: 60 * 1000 }))
 secureHandle('list-cloud-prompt-libraries', async () =>
   listCloudPromptLibrariesForDesktop())
 secureHandle('resolve-cloud-prompt-templates', async (_, libraryId, query = {}) => {

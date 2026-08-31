@@ -226,6 +226,37 @@ def init_db():
             ON cloud_job_completion_results (next_attempt_at, created_at)
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS digital_employee_profiles (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                profile_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS digital_employee_reports (
+                report_event_id TEXT PRIMARY KEY,
+                run_id INTEGER NOT NULL,
+                adapter_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                response_json TEXT NOT NULL DEFAULT '{}',
+                last_error TEXT NOT NULL DEFAULT '',
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        _ensure_column(conn, "digital_employee_reports", "response_json", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_column(conn, "digital_employee_reports", "last_error", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "digital_employee_reports", "attempt_count", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "digital_employee_reports", "next_attempt_at", "TEXT NOT NULL DEFAULT ''")
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_digital_employee_reports_status_due
+            ON digital_employee_reports (status, next_attempt_at, created_at)
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS ai_image_jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_uid TEXT NOT NULL UNIQUE,
@@ -522,6 +553,160 @@ def _json_loads_object(value: Any) -> dict:
     except Exception:
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def save_digital_employee_profile(profile: Mapping[str, Any]) -> dict:
+    now = _now_iso()
+    payload = dict(profile or {})
+    payload["updatedAt"] = now
+    with _get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO digital_employee_profiles (id, profile_json, updated_at)
+            VALUES (1, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                profile_json = excluded.profile_json,
+                updated_at = excluded.updated_at
+            """,
+            (_json_dumps(payload), now),
+        )
+        conn.commit()
+    return get_digital_employee_profile() or {}
+
+
+def get_digital_employee_profile() -> dict | None:
+    with _get_conn() as conn:
+        row = conn.execute("SELECT * FROM digital_employee_profiles WHERE id = 1").fetchone()
+    if not row:
+        return None
+    data = _json_loads_object(dict(row).get("profile_json"))
+    data["updatedAt"] = dict(row).get("updated_at") or data.get("updatedAt") or ""
+    return data
+
+
+def _digital_employee_report_from_row(row: Optional[sqlite3.Row]) -> dict | None:
+    if not row:
+        return None
+    data = dict(row)
+    data["payload"] = _json_loads_object(data.pop("payload_json", "{}"))
+    data["response"] = _json_loads_object(data.pop("response_json", "{}"))
+    data["attempt_count"] = int(data.get("attempt_count") or 0)
+    return data
+
+
+def save_digital_employee_report(
+    report_event_id: str,
+    run_id: int,
+    adapter_id: str,
+    task_id: str,
+    payload: Mapping[str, Any],
+    status: str = "pending",
+    last_error: str = "",
+) -> dict:
+    report_event_id = str(report_event_id or "").strip()
+    if not report_event_id:
+        return {}
+    now = _utc_now_iso()
+    with _get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO digital_employee_reports (
+                report_event_id, run_id, adapter_id, task_id, status,
+                payload_json, response_json, last_error, attempt_count,
+                next_attempt_at, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, '{}', ?, 0, '', ?, ?)
+            ON CONFLICT(report_event_id) DO UPDATE SET
+                run_id = excluded.run_id,
+                adapter_id = excluded.adapter_id,
+                task_id = excluded.task_id,
+                payload_json = excluded.payload_json,
+                status = CASE
+                    WHEN digital_employee_reports.status = 'sent' THEN digital_employee_reports.status
+                    ELSE excluded.status
+                END,
+                last_error = CASE
+                    WHEN digital_employee_reports.status = 'sent' THEN digital_employee_reports.last_error
+                    ELSE excluded.last_error
+                END,
+                updated_at = excluded.updated_at
+            """,
+            (
+                report_event_id,
+                int(run_id or 0),
+                str(adapter_id or ""),
+                str(task_id or ""),
+                str(status or "pending"),
+                _json_dumps(dict(payload or {})),
+                str(last_error or ""),
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM digital_employee_reports WHERE report_event_id = ?",
+            (report_event_id,),
+        ).fetchone()
+    return _digital_employee_report_from_row(row) or {}
+
+
+def mark_digital_employee_report_sent(report_event_id: str, response: Mapping[str, Any]) -> None:
+    with _get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE digital_employee_reports
+            SET status='sent',
+                response_json=?,
+                last_error='',
+                updated_at=?
+            WHERE report_event_id=?
+            """,
+            (_json_dumps(dict(response or {})), _utc_now_iso(), str(report_event_id or "")),
+        )
+        conn.commit()
+
+
+def mark_digital_employee_report_attempt(report_event_id: str, error: str, next_attempt_at: str = "") -> None:
+    with _get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE digital_employee_reports
+            SET status='pending',
+                last_error=?,
+                attempt_count=attempt_count + 1,
+                next_attempt_at=?,
+                updated_at=?
+            WHERE report_event_id=?
+            """,
+            (str(error or ""), str(next_attempt_at or ""), _utc_now_iso(), str(report_event_id or "")),
+        )
+        conn.commit()
+
+
+def list_digital_employee_reports(status: str = "", limit: int = 20) -> list[dict]:
+    normalized_limit = max(1, int(limit or 20))
+    with _get_conn() as conn:
+        if status:
+            rows = conn.execute(
+                """
+                SELECT * FROM digital_employee_reports
+                WHERE status = ? AND (next_attempt_at = '' OR next_attempt_at <= ?)
+                ORDER BY created_at ASC
+                LIMIT ?
+                """,
+                (status, _utc_now_iso(), normalized_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM digital_employee_reports
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (normalized_limit,),
+            ).fetchall()
+    return [entry for row in rows if (entry := _digital_employee_report_from_row(row)) is not None]
 
 
 def save_cloud_machine_credentials(machine_id: str, machine_token: str, machine_name: str, capabilities: list[str]) -> dict:
@@ -2335,6 +2520,12 @@ def get_latest_run(adapter_id: str, task_id: str) -> Optional[dict]:
             WHERE adapter_id=? AND task_id=?
             ORDER BY id DESC LIMIT 1
         """, (adapter_id, task_id)).fetchone()
+        return dict(row) if row else None
+
+
+def get_task_run(run_id: int) -> Optional[dict]:
+    with _get_conn() as conn:
+        row = conn.execute("SELECT * FROM task_runs WHERE id=?", (int(run_id or 0),)).fetchone()
         return dict(row) if row else None
 
 
