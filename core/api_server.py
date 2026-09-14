@@ -11909,10 +11909,12 @@ def import_tmall_ai_image_approval_reference_files(batch_id: str, req: TmallAppr
         shutil.copy2(src, target)
         imported.append(str(target))
 
-    existing = [str(item or "").strip() for item in (batch.get("imported_reference_paths") or []) if str(item or "").strip()]
-    batch["imported_reference_paths"] = list(dict.fromkeys([*existing, *imported]))
-    batch["updated_at"] = datetime.now().isoformat()
-    module.save_approval_batch(batch)
+    from core.tmall_approval_store import batch_transaction
+    with batch_transaction(batch) as latest:
+        existing = [str(item or "").strip() for item in (latest.get("imported_reference_paths") or []) if str(item or "").strip()]
+        latest["imported_reference_paths"] = list(dict.fromkeys([*existing, *imported]))
+        latest["updated_at"] = datetime.now().isoformat()
+        module.save_approval_batch(latest)
     return {"ok": True, "paths": imported}
 
 

@@ -164,6 +164,18 @@ def _retryable_rejection(status, result):
     return status == 429 or any(value in text for value in ('overload', 'busy', 'temporarily', 'service_unavailable', 'capacity'))
 
 
+def _definite_rejection(status, result):
+    # Server/gateway failures may occur after a paid upstream call. Only known
+    # admission failures or explicit safety refusals prove rejection.
+    error = result.get('error') or {}
+    code = str(error.get('code') or error.get('type') or '').lower() if isinstance(error, dict) else ''
+    return (status in {400, 401, 402, 403, 404, 405, 413, 415, 422, 429}
+            or code in {'invalid_api_key', 'authentication_error', 'permission_denied',
+                        'model_not_found', 'insufficient_quota', 'rate_limit_exceeded',
+                        'content_policy_violation', 'safety_violation'}
+            or _retryable_rejection(status, result))
+
+
 class CompatibleImageClient:
     """Synchronous OpenAI/Gemini calls normalized to the workbench task contract.
 
@@ -217,7 +229,7 @@ class CompatibleImageClient:
                 check_execution()
                 status, result = self.transport('POST', url, headers=headers, body=body, timeout=max(240, timeout))
             if not isinstance(result, dict):
-                raise RejectedOneXMImageError('供应商返回了无效的 JSON 响应')
+                raise OneXMImageError('供应商返回了无效的 JSON 响应，无法确认是否已受理')
             if not _retryable_rejection(status, result) or attempt >= attempts:
                 break
             delay = max(0, retry_delay_seconds) * (2 ** (attempt - 1))
@@ -226,10 +238,8 @@ class CompatibleImageClient:
 
         if not 200 <= status < 300 or result.get('error'):
             error = result.get('error') or result.get('message') or f'HTTP {status}'
-            if status in {502, 504}:
-                # A gateway can lose the upstream response after generation began.
-                # Its HTTP response is not proof that the provider rejected work.
-                raise OneXMImageError(f'网关 HTTP {status}，无法确认上游是否已受理')
+            if status in {502, 504} or not _definite_rejection(status, result):
+                raise OneXMImageError(f'供应商 HTTP {status}，无法确认上游是否已受理')
             failure = RejectedOneXMImageError(str(error).replace(self.api_key, '[redacted]'))
             failure.submission_attempts = attempt
             failure.submission_retry_history = retry_history
@@ -245,7 +255,11 @@ class CompatibleImageClient:
                 if inline.get('data'):
                     urls.append(f'data:{inline.get("mimeType") or inline.get("mime_type") or "image/png"};base64,{inline["data"]}')
         if not urls:
-            raise RejectedOneXMImageError('供应商响应未包含图片：' + json.dumps({k: result.get(k) for k in ('promptFeedback', 'error', 'message') if result.get(k)}, ensure_ascii=False)[:300])
+            feedback = result.get('promptFeedback') or {}
+            blocked = isinstance(feedback, dict) and feedback.get('blockReason') in {'SAFETY', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'IMAGE_SAFETY'}
+            if blocked:
+                raise RejectedOneXMImageError('供应商明确拒绝生成图片：' + str(feedback['blockReason']))
+            raise OneXMImageError('供应商响应未包含图片，无法确认是否已受理或计费')
         return {'status': 'completed', 'data': [{'url': url} for url in urls], 'submission_attempts': attempt, 'submission_retry_history': retry_history}
 
     def get_task(self, *args, **kwargs):

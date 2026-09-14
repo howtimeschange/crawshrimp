@@ -278,6 +278,8 @@ def build_workbench_one_xm_payload(
     params = _params(job)
     model = _compact(job.get("model_key") or params.get("model") or "gpt-image-2") or "gpt-image-2"
     prompt = _compact(job.get("prompt") or params.get("prompt"))
+    if not prompt:
+        raise ValueError("AI image job prompt is required")
     if is_gemini_model(model):
         payload: dict[str, Any] = {
             "model": split_model(model)[1],

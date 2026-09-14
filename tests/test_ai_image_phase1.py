@@ -13,6 +13,21 @@ def isolated(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.mark.parametrize('prompt', ['', '   \n\t'])
+@pytest.mark.parametrize('role', ['main', 'reference'])
+def test_structured_inputs_cannot_replace_missing_user_prompt(isolated, prompt, role):
+    job = data_sink.create_ai_image_job({'prompt': prompt, 'model_key': 'semir/gpt-image-2',
+        'params': {'input_assets': [{'path': 'unused.png', 'role': role}]}})
+    runner = Mock(side_effect=AssertionError('must not submit paid generation'))
+    with pytest.raises(ValueError, match='prompt is required'):
+        service.run_job_with_one_xm(job['job_uid'], settings={'ai.semir.gpt_api_key': 'fake'},
+                                   runner=runner, file_to_data_url_fn=lambda _: 'data:image/png;base64,eA==')
+    runner.assert_not_called()
+    saved = data_sink.get_ai_image_job(job['job_uid'])
+    assert saved['status'] == 'failed'
+    assert saved['summary']['runs'][-1]['error'] == 'AI image job prompt is required'
+
+
 def test_order_roles_and_limits_without_assumed_business_semantics():
     inputs = [{'path':'ref.png','role':'reference','purpose':'姿势'},
               {'path':'back.png','role':'main','group':'款 A','purpose':'背面'},

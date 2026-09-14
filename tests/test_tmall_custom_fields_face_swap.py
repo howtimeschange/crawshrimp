@@ -9,6 +9,20 @@ from core import api_server, bala_ai_model_library
 
 
 class CustomFieldsTests(unittest.TestCase):
+    def test_category_precedes_generic_and_other_sheets_are_not_generic(self):
+        m = load_script()
+        workflow = m.WorkflowItem(2, '001', '', '长裤', '男')
+        prompts = m.prompt_items_from_cloud_templates([
+            {'group_name': '下装', 'field_name': '裤装专用', 'prompt': '展示长裤全貌', 'priority': 10},
+            {'group_name': 'Sheet2', 'field_name': '半身近景', 'prompt': '上半身裁切', 'priority': 1},
+            {'group_name': 'tmall-ai-prompt-library-templat', 'field_name': '通用站姿', 'prompt': '站姿', 'priority': 1},
+        ])
+        self.assertEqual([p.field_name for p in m.select_prompts(workflow, prompts, 4)], ['裤装专用'])
+        workflow.category = '鞋品'
+        self.assertEqual([p.field_name for p in m.select_prompts(workflow, prompts, 4)], ['通用站姿'])
+        self.assertEqual(m.select_prompts(workflow, prompts[:2]), [])
+        self.assertFalse(m.is_general_prompt_group('tmall-ai-prompt-library-template-上装'))
+
     def test_downloaded_generic_templates_match_with_empty_custom_fields(self):
         m = load_script()
         workflow = m.WorkflowItem(2, '001', '', '长裤', '男')

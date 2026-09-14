@@ -248,7 +248,13 @@
     return prompts
   }
 
-  function promptMatchesWorkflow(prompt, workflow, options = {}) {
+  function isGeneralPromptGroup(name, singleGroup) {
+    const group = compact(name)
+    return /^(tmall-ai-prompt-library-templat(?:e(?:[0-9]+| \([0-9]+\))?)?|通用|默认)$/i.test(group)
+      || (singleGroup && /^(sheet[0-9]+|工作表[0-9]+)$/i.test(group))
+  }
+
+  function promptMatchesWorkflow(prompt, workflow, options = {}, generalGroup = false) {
     const requestedNames = parseListInput(workflow.prompt_name || options.prompt_names)
     if (requestedNames.length && !requestedNames.some(name => compact(name) === prompt.field_name)) return false
     const fields = workflow.custom_fields || {}
@@ -256,7 +262,7 @@
     if (Object.keys(fields).length) return true
     const group = compact(workflow.category || options.prompt_sheet)
     if (!group) return true
-    return /^(tmall-ai-prompt-library-templat.*|sheet[0-9]+|工作表[0-9]+|通用|默认)$/i.test(compact(prompt.sheet_name)) || prompt.sheet_name === group || prompt.field_name.includes(group)
+    return generalGroup || prompt.sheet_name === group || prompt.field_name.includes(group)
   }
 
   function promptSortKey(prompt, workflow = {}) {
@@ -301,8 +307,13 @@
     const requestedFormat = compact(options.output_format || 'from_prompt').toLowerCase()
 
     for (const workflow of Array.isArray(workflowRows) ? workflowRows : []) {
-      const matched = prompts
-        .filter(prompt => promptMatchesWorkflow(prompt, workflow, options))
+      let candidates = prompts.filter(prompt => promptMatchesWorkflow(prompt, workflow, options))
+      if (!candidates.length && !Object.keys(workflow.custom_fields || {}).length) {
+        const singleGroup = new Set(prompts.map(prompt => prompt.sheet_name)).size === 1
+        candidates = prompts.filter(prompt => isGeneralPromptGroup(prompt.sheet_name, singleGroup)
+          && promptMatchesWorkflow(prompt, workflow, options, true))
+      }
+      const matched = candidates
         .sort((a, b) => comparePrompts(a, b, workflow))
         .slice(0, maxPrompts)
 

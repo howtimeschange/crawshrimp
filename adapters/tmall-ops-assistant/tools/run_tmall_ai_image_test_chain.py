@@ -35,6 +35,7 @@ from core import data_sink  # noqa: E402
 from core.cdp_bridge import CDPBridge  # noqa: E402
 from core.js_runner import JSRunner  # noqa: E402
 from core.one_xm_image import file_to_data_url  # noqa: E402
+from core.tmall_approval_store import batch_transaction, save_batch  # noqa: E402
 
 
 ADAPTER_ID = "tmall-ops-assistant"
@@ -892,24 +893,20 @@ def write_approval_batch(
     board_path = artifact_dir / f"{APPROVAL_BOARD_FILENAME_PREFIX}-{batch_id}.html"
     batch["json_path"] = str(json_path)
     batch["board_path"] = str(board_path)
-    json_path.write_text(json.dumps(batch, ensure_ascii=False, indent=2), encoding="utf-8")
-    board_path.write_text(render_approval_board_html(batch), encoding="utf-8")
+    save_approval_batch(batch)
     return batch
 
 
 def save_approval_batch(batch: Mapping[str, Any]) -> None:
-    json_path_raw = compact(batch.get("json_path"))
-    if not json_path_raw:
-        return
-    json_path = Path(json_path_raw)
-    json_path.parent.mkdir(parents=True, exist_ok=True)
-    json_path.write_text(json.dumps(json_safe(batch), ensure_ascii=False, indent=2), encoding="utf-8")
-    board_path = Path(compact(batch.get("board_path")))
-    if board_path:
-        board_path.write_text(render_approval_board_html(batch), encoding="utf-8")
+    save_batch(batch, render_approval_board_html)
 
 
 def update_approval_decisions(batch: dict[str, Any], decisions: Mapping[str, Any]) -> dict[str, Any]:
+    with batch_transaction(batch) as latest:
+        return _update_approval_decisions(latest, decisions)
+
+
+def _update_approval_decisions(batch: dict[str, Any], decisions: Mapping[str, Any]) -> dict[str, Any]:
     decision_map = decisions or {}
     for item in batch.get("items") or []:
         for asset in item.get("assets") or []:
@@ -1996,7 +1993,7 @@ def regenerate_approval_asset(
     if not paths:
         raise RuntimeError(compact(patched.get("备注")) or "重新生图没有下载到本地图片")
     regenerated_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-    asset.update({
+    asset_patch = {
         "path": paths[0],
         "filename": Path(paths[0]).name,
         "status": "pending",
@@ -2008,10 +2005,15 @@ def regenerate_approval_asset(
         "regeneration_nonce": nonce,
         "regenerated_at": regenerated_at,
         "updated_at": regenerated_at,
-    })
-    batch["updated_at"] = regenerated_at
-    save_approval_batch(batch)
-    return asset
+    }
+    with batch_transaction(batch) as latest:
+        _, latest_asset = find_approval_asset(latest, asset_id)
+        latest_asset.update(asset_patch)
+        latest["updated_at"] = regenerated_at
+        save_approval_batch(latest)
+        if latest is not batch:
+            batch.update(latest)
+        return latest_asset
 
 
 def generate_approval_asset_for_item(
@@ -2122,9 +2124,13 @@ def generate_approval_asset_for_item(
             "review_note": "",
         },
     )
-    item.setdefault("assets", []).append(asset)
-    batch["updated_at"] = created_at
-    save_approval_batch(batch)
+    with batch_transaction(batch) as latest:
+        latest_item = find_approval_item(latest, item_id=compact(item.get('id')), style_code=workflow.style_code)
+        latest_item.setdefault("assets", []).append(asset)
+        latest["updated_at"] = created_at
+        save_approval_batch(latest)
+        if latest is not batch:
+            batch.update(latest)
     return asset
 
 
@@ -2166,13 +2172,12 @@ def face_swap_approval_asset(batch: dict[str, Any], asset_id: str, model_id: str
         "model_id": model_id, "model_label": compact(model.get("group_label") or model.get("name") or model_id),
         "prompt_instruction": compact(instruction), "status": "pending",
     })
-    # Other approvals may have changed while the provider was running; append to the latest saved batch.
-    json_path = Path(compact(batch.get("json_path")))
-    latest = json.loads(json_path.read_text(encoding="utf-8")) if json_path.is_file() else batch
-    latest_item, _ = find_approval_asset(latest, asset_id)
-    latest_item.setdefault("assets", []).append(generated)
-    latest["updated_at"] = generated["updated_at"]
-    save_approval_batch(latest)
+    # Read and append under the same lock as approvals and all batch writers.
+    with batch_transaction(batch) as latest:
+        latest_item, _ = find_approval_asset(latest, asset_id)
+        latest_item.setdefault("assets", []).append(generated)
+        latest["updated_at"] = generated["updated_at"]
+        save_approval_batch(latest)
     return generated
 
 
@@ -2514,9 +2519,11 @@ def is_risky_default_prompt(prompt: PromptItem) -> bool:
     return bool(RISKY_DEFAULT_PROMPT_RE.search(f"{prompt.field_name}\n{prompt.prompt}"))
 
 
-def is_general_prompt_group(name: str) -> bool:
+def is_general_prompt_group(name: str, *, single_group: bool = False) -> bool:
     # Excel truncates the built-in CSV template name to 31 characters.
-    return bool(re.fullmatch(r"(?:tmall-ai-prompt-library-templat.*|sheet[0-9]+|工作表[0-9]+|通用|默认)", compact(name), re.I))
+    name = compact(name)
+    return bool(re.fullmatch(r"(?:tmall-ai-prompt-library-templat(?:e(?:[0-9]+| \([0-9]+\))?)?|通用|默认)", name, re.I)
+                or (single_group and re.fullmatch(r"(?:sheet[0-9]+|工作表[0-9]+)", name, re.I)))
 
 
 def select_prompts(workflow: WorkflowItem, prompts: list[PromptItem], limit: int = 1) -> list[PromptItem]:
@@ -2526,8 +2533,13 @@ def select_prompts(workflow: WorkflowItem, prompts: list[PromptItem], limit: int
     matched = [
         prompt
         for prompt in candidates
-        if (workflow.custom_fields or prompt.sheet_name == group or is_general_prompt_group(prompt.sheet_name)) and (not prompt_names or prompt.field_name in prompt_names)
+        if (workflow.custom_fields or prompt.sheet_name == group) and (not prompt_names or prompt.field_name in prompt_names)
     ]
+    if not matched and not workflow.custom_fields:
+        single_group = len({prompt.sheet_name for prompt in prompts}) == 1
+        matched = [prompt for prompt in candidates
+                   if is_general_prompt_group(prompt.sheet_name, single_group=single_group)
+                   and (not prompt_names or prompt.field_name in prompt_names)]
     if not matched and (prompt_names or workflow.custom_fields):
         matched = [prompt for prompt in candidates if not prompt_names or prompt.field_name in prompt_names]
     if not matched:

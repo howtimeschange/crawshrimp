@@ -7,7 +7,7 @@ import pytest
 
 from core import ai_image_service, data_sink, runtime_paths
 from core.image_providers import CompatibleImageClient, create_image_client, provider_settings, split_model
-from core.one_xm_image import OneXMImageClient, RejectedOneXMImageError, RetryableOneXMImageError, run_image_task_until_done
+from core.one_xm_image import OneXMImageClient, OneXMImageError, RejectedOneXMImageError, RetryableOneXMImageError, run_image_task_until_done
 
 PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII='
 DATA = 'data:image/png;base64,' + PNG
@@ -91,7 +91,40 @@ def test_post_failure_never_retried_or_falls_back():
 
 def test_no_images_is_failure():
     client = CompatibleImageClient('key', provider='woka', model='gpt-image-2', base_url='https://gateway.test/v1', transport=lambda *a, **k: (200, {'data': []}))
-    with pytest.raises(RejectedOneXMImageError, match='未包含图片'): client.create_task({'prompt': 'test'})
+    with pytest.raises(OneXMImageError, match='未包含图片') as exc:
+        client.create_task({'prompt': 'test'})
+    assert not isinstance(exc.value, RejectedOneXMImageError)
+
+
+@pytest.mark.parametrize('status,body', [
+    (200, {'data': []}), (200, {}), (500, {'error': {'message': 'internal error'}}),
+    (503, {'error': {'message': 'unknown failure'}}), (502, {}), (504, {}),
+])
+def test_ambiguous_receipts_block_face_swap_after_reload(tmp_path, status, body):
+    from core import tmall_face_swap_submission as guard
+    calls = []
+    def transport(*args, **kwargs):
+        calls.append(1)
+        return status, body
+    client = CompatibleImageClient('fake', provider='semir', model='gpt-image-2', base_url='https://unused.invalid/v1', transport=transport)
+    batch = {'batch_id': 'b', 'json_path': str(tmp_path / 'batch.json')}
+    for request in ('first', 'first', 'new-after-reopen'):
+        with pytest.raises(guard.SubmissionBlocked):
+            guard.execute(dict(batch), 'source', request, lambda: client.create_task({'prompt': 'swap'}))
+    assert calls == [1]
+    assert guard.blocked_assets(dict(batch)) == {'source'}
+
+
+def test_explicit_safety_refusal_allows_corrected_manual_submission(tmp_path):
+    from core import tmall_face_swap_submission as guard
+    responses = iter([(200, {'promptFeedback': {'blockReason': 'SAFETY'}}), (200, {'data': [{'b64_json': PNG}]})])
+    client = CompatibleImageClient('fake', provider='woka', model='gemini-3-pro-image-preview', base_url='https://unused.invalid/v1beta', transport=lambda *a, **k: next(responses))
+    batch = {'batch_id': 'b', 'json_path': str(tmp_path / 'batch.json')}
+    with pytest.raises(RejectedOneXMImageError):
+        guard.execute(batch, 'source', 'request', lambda: client.create_task({'prompt': 'original'}))
+    assert guard.blocked_assets(batch) == set()
+    result = guard.execute(batch, 'source', 'request', lambda: client.create_task({'prompt': 'corrected'}))
+    assert result['status'] == 'completed'
 
 
 def test_data_results_materialize_and_export(tmp_path, monkeypatch):
@@ -245,13 +278,15 @@ def test_partial_batch_is_reported_without_losing_successes():
     assert (summary['requested_images'], summary['returned_images']) == (4, 2)
 
 
-@pytest.mark.parametrize('status', [502, 504])
-def test_gateway_failure_is_unknown_not_safe_to_resubmit(tmp_path, status):
-    with patch('core.runtime_paths.data_root', return_value=tmp_path), patch('core.image_providers._compatible_transport', return_value=(status, {'error': 'upstream response lost'})) as transport:
+@pytest.mark.parametrize('status,body', [(500, {'error': 'upstream response lost'}), (502, {}), (504, {}), (200, {'data': []})])
+def test_gateway_failure_is_unknown_not_safe_to_resubmit(tmp_path, status, body):
+    with patch('core.runtime_paths.data_root', return_value=tmp_path), patch('core.image_providers._compatible_transport', return_value=(status, body)) as transport:
         data_sink.init_db()
         job = data_sink.create_ai_image_job({'model_key': 'semir/gpt-image-2', 'params': {'size': '1024x1024'}})
         result = ai_image_service.submit_workbench_batch(job['job_uid'], [{'prompt': 'product', 'count': 1}], settings={'ai.semir.gpt_api_key': 'key'})
         assert result['runs'][0]['error_code'] == 'UNKNOWN_SUBMIT_RESULT'
+        with pytest.raises(ValueError, match='回执未知'):
+            ai_image_service.retry_workbench_run(job['job_uid'], result['runs'][0]['run_uid'], settings={'ai.semir.gpt_api_key': 'key'})
         assert transport.call_count == 1
 
 

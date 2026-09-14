@@ -237,3 +237,17 @@ test('downloaded single-sheet template is generic but explicit custom mismatches
   workflows[0].custom_fields = { 自定义10: '不匹配' }
   assert.equal(api.buildGenerationRows(workflows, prompts, {}).rows.length, 0)
 })
+
+test('category templates take precedence and ordinary sheets in mixed libraries do not become generic', async () => {
+  const api = await loadExports()
+  const workflows = api.normalizeWorkflowRows([{ 款号: '001', 品类: '下装' }]).rows
+  const sheet = (name, priority) => ({ headers: ['字段名', '描述内容', '男性/中性优先度'], rows: [{ 字段名: name, 描述内容: name, '男性/中性优先度': priority }] })
+  const prompts = api.normalizePromptLibrary({ sheets: {
+    下装: sheet('裤装专用', 10), Sheet2: sheet('半身近景', 1),
+    'tmall-ai-prompt-library-templat': sheet('通用站姿', 1),
+  } })
+  assert.deepEqual(Array.from(api.buildGenerationRows(workflows, prompts, { max_prompts_per_style: 4 }).rows, row => row.提示词字段名), ['裤装专用'])
+  workflows[0].category = '鞋品'
+  assert.deepEqual(Array.from(api.buildGenerationRows(workflows, prompts).rows, row => row.提示词字段名), ['通用站姿'])
+  assert.equal(api.buildGenerationRows(workflows, prompts.slice(0, 2)).rows.length, 0)
+})
