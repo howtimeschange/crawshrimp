@@ -9,6 +9,7 @@ from unittest.mock import patch
 from openpyxl import load_workbook
 
 from core import ai_image_service, buyer_show_service, data_sink
+from core.one_xm_image import OneXMImageClient
 
 
 PNG_1X1 = bytes.fromhex(
@@ -68,6 +69,145 @@ class BuyerShowServiceTests(unittest.TestCase):
             "平铺本地文件": str(flat),
             "生图结果": "待生成",
         }]
+
+    def test_resume_queries_the_original_paid_receipt_after_three_failed_rounds(self):
+        url = "https://images.example/original.png"
+        creates, queries = [], []
+
+        def transport(method, request_url, *, headers, **_kwargs):
+            if method == "POST":
+                creates.append(headers["Idempotency-Key"])
+                return 200, {"id": "paid-buyer-show", "status": "queued", "poll_url": "/custom/paid-buyer-show"}
+            current_job = data_sink.list_ai_image_jobs()[0]
+            receipt = current_job["summary"]["buyer_show_submission"]
+            self.assertEqual(receipt["task_id"], "paid-buyer-show")
+            self.assertEqual(receipt["poll_url"], "/custom/paid-buyer-show")
+            self.assertEqual(receipt["idempotency_key"], creates[0])
+            queries.append(request_url)
+            if len(queries) <= 9:
+                return 502, {"error": "temporary gateway failure"}
+            return 200, {"id": "paid-buyer-show", "status": "completed", "data": [{"url": url}]}
+
+        first_client = OneXMImageClient("mock-key", base_url="https://provider.example", transport=transport)
+        second_client = OneXMImageClient("mock-key", base_url="https://provider.example", transport=transport)
+        local_result = self.root / "original.png"
+        local_result.write_bytes(PNG_1X1)
+        run_params = {"export_folder": str(self.root / "exports"), "package_name": "回执恢复"}
+
+        def finalize(params):
+            return buyer_show_service.finalize_buyer_show_outputs(
+                data_rows=self._source_rows(), runtime_files=[], exported_files=[], run_params=params,
+                runtime_artifact_dir=str(self.root / "runtime"),
+                settings={"base_url": "https://provider.example", "4k": "mock-key"}, log=lambda _: None,
+            )
+
+        original_runner = ai_image_service.run_job_with_one_xm
+
+        def run_without_delays(uid, **options):
+            def runner(*args, **kwargs):
+                return ai_image_service.run_image_task_until_done(*args, **kwargs, sleep_fn=lambda _: None)
+            return original_runner(uid, runner=runner, **options)
+
+        with patch.object(ai_image_service, "create_image_client", side_effect=[first_client, second_client, second_client, second_client]), \
+                patch.object(ai_image_service, "run_job_with_one_xm", side_effect=run_without_delays), \
+                patch.object(buyer_show_service.time, "sleep"), \
+                patch.object(ai_image_service, "materialize_remote_image", return_value={"ok": True, "path": str(local_result)}):
+            first = finalize(run_params)
+            pending = data_sink.list_ai_image_jobs()[0]
+            self.assertEqual(pending["status"], "pending_query")
+            self.assertEqual(len(queries), 9)
+            data_sink.init_db()
+            final = finalize({**run_params, "execute_mode": "resume", "resume_package_dir": first[0]})
+        recovered = data_sink.get_ai_image_job(pending["job_uid"])
+        self.assertEqual(recovered["status"], "completed")
+        self.assertEqual(recovered["summary"]["image_urls"], [url])
+        self.assertEqual(len(recovered["summary"]["runs"]), 1)
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(len(queries), 10)
+        self.assertEqual(len(list(Path(final[0]).rglob("*AI买家秀.png"))), 1)
+
+    def test_success_receipt_without_urls_only_polls_the_original_task(self):
+        for initial in ("queued", "completed"):
+            with self.subTest(initial=initial):
+                row = self._source_rows()[0]
+                job = buyer_show_service._create_buyer_show_job(row, {}, "prompt", self.root / initial)
+                calls = []
+                def transport(method, _url, **kwargs):
+                    calls.append(method)
+                    if method == "POST":
+                        return 200, {"id": "original", "status": initial, "data": []}
+                    urls = [] if calls.count("GET") == 1 else [{"url": "https://image.example/result.png"}]
+                    return 200, {"id": "original", "status": "completed", "data": urls}
+                client = OneXMImageClient("mock", base_url="https://provider.example", transport=transport)
+                runner = ai_image_service.run_job_with_one_xm
+                def run_fast(uid, **options):
+                    return runner(uid, runner=lambda *a, **kw: ai_image_service.run_image_task_until_done(
+                        *a, **kw, sleep_fn=lambda _: None), **options)
+                with (patch.object(ai_image_service, "create_image_client", return_value=client),
+                      patch.object(ai_image_service, "run_job_with_one_xm", side_effect=run_fast),
+                      patch.object(buyer_show_service.time, "sleep")):
+                    result = buyer_show_service._run_buyer_show_ai_job_with_retry(
+                        job["job_uid"], settings={"base_url": "https://provider.example", "4k": "mock"},
+                        log=lambda _: None, label="empty result",
+                    )
+                self.assertTrue(result["ok"], result["summary"].get("error"))
+                self.assertEqual(calls, ["POST", "GET", "GET"])
+                self.assertEqual(len(data_sink.get_ai_image_job(job["job_uid"])["summary"]["runs"]), 1)
+
+    def test_legacy_failed_package_resumes_by_handle_or_keeps_unknown_receipt(self):
+        cases = [("old-task", "upstream HTTP 502"), ("", "upstream HTTP 502"), ("", "Bad Gateway")]
+        for index, (handle, message) in enumerate(cases):
+            with self.subTest(handle=handle, message=message):
+                row = self._source_rows()[0]
+                target = self.root / f"old-{index}"
+                row["本地图包文件夹"] = str(target)
+                job = buyer_show_service._create_buyer_show_job(row, {}, "legacy prompt", target)
+                uid = job["job_uid"]
+                old = {"run_uid": "original-run", "task_id": handle, "poll_url": "", "error": message}
+                data_sink.update_ai_image_job(uid, {"status": "failed", "summary": {**old, "runs": [old]}})
+                self.assertFalse(buyer_show_service._prepare_buyer_show_resume_row(row, run_params={}, log=lambda _: None))
+                self.assertEqual(row["__resume_ai_job_uid"], uid)
+                calls = []
+                def transport(method, url, **options):
+                    calls.append((method, url))
+                    return 200, {"id": handle, "status": "completed", "data": [{"url": "https://example.invalid/a.png"}]}
+                client = OneXMImageClient("mock", base_url="https://provider.example", transport=transport)
+                with patch.object(ai_image_service, "create_image_client", return_value=client):
+                    result = ai_image_service.run_job_with_one_xm(uid, settings={"base_url": "https://provider.example", "4k": "mock"},
+                        runner=lambda *a, **kw: ai_image_service.run_image_task_until_done(*a, **kw, sleep_fn=lambda _: None))
+                self.assertEqual([method for method, url in calls], ["GET"] if handle else [])
+                self.assertEqual(result["ok"], bool(handle))
+                if not handle:
+                    self.assertEqual(result["summary"]["error_code"], "UNKNOWN_SUBMIT_RESULT")
+
+    def test_unknown_submission_is_preserved_for_review_on_package_resume(self):
+        row = self._source_rows()[0]
+        targets = self.root / "original-package"
+        row["本地图包文件夹"] = str(targets)
+        job = buyer_show_service._create_buyer_show_job(row, {}, "test prompt", targets)
+        seen = []
+
+        def lost_response(method, _url, *, headers, **_kwargs):
+            seen.append((method, headers.get("Idempotency-Key")))
+            return 502, {"error": "lost provider receipt"}
+
+        client = OneXMImageClient("mock-key", base_url="https://provider.example", transport=lost_response)
+        settings = {"base_url": "https://provider.example", "4k": "mock-key"}
+        with patch.object(ai_image_service, "create_image_client", return_value=client):
+            first = buyer_show_service._run_buyer_show_ai_job_with_retry(
+                job["job_uid"], settings=settings, log=lambda _: None, label="unknown",
+            )
+            data_sink.init_db()
+            self.assertFalse(buyer_show_service._prepare_buyer_show_resume_row(row, run_params={}, log=lambda _: None))
+            recovered = buyer_show_service._prepare_buyer_show_generation_row(
+                row, run_params={}, settings=settings, log=lambda _: None,
+            )
+
+        self.assertEqual(first["summary"]["error_code"], "UNKNOWN_SUBMIT_RESULT")
+        self.assertEqual(recovered["生图结果"], "待核对")
+        self.assertEqual(recovered["AI任务ID"], job["job_uid"])
+        self.assertEqual(data_sink.get_ai_image_job(job["job_uid"])["status"], "pending_review")
+        self.assertEqual(seen, [("POST", first["summary"]["buyer_show_submission"]["idempotency_key"])])
 
     def test_finalize_generates_package_zip_summary_and_usage_record(self):
         generated = self.root / "generated.png"

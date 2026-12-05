@@ -204,6 +204,386 @@ describe('approval workflow recovery on D1 and R2', () => {
     expect(await db.prepare("SELECT COUNT(*) AS total FROM ai_image_assets WHERE kind = 'ai'").first('total')).toBe(1)
   })
 
+  it('keeps receipt fields private in batch detail', async () => {
+    const uid = 'test-private-receipt'
+    const marker = 'INTERNAL_PLACEHOLDER_MARKER'
+    await seedOldRequest(uid, 'running')
+    await db.prepare('UPDATE ai_generation_requests SET upstream_task_json = ?, request_meta_json = ? WHERE request_uid = ?')
+      .bind(JSON.stringify({ poll_url: `https://internal.example.test/${marker}/status`, nested: { internal: marker } }),
+        JSON.stringify({ model: 'gpt-image-2', internal_receipt: marker }), uid).run()
+
+    const response = await request(batchPath)
+    expect(response.status).toBe(200)
+    const raw = await response.text()
+    expect(raw).not.toMatch(/INTERNAL_PLACEHOLDER_MARKER|internal\.example\.test|upstream_task|request_meta_json|internal_receipt/)
+    expect(JSON.parse(raw).batch.generation_requests).toEqual([expect.objectContaining({
+      request_uid: uid, status: 'running', request_meta: { model: 'gpt-image-2' }, result_asset_uids: [],
+    })])
+  })
+
+  it('persists Gemini slots before a later failure and retries only the failed slot', async () => {
+    env.SEMIR_IMAGE_GEMINI_API_KEY = 'mock-key'
+    const allowSecond = deferred<void>()
+    const secondBegan = deferred<void>()
+    const upstream = vi.fn()
+      .mockImplementationOnce(async () => geminiImage('first'))
+      .mockImplementationOnce(async () => {
+        secondBegan.resolve()
+        await allowSecond.promise
+        return Response.json({ error: { message: 'invalid parameter' } }, { status: 400 })
+      })
+      .mockImplementationOnce(async () => geminiImage('second'))
+    vi.stubGlobal('fetch', upstream)
+    const body = { model: 'semir/gemini-3-pro-image-preview', count: 2 }
+    const starting = submit(body)
+    await secondBegan.promise
+    const replay = await submit(body)
+    const { request_uid: uid } = await replay.json<{ request_uid: string }>()
+    expect(await (await request(`/api/assets/cloud-gen-${uid}-1/download`)).text()).toBe('first')
+    expect(await (await poll(uid)).json()).toMatchObject({ status: 'running', assets: [{ asset_uid: `cloud-gen-${uid}-1` }] })
+    allowSecond.resolve()
+    expect(await (await starting).json()).toMatchObject({ status: 'partial', retryable_count: 1 })
+    const retried = await request(`${batchPath}/generate-direct`, { retry_request_uid: uid })
+    expect(await retried.json()).toMatchObject({ status: 'completed', assets: [
+      { asset_uid: `cloud-gen-${uid}-1` }, { asset_uid: `cloud-gen-${uid}-2` },
+    ] })
+    expect(await (await request(`/api/assets/cloud-gen-${uid}-1/download`)).text()).toBe('first')
+    expect(await (await request(`/api/assets/cloud-gen-${uid}-2/download`)).text()).toBe('second')
+    expect(upstream).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps long synchronous Gemini slots alive across secondary page polling', async () => {
+    env.WOKA_IMAGE_API_KEY = 'mock-key'
+    const allowSecond = deferred<void>()
+    const secondBegan = deferred<void>()
+    const upstream = vi.fn().mockImplementationOnce(async () => geminiImage('first'))
+      .mockImplementationOnce(async () => {
+        secondBegan.resolve()
+        await allowSecond.promise
+        return geminiImage('second')
+      })
+    vi.stubGlobal('fetch', upstream)
+    const body = { model: 'woka/gemini-3.1-flash-image-preview', count: 2 }
+    const starting = submit(body)
+    await secondBegan.promise
+    const { request_uid: uid } = await (await submit(body)).json<{ request_uid: string }>()
+    const sixMinutesAgo = new Date(Date.now() - 6 * 60_000).toISOString()
+    await db.prepare('UPDATE ai_generation_requests SET updated_at = ? WHERE request_uid = ?').bind(sixMinutesAgo, uid).run()
+    const progress = await poll(uid)
+    expect(progress.status).toBe(202)
+    expect(await progress.json()).toMatchObject({ status: 'running' })
+    allowSecond.resolve()
+    expect(await (await starting).json()).toMatchObject({ status: 'completed', assets: [
+      { asset_uid: `cloud-gen-${uid}-1` }, { asset_uid: `cloud-gen-${uid}-2` },
+    ] })
+    expect(upstream).toHaveBeenCalledTimes(2)
+  })
+
+  it('recovers paid compatible Gemini output after the immediate D1 write fails', async () => {
+    env.SEMIR_IMAGE_GEMINI_API_KEY = 'mock-key'
+    const upstream = vi.fn().mockImplementation(async () => geminiImage('paid'))
+    vi.stubGlobal('fetch', upstream)
+    const body = { model: 'semir/gemini-3-pro-image-preview', count: 1 }
+    await db.exec("CREATE TRIGGER deny_slot_assets BEFORE INSERT ON ai_image_assets WHEN NEW.kind = 'ai' BEGIN SELECT RAISE(ABORT, 'simulated D1 failure'); END")
+    expect((await submit(body)).status).toBe(502)
+    await db.exec('DROP TRIGGER deny_slot_assets')
+    const { request_uid: uid } = await (await submit(body)).json<{ request_uid: string }>()
+    expect(await (await poll(uid)).json()).toMatchObject({ status: 'completed', assets: [{ asset_uid: `cloud-gen-${uid}-1` }] })
+    expect(await (await request(`/api/assets/cloud-gen-${uid}-1/download`)).text()).toBe('paid')
+    expect(upstream).toHaveBeenCalledTimes(1)
+  })
+
+  it('renews the Gemini coordinator between slow definitive failures and the last queued slot', async () => {
+    env.SEMIR_IMAGE_GEMINI_API_KEY = 'mock-key'
+    let calls = 0
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      calls += 1
+      if (calls > 4) return geminiImage('fifth')
+      // Age the previous lease while this slot is in flight. Its terminal write must renew it.
+      await db.prepare('UPDATE ai_generation_requests SET slot_worker_expires_at = ?, updated_at = ?').bind(oldTime, oldTime).run()
+      return Response.json({ error: { message: 'invalid parameter' } }, { status: 400 })
+    }))
+    const fourthFailed = deferred<void>()
+    const resume = deferred<void>()
+    const original = env.DB
+    let paused = false
+    env.DB = {
+      prepare: original.prepare.bind(original),
+      async batch(statements: D1PreparedStatement[]) {
+        const result = await original.batch(statements)
+        if (!paused && await db.prepare("SELECT COUNT(*) FROM ai_generation_slots WHERE status = 'failed'").first<number>('COUNT(*)') === 4) {
+          paused = true
+          fourthFailed.resolve()
+          await resume.promise
+        }
+        return result
+      },
+    } as D1Database
+    const body = { model: 'semir/gemini-3-pro-image-preview', count: 5 }
+    const started = submit(body)
+    await fourthFailed.promise
+    const { request_uid: uid } = await (await submit(body)).json<{ request_uid: string }>()
+    await db.prepare('UPDATE ai_generation_requests SET updated_at = ? WHERE request_uid = ?').bind(oldTime, uid).run()
+    try {
+      expect(await (await poll(uid)).json()).toMatchObject({ status: 'running', retryable_count: 5 })
+      const deadline = await db.prepare('SELECT slot_worker_expires_at FROM ai_generation_requests WHERE request_uid = ?').bind(uid)
+        .first<string>('slot_worker_expires_at')
+      expect(Date.parse(deadline!)).toBeGreaterThan(Date.now())
+    } finally {
+      resume.resolve()
+    }
+    expect(await (await started).json()).toMatchObject({ status: 'partial', assets: [{ asset_uid: `cloud-gen-${uid}-5` }] })
+    expect(calls).toBe(5)
+  })
+
+  it('reclaims an expired coordinator without resubmitting an unknown slot and keeps its late result', async () => {
+    env.SEMIR_IMAGE_GEMINI_API_KEY = 'mock-key'
+    const began = deferred<void>()
+    const late = deferred<void>()
+    const upstream = vi.fn().mockImplementationOnce(async () => {
+      began.resolve()
+      await late.promise
+      return geminiImage('first')
+    }).mockImplementationOnce(async () => geminiImage('second'))
+    vi.stubGlobal('fetch', upstream)
+    const body = { model: 'semir/gemini-3-pro-image-preview', count: 2 }
+    const oldWorker = submit(body)
+    await began.promise
+    const { request_uid: uid } = await (await submit(body)).json<{ request_uid: string }>()
+    await db.batch([
+      db.prepare('UPDATE ai_generation_requests SET slot_worker_expires_at = ? WHERE request_uid = ?').bind(oldTime, uid),
+      db.prepare("UPDATE ai_generation_slots SET lease_expires_at = ? WHERE request_uid = ? AND status = 'running'").bind(oldTime, uid),
+    ])
+    try {
+      expect(await (await poll(uid)).json()).toMatchObject({ status: 'unknown', unknown_count: 1, retryable_count: 1 })
+      expect(await (await request(`${batchPath}/generate-direct`, { retry_request_uid: uid })).json()).toMatchObject({
+        status: 'partial', assets: [{ asset_uid: `cloud-gen-${uid}-2` }],
+      })
+    } finally {
+      late.resolve()
+    }
+    expect(await (await oldWorker).json()).toMatchObject({ status: 'completed' })
+    expect(await (await request(`/api/assets/cloud-gen-${uid}-1/download`)).text()).toBe('first')
+    expect(await (await request(`/api/assets/cloud-gen-${uid}-2/download`)).text()).toBe('second')
+    expect(upstream).toHaveBeenCalledTimes(2)
+  })
+
+  it('guards reviews until upload and resumes only missing uploads, preserving prior decisions and old versions', async () => {
+    await seedMachine()
+    await db.prepare("UPDATE ai_image_batches SET source_machine_id = 'submit-machine' WHERE batch_uid = 'batch-1'").run()
+    const first = { asset_uid: 'image-1', kind: 'ai', filename: 'one.png', content_hash: await sha256Hex('one') }
+    const second = { asset_uid: 'image-2', kind: 'ai', filename: 'two.png', content_hash: await sha256Hex('two') }
+    const sync = (...assets: object[]) => machineRequest('/api/ai-image-batches/sync', {
+      batch_uid: 'batch-1', title: 'Sync', styles: [{ style_code: 'test-style', assets }],
+    })
+    expect(await (await sync(first, second)).json()).toMatchObject({ pending_uploads: [first, second].map(({ asset_uid, content_hash }) => ({ asset_uid, content_hash })) })
+    expect((await decision(first.asset_uid, 'approved')).status).toBe(409)
+    expect(await (await request(batchPath)).json()).toMatchObject({
+      batch: { styles: [expect.objectContaining({ assets: expect.arrayContaining([
+        expect.objectContaining({ asset_uid: first.asset_uid, status: 'planned', upload_ready: false }),
+      ]) })] },
+    })
+    bufferTestUploads()
+    const firstUpload = await upload(first, 'one')
+    expect(firstUpload.status).toBe(200)
+    expect((await decision(first.asset_uid, 'rejected')).status).toBe(200)
+    expect((await upload(first, 'legacy replay sends a body')).status).toBe(200)
+    expect(await (await request('/api/assets/image-1/download')).text()).toBe('one')
+    expect(await (await sync(first, second)).json()).toMatchObject({ pending_uploads: [{ asset_uid: second.asset_uid, content_hash: second.content_hash }] })
+    expect((await decision(second.asset_uid, 'approved')).status).toBe(409)
+    expect((await upload(second, 'invalid bytes')).status).toBe(400)
+    expect((await upload(second, 'two')).status).toBe(200)
+    expect((await decision(second.asset_uid, 'approved')).status).toBe(200)
+    expect(await (await machineRequest(`${batchPath}/sync-complete`, { assets: [] })).json()).toMatchObject({ status: 'ready_to_submit' })
+    expect(await db.prepare("SELECT status FROM ai_image_assets WHERE asset_uid = 'image-1'").first('status')).toBe('rejected')
+
+    const changed = { ...first, content_hash: await sha256Hex('changed') }
+    expect(await (await sync(changed, second)).json()).toMatchObject({ pending_uploads: [{ asset_uid: changed.asset_uid, content_hash: changed.content_hash }] })
+    expect((await decision(changed.asset_uid, 'approved', 1)).status).toBe(409)
+    expect((await upload(changed, 'changed')).status).toBe(200)
+    expect((await decision(changed.asset_uid, 'approved', 2)).status).toBe(200)
+    expect(await (await request('/api/assets/image-1/download')).text()).toBe('changed')
+    expect(await (await env.ASSETS.get((await firstUpload.json<{ object_key: string }>()).object_key))?.text()).toBe('one')
+    const event = await db.prepare("SELECT payload_json FROM approval_events WHERE event_type = 'asset.content_version_replaced'").first<string>('payload_json')
+    expect(JSON.parse(event!)).toMatchObject({ previous_version: 1, previous_decision: 'rejected', version: 2 })
+  })
+
+  it('reads migrated and changed R2 objects before approval and lets the source machine restore reviewed bytes', async () => {
+    await seedMachine()
+    await db.prepare("UPDATE ai_image_batches SET source_machine_id = 'submit-machine', status = 'ready_to_submit' WHERE batch_uid = 'batch-1'").run()
+    const key = 'batches/batch-1/ai/missing.png'
+    const asset = { asset_uid: 'missing', kind: 'ai', filename: 'missing.png', content_hash: await sha256Hex('reviewed bytes') }
+    await db.prepare(`INSERT INTO ai_image_assets (asset_uid, batch_uid, style_id, kind, status, object_key, filename, content_hash, created_at, updated_at)
+      VALUES (?, 'batch-1', 1, 'ai', 'approved', ?, ?, ?, ?, ?)`).bind(asset.asset_uid, key, asset.filename, asset.content_hash, oldTime, oldTime).run()
+    const ready = async () => {
+      const detail = await (await request(batchPath)).json<{batch: {styles: {assets: {asset_uid: string; upload_ready: boolean}[]}[]}}>()
+      return detail.batch.styles[0].assets.find(a => a.asset_uid === asset.asset_uid)?.upload_ready
+    }
+    expect(await ready()).toBe(false)
+    expect(await (await request(batchPath)).json()).toMatchObject({batch: {status: 'pending_review'}})
+    expect(await (await machineRequest(`${batchPath}/sync-complete`, {})).json()).toMatchObject({status: 'pending_review'})
+    expect((await request('/api/assets/missing/download')).status).toBe(404)
+    expect((await decision(asset.asset_uid, 'approved')).status).toBe(409)
+    bufferTestUploads()
+    expect((await upload(asset, 'reviewed bytes')).status).toBe(200)
+    expect(await ready()).toBe(true)
+    expect(await db.prepare("SELECT status FROM ai_image_assets WHERE asset_uid = 'missing'").first('status')).toBe('approved')
+    expect(await (await machineRequest(`${batchPath}/sync-complete`, {})).json()).toMatchObject({status: 'ready_to_submit'})
+    await db.assets.put(key, 'unexpected bytes')
+    expect(await ready()).toBe(false)
+    expect((await request('/api/assets/missing/download')).status).toBe(409)
+    expect((await decision(asset.asset_uid, 'approved')).status).toBe(409)
+    expect((await upload(asset, 'reviewed bytes')).status).toBe(200)
+    expect(await (await request('/api/assets/missing/download')).text()).toBe('reviewed bytes')
+    expect(await ready()).toBe(true)
+  })
+
+  it('checks a large batch using R2 listings and respects individual legacy ETags', async () => {
+    const prefix = 'batches/batch-1/ai/'
+    const rows = Array.from({ length: 34 }, (_, i) => (`large-${i}`))
+    await db.batch(rows.map(uid => db.prepare(`INSERT INTO ai_image_assets
+      (asset_uid, batch_uid, style_id, kind, status, object_key, filename, uploaded_etag, created_at, updated_at)
+      VALUES (?, 'batch-1', 1, 'ai', 'approved', ?, ?, ?, ?, ?)`).bind(uid, prefix + uid, uid, uid === 'large-1' ? 'outdated' : null, oldTime, oldTime)))
+    await db.assets.put(prefix + 'large-0', 'present')
+    await db.assets.put(prefix + 'large-1', 'different bytes')
+    const list = vi.fn(db.assets.list.bind(db.assets))
+    const head = vi.fn(db.assets.head.bind(db.assets))
+    env.ASSETS = { list, head } as unknown as R2Bucket
+    const detail = await (await request(batchPath)).json<{batch: {styles: {assets: {asset_uid: string; upload_ready: boolean}[]}[]}}>()
+    expect(detail.batch.styles[0].assets.filter(a => a.upload_ready).map(a => a.asset_uid)).toEqual(['source', 'large-0'])
+    expect(list).toHaveBeenCalledTimes(1)
+    expect(head).toHaveBeenCalledTimes(1)
+  })
+
+  it('verifies migrated registered hashes, preserves the previous reviewed file and pins matching versions', async () => {
+    await seedMachine()
+    await db.prepare("UPDATE ai_image_batches SET source_machine_id = 'submit-machine' WHERE batch_uid = 'batch-1'").run()
+    const newBytes = 'latest registered file'
+    const oldKey = 'batches/batch-1/ai/legacy.png'
+    const hash = await sha256Hex(newBytes)
+    const asset = { asset_uid: 'legacy', kind: 'ai', filename: 'legacy.png', content_hash: hash }
+    const insert = (uid: string, key: string, hash: string, meta = '{}') => db.prepare(`INSERT INTO ai_image_assets
+      (asset_uid, batch_uid, style_id, kind, status, object_key, filename, content_hash, meta_json, created_at, updated_at)
+      VALUES (?, 'batch-1', 1, 'ai', 'approved', ?, 'legacy.png', ?, ?, ?, ?)`).bind(uid, key, hash, meta, oldTime, oldTime).run()
+    await insert(asset.asset_uid, oldKey, hash)
+    await db.assets.put(oldKey, 'previous file')
+    const matchingKey = 'batches/batch-1/ai/matching.png'
+    await insert('matching', matchingKey, hash)
+    const matching = await db.assets.put(matchingKey, newBytes)
+    const directKey = 'batches/batch-1/ai/cloud-gen-old-1.png'
+    await insert('cloud-gen-old-1', directKey, await sha256Hex('data:image/webp;base64,' + btoa(newBytes)),
+      JSON.stringify({ direct_cloud_generation: true, request_uid: 'old' }))
+    const generated = await db.assets.put(directKey, newBytes, { httpMetadata: { contentType: 'image/webp' } })
+    const revisionBefore = await db.prepare("SELECT review_revision FROM ai_image_batches WHERE batch_uid = 'batch-1'").first('review_revision')
+
+    expect((await request('/api/assets/legacy/download')).status).toBe(409)
+    expect((await decision('legacy', 'approved')).status).toBe(409)
+    const detail = await (await request(batchPath)).json<{batch: {review_revision: number; styles: {assets: {asset_uid: string; upload_ready: boolean}[]}[]}}>()
+    expect(detail.batch.styles[0].assets.filter(a => a.upload_ready).map(a => a.asset_uid)).toEqual(['source', 'matching', 'cloud-gen-old-1'])
+    expect(detail.batch.review_revision).toBe(revisionBefore)
+    expect(await db.prepare("SELECT review_revision FROM ai_image_batches WHERE batch_uid = 'batch-1'").first('review_revision')).toBe(revisionBefore)
+    expect(await db.prepare("SELECT uploaded_etag FROM ai_image_assets WHERE asset_uid = 'matching'").first('uploaded_etag')).toBe(matching!.etag)
+    expect(await db.prepare("SELECT uploaded_etag FROM ai_image_assets WHERE asset_uid = 'cloud-gen-old-1'").first('uploaded_etag')).toBe(generated.etag)
+    bufferTestUploads()
+    const sync = await machineRequest('/api/ai-image-batches/sync', {
+      batch_uid: 'batch-1', title: 'Sync', styles: [{ style_code: 'test-style', assets: [asset] }],
+    })
+    expect(await sync.json()).toMatchObject({ pending_uploads: [{ asset_uid: 'legacy', content_hash: hash }] })
+    expect((await upload(asset, newBytes)).status).toBe(200)
+    expect(await (await request('/api/assets/legacy/download')).text()).toBe(newBytes)
+    expect(await (await db.assets.get(oldKey))?.text()).toBe('previous file')
+    expect(await db.prepare("SELECT status, content_version FROM ai_image_assets WHERE asset_uid = 'legacy'").first())
+      .toEqual({ status: 'uploaded', content_version: 2 })
+    expect((await decision('legacy', 'approved', 1)).status).toBe(409)
+    expect((await decision('legacy', 'approved', 2)).status).toBe(200)
+    const firstReadKey = 'batches/batch-1/ai/first-read.png'
+    await insert('first-read', firstReadKey, hash)
+    await db.assets.put(firstReadKey, newBytes)
+    const firstRead = await (await request(batchPath)).json<{ batch: { review_revision: number } }>()
+    expect((await request(`${batchPath}/submit`, { machine_id: 'submit-machine', review_revision: firstRead.batch.review_revision })).status).toBe(201)
+  })
+
+  it('atomically activates uploads with their index and heals migrated index gaps for both sync clients', async () => {
+    await seedMachine()
+    await db.prepare("UPDATE ai_image_batches SET source_machine_id = 'submit-machine' WHERE batch_uid = 'batch-1'").run()
+    const asset = { asset_uid: 'index-missing', kind: 'ai', filename: 'fixture.png', content_hash: await sha256Hex('fixture') }
+    const sync = async () => (await machineRequest('/api/ai-image-batches/sync', {
+      batch_uid: 'batch-1', title: 'Sync', styles: [{ style_code: 'test-style', assets: [asset] }],
+    })).json<{pending_uploads: {asset_uid: string}[]}>()
+    const indexCount = () => db.prepare("SELECT COUNT(*) AS n FROM image_resources WHERE asset_uid = 'index-missing'").first<number>('n')
+    bufferTestUploads()
+    await sync()
+    await db.prepare("CREATE TRIGGER deny_index BEFORE INSERT ON image_resources BEGIN SELECT RAISE(ABORT, 'fixture insert failed'); END").run()
+    await expect(upload(asset, 'fixture')).rejects.toThrow('fixture insert failed')
+    expect(await db.prepare("SELECT status FROM ai_image_assets WHERE asset_uid = 'index-missing'").first('status')).toBe('planned')
+    expect(await indexCount()).toBe(0)
+    await db.exec('DROP TRIGGER deny_index')
+    expect((await sync()).pending_uploads).toEqual([expect.objectContaining({ asset_uid: asset.asset_uid })])
+    expect((await upload(asset, 'fixture')).status).toBe(200)
+    expect(await indexCount()).toBe(1)
+    await db.prepare("DELETE FROM image_resources WHERE asset_uid = 'index-missing'").run()
+    expect((await sync()).pending_uploads).toEqual([])
+    expect(await indexCount()).toBe(1)
+    await db.prepare("DELETE FROM image_resources WHERE asset_uid = 'index-missing'").run()
+    expect((await upload(asset, 'unused body on unchanged legacy replay')).status).toBe(200)
+    expect(await indexCount()).toBe(1)
+    expect(await (await request('/api/assets/index-missing/download')).text()).toBe('fixture')
+  })
+
+  it('serializes rejection against enqueue and requeues cancelled work through claim and completion', async () => {
+    await seedMachine()
+    await db.prepare(`INSERT INTO ai_image_assets (asset_uid, batch_uid, style_id, kind, status, object_key, filename, created_at, updated_at)
+      VALUES ('reviewed', 'batch-1', 1, 'ai', 'approved', 'test/reviewed.png', 'reviewed.png', ?, ?)`).bind(oldTime, oldTime).run()
+    await env.ASSETS.put('test/reviewed.png', 'approved image')
+    const revised = await db.prepare("SELECT review_revision FROM ai_image_batches WHERE batch_uid = 'batch-1'").first<number>('review_revision')
+    const beforeInsert = deferred<void>()
+    const continueInsert = deferred<void>()
+    const original = env.DB
+    env.DB = {
+      batch: original.batch.bind(original),
+      prepare(sql: string) {
+        const statement = original.prepare(sql)
+        if (!sql.includes("SELECT ?, ?, 'submit_tmall_material_test'")) return statement
+        return {
+          bind(...values: unknown[]) {
+            const bound = statement.bind(...values)
+            return { run: async () => { beforeInsert.resolve(); await continueInsert.promise; return bound.run() } }
+          },
+        }
+      },
+    } as D1Database
+    const enqueue = (review_revision?: number | null) => request(`${batchPath}/submit`, { machine_id: 'submit-machine', review_revision })
+    const racing = enqueue(revised)
+    await beforeInsert.promise
+    expect((await decision('reviewed', 'rejected')).status).toBe(200)
+    continueInsert.resolve()
+    expect(await (await racing).json()).toMatchObject({ code: 'batch_review_changed' })
+    env.DB = original
+    expect(await db.prepare('SELECT COUNT(*) AS count FROM dispatch_jobs').first('count')).toBe(0)
+    expect((await decision('reviewed', 'approved')).status).toBe(200)
+    const queued = await enqueue()
+    expect(queued.status).toBe(201)
+    const { job } = await queued.json<{ job: { job_uid: string } }>()
+    expect((await decision('reviewed', 'rejected')).status).toBe(409)
+    expect(await (await request(`/api/jobs/${job.job_uid}/cancel`, {})).json()).toMatchObject({ status: 'cancelled', cancel_requested: true })
+    expect((await enqueue()).status).toBe(201)
+    expect(await db.prepare('SELECT status, attempt_count, cancel_requested, lease_id FROM dispatch_jobs').first()).toMatchObject({
+      status: 'queued', attempt_count: 0, cancel_requested: 0, lease_id: null,
+    })
+    const claimed = await machineRequest('/api/machines/jobs/claim', {})
+    const { job: leased } = await claimed.json<{ job: { job_uid: string; lease_id: string } }>()
+    expect(leased.job_uid).toBe(job.job_uid)
+    expect(await (await request(`/api/jobs/${job.job_uid}/cancel`, {})).json()).toMatchObject({ status: 'cancel_requested' })
+    expect((await enqueue()).status).toBe(200)
+    expect((await machineRequest(`/api/jobs/${job.job_uid}/fail`, { lease_id: leased.lease_id, status: 'cancelled' })).status).toBe(200)
+    expect((await enqueue()).status).toBe(201)
+    const { job: renewed } = await (await machineRequest('/api/machines/jobs/claim', {})).json<{ job: { job_uid: string; lease_id: string } }>()
+    expect(renewed.job_uid).toBe(job.job_uid)
+    expect(renewed.lease_id).not.toBe(leased.lease_id)
+    expect((await machineRequest(`/api/jobs/${job.job_uid}/complete`, { lease_id: renewed.lease_id, result: { submitted: 1 } })).status).toBe(200)
+    expect(await db.prepare("SELECT status FROM ai_image_batches WHERE batch_uid = 'batch-1'").first('status')).toBe('submitted')
+  })
+
   it('resolves the latest version from a published library with 101 enabled templates and limit=1', async () => {
     await db.prepare("INSERT INTO prompt_libraries (id, name, scenario, status, created_at, updated_at) VALUES (1, 'test', 'test', 'published', ?, ?)").bind(oldTime, oldTime).run()
     for (const version of [1, 2]) {
@@ -234,3 +614,53 @@ describe('approval workflow recovery on D1 and R2', () => {
     }
   })
 })
+
+
+function geminiImage(bytes: string): Response {
+  return Response.json({ candidates: [{ content: { parts: [
+    { inlineData: { mimeType: 'image/png', data: btoa(bytes) } },
+  ] } }] })
+}
+
+function bufferTestUploads() {
+  const r2 = db.assets
+  env.ASSETS = {
+    head: r2.head.bind(r2),
+    get: r2.get.bind(r2),
+    list: r2.list.bind(r2),
+    async put(key: string, bytes: ArrayBuffer | ReadableStream, options?: R2PutOptions) {
+      return r2.put(key, bytes instanceof ReadableStream ? await new Response(bytes).arrayBuffer() : bytes, options)
+    },
+  } as R2Bucket
+}
+
+function machineRequest(path: string, data: object | string, method = 'POST') {
+  return fetchWorker(new Request(`https://review.test${path}`, {
+    method, headers: { authorization: 'Bearer submit-machine-token', 'content-type': method === 'PUT' ? 'image/png' : 'application/json' },
+    body: typeof data === 'string' ? data : JSON.stringify(data),
+  }), env)
+}
+
+function decision(uid: string, value: string, content_version?: number) {
+  return fetchWorker(new Request(`https://review.test${batchPath}/assets/${uid}/decision`, {
+    method: 'PATCH', headers: { cookie: 'cs_session=test-session' },
+    body: JSON.stringify({ decision: value, content_version }),
+  }), env)
+}
+
+async function seedMachine() {
+  await db.batch([
+    db.prepare(`INSERT INTO task_machines (machine_id, machine_name, fingerprint_hash, auth_status, health, capabilities_json, last_seen_at, registered_at, updated_at)
+      VALUES ('submit-machine', 'Submit', 'submit-fingerprint', 'active', 'online_idle', '["submit_tmall_material_test"]', ?, ?, ?)`)
+      .bind(new Date().toISOString(), oldTime, oldTime),
+    db.prepare("INSERT INTO machine_tokens (machine_id, token_hash, issued_at) VALUES ('submit-machine', ?, ?)")
+      .bind(await sha256Hex('submit-machine-token'), oldTime),
+  ])
+}
+
+async function upload(asset: object, contents: string) {
+  const planned = await machineRequest('/api/assets/presign', { ...asset, batch_uid: 'batch-1', style_id: 1 })
+  expect(planned.status).toBe(200)
+  const { upload_url } = await planned.json<{ upload_url: string }>()
+  return machineRequest(upload_url, contents, 'PUT')
+}

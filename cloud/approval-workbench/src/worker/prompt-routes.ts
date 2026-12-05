@@ -1,4 +1,4 @@
-import { recordAudit } from './audit'
+import { prepareAudit, recordAudit } from './audit'
 import { fromJsonObject, nowIso, toJson } from './db'
 import type { Env } from './env'
 import { badRequest, forbidden, json, readJsonObject } from './http'
@@ -6,6 +6,8 @@ import { requirePermission } from './auth-routes'
 import { requireActiveMachine } from './machine-routes'
 
 const ALLOWED_SCENARIOS = new Set(['裂变图', '创意拍摄'])
+const LIBRARY_COLUMNS = 'id, name, scenario, status, created_at, updated_at, revision'
+const NEW_LIBRARY_ID_SQL = '(SELECT MAX(id) FROM prompt_libraries)'
 const TEMPLATE_COLUMNS = `id, library_id, group_name, field_name, source_field_id, field_order, visible,
   prompt_text, size_label, output_format, quality, reference_fields_json, word_count, field_type,
   excel_meta_json, category_rules_json, gender_rules_json, priority_json, enabled, updated_at`
@@ -17,6 +19,7 @@ interface PromptLibraryRow {
   status: string
   created_at: string
   updated_at: string
+  revision: number
 }
 
 interface PromptTemplateRow {
@@ -49,10 +52,6 @@ interface PromptTemplateVersionRow {
   snapshot_json: string
   created_at: string
   created_by: number | null
-}
-
-interface VersionNoRow {
-  version_no: number | null
 }
 
 interface TemplateInput {
@@ -130,21 +129,17 @@ export async function listPromptLibraries(request: Request, env: Env): Promise<R
   const actor = await requirePromptReadAccess(request, env)
   if (actor instanceof Response) return actor
 
-  const { results: libraries } = await env.DB.prepare(
-    'SELECT id, name, scenario, status, created_at, updated_at FROM prompt_libraries ORDER BY id DESC',
-  ).all<PromptLibraryRow>()
-  const libraryIds = libraries.map((library) => library.id)
+  const [libraryRows, templateRows] = await env.DB.batch<PromptLibraryRow | PromptTemplateRow>([
+    env.DB.prepare(`SELECT ${LIBRARY_COLUMNS} FROM prompt_libraries ORDER BY id DESC`),
+    env.DB.prepare(`SELECT ${TEMPLATE_COLUMNS} FROM prompt_templates
+      WHERE deleted_at IS NULL ORDER BY COALESCE(field_order, 999999), id`),
+  ])
+  const libraries = libraryRows.results as PromptLibraryRow[]
   const templatesByLibrary = new Map<number, PromptTemplateRow[]>()
-  for (const libraryId of libraryIds) {
-    const { results } = await env.DB.prepare(
-      `SELECT ${TEMPLATE_COLUMNS}
-       FROM prompt_templates
-       WHERE library_id = ?
-       ORDER BY COALESCE(field_order, 999999), id`,
-    )
-      .bind(libraryId)
-      .all<PromptTemplateRow>()
-    templatesByLibrary.set(libraryId, results)
+  for (const template of templateRows.results as PromptTemplateRow[]) {
+    const templates = templatesByLibrary.get(template.library_id) ?? []
+    templates.push(template)
+    templatesByLibrary.set(template.library_id, templates)
   }
 
   return json({
@@ -165,23 +160,7 @@ export async function createPromptLibrary(request: Request, env: Env): Promise<R
   if (!name) return badRequest('name is required')
   if (!ALLOWED_SCENARIOS.has(scenario)) return badRequest('scenario must be 裂变图 or 创意拍摄')
 
-  const now = nowIso()
-  const result = await env.DB.prepare(
-    'INSERT INTO prompt_libraries (name, scenario, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
-  )
-    .bind(name, scenario, 'draft', now, now)
-    .run()
-  const libraryId = Number(result.meta.last_row_id)
-  const templates = Array.isArray(body.templates) ? body.templates : []
-  const createdTemplates = []
-  for (const rawTemplate of templates) {
-    const template = templateInput(rawTemplate)
-    if (template instanceof Response) return template
-    const templateResult = await insertTemplate(env, libraryId, template, now)
-    createdTemplates.push({ id: Number(templateResult.meta.last_row_id), ...template })
-  }
-  await recordAudit(env, { userId: actor.user.id }, 'prompts.library.create', 'prompt_library', String(libraryId), { name, scenario }, request)
-  return json({ library: { id: libraryId, name, scenario, status: 'draft', templates: createdTemplates } }, { status: 201 })
+  return writeNewPromptLibrary(env, request, actor.user.id, name, scenario, body.templates ?? [])
 }
 
 export async function importPromptLibrary(request: Request, env: Env): Promise<Response> {
@@ -191,26 +170,30 @@ export async function importPromptLibrary(request: Request, env: Env): Promise<R
   const body = await readJsonObject(request)
   const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : 'AI 测图提示词库 默认版'
   const scenario = typeof body.scenario === 'string' && body.scenario.trim() ? body.scenario.trim() : '裂变图'
-  const templates = Array.isArray(body.templates) ? body.templates : []
   if (!ALLOWED_SCENARIOS.has(scenario)) return badRequest('scenario must be 裂变图 or 创意拍摄')
-  if (templates.length === 0) return badRequest('templates are required')
+  if (!Array.isArray(body.templates) || body.templates.length === 0) return badRequest('templates are required')
+  return writeNewPromptLibrary(env, request, actor.user.id, name, scenario, body.templates, true)
+}
+
+async function writeNewPromptLibrary(
+  env: Env, request: Request, userId: number, name: string, scenario: string, rawTemplates: unknown, importing = false,
+): Promise<Response> {
+  const rows = templateBatchInput(rawTemplates)
+  if (rows instanceof Response) return rows
 
   const now = nowIso()
-  const result = await env.DB.prepare(
-    'INSERT INTO prompt_libraries (name, scenario, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
-  )
-    .bind(name, scenario, 'draft', now, now)
-    .run()
-  const libraryId = Number(result.meta.last_row_id)
-  const createdTemplates = []
-  for (const rawTemplate of templates) {
-    const template = templateInput(rawTemplate)
-    if (template instanceof Response) return template
-    const templateResult = await insertTemplate(env, libraryId, template, now)
-    createdTemplates.push({ id: Number(templateResult.meta.last_row_id), ...template })
-  }
-  await recordAudit(env, { userId: actor.user.id }, 'prompts.library.import', 'prompt_library', String(libraryId), { name, scenario, rows: createdTemplates.length }, request)
-  return json({ library: { id: libraryId, name, scenario, status: 'draft', templates: createdTemplates } }, { status: 201 })
+  // The first statement allocates the newest AUTOINCREMENT id under the batch's write lock.
+  const [libraryResult, ...templateResults] = await env.DB.batch([
+    env.DB.prepare(
+      'INSERT INTO prompt_libraries (name, scenario, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).bind(name, scenario, 'draft', now, now),
+    ...rows.map(({ template }) => insertTemplate(env, null, template, now)),
+    prepareAudit(env, { userId }, importing ? 'prompts.library.import' : 'prompts.library.create',
+      'prompt_library', { sql: NEW_LIBRARY_ID_SQL }, importing ? { name, scenario, rows: rows.length } : { name, scenario }, request),
+  ])
+  const libraryId = Number(libraryResult.meta.last_row_id)
+  const templates = rows.map(({ template }, index) => ({ id: Number(templateResults[index].meta.last_row_id), ...template }))
+  return json({ library: { id: libraryId, name, scenario, status: 'draft', revision: 0, templates } }, { status: 201 })
 }
 
 export async function updatePromptLibrary(request: Request, env: Env): Promise<Response> {
@@ -219,9 +202,7 @@ export async function updatePromptLibrary(request: Request, env: Env): Promise<R
   const libraryId = Number(new URL(request.url).pathname.match(/^\/api\/prompt-libraries\/(\d+)$/)?.[1])
   if (!Number.isInteger(libraryId) || libraryId <= 0) return badRequest('valid library id is required')
 
-  const existing = await env.DB.prepare('SELECT id, name, scenario, status, created_at, updated_at FROM prompt_libraries WHERE id = ? LIMIT 1')
-    .bind(libraryId)
-    .first<PromptLibraryRow>()
+  const existing = await libraryById(env, libraryId).first<PromptLibraryRow>()
   if (!existing) return json({ error: 'Not found' }, { status: 404 })
 
   const body = await readJsonObject(request)
@@ -229,28 +210,17 @@ export async function updatePromptLibrary(request: Request, env: Env): Promise<R
   const scenario = typeof body.scenario === 'string' ? body.scenario.trim() : existing.scenario
   if (!name) return badRequest('name is required')
   if (!ALLOWED_SCENARIOS.has(scenario)) return badRequest('scenario must be 裂变图 or 创意拍摄')
+  const revisionError = checkExpectedRevision(body, existing.revision)
+  if (revisionError) return revisionError
 
   const now = nowIso()
-  await env.DB.prepare(
-    `UPDATE prompt_libraries
-     SET name = ?,
-         scenario = ?,
-         status = ?,
-         updated_at = ?
-     WHERE id = ?`,
-  )
-    .bind(name, scenario, 'draft', now, libraryId)
-    .run()
-
-  await recordAudit(env, { userId: actor.user.id }, 'prompts.library.update', 'prompt_library', String(libraryId), { name, scenario }, request)
+  const results = await savePromptRevision(env, libraryId, existing.revision, now, 'draft', [
+    env.DB.prepare('UPDATE prompt_libraries SET name = ?, scenario = ? WHERE id = ?').bind(name, scenario, libraryId),
+    prepareAudit(env, { userId: actor.user.id }, 'prompts.library.update', 'prompt_library', String(libraryId), { name, scenario }, request),
+  ])
+  if (results instanceof Response) return results
   return json({
-    library: {
-      ...existing,
-      name,
-      scenario,
-      status: 'draft',
-      updated_at: now,
-    },
+    library: { ...existing, name, scenario, status: 'draft', updated_at: now, revision: existing.revision + 1 },
   })
 }
 
@@ -259,36 +229,48 @@ export async function bulkUpdatePromptTemplates(request: Request, env: Env): Pro
   if (actor instanceof Response) return actor
   const libraryId = libraryIdFromPath(request, 'templates/bulk')
   if (!Number.isInteger(libraryId) || libraryId <= 0) return badRequest('valid library id is required')
-  const library = await env.DB.prepare('SELECT id, name, scenario, status, created_at, updated_at FROM prompt_libraries WHERE id = ? LIMIT 1')
-    .bind(libraryId)
-    .first<PromptLibraryRow>()
-  if (!library) return json({ error: 'Not found' }, { status: 404 })
 
   const body = await readJsonObject(request)
-  const rawTemplates = Array.isArray(body.templates) ? body.templates : []
-  if (rawTemplates.length === 0) return badRequest('templates are required')
+  const rows = templateBatchInput(body.templates ?? [], true)
+  if (rows instanceof Response) return rows
+  const rawDeletedIds = body.deleted_template_ids ?? []
+  if (!Array.isArray(rawDeletedIds)) return badRequest('deleted_template_ids must be an array')
+  const deletedIds = rawDeletedIds.map(templateIdInput)
+  if (deletedIds.some((id) => id === null)) return badRequest('deleted_template_ids must contain valid template ids')
+  if (rows.length === 0 && deletedIds.length === 0) return badRequest('templates or deleted_template_ids are required')
+  const touchedIds = [...rows.flatMap(({ id }) => id === null ? [] : [id]), ...deletedIds]
+  if (new Set(touchedIds).size !== touchedIds.length) return badRequest('template ids must appear only once in the batch')
+
+  const [libraryRows, activeTemplates] = await env.DB.batch<PromptLibraryRow | { id: number }>([
+    libraryById(env, libraryId),
+    env.DB.prepare('SELECT id FROM prompt_templates WHERE library_id = ? AND deleted_at IS NULL').bind(libraryId),
+  ])
+  const library = libraryRows.results[0] as PromptLibraryRow | undefined
+  if (!library) return json({ error: 'Not found' }, { status: 404 })
+  const revisionError = checkExpectedRevision(body, library.revision)
+  if (revisionError) return revisionError
+  const activeIds = new Set(activeTemplates.results.map(({ id }) => id))
+  if (touchedIds.some((id) => id === null || !activeIds.has(id))) return json({ error: 'Not found' }, { status: 404 })
 
   const now = nowIso()
-  const savedTemplates = []
-  for (const rawTemplate of rawTemplates) {
-    const input = rawTemplate && typeof rawTemplate === 'object' && !Array.isArray(rawTemplate) ? rawTemplate as Record<string, unknown> : {}
-    const template = templateInput(input)
-    if (template instanceof Response) return template
-    const id = Number(input.id)
-    if (Number.isInteger(id) && id > 0) {
-      const update = await updateTemplateRecord(env, id, libraryId, template, now)
-      if (Number(update.meta.changes ?? 0) === 0) return json({ error: 'Not found' }, { status: 404 })
-      savedTemplates.push({ id, ...template })
-    } else {
-      const templateResult = await insertTemplate(env, libraryId, template, now)
-      savedTemplates.push({ id: Number(templateResult.meta.last_row_id), ...template })
-    }
-  }
-  await env.DB.prepare('UPDATE prompt_libraries SET status = ?, updated_at = ? WHERE id = ?')
-    .bind('draft', now, libraryId)
-    .run()
-  await recordAudit(env, { userId: actor.user.id }, 'prompts.templates.bulk_update', 'prompt_library', String(libraryId), { rows: savedTemplates.length }, request)
-  return json({ library_id: libraryId, templates: savedTemplates })
+  const results = await savePromptRevision(env, libraryId, library.revision, now, 'draft', [
+    ...rows.map(({ id, template }) => id === null
+      ? insertTemplate(env, libraryId, template, now)
+      : updateTemplateRecord(env, id, libraryId, template, now)),
+    ...deletedIds.map((id) => env.DB.prepare(
+      'UPDATE prompt_templates SET deleted_at = ?, updated_at = ? WHERE id = ? AND library_id = ? AND deleted_at IS NULL',
+    ).bind(now, now, id, libraryId)),
+    prepareAudit(env, { userId: actor.user.id }, 'prompts.templates.bulk_update', 'prompt_library', String(libraryId),
+      { rows: rows.length, deleted_template_ids: deletedIds }, request),
+  ])
+  if (results instanceof Response) return results
+  const savedTemplates = rows.map(({ id, template }, index) => ({
+    id: id ?? Number(results[index + 1].meta.last_row_id),
+    ...template,
+    library_id: libraryId,
+    updated_at: now,
+  }))
+  return json({ library_id: libraryId, revision: library.revision + 1, updated_at: now, templates: savedTemplates })
 }
 
 export async function exportPromptLibrary(request: Request, env: Env): Promise<Response> {
@@ -296,18 +278,14 @@ export async function exportPromptLibrary(request: Request, env: Env): Promise<R
   if (actor instanceof Response) return actor
   const libraryId = libraryIdFromPath(request, 'export')
   if (!Number.isInteger(libraryId) || libraryId <= 0) return badRequest('valid library id is required')
-  const library = await env.DB.prepare('SELECT id, name, scenario, status, created_at, updated_at FROM prompt_libraries WHERE id = ? LIMIT 1')
-    .bind(libraryId)
-    .first<PromptLibraryRow>()
+  const [libraryRows, templateRows] = await env.DB.batch<PromptLibraryRow | PromptTemplateRow>([
+    libraryById(env, libraryId),
+    env.DB.prepare(`SELECT ${TEMPLATE_COLUMNS} FROM prompt_templates
+      WHERE library_id = ? AND deleted_at IS NULL ORDER BY COALESCE(field_order, 999999), id`).bind(libraryId),
+  ])
+  const library = libraryRows.results[0] as PromptLibraryRow | undefined
   if (!library) return json({ error: 'Not found' }, { status: 404 })
-  const { results: templates } = await env.DB.prepare(
-    `SELECT ${TEMPLATE_COLUMNS}
-     FROM prompt_templates
-     WHERE library_id = ?
-     ORDER BY COALESCE(field_order, 999999), id`,
-  )
-    .bind(libraryId)
-    .all<PromptTemplateRow>()
+  const templates = templateRows.results as PromptTemplateRow[]
   return json({
     library,
     templates: templates.map((template) => publicTemplate(template)),
@@ -320,15 +298,14 @@ export async function updatePromptTemplate(request: Request, env: Env): Promise<
   const templateId = Number(new URL(request.url).pathname.match(/^\/api\/prompt-templates\/(\d+)$/)?.[1])
   if (!Number.isInteger(templateId) || templateId <= 0) return badRequest('valid template id is required')
 
-  const existing = await env.DB.prepare(
-    `SELECT ${TEMPLATE_COLUMNS}
-     FROM prompt_templates
-     WHERE id = ?
-     LIMIT 1`,
-  )
-    .bind(templateId)
-    .first<PromptTemplateRow>()
-  if (!existing) return json({ error: 'Not found' }, { status: 404 })
+  const [templateRows, libraryRows] = await env.DB.batch<PromptTemplateRow | { revision: number }>([
+    env.DB.prepare(`SELECT ${TEMPLATE_COLUMNS} FROM prompt_templates WHERE id = ? AND deleted_at IS NULL`).bind(templateId),
+    env.DB.prepare(`SELECT l.revision FROM prompt_libraries l
+      JOIN prompt_templates t ON t.library_id = l.id WHERE t.id = ? AND t.deleted_at IS NULL`).bind(templateId),
+  ])
+  const existing = templateRows.results[0] as PromptTemplateRow | undefined
+  const library = libraryRows.results[0] as { revision: number } | undefined
+  if (!existing || !library) return json({ error: 'Not found' }, { status: 404 })
 
   const body = await readJsonObject(request)
   const merged = templateInput({
@@ -355,52 +332,11 @@ export async function updatePromptTemplate(request: Request, env: Env): Promise<
   if (merged instanceof Response) return merged
 
   const now = nowIso()
-  const update = await env.DB.prepare(
-    `UPDATE prompt_templates
-     SET group_name = ?,
-         field_name = ?,
-         source_field_id = ?,
-         field_order = ?,
-         visible = ?,
-         prompt_text = ?,
-         size_label = ?,
-         output_format = ?,
-         quality = ?,
-         reference_fields_json = ?,
-         word_count = ?,
-         field_type = ?,
-         excel_meta_json = ?,
-         category_rules_json = ?,
-         gender_rules_json = ?,
-         priority_json = ?,
-         enabled = ?,
-         updated_at = ?
-     WHERE id = ?`,
-  )
-    .bind(
-      merged.group_name,
-      merged.field_name,
-      merged.source_field_id,
-      merged.field_order,
-      merged.visible ? 1 : 0,
-      merged.prompt_text,
-      merged.size_label,
-      merged.output_format,
-      merged.quality,
-      toJson(merged.reference_fields),
-      merged.word_count,
-      merged.field_type,
-      toJson(excelMetaFor(merged)),
-      toJson(merged.category_rules),
-      toJson(merged.gender_rules),
-      toJson({ default: merged.priority }),
-      merged.enabled,
-      now,
-      templateId,
-    )
-    .run()
-  if (Number(update.meta.changes ?? 0) === 0) return json({ error: 'Not found' }, { status: 404 })
-  await recordAudit(env, { userId: actor.user.id }, 'prompts.template.update', 'prompt_template', String(templateId), { templateId }, request)
+  const results = await savePromptRevision(env, existing.library_id, library.revision, now, null, [
+    updateTemplateRecord(env, templateId, existing.library_id, merged, now),
+    prepareAudit(env, { userId: actor.user.id }, 'prompts.template.update', 'prompt_template', String(templateId), { templateId }, request),
+  ])
+  if (results instanceof Response) return results
   return json({ ok: true, template: { id: templateId, ...merged } })
 }
 
@@ -409,46 +345,36 @@ export async function publishPromptLibrary(request: Request, env: Env): Promise<
   if (actor instanceof Response) return actor
   const libraryId = libraryIdFromPath(request, 'publish-version')
   if (!Number.isInteger(libraryId) || libraryId <= 0) return badRequest('valid library id is required')
-  const library = await env.DB.prepare('SELECT id, name, scenario, status, created_at, updated_at FROM prompt_libraries WHERE id = ? LIMIT 1')
-    .bind(libraryId)
-    .first<PromptLibraryRow>()
+  const [libraryRows, templateRows, versionRows] = await env.DB.batch<PromptLibraryRow | PromptTemplateRow | { template_id: number; version_no: number }>([
+    libraryById(env, libraryId),
+    env.DB.prepare(`SELECT ${TEMPLATE_COLUMNS} FROM prompt_templates
+      WHERE library_id = ? AND deleted_at IS NULL AND enabled != 0 ORDER BY id`).bind(libraryId),
+    env.DB.prepare(`SELECT t.id AS template_id, MAX(v.version_no) AS version_no
+      FROM prompt_templates t JOIN prompt_template_versions v ON v.template_id = t.id
+      WHERE t.library_id = ? AND t.deleted_at IS NULL AND t.enabled != 0 GROUP BY t.id`).bind(libraryId),
+  ])
+  const library = libraryRows.results[0] as PromptLibraryRow | undefined
   if (!library) return json({ error: 'Not found' }, { status: 404 })
+  const revisionError = checkExpectedRevision(await readJsonObject(request), library.revision)
+  if (revisionError) return revisionError
 
-  const { results: templates } = await env.DB.prepare(
-    `SELECT ${TEMPLATE_COLUMNS}
-     FROM prompt_templates
-     WHERE library_id = ?
-     ORDER BY id`,
-  )
-    .bind(libraryId)
-    .all<PromptTemplateRow>()
-  const enabledTemplates = templates.filter((template) => Boolean(template.enabled))
+  const latest = new Map((versionRows.results as { template_id: number; version_no: number }[])
+    .map(({ template_id, version_no }) => [template_id, version_no]))
   const now = nowIso()
-  const versionSet = []
-
-  for (const template of enabledTemplates) {
-    const versionRow = await env.DB.prepare('SELECT MAX(version_no) AS version_no FROM prompt_template_versions WHERE template_id = ?')
-      .bind(template.id)
-      .first<VersionNoRow>()
-    const versionNo = Number(versionRow?.version_no || 0) + 1
-    const snapshot = snapshotFor(template, versionNo, library.scenario)
-    const versionResult = await env.DB.prepare(
-      'INSERT INTO prompt_template_versions (template_id, version_no, snapshot_json, created_at, created_by) VALUES (?, ?, ?, ?, ?)',
-    )
-      .bind(template.id, versionNo, toJson(snapshot), now, actor.user.id)
-      .run()
-    versionSet.push({
-      template_id: template.id,
-      version_id: Number(versionResult.meta.last_row_id),
-      version_no: versionNo,
-    })
-  }
-
-  await env.DB.prepare('UPDATE prompt_libraries SET status = ?, updated_at = ? WHERE id = ?')
-    .bind('published', now, libraryId)
-    .run()
+  const versions = (templateRows.results as PromptTemplateRow[]).map((template) => ({
+    template_id: template.id,
+    version_no: (latest.get(template.id) ?? 0) + 1,
+    template,
+  }))
+  const results = await savePromptRevision(env, libraryId, library.revision, now, 'published', versions.map((version) => env.DB.prepare(
+    'INSERT INTO prompt_template_versions (template_id, version_no, snapshot_json, created_at, created_by) VALUES (?, ?, ?, ?, ?)',
+  ).bind(version.template_id, version.version_no, toJson(snapshotFor(version.template, version.version_no, library.scenario)), now, actor.user.id)))
+  if (results instanceof Response) return results
+  const versionSet = versions.map(({ template_id, version_no }, index) => ({
+    template_id, version_no, version_id: Number(results[index + 1].meta.last_row_id),
+  }))
   await recordAudit(env, { userId: actor.user.id }, 'prompts.library.publish', 'prompt_library', String(libraryId), { version_set: versionSet }, request)
-  return json({ library_id: libraryId, version_set: versionSet })
+  return json({ library_id: libraryId, revision: library.revision + 1, updated_at: now, version_set: versionSet })
 }
 
 export async function resolvePrompts(request: Request, env: Env): Promise<Response> {
@@ -460,25 +386,20 @@ export async function resolvePrompts(request: Request, env: Env): Promise<Respon
   const category = url.searchParams.get('category') || ''
   const gender = url.searchParams.get('gender') || ''
   const limit = limitFromSearch(url)
-  const library = await env.DB.prepare('SELECT id, name, scenario, status, created_at, updated_at FROM prompt_libraries WHERE id = ? LIMIT 1')
-    .bind(libraryId)
-    .first<PromptLibraryRow>()
+  const [libraryRows, templateRows, versionRows] = await env.DB.batch<PromptLibraryRow | PromptTemplateRow | PromptTemplateVersionRow>([
+    libraryById(env, libraryId),
+    env.DB.prepare(`SELECT ${TEMPLATE_COLUMNS} FROM prompt_templates
+      WHERE library_id = ? AND deleted_at IS NULL AND enabled != 0 ORDER BY id`).bind(libraryId),
+    latestVersionsByTemplate(env, libraryId),
+  ])
+  const library = libraryRows.results[0] as PromptLibraryRow | undefined
   if (!library) return json({ error: 'Not found' }, { status: 404 })
   if (library.status !== 'published') {
     return json({ error: 'prompt library must be published before it can be resolved', code: 'prompt_library_not_published' }, { status: 409 })
   }
 
-  const { results: templates } = await env.DB.prepare(
-    `SELECT ${TEMPLATE_COLUMNS}
-     FROM prompt_templates
-     WHERE library_id = ?
-     ORDER BY id`,
-  )
-    .bind(libraryId)
-    .all<PromptTemplateRow>()
-
-  const enabledTemplates = templates.filter((template) => Boolean(template.enabled))
-  const latestVersions = await latestVersionsByTemplate(env, libraryId)
+  const enabledTemplates = templateRows.results as PromptTemplateRow[]
+  const latestVersions = new Map((versionRows.results as PromptTemplateVersionRow[]).map((version) => [version.template_id, version]))
   if (enabledTemplates.some((template) => !latestVersions.has(template.id))) {
     return json({ error: 'published prompt library has enabled templates without a version', code: 'prompt_library_version_incomplete' }, { status: 409 })
   }
@@ -505,39 +426,49 @@ export async function resolvePrompts(request: Request, env: Env): Promise<Respon
   return json({ library_id: libraryId, templates: resolved })
 }
 
-async function insertTemplate(env: Env, libraryId: number, template: TemplateInput, now: string): Promise<D1Result> {
+function libraryById(env: Env, id: number): D1PreparedStatement {
+  return env.DB.prepare(`SELECT ${LIBRARY_COLUMNS} FROM prompt_libraries WHERE id = ?`).bind(id)
+}
+
+function revisionConflict(): Response {
+  return json({ error: 'Prompt 库已更新，请刷新后重试', code: 'prompt_library_revision_conflict' }, { status: 409 })
+}
+
+function checkExpectedRevision(body: Record<string, unknown>, currentRevision: number): Response | undefined {
+  if (body.expected_revision === undefined) return
+  if (!Number.isSafeInteger(body.expected_revision) || Number(body.expected_revision) < 0) return badRequest('expected_revision must be a nonnegative integer')
+  if (body.expected_revision !== currentRevision) return revisionConflict()
+}
+
+async function savePromptRevision(
+  env: Env, libraryId: number, revision: number, now: string, status: string | null, statements: D1PreparedStatement[],
+): Promise<D1Result[] | Response> {
+  try {
+    // A stale revision violates NOT NULL and rolls back every statement in the batch.
+    return await env.DB.batch([env.DB.prepare(
+      `UPDATE prompt_libraries
+       SET revision = CASE WHEN revision = ? THEN revision + 1 END, updated_at = ?, status = COALESCE(?, status)
+       WHERE id = ?`,
+    ).bind(revision, now, status, libraryId), ...statements])
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('NOT NULL constraint failed: prompt_libraries.revision')) {
+      return revisionConflict()
+    }
+    throw error
+  }
+}
+
+function insertTemplate(env: Env, libraryId: number | null, template: TemplateInput, now: string): D1PreparedStatement {
   return env.DB.prepare(
     `INSERT INTO prompt_templates
        (library_id, group_name, field_name, source_field_id, field_order, visible, prompt_text,
         size_label, output_format, quality, reference_fields_json, word_count, field_type, excel_meta_json,
         category_rules_json, gender_rules_json, priority_json, enabled, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(
-      libraryId,
-      template.group_name,
-      template.field_name,
-      template.source_field_id,
-      template.field_order,
-      template.visible ? 1 : 0,
-      template.prompt_text,
-      template.size_label,
-      template.output_format,
-      template.quality,
-      toJson(template.reference_fields),
-      template.word_count,
-      template.field_type,
-      toJson(excelMetaFor(template)),
-      toJson(template.category_rules),
-      toJson(template.gender_rules),
-      toJson({ default: template.priority }),
-      template.enabled,
-      now,
-    )
-    .run()
+     VALUES (${libraryId === null ? NEW_LIBRARY_ID_SQL : '?'}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(...(libraryId === null ? [] : [libraryId]), ...templateBindings(template, now))
 }
 
-async function updateTemplateRecord(env: Env, templateId: number, libraryId: number, template: TemplateInput, now: string): Promise<D1Result> {
+function updateTemplateRecord(env: Env, templateId: number, libraryId: number, template: TemplateInput, now: string): D1PreparedStatement {
   return env.DB.prepare(
     `UPDATE prompt_templates
      SET group_name = ?,
@@ -558,32 +489,50 @@ async function updateTemplateRecord(env: Env, templateId: number, libraryId: num
          priority_json = ?,
          enabled = ?,
          updated_at = ?
-     WHERE id = ?
-       AND library_id = ?`,
-  )
-    .bind(
-      template.group_name,
-      template.field_name,
-      template.source_field_id,
-      template.field_order,
-      template.visible ? 1 : 0,
-      template.prompt_text,
-      template.size_label,
-      template.output_format,
-      template.quality,
-      toJson(template.reference_fields),
-      template.word_count,
-      template.field_type,
-      toJson(excelMetaFor(template)),
-      toJson(template.category_rules),
-      toJson(template.gender_rules),
-      toJson({ default: template.priority }),
-      template.enabled,
-      now,
-      templateId,
-      libraryId,
-    )
-    .run()
+     WHERE id = ? AND library_id = ? AND deleted_at IS NULL`,
+  ).bind(...templateBindings(template, now), templateId, libraryId)
+}
+
+function templateBindings(template: TemplateInput, now: string) {
+  return [
+    template.group_name,
+    template.field_name,
+    template.source_field_id,
+    template.field_order,
+    template.visible ? 1 : 0,
+    template.prompt_text,
+    template.size_label,
+    template.output_format,
+    template.quality,
+    toJson(template.reference_fields),
+    template.word_count,
+    template.field_type,
+    toJson(excelMetaFor(template)),
+    toJson(template.category_rules),
+    toJson(template.gender_rules),
+    toJson({ default: template.priority }),
+    template.enabled,
+    now,
+  ]
+}
+
+function templateBatchInput(raw: unknown, allowIds = false): Array<{ id: number | null; template: TemplateInput }> | Response {
+  if (!Array.isArray(raw)) return badRequest('templates must be an array')
+  const rows = []
+  for (const [index, input] of raw.entries()) {
+    const template = templateInput(input)
+    if (template instanceof Response) return badRequest(`Prompt 第 ${index + 1} 行需要填写分组、字段名和 Prompt`)
+    const rawId = allowIds ? input.id : null
+    const id = rawId == null ? null : templateIdInput(rawId)
+    if (rawId != null && id === null) return badRequest(`Prompt 第 ${index + 1} 行的模板 ID 无效`)
+    rows.push({ id, template })
+  }
+  return rows
+}
+
+function templateIdInput(raw: unknown): number | null {
+  const id = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN
+  return Number.isSafeInteger(id) && id > 0 ? id : null
 }
 
 function templateInput(raw: unknown): TemplateInput | Response {
@@ -670,22 +619,15 @@ function snapshotFor(template: PromptTemplateRow, versionNo: number, scenario: s
   }
 }
 
-async function latestVersionsByTemplate(env: Env, libraryId: number): Promise<Map<number, PromptTemplateVersionRow>> {
-  const latest = new Map<number, PromptTemplateVersionRow>()
-  const { results } = await env.DB.prepare(
+function latestVersionsByTemplate(env: Env, libraryId: number): D1PreparedStatement {
+  return env.DB.prepare(
     `SELECT v.id, v.template_id, v.version_no, v.snapshot_json, v.created_at, v.created_by
      FROM prompt_template_versions v
      JOIN prompt_templates t ON t.id = v.template_id
-     WHERE t.library_id = ? AND t.enabled != 0
+     WHERE t.library_id = ? AND t.deleted_at IS NULL AND t.enabled != 0
        AND v.id = (SELECT id FROM prompt_template_versions
                    WHERE template_id = t.id ORDER BY version_no DESC, id DESC LIMIT 1)`,
-  )
-    .bind(libraryId)
-    .all<PromptTemplateVersionRow>()
-  for (const version of results) {
-    if (!latest.has(version.template_id)) latest.set(version.template_id, version)
-  }
-  return latest
+  ).bind(libraryId)
 }
 
 function resolvedTemplateFor(template: PromptTemplateRow, version?: PromptTemplateVersionRow): ResolvedTemplate[] {

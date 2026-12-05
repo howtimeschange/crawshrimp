@@ -20,7 +20,6 @@ class TaskInstanceRunApiTests(unittest.IsolatedAsyncioTestCase):
         api_server._run_status.clear()
         api_server._run_controls.clear()
         api_server._task_locks.clear()
-        api_server._task_run_queues.clear()
         original_guard = api_server.runtime_install_guard
         api_server.runtime_install_guard = api_server.RuntimeInstallGuard()
         self.addCleanup(lambda: setattr(api_server, "runtime_install_guard", original_guard))
@@ -168,6 +167,55 @@ class TaskInstanceRunApiTests(unittest.IsolatedAsyncioTestCase):
             api_server._run_status.clear()
             api_server._run_logs.clear()
 
+    async def test_restart_resumes_only_unstarted_requests_with_original_ids_and_order(self):
+        adapter, task = api_server.BALA_AI_VIDEO_ADAPTER_ID, api_server.BALA_QN_VIDEO_TASK_ID
+        jid = api_server._task_jid(adapter, task)
+        instances = [data_sink.create_task_instance(adapter, task, name)["instance_uid"] for name in ("A", "B", "C")]
+        receipts = [api_server._enqueue_task_run(adapter, task, {"__task_instance_uid": uid}, {"current_tab_id": uid})
+                    for uid in instances]
+        started = data_sink.begin_run(adapter, task, queued_request_id=receipts[0]["queued_request_id"])
+
+        data_sink.init_db()
+        data_sink.stop_orphaned_active_runs()
+        data_sink.recover_queued_instances(adapter, (task, api_server.BALA_AI_FACE_BACKGROUND_TASK_ID))
+        self.assertEqual(data_sink.get_task_instance(instances[0])["status"], "stopped")
+        self.assertEqual(data_sink.get_task_instance_detail(instances[0])["runs"][0]["queued_request_id"],
+                         receipts[0]["queued_request_id"])
+        for position, uid in enumerate(instances[1:], 1):
+            status = api_server.task_instance_run_status(uid)
+            self.assertEqual(data_sink.get_task_instance(uid)["status"], "queued")
+            self.assertEqual((status["queue"][0]["position"], status["queue"][0]["request_id"]),
+                             (position, receipts[position]["queued_request_id"]))
+
+        processed = []
+        finished = asyncio.Event()
+        async def execute(_adapter, _task, params, options, run_control):
+            processed.append((params["__task_queue_request_id"], options["current_tab_id"]))
+            data_sink.finish_run(run_control["queued_run_id"], 1, [])
+            if len(processed) == 2:
+                finished.set()
+
+        with patch.object(api_server, "_execute_task", side_effect=execute):
+            for group in data_sink.queued_task_groups():
+                self.assertTrue(api_server._start_next_queued_task(api_server._task_jid(*group)))
+            await asyncio.wait_for(finished.wait(), timeout=2)
+        self.assertEqual(processed, [(receipt["queued_request_id"], uid)
+                                     for receipt, uid in zip(receipts[1:], instances[1:])])
+        self.assertFalse(api_server._start_next_queued_task(jid))
+        self.assertEqual(data_sink.get_task_instance(instances[0])["last_run_id"], started)
+
+    def test_legacy_queued_instance_with_a_previous_receipt_is_stopped_for_reconciliation(self):
+        adapter, task = api_server.BALA_AI_VIDEO_ADAPTER_ID, api_server.BALA_QN_VIDEO_TASK_ID
+        uid = data_sink.create_task_instance(adapter, task, "历史实例")["instance_uid"]
+        old = data_sink.begin_run(adapter, task)
+        data_sink.link_task_instance_run(uid, old)
+        data_sink.finish_run(old, 8, [])
+        data_sink.update_task_instance(uid, status="running")
+        data_sink.recover_queued_instances(adapter, (task, api_server.BALA_AI_FACE_BACKGROUND_TASK_ID))
+        detail = data_sink.get_task_instance_detail(uid)
+        self.assertEqual((detail["status"], detail["last_run_id"], detail["runs"][0]["status"]), ("stopped", old, "done"))
+        self.assertIn("核对原任务", detail["summary"]["interruption_reason"])
+
     async def test_bala_qn_video_task_queues_while_previous_run_is_active(self):
         fake_adapter = type("FakeAdapter", (), {
             "tasks": [type("FakeTask", (), {"id": api_server.BALA_QN_VIDEO_TASK_ID})()],
@@ -205,10 +253,10 @@ class TaskInstanceRunApiTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(queued["queued"])
                     self.assertEqual(queued["status"], "queued")
                     self.assertEqual(queued["queue_position"], 1)
-                    self.assertEqual(len(api_server._task_run_queues[api_server._task_jid(
+                    self.assertEqual(len(api_server._task_queue_snapshot(api_server._task_jid(
                         api_server.BALA_AI_VIDEO_ADAPTER_ID,
                         api_server.BALA_QN_VIDEO_TASK_ID,
-                    )]), 1)
+                    ))), 1)
 
                     first_can_finish.set()
                     await asyncio.wait_for(second_started.wait(), timeout=1)

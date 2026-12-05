@@ -126,6 +126,7 @@ HIDDEN_REQUEST_FIELDS = frozenset({
 DEFAULT_OUTPUT_DIR_NAME = "抓虾AI生视频"
 POLL_INTERVAL_SECONDS = 5.0
 POLL_TIMEOUT_SECONDS = 30 * 60
+DELAYED_POLL_INTERVAL_SECONDS = 60
 SUBMIT_TIMEOUT_SECONDS = 120
 RECOVERY_MAX_WORKERS = 4
 FILE_STREAM_CHUNK_BYTES = 256 * 1024
@@ -900,6 +901,45 @@ def map_provider_error(provider: str, text: str) -> tuple[str, str]:
     if "invalidparameter" in lower or "invalid_parameter" in lower:
         return "INVALID_VIDEO_PARAMETERS", "视频服务不支持本次提交的参数。"
     return "PROVIDER_REJECTED", "视频服务未能完成本次请求，具体原因暂时无法确认。"
+
+
+def _create_acknowledgement_error(error: AiVideoError) -> AiVideoError:
+    if error.code == "UNKNOWN_SUBMIT_RESULT":
+        return error
+    detail = error.provider_message or str(error)
+    http_match = re.search(r"\bHTTP\s+(\d{3})\b", detail, re.IGNORECASE)
+    status = int(http_match.group(1)) if http_match else None
+    gateway_failure = status in {408, 409} or (status is not None and status >= 500)
+    if not http_match:
+        gateway_failure = error.code == "PROVIDER_TIMEOUT" or error.http_status in {408, 502, 503, 504}
+    explicit_rejection = error.code in {
+        "INVALID_VIDEO_PARAMETERS", "COPYRIGHT_BLOCKED", "CONTENT_BLOCKED",
+        "PRIVACY_BLOCKED", "CREDENTIAL_MISSING", "NEEDS_CONFIG", "PROVIDER_RATE_LIMITED",
+    } or bool(re.search(r"SetLimitExceeded|InsufficientQuota", detail, re.IGNORECASE))
+    explicit_http_rejection = status is not None and 400 <= status < 500
+    if not gateway_failure and (explicit_rejection or explicit_http_rejection):
+        return error
+    return AiVideoError(
+        "远端提交结果未知，请核对供应商任务",
+        code="UNKNOWN_SUBMIT_RESULT",
+        retryable=False,
+        provider_message=detail,
+        safe_suggestion="为避免重复扣费，请先核对原任务",
+    )
+
+
+def _effective_run_error(run: Mapping[str, Any]) -> dict:
+    error = dict(run.get("error") or {})
+    if (run.get("status") == "failed" and _has_submission_attempt_marker(run)
+            and _compact(run.get("providerStatus")).lower() in {"", "submitting"}
+            and not run.get("providerTaskId") and error.get("code") == "PROVIDER_REJECTED"):
+        old_error = AiVideoError(_compact(error.get("message")), code="PROVIDER_REJECTED",
+                                 provider_message=_compact(error.get("providerMessage")))
+        classified = _create_acknowledgement_error(old_error)
+        if classified.code == "UNKNOWN_SUBMIT_RESULT":
+            error.update(code=classified.code, message=str(classified), retryable=False,
+                         safeSuggestion=classified.safe_suggestion)
+    return error
 
 
 def _terminal_provider_error(provider: str, snapshot: Mapping[str, Any], status: str, secrets: list[str]) -> dict:
@@ -1973,7 +2013,9 @@ def retry_job(job_id: str, request_uid: str) -> dict:
     if job.get("status") in ACTIVE_STATUSES:
         raise AiVideoError("任务仍在执行中，请等待完成后再重试")
     current_run = data_sink.get_ai_video_run(job.get("currentRunId") or "") or {}
-    current_error = current_run.get("error") if isinstance(current_run.get("error"), Mapping) else {}
+    if _is_legacy_local_poll_timeout(current_run):
+        raise AiVideoError("原视频任务仍待查询", code="RESULT_QUERY_PENDING", http_status=409)
+    current_error = _effective_run_error(current_run)
     if _compact(current_error.get("code")) == "UNKNOWN_SUBMIT_RESULT":
         raise AiVideoError(
             "远端提交结果未知，禁止直接重试以避免重复扣费",
@@ -2083,7 +2125,7 @@ def delete_job(job_id: str, *, delete_local_file: bool = False) -> dict:
             job = data_sink.get_ai_video_job(job_id) or job
             status = _compact(job.get("status"))
             run = data_sink.get_ai_video_run(job.get("currentRunId") or "") or run
-        if status in DELETE_BLOCKED_STATUSES or (
+        if _is_legacy_local_poll_timeout(run) or status in DELETE_BLOCKED_STATUSES or (
             status == "queued" and _compact(run.get("providerTaskId"))
         ):
             raise AiVideoError("任务已提交或运行中，不能删除记录", code="VALIDATION_FAILED", http_status=409)
@@ -2124,6 +2166,11 @@ def update_job(job_id: str, payload: Mapping[str, Any]) -> dict:
         raise AiVideoError("任务不存在", code="VALIDATION_FAILED", http_status=404)
     if _compact(job.get("status")) not in EDITABLE_STATUSES:
         raise AiVideoError("当前状态不可编辑输入参数")
+    current_run = data_sink.get_ai_video_run(job.get("currentRunId") or "") or {}
+    if _is_legacy_local_poll_timeout(current_run):
+        raise AiVideoError("原视频任务仍待查询", code="RESULT_QUERY_PENDING", http_status=409)
+    if _effective_run_error(current_run).get("code") == "UNKNOWN_SUBMIT_RESULT":
+        raise AiVideoError("请先核对原视频任务的提交结果", code="UNKNOWN_SUBMIT_RESULT", http_status=409)
     if _compact(payload.get("outputDir") or payload.get("output_dir")):
         raise AiVideoError("输出目录必须使用授权 token", code="PATH_CAPABILITY_REQUIRED")
     output_token = _compact(payload.get("outputDirToken") or payload.get("output_dir_token"))
@@ -2267,7 +2314,7 @@ def public_run(run: Optional[Mapping[str, Any]]) -> dict:
         for asset in (snapshot.get("assets") or [])
         if isinstance(asset, Mapping)
     ]
-    error = run.get("error") if isinstance(run.get("error"), Mapping) else None
+    error = _effective_run_error(run) or None
     return {
         "id": run.get("id"),
         "requestUid": run.get("requestUid"),
@@ -2296,6 +2343,10 @@ def display_status(status: Any, run: Optional[Mapping[str, Any]] = None) -> str:
     archive = _compact((run or {}).get("archiveStatus"))
     if value == "failed" and archive == "archive_failed":
         return "待归档"
+    if _is_legacy_local_poll_timeout(run or {}) or (
+        value == "running" and ((run or {}).get("error") or {}).get("code") == "RESULT_QUERY_PENDING"
+    ):
+        return "待查询"
     return {
         "draft": "草稿",
         "queued": "排队",
@@ -2324,13 +2375,17 @@ def archive_label(run: Optional[Mapping[str, Any]]) -> str:
 
 def waited_seconds(entity: Mapping[str, Any]) -> int:
     stamp = _compact(entity.get("submittedAt") or entity.get("createdAt") or entity.get("created_at"))
+    return _elapsed_seconds(stamp)
+
+
+def _elapsed_seconds(stamp: str) -> int:
     if not stamp:
         return 0
     try:
         started = datetime.fromisoformat(stamp)
     except Exception:
         return 0
-    return max(0, int((datetime.now() - started.replace(tzinfo=None)).total_seconds()))
+    return max(0, int((datetime.now(started.tzinfo) - started).total_seconds()))
 
 
 def get_config() -> dict:
@@ -2500,7 +2555,14 @@ def process_run(run_id: str, *, once: bool = False) -> None:
         run = data_sink.get_ai_video_run(run_id)
         if not run:
             return
+        job = data_sink.get_ai_video_job(run["jobId"])
+        if not job or job.get("deletedAt") or job.get("currentRunId") != run_id:
+            return
         status = _compact(run.get("status"))
+        if _is_legacy_local_poll_timeout(run):
+            _defer_polled_run(run_id, provider_status_value=_compact(run.get("providerStatus")))
+            status = "running"
+            run = data_sink.get_ai_video_run(run_id) or run
         if status in {"completed", "failed", "cancelled", "expired", "needs_config"}:
             return
         if status == "queued" and not _compact(run.get("providerTaskId")):
@@ -2514,6 +2576,7 @@ def process_run(run_id: str, *, once: bool = False) -> None:
             run = data_sink.get_ai_video_run(run_id) or run
         if _compact(run.get("status")) == "downloading" or (
             _compact(run.get("status")) == "running" and _provider_succeeded(run)
+            and (run.get("error") or {}).get("code") != "RESULT_QUERY_PENDING"
         ):
             _archive_run(run_id)
     finally:
@@ -2640,16 +2703,19 @@ def _submit_run(run: Mapping[str, Any]) -> None:
             {"at": _now_iso(), "event": "submitted", "providerTaskId": task_id},
         )
     except AiVideoError as exc:
-        if exc.code == "PROVIDER_TIMEOUT":
-            exc = AiVideoError(
-                "create 执行超时，远端提交结果未知",
-                code="UNKNOWN_SUBMIT_RESULT",
-                retryable=False,
-                safe_suggestion="为避免重复扣费，请先核对 provider 任务；不要直接重试",
-            )
+        persisted_run = data_sink.get_ai_video_run(run_id) or {}
+        if _compact(persisted_run.get("providerTaskId")):
+            logger.warning("Unable to write video submission artifacts for %s", run_id, exc_info=True)
+            return
+        if _has_submission_attempt_marker(persisted_run):
+            exc = _create_acknowledgement_error(exc)
         status_value = "needs_config" if exc.code in {"CREDENTIAL_MISSING", "NEEDS_CONFIG"} else "failed"
         data_sink.update_ai_video_run(run_id, {"status": status_value, "error": exc.as_dict()})
     except Exception as exc:
+        persisted_run = data_sink.get_ai_video_run(run_id) or {}
+        if _compact(persisted_run.get("providerTaskId")):
+            logger.warning("Unable to write video submission artifacts for %s", run_id, exc_info=True)
+            return
         error = AiVideoError(
             f"提交失败：{exc}",
             code="UNKNOWN_SUBMIT_RESULT",
@@ -2687,7 +2753,6 @@ def _poll_until_terminal_or_once(run_id: str, *, once: bool = False) -> None:
                 snapshot = (result.get("objects") or [{}])[0]
                 provider_status_value = _compact(snapshot.get("status"))
                 video_url = _compact(((snapshot.get("content") or {}) if isinstance(snapshot.get("content"), dict) else {}).get("video_url"))
-                terminal = provider_status_value in {"succeeded", "failed", "cancelled", "expired"}
             else:
                 result = _run_cli(
                     provider="happyhorse",
@@ -2699,38 +2764,26 @@ def _poll_until_terminal_or_once(run_id: str, *, once: bool = False) -> None:
                 output = snapshot.get("output") if isinstance(snapshot.get("output"), dict) else {}
                 provider_status_value = _compact(output.get("task_status"))
                 video_url = _compact(output.get("video_url"))
-                terminal = provider_status_value.upper() in {"SUCCEEDED", "FAILED", "CANCELED"}
                 provider_status_value = provider_status_value.upper()
-        except AiVideoError as exc:
-            if exc.retryable:
-                active_status = _compact(run.get("status"))
-                if active_status not in ACTIVE_STATUSES:
-                    active_status = "running"
-                data_sink.update_ai_video_run(run_id, {
-                    "status": active_status,
-                    "error": exc.as_dict(),
-                })
-                if waited_seconds(run) >= POLL_TIMEOUT_SECONDS:
-                    _expire_polled_run(run_id, provider_status_value=_compact(run.get("providerStatus")))
-                    return
-                if once:
-                    return
-                time.sleep(POLL_INTERVAL_SECONDS)
-                continue
-            data_sink.update_ai_video_run(run_id, {"status": "failed", "error": exc.as_dict()})
-            return
+            if not provider_status_value:
+                raise AiVideoError("供应商查询结果缺少任务状态", code="INVALID_PROVIDER_RESPONSE")
         except Exception as exc:
-            data_sink.update_ai_video_run(run_id, {
-                "status": "failed",
-                "error": AiVideoError(str(exc), code="PROVIDER_REJECTED").as_dict(),
-            })
-            return
+            _defer_polled_run(run_id, provider_status_value=_compact(run.get("providerStatus")),
+                              message=str(exc), provider_message=getattr(exc, "provider_message", ""))
+            if once or waited_seconds(run) >= POLL_TIMEOUT_SECONDS:
+                return
+            time.sleep(POLL_INTERVAL_SECONDS)
+            continue
 
         mapped = map_provider_public_status(provider, provider_status_value)
         if mapped == "running":
+            if waited_seconds(run) >= POLL_TIMEOUT_SECONDS:
+                _defer_polled_run(run_id, provider_status_value=provider_status_value)
+                return
             data_sink.update_ai_video_run(run_id, {
                 "status": "running",
                 "providerStatus": provider_status_value,
+                "error": {},
             })
         elif mapped == "downloading":
             output = dict(run.get("output") or {}) if isinstance(run.get("output"), Mapping) else {}
@@ -2740,6 +2793,7 @@ def _poll_until_terminal_or_once(run_id: str, *, once: bool = False) -> None:
                 "providerStatus": provider_status_value,
                 "archiveStatus": "pending_archive",
                 "output": output,
+                "error": {},
             })
             return
         elif mapped in {"failed", "cancelled", "expired"}:
@@ -2751,24 +2805,29 @@ def _poll_until_terminal_or_once(run_id: str, *, once: bool = False) -> None:
             })
             return
 
-        if waited_seconds(run) >= POLL_TIMEOUT_SECONDS:
-            _expire_polled_run(run_id, provider_status_value=provider_status_value)
-            return
-        if once or terminal:
+        if once:
             return
         time.sleep(POLL_INTERVAL_SECONDS)
 
 
-def _expire_polled_run(run_id: str, *, provider_status_value: str) -> None:
+def _is_legacy_local_poll_timeout(run: Mapping[str, Any]) -> bool:
+    return bool(
+        run.get("status") == "expired" and run.get("providerTaskId")
+        and (run.get("error") or {}).get("code") == "PROVIDER_TIMEOUT"
+    )
+
+
+def _defer_polled_run(run_id: str, *, provider_status_value: str,
+                      message: str = "供应商仍在生成，已延长查询间隔", provider_message: str = "") -> None:
     data_sink.update_ai_video_run(run_id, {
-        "status": "expired",
+        "status": "running",
         "providerStatus": provider_status_value,
-        "completedAt": _now_iso(),
+        "completedAt": "",
         "error": AiVideoError(
-            "长时间未完成",
-            code="PROVIDER_TIMEOUT",
-            retryable=True,
-            safe_suggestion="可稍后恢复查询或复用参数新建任务",
+            message,
+            code="RESULT_QUERY_PENDING",
+            provider_message=provider_message,
+            safe_suggestion="系统将继续查询原供应商任务",
         ).as_dict(),
     })
 
@@ -3248,6 +3307,8 @@ def _archive_run(run_id: str) -> None:
         run = data_sink.get_ai_video_run(run_id) or run
         output = dict(run.get("output") or {}) if isinstance(run.get("output"), Mapping) else {}
         video_url = _compact(output.get("providerVideoUrl") or output.get("video_url"))
+        if not video_url and _compact(run.get("status")) != "downloading":
+            return
     if not video_url:
         data_sink.update_ai_video_run(run_id, {
             "status": "failed",
@@ -3396,6 +3457,11 @@ def recover_active_runs(*, once: bool = False) -> None:
         str(run.get("id") or "").strip()
         for run in runs
         if str(run.get("id") or "").strip()
+        and not (
+            (run.get("error") or {}).get("code") == "RESULT_QUERY_PENDING"
+            and waited_seconds(run) >= POLL_TIMEOUT_SECONDS
+            and _elapsed_seconds(_compact(run.get("updatedAt"))) < DELAYED_POLL_INTERVAL_SECONDS
+        )
     ]
     if not run_ids:
         return

@@ -151,6 +151,44 @@ class CloudBatchSyncTests(unittest.TestCase):
                     self.assertNotIn("/", asset["meta"]["source_path_label"])
                     self.assertNotIn("\\", asset["meta"]["source_path_label"])
 
+    def test_sync_resumes_only_assets_in_pending_manifest(self):
+        class ResumeClient(FakeClient):
+            def request_json(self, method, path, body=None, *, token_type="machine"):
+                result = super().request_json(method, path, body, token_type=token_type)
+                if path == "/api/ai-image-batches/sync":
+                    pending = body["styles"][0]["assets"][-1]
+                    result["pending_uploads"] = [{
+                        "asset_uid": pending["asset_uid"],
+                        "content_hash": pending["content_hash"],
+                    }]
+                return result
+
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+            batch = self._local_batch(directory)
+            (directory / "ai-1.jpg").unlink()
+            client = ResumeClient()
+            response = sync_local_approval_batch(batch, client)
+
+        self.assertEqual(response["ok"], True)
+        self.assertEqual([item["filename"] for item in response["assets"]], ["ai-2.png"])
+        self.assertEqual([path for _, path, _, _ in client.calls], [
+            "/api/ai-image-batches/sync",
+            "/api/assets/presign",
+            "/api/ai-image-batches/batch-20260707/sync-complete",
+        ])
+
+    def test_sync_rehashes_a_changed_file_with_an_old_hash_in_its_metadata(self):
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+            batch = self._local_batch(directory)
+            asset = batch["items"][0]["assets"][2]
+            asset["content_hash"] = build_cloud_batch_payload(batch)["styles"][0]["assets"][2]["content_hash"]
+            (directory / "ai-1.jpg").write_bytes(b"replacement image")
+            payload = build_cloud_batch_payload(batch)
+
+        self.assertNotEqual(payload["styles"][0]["assets"][2]["content_hash"], asset["content_hash"])
+
     def test_sync_local_approval_batch_presigns_uploads_and_marks_complete(self):
         with TemporaryDirectory() as temp:
             batch = self._local_batch(Path(temp))

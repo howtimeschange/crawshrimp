@@ -116,12 +116,29 @@ def sync_local_approval_batch(batch: Mapping[str, Any], client: CloudApprovalCli
     """Create/update the cloud batch, upload assets, then mark sync complete."""
     payload = build_cloud_batch_payload(batch)
     sync_response = client.request_json("POST", "/api/ai-image-batches/sync", payload)
-    missing_files = _missing_local_asset_files(batch)
+    pending = sync_response.get("pending_uploads")
+    pending_by_uid = None
+    if pending is not None:
+        if not isinstance(pending, list) or any(
+            not isinstance(asset, Mapping) or not asset.get("asset_uid") for asset in pending
+        ):
+            raise CloudApprovalError("cloud sync returned an invalid pending_uploads list")
+        pending_by_uid = {str(asset["asset_uid"]): str(asset.get("content_hash") or "") for asset in pending}
+    missing_files = _missing_local_asset_files(batch) if pending_by_uid is None else []
     if missing_files:
         labels = ", ".join(missing_files[:5])
         suffix = "" if len(missing_files) <= 5 else f", and {len(missing_files) - 5} more"
         raise CloudApprovalError(f"missing local asset files: {labels}{suffix}")
     files = iter_local_asset_files(batch)
+    if pending_by_uid is not None:
+        files = [item for item in files if item["asset_uid"] in pending_by_uid]
+        missing_uids = pending_by_uid.keys() - {item["asset_uid"] for item in files}
+        if missing_uids:
+            raise CloudApprovalError(f"missing local asset files for pending uploads: {', '.join(sorted(missing_uids))}")
+        for item in files:
+            expected_hash = pending_by_uid[item["asset_uid"]]
+            if expected_hash and expected_hash != item["content_hash"]:
+                raise CloudApprovalError(f"local file changed after sync for asset {item['asset_uid']}")
     uploaded = []
     style_ids = _style_ids_by_local_key(sync_response, payload)
     for item in files:
@@ -248,15 +265,13 @@ def _content_type(path: Path) -> str:
 
 def _content_hash(asset: Mapping[str, Any], path: Path | None) -> str:
     existing = str(asset.get("content_hash") or asset.get("sha256") or "").strip()
-    if existing:
-        return existing
     if path and path.is_file():
         digest = hashlib.sha256()
         with path.open("rb") as handle:
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(chunk)
         return digest.hexdigest()
-    return ""
+    return existing
 
 
 def _positive_int(value: Any) -> int | None:

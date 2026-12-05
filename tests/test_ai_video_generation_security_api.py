@@ -128,6 +128,16 @@ class AiVideoGenerationSecurityApiTests(unittest.TestCase):
         api_server.app.state.owns_backend_instance = False
         self.addCleanup(setattr, api_server.app.state, "owns_backend_instance", previous)
 
+        for operation in (
+            lambda: api_server.batch_run_ai_image_job("job", api_server.AiImageBatchRunRequest(prompts=[])),
+            lambda: api_server.materialize_ai_image_job("job", api_server.AiImageMaterializeRequest()),
+            lambda: api_server.run_ai_image_job("job"),
+            lambda: api_server.retry_ai_image_run("job", "run"),
+        ):
+            with self.assertRaises(api_server.HTTPException) as denied:
+                operation()
+            self.assertEqual(denied.exception.status_code, 503)
+
         calls = [
             (
                 "create_job",

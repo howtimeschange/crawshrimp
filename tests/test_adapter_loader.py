@@ -67,6 +67,30 @@ class AdapterLoaderTests(unittest.TestCase):
             self.assertEqual(metadata["source_path"], str(adapter_dir.resolve()))
             self.assertEqual(metadata["runtime_path"], str(runtime_dir.resolve()))
 
+    def test_invalid_cron_update_preserves_installed_version_and_rules_round_trip(self):
+        import yaml
+        from core import api_server
+        with unittest.mock.patch.dict(os.environ, self.env):
+            source = _write_adapter(Path(self.tmpdir.name) / "src")
+            path = source / "manifest.yaml"
+            manifest = yaml.safe_load(path.read_text())
+            rules = [{"id": "mode", "in": ["live", "debug"]}, {"id": "enable_advanced", "equals": "yes"}]
+            manifest["tasks"][0]["params"] = [
+                {"id": f"note{i}", "type": "textarea", "label": "Note", "visible_when": when}
+                for i, when in enumerate([rules[0], rules])
+            ]
+            path.write_text(yaml.safe_dump(manifest))
+            installed = adapter_loader.install_from_dir(str(source))
+            params = [api_server._serialize_task_param(installed.id, p) for p in installed.tasks[0].params]
+            self.assertEqual([p["visible_when"] for p in params], [rules[0], rules])
+            manifest["version"] = "2.0.0"
+            manifest["tasks"][0]["trigger"] = {"type": "cron", "cron": "0 8 * *"}
+            path.write_text(yaml.safe_dump(manifest))
+            with self.assertRaisesRegex(ValueError, "cron"):
+                adapter_loader.install_from_dir(str(source))
+            adapter_loader.scan_all()
+            self.assertEqual(adapter_loader.get_adapter(installed.id).version, "1.0.0")
+
     def test_manifest_param_hidden_flag_is_preserved(self):
         with unittest.mock.patch.dict(os.environ, self.env, clear=False):
             src_root = Path(self.tmpdir.name) / "src"

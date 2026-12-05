@@ -42,6 +42,45 @@ class InvalidContentTests(unittest.TestCase):
 
 
 class StillPackageReportTests(unittest.TestCase):
+    def test_cached_formula_keys_match_each_sheet_while_formulas_and_format_survive(self):
+        from xml.etree import ElementTree as ET
+        from openpyxl.utils.datetime import to_excel
+        ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            raw, source, target = (base / name for name in ("raw.xlsx", "source.xlsx", "checked.xlsx"))
+            workbook = Workbook()
+            rows = []
+            for i in range(2):
+                sheet = workbook.active if i == 0 else workbook.create_sheet()
+                style = f"12345{i}"
+                sheet.append(["上新季", "批次", "款号", "款色", "色号", "上市日期"])
+                sheet.append(["26Q3", "8P", style, "=C2&E2", "00316", "=DATE(2026,7,30)"])
+                sheet["F2"].number_format = "yyyy-mm-dd"
+                rows.append({"批次": "26Q3第8批", "款号": style, "款色": style + "00316", "色号": "00316",
+                             "上市日期": "2026-07-30", "整理结果": "已复制并核验",
+                             "吊牌结果": "一致", "洗唛结果": "一致" if i == 0 else "未检出，待复核"})
+            workbook.save(raw)
+            workbook.close()
+            with zipfile.ZipFile(raw) as src, zipfile.ZipFile(source, "w") as out:
+                for name in src.namelist():
+                    content = src.read(name)
+                    if name in ("xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml"):
+                        sheet = ET.fromstring(content)
+                        skc = sheet.find(".//s:c[@r='D2']", ns)
+                        skc.set("t", "str")
+                        skc.find("s:v", ns).text = rows[int("sheet2" in name)]["款色"]
+                        sheet.find(".//s:c[@r='F2']/s:v", ns).text = str(to_excel(date(2026, 7, 30)))
+                        content = ET.tostring(sheet)
+                    out.writestr(name, content)
+            write_still_package_report(data_rows=rows[::-1], source=source, output=target)
+            workbook = load_workbook(target)
+            for sheet, expected in zip(workbook.worksheets, ([None, None, "一致", None], [None, "缺", "未核验", "需补拍洗唛"])):
+                self.assertEqual([c.value for c in sheet[2]][-4:], expected)
+                self.assertEqual((sheet["D2"].value, sheet["F2"].value, sheet["F2"].number_format),
+                                 ("=C2&E2", "=DATE(2026,7,30)", "yyyy-mm-dd"))
+            workbook.close()
+
     def test_a_label_with_an_unread_style_suffix_stays_present_and_requires_review(self):
         hangtag, wash, consistency, notes = _still_report_values({
             '整理结果': '预览',

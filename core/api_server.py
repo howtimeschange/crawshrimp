@@ -32,7 +32,7 @@ from subprocess import TimeoutExpired
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Literal, Optional
 from urllib.parse import urlencode, parse_qs, urlparse, unquote
 from uuid import uuid4
 
@@ -47,7 +47,7 @@ from core import bala_ai_model_library
 from core import bala_ai_video_materials
 from core import bala_ai_video_review
 from core import buyer_show_service
-from core.config import load_config, patch_config, save_config
+from core.config import load_config, patch_config
 from core.cloud_approval_client import CloudApprovalClient, CloudApprovalError
 from core.cloud_approval_url import (
     invalidate_cloud_approval_url_cache,
@@ -106,7 +106,6 @@ _run_logs: dict = {}   # job_id -> list[str]
 _run_status: dict = {} # job_id -> {'status', 'run_id', 'records'}
 _run_controls: dict = {}  # job_id -> {'task', 'pause_requested', 'stop_requested', 'resume_event', ...}
 _task_locks: dict[str, asyncio.Lock] = {}
-_task_run_queues: dict[str, list[dict]] = {}
 _semir_screen_tokens: set[str] = set()
 
 ACTIVE_LIVE_STATUSES = {"running", "pausing", "paused", "stopping"}
@@ -319,19 +318,10 @@ def _task_accepts_queued_runs(adapter_id: str, task_id: str, params: Optional[di
 
 
 def _task_queue_snapshot(jid: str) -> list[dict]:
-    queued = _task_run_queues.get(jid) or []
-    return [
-        {
-            "request_id": str(item.get("request_id") or ""),
-            "adapter_id": str(item.get("adapter_id") or ""),
-            "task_id": str(item.get("task_id") or ""),
-            "instance_uid": str(item.get("instance_uid") or ""),
-            "status": "queued",
-            "position": index + 1,
-            "enqueued_at": str(item.get("enqueued_at") or ""),
-        }
-        for index, item in enumerate(queued)
-    ]
+    adapter_id, task_id = jid.split("::", 1)
+    if not _task_accepts_queued_runs(adapter_id, task_id):
+        return []
+    return data_sink.list_queued_task_runs(adapter_id, task_id)
 
 
 def _enqueue_task_run(adapter_id: str, task_id: str, params: dict, runtime_options: dict) -> dict:
@@ -348,8 +338,9 @@ def _enqueue_task_run(adapter_id: str, task_id: str, params: dict, runtime_optio
         "runtime_options": dict(runtime_options or {}),
         "enqueued_at": datetime.now().isoformat(),
     }
-    queue = _task_run_queues.setdefault(task_jid, [])
-    queue.append(item)
+    instance_active = bool(instance_uid and _task_is_active(_instance_jid(instance_uid)))
+    data_sink.enqueue_task_run(item, instance_active=instance_active)
+    queue = _task_queue_snapshot(task_jid)
     return {
         "ok": True,
         "queued": True,
@@ -357,7 +348,7 @@ def _enqueue_task_run(adapter_id: str, task_id: str, params: dict, runtime_optio
         "message": "Task queued; it will start after the current run finishes",
         "queued_request_id": request_id,
         "queue_position": len(queue),
-        "queue": _task_queue_snapshot(task_jid),
+        "queue": queue,
     }
 
 
@@ -8219,6 +8210,169 @@ def _serialize_task_param(adapter_id: str, param) -> dict:
     return data
 
 
+def _precheck_file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _precheck_material_state(paths) -> dict:
+    state = {}
+    for filename in paths:
+        path = Path(filename).expanduser()
+        stat = path.stat()
+        state[str(path)] = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+    return state
+
+
+def _freeze_precheck_params(task, params: dict) -> tuple[dict, dict]:
+    """Parse the same workbook bytes that are fingerprinted for the live gate."""
+    frozen = dict(params)
+    files = {}
+    materials = []
+    for param in task.params:
+        if param.type == "file_images":
+            materials.extend((params.get(param.id) or {}).get("paths") or [])
+        if param.type == "directory" and param.include_file_listing:
+            entries = (params.get(param.id + "_files") or {}).get("paths") or []
+            materials.extend(entry.get("path") if isinstance(entry, dict) else entry for entry in entries)
+        if param.type != "file_excel":
+            continue
+        path_text = _task_file_param_path(params, param.id)
+        if not path_text:
+            continue
+        path = Path(path_text).expanduser()
+        with tempfile.TemporaryDirectory(prefix="crawshrimp-precheck-") as temp:
+            copy_path = Path(temp) / path.name
+            shutil.copyfile(path, copy_path)
+            digest = _precheck_file_digest(copy_path)
+            if _precheck_file_digest(path) != digest:
+                raise ValueError("预检工作簿在读取时发生变化，请重新预检")
+            table = _read_local_excel(str(copy_path))
+        if "error" in table:
+            raise ValueError(f"无法读取预检工作簿：{path.name}（{table['error']}）")
+        frozen[param.id] = {"path": path_text, **table}
+        files[str(path)] = digest
+    return frozen, {"workbooks": files, "materials": _precheck_material_state(dict.fromkeys(filter(None, materials)))}
+
+
+def _load_precheck_snapshot(path: Path, params: dict) -> dict:
+    try:
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+        original = dict(snapshot["input"], execute_mode=params.get("execute_mode"))
+        if original != params:
+            raise ValueError("任务参数")
+        for filename, digest in snapshot["files"]["workbooks"].items():
+            if _precheck_file_digest(Path(filename)) != digest:
+                raise ValueError("输入文件")
+        materials = snapshot["files"]["materials"]
+        if _precheck_material_state(materials) != materials:
+            raise ValueError("本地素材")
+        return snapshot
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("预检输入已变化或预检快照不可用，请重新预检") from exc
+
+
+_PRECHECK_SESSION_KEY = secrets.token_bytes(32)
+
+
+async def _precheck_browser_target(runner) -> dict:
+    response = await runner._cdp_send("Page.getFrameTree", {})
+    frame = response.get("result", {}).get("frameTree", {}).get("frame", {})
+    if not (runner.tab_id and frame.get("url") and frame.get("loaderId")):
+        raise RuntimeError("无法核对预检的目标页面，请重新预检")
+    return {
+        "tab_id": runner.tab_id, "url": frame["url"], "url_fragment": frame.get("urlFragment", ""),
+        "loader_id": frame["loaderId"],
+    }
+
+
+def _precheck_origin(url: str) -> str:
+    parsed = urlparse(str(url or ""))
+    if not parsed.hostname or parsed.scheme not in {"https", "http"}:
+        return ""
+    return parsed._replace(path="/", params="", query="", fragment="").geturl()
+
+
+def _precheck_voucher_sites(rows: list, allowed_urls: list[str]) -> list[str]:
+    allowed = {_precheck_origin(url) for url in allowed_urls}
+    sites = set()
+    for row in rows:
+        if row.get("状态") != "ready_for_live":
+            continue
+        site = _precheck_origin(row.get("home_url"))
+        if not site or site not in allowed:
+            raise RuntimeError("无法识别本次预检的 Lazada 目标站点，请重新预检")
+        sites.add(site)
+    return sorted(sites)
+
+
+async def _precheck_page_identity(runner, adapter_id: str) -> str:
+    if adapter_id == "dasen-ops-assistant":
+        expression = """(() => {
+            try {
+                const auth = JSON.parse(localStorage.getItem('authStorage') || '{}')?.state?.authData
+                return String(auth?.userInfo?.id || auth?.oauth2Token?.access_token || '').trim()
+            } catch { return '' }
+        })()"""
+    elif adapter_id == "lazada-plus-v1":
+        # The Lazada Business Advisor adapter uses the same seller-state sources.
+        expression = """(() => {
+            let state = {}
+            try { state = window.store?.getState?.() || {} } catch {}
+            return String(window.sellerId || state?.seller?.sellerId || state?.user?.sellerId || '').trim()
+        })()"""
+    else:
+        return ""
+    response = await runner._cdp_send("Runtime.evaluate", {"expression": expression, "returnByValue": True})
+    value = response.get("result", {}).get("result", {}).get("value")
+    return value.strip() if isinstance(value, str) else ""
+
+
+async def _precheck_site_session(runner, adapter_id: str, page_url: str, site: str) -> str:
+    on_site = _precheck_origin(page_url) == site
+    account = await _precheck_page_identity(runner, adapter_id) if on_site else ""
+    if account:
+        identity = ["account", account]
+    elif adapter_id == "dasen-ops-assistant":
+        return ""
+    else:
+        response = await runner._cdp_send("Network.getCookies", {"urls": [page_url if on_site else site]})
+        host = urlparse(site).hostname or ""
+        cookies = []
+        for cookie in response.get("result", {}).get("cookies") or []:
+            domain = str(cookie.get("domain") or "").lower().lstrip(".")
+            if domain and (host == domain or host.endswith("." + domain)):
+                cookies.append(cookie)
+        if adapter_id == "lazada-plus-v1":
+            stable, session = r"SC_.*(?:seller|shop).*", r"lzd_sid|SC_.*session.*"
+        else:
+            stable, session = r"tracknick|lgc|sn", r"cookie2|_m_h5_tk"
+
+        def matching_cookies(pattern: str) -> list:
+            return sorted(
+                tuple(str(cookie.get(field) or "") for field in ("name", "domain", "path", "value"))
+                for cookie in cookies
+                if str(cookie.get("value") or "").strip()
+                and re.fullmatch(pattern, str(cookie.get("name") or ""), re.IGNORECASE)
+            )
+
+        stable_cookies = matching_cookies(stable)
+        identity = ["shop", *stable_cookies] if stable_cookies else []
+        if not identity:
+            session_cookies = matching_cookies(session)
+            identity = ["session", *session_cookies] if session_cookies else []
+    if not identity:
+        return ""
+    return hmac.new(_PRECHECK_SESSION_KEY, json.dumps(identity).encode(), hashlib.sha256).hexdigest()
+
+
+async def _precheck_sessions(runner, adapter_id: str, page_url: str, sites: list[str]) -> dict[str, str]:
+    return {site: await _precheck_site_session(runner, adapter_id, page_url, site) for site in sites}
+
+
 async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = None, runtime_options: Optional[dict] = None, run_control: Optional[dict] = None):
     """
     Core task execution pipeline:
@@ -8505,14 +8659,15 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
 
     run_params = dict(params or {})
     run_started_at = datetime.now().isoformat()
-    run_id = data_sink.begin_run(adapter_id, task_id)
+    reserved_run_id = (run_control or {}).get("queued_run_id") or (run_control or {}).get("precheck_execution_run_id")
+    run_id = reserved_run_id or data_sink.begin_run(adapter_id, task_id)
     run_params["__task_run_id"] = run_id
     run_params["__task_started_at"] = run_started_at
     try:
         data_sink.heartbeat_run(run_id, phase="starting", current_row=0, records_count=0)
     except Exception as heartbeat_error:
         logger.debug("task heartbeat update failed for %s: %s", jid, heartbeat_error)
-    if instance_uid:
+    if instance_uid and not reserved_run_id:
         data_sink.link_task_instance_run(instance_uid, run_id, purpose="main")
     _merge_live_status(live_jids, {
         'run_id': run_id,
@@ -8534,9 +8689,19 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
     try:
         log(f"[{adapter_id}/{task_id}] Starting...")
 
-        _inject_runtime_task_params(run_params, runtime_artifact_dir)
-        per_item_review_urls = _resolve_tmall_buyer_review_item_urls(run_params) if (adapter_id, task_id) == ("tmall-ops-assistant", "buyer_reviews") else []
         runtime_options = runtime_options or {}
+        precheck_stage = runtime_options.get("precheck_stage")
+        snapshot_filename = "precheck-snapshot.json"
+        precheck_snapshot = None
+        if precheck_stage == "live":
+            snapshot_path = data_sink.artifact_dir_path(
+                adapter_id, task_id, runtime_options["precheck_run_id"], "runtime",
+            ) / snapshot_filename
+            precheck_snapshot = await asyncio.to_thread(_load_precheck_snapshot, snapshot_path, dict(params or {}))
+            run_params = dict(precheck_snapshot["params"], execute_mode=run_params["execute_mode"],
+                              __task_run_id=run_id, __task_started_at=run_started_at)
+
+        per_item_review_urls = _resolve_tmall_buyer_review_item_urls(run_params) if (adapter_id, task_id) == ("tmall-ops-assistant", "buyer_reviews") else []
         task_param_ids = {p.id for p in task.params}
         for p in task.params:
             if p.id not in run_params and p.default is not None:
@@ -8554,6 +8719,11 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
         shop_url = str(run_params.get('shop_url') or '').strip()
         configured_entry_url = shop_url or str(task.entry_url or m.entry_url or '').strip()
         target_entry_url = _resolve_task_target_entry_url(adapter_id, task_id, run_params, configured_entry_url)
+        if precheck_stage == "plan":
+            frozen_params, frozen_files = await asyncio.to_thread(_freeze_precheck_params, task, run_params)
+            precheck_snapshot = {"input": dict(params or {}), "params": frozen_params, "files": frozen_files}
+            run_params = dict(frozen_params)
+        _inject_runtime_task_params(run_params, runtime_artifact_dir)
         configured_match_prefixes = list(task.tab_match_prefixes or m.tab_match_prefixes or [])
         platform_name = m.name or adapter_id
         tmall_new_mode_entry_guard_tasks = {
@@ -8625,7 +8795,9 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
             log(f"OCR 本机配置：{hardware['threads']} 个逻辑核，{hardware['memory_gb']:g} GiB 内存")
             log("静物图核验：PP-LCNetV2 四分类 + 本机 PP-OCRv4 + 浏览器 OCR 复核")
         for pk, pv in run_params.items():
-            if isinstance(pv, dict) and pv.get('path') and not pv.get('rows'):
+            if isinstance(pv, dict) and pv.get('path') and not pv.get('rows') and not (
+                precheck_stage and 'rows' in pv
+            ):
                 log(f"Resolving Excel rows for param '{pk}' from path: {pv['path']}")
                 resolved = _read_local_excel(pv['path'])
                 if "error" in resolved:
@@ -8651,6 +8823,10 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
             # This is a 1XM API task.  Opening the manifest's about:blank entry
             # used to create a visible empty CDP tab before the actual API call.
             tab = {"id": "", "url": "backend://task"}
+        elif precheck_stage == "live":
+            tab = await _bridge_get_tab(precheck_snapshot["target"]["tab_id"])
+            if not tab:
+                raise RuntimeError("预检使用的目标标签页已关闭，请重新预检")
         elif mode == 'current':
             all_tabs = [t for t in await _bridge_get_tabs() if t.get('type') == 'page']
             preferred_prefixes = configured_match_prefixes or [
@@ -9302,6 +9478,8 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
                     if not logged_in and auth_result.data and isinstance(auth_result.data, list):
                         logged_in = bool((auth_result.data[0] or {}).get('logged_in'))
 
+                if not logged_in and precheck_stage == "live":
+                    raise RuntimeError("预检目标页的登录状态已变化，请重新预检")
                 if not logged_in:
                     login_url = task.login_url or (
                         target_entry_url
@@ -9346,7 +9524,7 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
                     if should_return_to_entry:
                         log(f"登录后当前页不在业务入口，导航回：{target_entry_url}（当前：{current_url[:120]}）")
 
-                if should_return_to_entry:
+                if should_return_to_entry and precheck_stage != "live":
                     # 登录完成后，重新导航回业务入口页
                     await wait_for_control()
                     await recover_temu_no_auth("导航业务入口前")
@@ -9377,6 +9555,23 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
         script_path = adapter_loader.resolve_adapter_file(adapter_id, task.script)
 
         await wait_for_control({"records": 0})
+        if precheck_stage == "plan":
+            precheck_snapshot["target"] = await _precheck_browser_target(runner)
+            plan_url = precheck_snapshot["target"]["url"]
+            plan_origin = _precheck_origin(plan_url)
+            initial_page_session = await _precheck_site_session(runner, adapter_id, plan_url, plan_origin)
+        if precheck_stage == "live":
+            target = await _precheck_browser_target(runner)
+            if target != precheck_snapshot["target"]:
+                raise RuntimeError("预检使用的目标页面已变化，请重新预检")
+            expected_sessions = precheck_snapshot.get("sessions") or {}
+            if not expected_sessions or not all(expected_sessions.values()):
+                raise RuntimeError("无法核对预检目标站点的登录会话，请重新预检")
+            current_sessions = await _precheck_sessions(runner, adapter_id, target["url"], list(expected_sessions))
+            if not all(current_sessions.values()):
+                raise RuntimeError("无法核对预检目标站点的登录会话，请重新预检")
+            if current_sessions != expected_sessions:
+                raise RuntimeError("预检使用的目标页面已变化（登录会话不一致），请重新预检")
         log(f"Injecting script: {task.script}")
         if is_browserless_task:
             data = []
@@ -9543,6 +9738,18 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
                 )
             log(f"[{adapter_id}/{task_id}] Failed closed. {err}")
             return
+        if precheck_stage == "plan":
+            if await _precheck_browser_target(runner) != precheck_snapshot["target"]:
+                raise RuntimeError("预检期间目标页面或登录会话已变化，请重新预检")
+            sites = _precheck_voucher_sites(data, configured_match_prefixes) if adapter_id == "lazada-plus-v1" else [plan_origin]
+            sessions = await _precheck_sessions(runner, adapter_id, plan_url, sites)
+            if plan_origin in sessions and sessions[plan_origin] != initial_page_session:
+                raise RuntimeError("预检期间目标页面或登录会话已变化，请重新预检")
+            precheck_snapshot["sessions"] = sessions
+            snapshot_text = json.dumps(precheck_snapshot, ensure_ascii=False, default=str)
+            await asyncio.to_thread(
+                (Path(runtime_artifact_dir) / snapshot_filename).write_text, snapshot_text, encoding="utf-8",
+            )
         data_sink.finish_run(run_id, len(data), output_files)
         if instance_uid:
             _sync_task_instance_artifacts(instance_uid, output_files, run_id)
@@ -9574,6 +9781,8 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
             'queued_request_id': queued_request_id,
             'queued_enqueued_at': queued_enqueued_at,
         }
+        if precheck_stage == "plan":
+            done_status["precheck_complete"] = True
         if approval_board_url:
             done_status['approval_board_url'] = approval_board_url
         if bala_review_board_url:
@@ -9848,6 +10057,8 @@ async def lifespan(app: FastAPI):
     data_sink.init_db()
     owns_backend_instance = bool(instance_lock.acquired)
     app.state.owns_backend_instance = owns_backend_instance
+    if owns_backend_instance:
+        app.state.task_queue_loop = asyncio.get_running_loop()
     if not owns_backend_instance:
         logger.warning("Another crawshrimp backend instance is already active; skip startup side effects in this process")
 
@@ -9871,6 +10082,11 @@ async def lifespan(app: FastAPI):
 
         adapter_loader.scan_all()
         try:
+            data_sink.recover_queued_instances(BALA_AI_VIDEO_ADAPTER_ID, (BALA_QN_VIDEO_TASK_ID, BALA_AI_FACE_BACKGROUND_TASK_ID))
+            _resume_task_run_queues()
+        except Exception:
+            logger.exception("failed to restore queued tasks")
+        try:
             ensure_knowledge_index()
         except Exception:
             logger.exception("knowledge index initialization failed; continuing without prebuilt index")
@@ -9882,7 +10098,10 @@ async def lifespan(app: FastAPI):
                 if item['enabled']:
                     m = adapter_loader.get_adapter(item['id'])
                     if m:
-                        sched_module.register_adapter(m, _run_scheduled_task)
+                        try:
+                            sched_module.register_adapter(m, _run_scheduled_task)
+                        except Exception:
+                            logger.exception("failed to register adapter schedules for %s", item['id'])
             try:
                 persisted_schedules = data_sink.list_task_schedules(enabled=True)
             except Exception:
@@ -9920,7 +10139,11 @@ async def lifespan(app: FastAPI):
             logger.exception("ai video worker shutdown failed")
         if owns_backend_instance:
             ai_image_service.stop_workbench_worker()
-        app.state.owns_backend_instance = False
+        for control in _run_controls.values():
+            control["continue_queue"] = False
+        if owns_backend_instance:
+            del app.state.task_queue_loop
+        del app.state.owns_backend_instance
         instance_lock.close()
 
 
@@ -11886,6 +12109,7 @@ def list_ai_image_jobs():
 
 @app.post("/ai-image/jobs")
 def create_ai_image_job(req: AiImageJobRequest):
+    _require_ai_worker_owner()
     payload = _model_payload(req, exclude_none=True)
     payload.pop("summary", None)
     return data_sink.create_ai_image_job(payload)
@@ -11903,6 +12127,7 @@ def get_ai_image_job(job_uid: str):
 
 @app.patch("/ai-image/jobs/{job_uid}")
 def update_ai_image_job(job_uid: str, req: AiImageJobPatchRequest):
+    _require_ai_worker_owner()
     payload = _model_payload(req, exclude_unset=True, exclude_none=True)
     payload.pop("summary", None)
     job = data_sink.update_ai_image_job(job_uid, payload)
@@ -11913,6 +12138,7 @@ def update_ai_image_job(job_uid: str, req: AiImageJobPatchRequest):
 
 @app.patch("/ai-image/jobs/{job_uid}/pin")
 def pin_ai_image_job(job_uid: str, req: AiImagePinRequest):
+    _require_ai_worker_owner()
     job = data_sink.set_ai_image_job_pinned(job_uid, req.pinned)
     if not job:
         raise HTTPException(404, f"AI image job not found: {job_uid}")
@@ -11921,6 +12147,7 @@ def pin_ai_image_job(job_uid: str, req: AiImagePinRequest):
 
 @app.delete("/ai-image/jobs/{job_uid}")
 def delete_ai_image_job(job_uid: str):
+    _require_ai_worker_owner()
     try:
         return ai_image_service.delete_workbench_job(job_uid)
     except ai_image_service.ActiveAiImageJobError as exc:
@@ -11933,6 +12160,7 @@ def delete_ai_image_job(job_uid: str):
 
 @app.post("/ai-image/jobs/{job_uid}/run")
 def run_ai_image_job(job_uid: str, req: Optional[AiImageJobRequest] = None):
+    _require_ai_worker_owner()
     if not data_sink.get_ai_image_job(job_uid):
         raise HTTPException(404, f"AI image job not found: {job_uid}")
     try:
@@ -11950,6 +12178,7 @@ def run_ai_image_job(job_uid: str, req: Optional[AiImageJobRequest] = None):
 
 @app.post("/ai-image/jobs/{job_uid}/batch-run")
 def batch_run_ai_image_job(job_uid: str, req: AiImageBatchRunRequest):
+    _require_ai_worker_owner()
     if not data_sink.get_ai_image_job(job_uid):
         raise HTTPException(404, f"AI image job not found: {job_uid}")
     prompts = [_model_payload(item) for item in req.prompts]
@@ -11973,6 +12202,7 @@ def batch_run_ai_image_job(job_uid: str, req: AiImageBatchRunRequest):
 
 @app.post("/ai-image/jobs/{job_uid}/runs/{run_uid}/retry")
 def retry_ai_image_run(job_uid: str, run_uid: str):
+    _require_ai_worker_owner()
     if not data_sink.get_ai_image_job(job_uid):
         raise HTTPException(404, f"AI image job not found: {job_uid}")
     try:
@@ -11988,6 +12218,7 @@ def retry_ai_image_run(job_uid: str, run_uid: str):
 
 @app.post("/ai-image/jobs/{job_uid}/save-as")
 def save_as_ai_image_job(job_uid: str, req: AiImageSaveAsRequest):
+    _require_ai_worker_owner()
     job = data_sink.get_ai_image_job(job_uid)
     if not job:
         raise HTTPException(404, f"AI image job not found: {job_uid}")
@@ -12007,6 +12238,7 @@ def save_as_ai_image_job(job_uid: str, req: AiImageSaveAsRequest):
 
 @app.post("/ai-image/jobs/{job_uid}/materialize")
 def materialize_ai_image_job(job_uid: str, req: AiImageMaterializeRequest):
+    _require_ai_worker_owner()
     data_url = str(req.data_url or "").strip()
     if data_url:
         job = data_sink.get_ai_image_job(job_uid)
@@ -12035,6 +12267,7 @@ def materialize_ai_image_job(job_uid: str, req: AiImageMaterializeRequest):
 
 @app.post("/ai-image/assets")
 def create_ai_image_asset(req: AiImageAssetRequest):
+    _require_ai_worker_owner()
     if not data_sink.get_ai_image_job(req.job_uid):
         raise HTTPException(404, f"AI image job not found: {req.job_uid}")
     return data_sink.create_ai_image_asset(_model_payload(req, exclude_none=True))
@@ -12042,6 +12275,7 @@ def create_ai_image_asset(req: AiImageAssetRequest):
 
 @app.post("/ai-image/canvases")
 def create_ai_image_canvas(req: AiImageCanvasRequest):
+    _require_ai_worker_owner()
     if not data_sink.get_ai_image_job(req.job_uid):
         raise HTTPException(404, f"AI image job not found: {req.job_uid}")
     return data_sink.create_ai_image_canvas(_model_payload(req, exclude_none=True))
@@ -12124,8 +12358,8 @@ class AiVideoRetryRequest(BaseModel):
     requestUid: str
 
 
-def _require_ai_video_worker_owner() -> None:
-    """Only the process holding the shared backend lock may mutate video work."""
+def _require_ai_worker_owner() -> None:
+    """Only the process holding the shared backend lock may mutate AI work."""
     if getattr(app.state, "owns_backend_instance", True) is False:
         raise HTTPException(
             status_code=503,
@@ -12166,7 +12400,7 @@ def ai_video_validate(req: AiVideoValidateRequest):
 
 @app.post("/ai-video/jobs")
 def ai_video_create_job(req: AiVideoCreateJobRequest):
-    _require_ai_video_worker_owner()
+    _require_ai_worker_owner()
     try:
         payload = _model_payload(req, exclude_none=True)
         return ai_video_generation_service.create_job(payload)
@@ -12192,7 +12426,7 @@ def ai_video_get_job(job_id: str):
 
 @app.patch("/ai-video/jobs/{job_id}")
 def ai_video_update_job(job_id: str, req: AiVideoUpdateJobRequest):
-    _require_ai_video_worker_owner()
+    _require_ai_worker_owner()
     try:
         payload = _model_payload(req, exclude_none=True, exclude_unset=True)
         return ai_video_generation_service.update_job(job_id, payload)
@@ -12202,7 +12436,7 @@ def ai_video_update_job(job_id: str, req: AiVideoUpdateJobRequest):
 
 @app.post("/ai-video/jobs/{job_id}/retry")
 def ai_video_retry_job(job_id: str, req: AiVideoRetryRequest):
-    _require_ai_video_worker_owner()
+    _require_ai_worker_owner()
     try:
         return ai_video_generation_service.retry_job(job_id, req.requestUid)
     except Exception as exc:
@@ -12211,7 +12445,7 @@ def ai_video_retry_job(job_id: str, req: AiVideoRetryRequest):
 
 @app.delete("/ai-video/jobs/{job_id}")
 def ai_video_delete_job(job_id: str, delete_local_file: bool = False):
-    _require_ai_video_worker_owner()
+    _require_ai_worker_owner()
     try:
         return ai_video_generation_service.delete_job(job_id, delete_local_file=delete_local_file)
     except Exception as exc:
@@ -12228,7 +12462,7 @@ def ai_video_get_run(run_id: str):
 
 @app.post("/ai-video/runs/{run_id}/archive")
 def ai_video_retry_archive(run_id: str):
-    _require_ai_video_worker_owner()
+    _require_ai_worker_owner()
     try:
         return ai_video_generation_service.retry_archive(run_id)
     except Exception as exc:
@@ -13231,6 +13465,9 @@ def release_runtime_update_drain(req: RuntimeDrainReleaseRequest):
             "code": "runtime_drain_token_mismatch",
             "message": "更新安装令牌不匹配。",
         })
+    loop = getattr(app.state, "task_queue_loop", None)
+    if loop is not None:
+        loop.call_soon_threadsafe(_resume_task_run_queues)
     return {
         "ok": True,
         "readiness": _install_readiness(),
@@ -13240,6 +13477,8 @@ def release_runtime_update_drain(req: RuntimeDrainReleaseRequest):
 class RunTaskRequest(BaseModel):
     params: Optional[dict] = None
     current_tab_id: Optional[str] = None
+    precheck_stage: Optional[Literal["plan", "live"]] = None
+    precheck_run_id: Optional[int] = None
 
 
 class TaskInstanceCreateRequest(BaseModel):
@@ -13279,6 +13518,7 @@ class TaskSchedulePatchRequest(BaseModel):
     time_of_day: Optional[str] = None
     weekday: Optional[int] = None
     params: Optional[dict] = None
+    sync_to_cloud: Optional[bool] = None
     notify_channel: Optional[str] = None
     notify_template: Optional[str] = None
 
@@ -13367,6 +13607,15 @@ def _normalize_task_schedule_patch(current: dict, patch: dict) -> dict:
         frequency, weekday = _validate_schedule_frequency(merged_frequency, merged_weekday)
         patch["frequency"] = frequency
         patch["weekday"] = weekday
+    sync_to_cloud = patch.pop("sync_to_cloud", None)
+    if (sync_to_cloud is not None and current.get("adapter_id") == TMALL_OPS_ADAPTER_ID
+            and current.get("task_id") == TMALL_MATERIAL_EXPORT_TASK_ID):
+        params = dict(patch.get("params", current.get("params")) or {})
+        if sync_to_cloud:
+            params["sync_to_cloud"] = ["enabled"]
+        else:
+            params.pop("sync_to_cloud", None)
+        patch["params"] = params
     if "params" in patch:
         patch["params"] = _normalize_schedule_params(
             str(current.get("adapter_id") or ""),
@@ -13839,13 +14088,24 @@ async def _run_task_background(
     lock = _task_lock(_task_jid(adapter_id, task_id))
     try:
         async with lock:
+            if queued_request_id:
+                run_control["queued_run_id"] = data_sink.begin_run(
+                    adapter_id, task_id, queued_request_id=queued_request_id,
+                )
             await _execute_task(adapter_id, task_id, params, runtime_options, run_control=run_control)
     except Exception as exc:
+        reserved_id = (run_control or {}).get("queued_run_id")
+        if reserved_id:
+            data_sink.fail_unfinished_queued_run(reserved_id, str(exc))
+        precheck_execution_run_id = (run_control or {}).get("precheck_execution_run_id")
         live = dict(_run_status.get(jid) or {})
-        if live.get('status') in ACTIVE_LIVE_STATUSES or not live:
+        precheck_failed_before_status = precheck_execution_run_id and live.get('run_id') != precheck_execution_run_id
+        if live.get('status') in ACTIVE_LIVE_STATUSES or not live or precheck_failed_before_status:
+            if precheck_execution_run_id:
+                data_sink.fail_run(precheck_execution_run_id, str(exc))
             _set_live_status(control_jids, {
                 'status': 'error',
-                'run_id': live.get('run_id'),
+                'run_id': precheck_execution_run_id or live.get('run_id'),
                 'adapter_id': adapter_id,
                 'task_id': task_id,
                 'instance_uid': instance_uid,
@@ -13867,7 +14127,8 @@ async def _run_task_background(
                 _run_controls.pop(control_jid, None)
         if runtime_operation_token:
             runtime_install_guard.end_operation(runtime_operation_token)
-        _start_next_queued_task(_task_jid(adapter_id, task_id))
+        if (run_control or {}).get("continue_queue", True) and _task_accepts_queued_runs(adapter_id, task_id):
+            _start_next_queued_task(_task_jid(adapter_id, task_id))
 
 
 def _create_task_run_handle(adapter_id: str, task_id: str, params: dict, runtime_options: dict) -> asyncio.Task:
@@ -13886,19 +14147,23 @@ def _create_task_run_handle(adapter_id: str, task_id: str, params: dict, runtime
         primary_jid,
         "running",
     )
-    background_coro = _run_task_background(
-        adapter_id,
-        task_id,
-        run_params,
-        runtime_options or {},
-        run_control,
-        runtime_operation_token,
-    )
+    background_coro = None
+    precheck_execution_run_id = None
     try:
+        if (runtime_options or {}).get("precheck_stage"):
+            precheck_execution_run_id = data_sink.begin_run(adapter_id, task_id)
+            data_sink.link_task_instance_run(instance_uid, precheck_execution_run_id, purpose="main")
+            run_control["precheck_execution_run_id"] = precheck_execution_run_id
+        background_coro = _run_task_background(
+            adapter_id, task_id, run_params, runtime_options or {}, run_control, runtime_operation_token,
+        )
         task_handle = asyncio.create_task(background_coro)
     except BaseException:
-        background_coro.close()
+        if background_coro is not None:
+            background_coro.close()
         runtime_install_guard.end_operation(runtime_operation_token)
+        if precheck_execution_run_id:
+            data_sink.fail_run(precheck_execution_run_id, "无法启动预检流程")
         raise
     run_control['task'] = task_handle
     for control_jid in control_jids:
@@ -13908,41 +14173,43 @@ def _create_task_run_handle(adapter_id: str, task_id: str, params: dict, runtime
 
 def _launch_task_run_background(adapter_id: str, task_id: str, params: dict, runtime_options: dict) -> dict:
     _create_task_run_handle(adapter_id, task_id, params, runtime_options)
-    return {"ok": True, "message": "Task started in background"}
+    result = {"ok": True, "message": "Task started in background"}
+    if runtime_options.get("precheck_stage"):
+        jid = _run_jid(adapter_id, task_id, str(params.get("__task_instance_uid") or ""))
+        result["run_id"] = _run_controls[jid]["precheck_execution_run_id"]
+    return result
+
+
+def _resume_task_run_queues() -> None:
+    for adapter_id, task_id in data_sink.queued_task_groups():
+        try:
+            _start_next_queued_task(_task_jid(adapter_id, task_id))
+        except Exception:
+            logger.exception("failed to dispatch queued task %s/%s", adapter_id, task_id)
 
 
 def _start_next_queued_task(task_jid: str) -> bool:
-    queue = _task_run_queues.get(task_jid) or []
-    if not queue:
-        _task_run_queues.pop(task_jid, None)
+    if _task_is_active(task_jid) or getattr(app.state, "owns_backend_instance", True) is False:
         return False
-    if _task_is_active(task_jid):
-        return False
-
-    item = queue.pop(0)
-    if not queue:
-        _task_run_queues.pop(task_jid, None)
-
-    run_params = dict(item.get("params") or {})
-    request_id = str(item.get("request_id") or "").strip()
-    if request_id:
-        run_params["__task_queue_request_id"] = request_id
-    enqueued_at = str(item.get("enqueued_at") or "").strip()
-    if enqueued_at:
-        run_params["__task_queue_enqueued_at"] = enqueued_at
-    try:
-        _launch_task_run_background(
-            str(item.get("adapter_id") or ""),
-            str(item.get("task_id") or ""),
-            run_params,
-            dict(item.get("runtime_options") or {}),
-        )
-        return True
-    except Exception as exc:
-        logger.exception("Failed to start queued task %s: %s", request_id or task_jid, exc)
-        _run_logs.setdefault(task_jid, []).append(f"[queue] 排队任务启动失败: {exc}")
-        _start_next_queued_task(task_jid)
-        return False
+    adapter_id, task_id = task_jid.split("::", 1)
+    while item := data_sink.next_queued_task(adapter_id, task_id):
+        request_id = item["request_id"]
+        params = dict(item["params"], __task_queue_request_id=request_id,
+                      __task_queue_enqueued_at=item["enqueued_at"])
+        try:
+            instance = data_sink.get_task_instance(item["instance_uid"]) if item["instance_uid"] else None
+            if item["instance_uid"] and (not instance or instance["archived"]):
+                raise HTTPException(409, "排队实例已归档或不存在")
+            _launch_task_run_background(adapter_id, task_id, params, item["runtime_options"])
+            return True
+        except HTTPException as exc:
+            run_id = data_sink.begin_run(adapter_id, task_id, queued_request_id=request_id)
+            data_sink.fail_unfinished_queued_run(run_id, str(exc.detail))
+            logger.warning("Queued task %s was skipped: %s", request_id, exc.detail)
+        except UpdateDrainActive:
+            # The durable head remains pending throughout an app update.
+            return False
+    return False
 
 
 async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] = None, runtime_options: Optional[dict] = None):
@@ -13951,7 +14218,8 @@ async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] 
     if not m:
         raise HTTPException(404, f"Adapter not found: {adapter_id}")
     _require_enabled_adapter(adapter_id)
-    if not any(t.id == task_id for t in m.tasks):
+    task = next((item for item in m.tasks if item.id == task_id), None)
+    if not task:
         raise HTTPException(404, f"Task not found: {task_id}")
 
     run_params = dict(params or {})
@@ -13960,7 +14228,28 @@ async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] 
     accepts_queue = _task_accepts_queued_runs(adapter_id, task_id, run_params)
     task_jid = _task_jid(adapter_id, task_id)
     has_active_run = any(_task_is_active(control_jid) for control_jid in control_jids)
-    has_queued_runs = bool(_task_run_queues.get(task_jid))
+    precheck_stage = (runtime_options or {}).get("precheck_stage")
+    if precheck_stage:
+        if not instance_uid or task.execution_ui_mode != "precheck_before_live":
+            raise HTTPException(400, "当前任务实例不支持预检流程")
+        execute_mode = run_params.get("execute_mode")
+        modes = next((p.options or [] for p in task.params if p.id == "execute_mode"), [])
+        allowed_modes = {option.value for option in modes}
+        if execute_mode not in allowed_modes or (execute_mode == "plan") != (precheck_stage == "plan"):
+            raise HTTPException(400, "预检流程的执行模式无效")
+        if precheck_stage == "live":
+            plan = _run_status.get(_instance_jid(instance_uid)) or {}
+            if not (
+                plan.get("status") == "done"
+                and plan.get("precheck_complete")
+                and plan.get("run_id") == runtime_options.get("precheck_run_id")
+            ):
+                raise HTTPException(409, "找不到本次预检的运行记录，请重新预检")
+    if accepts_queue and getattr(app.state, "owns_backend_instance", True) is False:
+        raise HTTPException(503, "请连接持有数据目录锁的任务执行主实例")
+    run_params.pop("__task_queue_request_id", None)
+    run_params.pop("__task_queue_enqueued_at", None)
+    has_queued_runs = accepts_queue and bool(data_sink.next_queued_task(adapter_id, task_id))
     if has_active_run or (accepts_queue and has_queued_runs):
         if accepts_queue:
             queued = _enqueue_task_run(adapter_id, task_id, run_params, runtime_options or {})
@@ -13974,6 +14263,8 @@ async def _start_task_run(adapter_id: str, task_id: str, params: Optional[dict] 
 
 @app.post("/tasks/{adapter_id}/{task_id}/run")
 async def run_task(adapter_id: str, task_id: str, req: RunTaskRequest = RunTaskRequest()):
+    if req.precheck_stage is not None or req.precheck_run_id is not None:
+        raise HTTPException(400, "分阶段预检需要任务实例，请使用任务实例运行入口")
     return await _start_task_run(
         adapter_id,
         task_id,
@@ -13992,15 +14283,18 @@ async def run_task_instance(instance_uid: str, req: RunTaskRequest = RunTaskRequ
         params.update(dict(req.params or {}))
     params["__task_instance_uid"] = instance_uid
     runtime_options = {"current_tab_id": req.current_tab_id}
+    if req.precheck_stage:
+        runtime_options.update(precheck_stage=req.precheck_stage, precheck_run_id=req.precheck_run_id)
     previous_status = str(instance.get("status") or "draft").strip() or "draft"
-    data_sink.update_task_instance(instance_uid, status="running", current_step="config", params=params)
     try:
         result = await _start_task_run(instance["adapter_id"], instance["task_id"], params, runtime_options)
+        if not result.get("queued"):
+            data_sink.update_task_instance(instance_uid, status="running", current_step="config", params=params)
     except HTTPException as exc:
         message = getattr(exc, "detail", None) or str(exc)
         summary = _parse_json_object(instance.get("summary_json"))
         summary.update({"error": message})
-        if exc.status_code == 409:
+        if exc.status_code in {409, 503}:
             data_sink.update_task_instance(instance_uid, status=previous_status, summary=summary)
         else:
             data_sink.update_task_instance(instance_uid, status="failed", current_step="config", summary=summary)
@@ -14111,15 +14405,12 @@ def task_status(adapter_id: str, task_id: str):
 
 @app.get("/task-instances/{instance_uid}/run-status")
 def task_instance_run_status(instance_uid: str):
-    _get_task_instance_or_404(instance_uid)
+    instance = _get_task_instance_or_404(instance_uid)
     jid = _instance_jid(instance_uid)
     live = _run_status.get(jid)
     last = _latest_instance_run(instance_uid)
-    queue = []
-    for task_jid in list(_task_run_queues.keys()):
-        for item in _task_queue_snapshot(task_jid):
-            if str(item.get("instance_uid") or "") == instance_uid:
-                queue.append(item)
+    task_jid = _task_jid(instance["adapter_id"], instance["task_id"])
+    queue = [item for item in _task_queue_snapshot(task_jid) if item["instance_uid"] == instance_uid]
     return {"live": live, "last_run": last, "queue": queue}
 
 
@@ -14507,15 +14798,14 @@ def get_cloud_approval_status(refresh: bool = False):
 
 @app.post("/cloud-approval/config")
 def configure_cloud_approval(req: CloudApprovalConfigRequest):
-    patch_config({
-        "cloud_approval": {
-            **_cloud_approval_config(),
-            "registration_token": str(req.registration_token or "").strip(),
-            "machine_name": str(req.machine_name or "").strip(),
-            "machine_enabled": bool(req.machine_enabled),
-            "capabilities": _cloud_capabilities(req.capabilities),
-        },
-    })
+    fields = _model_patch(req)
+    fields.pop("base_url", None)
+    for key in ("registration_token", "machine_name"):
+        if key in fields:
+            fields[key] = str(fields[key] or "").strip()
+    if "capabilities" in fields:
+        fields["capabilities"] = _cloud_capabilities(fields["capabilities"])
+    patch_config({"cloud_approval": fields})
     return {"ok": True, "status": _cloud_approval_status()}
 
 
@@ -14542,14 +14832,12 @@ def enroll_cloud_machine(req: CloudApprovalEnrollRequest):
         response = _cloud_machine_agent(client).enroll(registration_token, machine_name, capabilities)
     except CloudApprovalError as exc:
         raise HTTPException(502, str(exc)) from exc
-    patch_config({
-        "cloud_approval": {
-            **cloud,
-            "registration_token": "",
-            "machine_name": machine_name,
-            "capabilities": capabilities,
-        },
-    })
+    def enrollment_patch(config: dict) -> dict:
+        latest = config["cloud_approval"]
+        changes = {"registration_token": "", "machine_name": machine_name, "capabilities": capabilities}
+        return {"cloud_approval": {key: value for key, value in changes.items() if latest.get(key) == cloud.get(key)}}
+
+    patch_config(enrollment_patch)
     return {**_safe_cloud_enrollment_response(response), "status": _cloud_approval_status()}
 
 
@@ -14599,7 +14887,7 @@ def start_cloud_machine():
         raise HTTPException(400, "machine enrollment is required before start")
     client = _build_cloud_client()
     cloud_machine_controller.start(_cloud_machine_agent(client))
-    patch_config({"cloud_approval": {**_cloud_approval_config(), "machine_enabled": True}})
+    patch_config({"cloud_approval": {"machine_enabled": True}})
     return {"ok": True, "status": _cloud_approval_status()}
 
 
@@ -14617,7 +14905,7 @@ def _start_cloud_machine_if_enabled() -> bool:
 @app.post("/cloud-approval/machine/stop")
 def stop_cloud_machine():
     cloud_machine_controller.stop()
-    patch_config({"cloud_approval": {**_cloud_approval_config(), "machine_enabled": False}})
+    patch_config({"cloud_approval": {"machine_enabled": False}})
     return {"ok": True, "status": _cloud_approval_status()}
 
 
@@ -14732,10 +15020,11 @@ def _public_settings() -> dict:
     return public
 
 
-def _safe_settings_write_patch(cfg: dict) -> dict:
+def _safe_settings_write_patch(cfg: dict, current: Optional[dict] = None) -> dict:
     """Treat blank write-only AI-video fields as unchanged, never as secret erasure."""
     patch = json.loads(json.dumps(cfg if isinstance(cfg, dict) else {}, ensure_ascii=False))
-    source_llm = (((load_config().get("ai") or {}).get("llm") or {}))
+    current = load_config() if current is None else current
+    source_llm = (current.get("ai") or {}).get("llm") or {}
     for field in _AI_VIDEO_PRIVATE_SETTING_FIELDS:
         dotted = f"ai.video.{field}"
         if dotted in patch and (not str(patch.get(dotted) or "").strip() or _LLM_MASKED_CREDENTIAL in str(patch.get(dotted))):
@@ -14790,14 +15079,14 @@ def get_settings():
 def put_settings(cfg: dict):
     # Renderer reads a redacted document, so PUT must merge rather than erase
     # provider secrets that were intentionally omitted from that document.
-    patch_config(_safe_settings_write_patch(cfg))
+    patch_config(lambda current: _safe_settings_write_patch(cfg, current))
     reset_bridge()
     return {"ok": True}
 
 
 @app.patch("/settings")
 def patch_settings(cfg: dict):
-    patch_config(_safe_settings_write_patch(cfg))
+    patch_config(lambda current: _safe_settings_write_patch(cfg, current))
     reset_bridge()
     return {"ok": True}
 

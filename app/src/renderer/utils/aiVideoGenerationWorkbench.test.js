@@ -561,6 +561,49 @@ test('explicit generation saves the edited draft before starting its first run',
   assert.equal(workbench.editingDraftJobId.value, '')
 })
 
+test('a lost create receipt survives reopening and only an acknowledged next generation gets a new intent', async () => {
+  const stored = new Map()
+  const localStorage = {
+    getItem: key => stored.get(key),
+    setItem: (key, value) => stored.set(key, value),
+  }
+  const payloads = []
+  const providerJobs = new Map()
+  const cs = {
+    async createAiVideoJob(payload) {
+      payloads.push(payload)
+      if (!providerJobs.has(payload.requestUid)) {
+        providerJobs.set(payload.requestUid, {
+          id: `provider-job-${providerJobs.size + 1}`, requestUid: payload.requestUid, status: 'queued',
+        })
+      }
+      if (payloads.length === 1) throw new Error('connection lost before response')
+      return { data: { job: providerJobs.get(payload.requestUid) } }
+    },
+    async listAiVideoJobs() { return { data: { jobs: [...providerJobs.values()] } } },
+  }
+  const first = await setupWorkbench(cs, { localStorage })
+  first.form.prompt = '恢复这次视频生成'
+  first.form.assets = [{ fileToken: 'original-image-token', name: '商品图.png' }]
+  first.form.outputDirToken = 'original-directory-token'
+  await first.submitJob()
+  assert.match(first.formError.value, /connection lost/)
+
+  const reopened = await setupWorkbench(cs, { localStorage })
+  assert.equal(reopened.pendingSubmission.value.requestUid, payloads[0].requestUid)
+  assert.equal(reopened.form.prompt, '')
+  await reopened.submitJob()
+  assert.deepEqual(payloads[1], payloads[0])
+  assert.equal(providerJobs.size, 1)
+  assert.equal(reopened.pendingSubmission.value, null)
+
+  reopened.form.prompt = '明确发起第二次视频生成'
+  reopened.form.outputDirToken = 'another-directory-token'
+  await reopened.submitJob()
+  assert.notEqual(payloads[2].requestUid, payloads[0].requestUid)
+  assert.equal(providerJobs.size, 2)
+})
+
 test('image selection stores opaque file tokens and sends no local paths', async () => {
   let selectCalls = 0
   const workbench = await setupWorkbench({

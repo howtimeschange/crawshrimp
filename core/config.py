@@ -1,7 +1,12 @@
 """全局配置读写"""
 import json
+import os
+import tempfile
+from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from threading import Lock
+from typing import Any, Callable
 
 from core import runtime_paths
 
@@ -130,26 +135,73 @@ def _apply_config_migrations(cfg: dict) -> dict:
     return cfg
 
 
+_writer_lock = Lock()
+
+
+@contextmanager
+def _lock_config(path: Path):
+    # Lock a stable sibling. The config file itself is replaced on every save.
+    with _writer_lock, path.with_suffix(".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield  # Closing the handle releases the OS lock, including on errors.
+
+
+def _read_config(path: Path) -> dict:
+    with path.open(encoding="utf-8") as f:
+        data = json.load(f)
+    return _apply_config_migrations(_deep_merge(deepcopy(DEFAULT_CONFIG), _expand_dotted_keys(data)))
+
+
+def _write_config(path: Path, cfg: dict) -> None:
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                      prefix=".config-", delete=False)
+    try:
+        with tmp:
+            json.dump(_expand_dotted_keys(cfg), tmp, ensure_ascii=False, indent=2)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
 def load_config() -> dict:
     path = _config_path()
-    if not path.exists():
-        save_config(DEFAULT_CONFIG)
-        return DEFAULT_CONFIG.copy()
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
-    return _apply_config_migrations(_deep_merge(DEFAULT_CONFIG, _expand_dotted_keys(data)))
+    if path.exists():
+        return _read_config(path)
+    with _lock_config(path):
+        if not path.exists():
+            _write_config(path, DEFAULT_CONFIG)
+        return _read_config(path)
 
 
 def save_config(cfg: dict) -> None:
     path = _config_path()
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(_expand_dotted_keys(cfg), f, ensure_ascii=False, indent=2)
+    with _lock_config(path):
+        _write_config(path, cfg)
 
 
-def patch_config(patch: dict) -> dict:
-    cfg = _deep_merge(load_config(), _expand_dotted_keys(patch))
-    save_config(cfg)
-    return cfg
+def update_config(update: Callable[[dict], dict]) -> dict:
+    path = _config_path()
+    with _lock_config(path):
+        current = _read_config(path) if path.exists() else deepcopy(DEFAULT_CONFIG)
+        updated = update(current)
+        _write_config(path, updated)
+        return updated
+
+
+def patch_config(patch: dict | Callable[[dict], dict]) -> dict:
+    def merge(current: dict) -> dict:
+        delta = patch(current) if callable(patch) else patch
+        return _deep_merge(current, _expand_dotted_keys(delta))
+
+    return update_config(merge)
 
 
 def get(key: str, default: Any = None) -> Any:

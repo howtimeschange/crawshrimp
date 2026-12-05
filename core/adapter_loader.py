@@ -16,8 +16,8 @@ from typing import Any, Dict, Iterator, List, Optional
 import yaml
 from pydantic import ValidationError
 
-from core import runtime_paths
-from core.models import AdapterManifest
+from core import runtime_paths, scheduler
+from core.models import AdapterManifest, TriggerType
 
 logger = logging.getLogger(__name__)
 
@@ -324,6 +324,12 @@ def _install_from_dir_locked(source_dir: str, install_mode: str, preserve_existi
     src = src.resolve()
     install_mode = _normalize_install_mode(install_mode)
     m = _read_manifest_file(src / "manifest.yaml")
+    for task in m.tasks:
+        if task.trigger.type == TriggerType.cron:
+            try:
+                scheduler.manifest_cron_trigger(task.trigger.cron)
+            except ValueError as exc:
+                raise ValueError(f"{m.id}/{task.id} 的 cron 表达式无效: {exc}") from exc
     existing_meta = _read_install_metadata(m.id)
     dest = _adapters_root() / m.id
     if preserve_existing_link and _should_preserve_existing_link(existing_meta, dest):

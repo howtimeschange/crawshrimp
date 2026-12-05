@@ -263,7 +263,7 @@ def test_restart_stops_current_instance_but_preserves_other_generations(isolated
 
 @pytest.mark.parametrize('persisted', [False, True])
 def test_scheduled_task_supports_controls_and_waits_for_cancel_cleanup(isolated_store, monkeypatch, persisted):
-    for name in ('_run_logs', '_run_status', '_run_controls', '_task_locks', '_task_run_queues'):
+    for name in ('_run_logs', '_run_status', '_run_controls', '_task_locks'):
         monkeypatch.setattr(api_server, name, {})
     monkeypatch.setattr(api_server, 'runtime_install_guard', RuntimeInstallGuard())
 
@@ -333,7 +333,7 @@ def test_restart_repairs_instances_left_running_by_older_cleanup(isolated_store)
 
 @pytest.mark.parametrize('outcome', ['raise', 'shutdown'])
 def test_scheduled_failure_or_shutdown_releases_every_control(isolated_store, monkeypatch, outcome):
-    for name in ('_run_logs', '_run_status', '_run_controls', '_task_locks', '_task_run_queues'):
+    for name in ('_run_logs', '_run_status', '_run_controls', '_task_locks'):
         monkeypatch.setattr(api_server, name, {})
     monkeypatch.setattr(api_server, 'runtime_install_guard', RuntimeInstallGuard())
     instance = data_sink.create_task_instance('review-demo', 'task', 'Scheduled')

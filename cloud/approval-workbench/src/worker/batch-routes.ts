@@ -4,7 +4,7 @@ import type { Env } from './env'
 import { badRequest, forbidden, json, readJsonObject } from './http'
 import { requirePermission, type CurrentUser } from './auth-routes'
 import { requireActiveMachine, type MachineRow } from './machine-routes'
-import { assetUidConflictResponse, batchObjectKey, sanitizedMeta, upsertAsset } from './asset-routes'
+import { assetUidConflictResponse, assetObjectReady, batchObjectKey, readyBatchAssetUids, sanitizedMeta, syncedVersionObjectKey, uploadedImageResourceStatement, upsertAsset, verifyAssetObject } from './asset-routes'
 import {
   arrayBufferToDataUrl,
   canonicalOneXmModel,
@@ -27,6 +27,7 @@ interface BatchRow {
   local_run_id: string
   title: string
   status: string
+  review_revision: number
   prompt_library_id: number | null
   prompt_version_set_json: string
   source_machine_id: string | null
@@ -60,6 +61,8 @@ interface AssetRow {
   object_key: string
   filename: string
   content_hash: string
+  uploaded_etag?: string | null
+  content_version?: number
   prompt_template_version_id: number | null
   prompt_text: string
   parent_asset_uid: string | null
@@ -123,6 +126,9 @@ interface GenerationRequestRow {
   dispatch_job_uid: string
   request_meta_json?: string
   upstream_task_json?: string
+  slot_worker_expires_at?: string | null
+  retryable_count?: number
+  unknown_count?: number
   result_asset_uids_json?: string
   error_message?: string
   created_by: number | null
@@ -159,6 +165,7 @@ const GENERATION_QUALITIES = new Set(['auto', 'low', 'medium', 'high', 'standard
 const GENERATION_FORMATS = new Set(['png', 'jpeg', 'jpg', 'webp'])
 const SECRET_FIELD_PATTERN = /(^|[_-])(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret|authorization)$/i
 const DIRECT_GENERATION_LEASE_MS = 5 * 60_000
+const SLOT_WORKER_LEASE_MS = 15 * 60_000
 const MAX_DIRECT_GENERATION_INPUT_IMAGES = 8
 const MAX_DIRECT_GENERATION_INPUT_BYTES = 10 * 1024 * 1024
 const MAX_DIRECT_GENERATION_TOTAL_INPUT_BYTES = 32 * 1024 * 1024
@@ -182,6 +189,7 @@ export async function syncBatch(request: Request, env: Env): Promise<Response> {
     const submittedGuard = submittedBatchGuard(existing)
     if (submittedGuard) return submittedGuard
   }
+  if (existing && await hasActiveSubmitJob(env, batchUid)) return json({ error: 'batch is locked while submission is active' }, { status: 409 })
   const now = nowIso()
   await env.DB.prepare(
     `INSERT INTO ai_image_batches
@@ -214,28 +222,40 @@ export async function syncBatch(request: Request, env: Env): Promise<Response> {
 
   const syncedStyles: Array<Record<string, string | number>> = []
   const incomingAssetUids = new Set<string>()
+  const pendingUploads: Array<{ asset_uid: string; content_hash: string }> = []
+  const indexedResources = existing
+    ? (await env.DB.prepare('SELECT asset_uid, object_key FROM image_resources WHERE batch_uid = ?')
+      .bind(batchUid).all<Pick<ImageResourceRow, 'asset_uid' | 'object_key'>>()).results : []
+  const indexedKeys = new Map(indexedResources.map(row => [row.asset_uid, row.object_key]))
   try {
     for (const style of styles) {
-      const styleId = await upsertStyle(env, batchUid, style, now)
+      const styleId = await upsertStyle(env, batchUid, style)
       syncedStyles.push(syncedStyleResponse(style, styleId))
       const assets = Array.isArray(style.assets) ? style.assets.filter((asset): asset is Record<string, unknown> => asset && typeof asset === 'object' && !Array.isArray(asset)) : []
       for (const asset of assets) {
         const assetUid = stringValue(asset.asset_uid)
         if (assetUid) incomingAssetUids.add(assetUid)
-        await upsertSyncedAsset(env, batchUid, styleId, asset, now)
+        const planned = await upsertSyncedAsset(env, batchUid, styleId, asset, now)
+        if (!await assetObjectReady(env, planned)) {
+          pendingUploads.push({ asset_uid: planned.asset_uid, content_hash: planned.content_hash })
+        } else if (indexedKeys.get(planned.asset_uid) !== planned.object_key) {
+          const index = await uploadedImageResourceStatement(env, planned, actor.machine ?? actor.user, now)
+          if (index) await index.run()
+        }
       }
     }
     await deleteStalePlannedSyncedAssets(env, batchUid, incomingAssetUids)
   } catch (error) {
     const response = assetUidConflictResponse(error)
     if (response) return response
+    if (error instanceof BatchSyncConflict) return json({ error: error.message }, { status: 409 })
     throw error
   }
 
   await recordAudit(env, auditActor(actor), 'batches.sync', 'ai_image_batch', batchUid, { style_count: styles.length }, request)
   if (existing) await recomputeReviewState(env, batchUid)
   const batch = await env.DB.prepare('SELECT * FROM ai_image_batches WHERE batch_uid = ? LIMIT 1').bind(batchUid).first<BatchRow>()
-  return json({ batch, styles: syncedStyles }, { status: existing ? 200 : 201 })
+  return json({ batch, styles: syncedStyles, pending_uploads: pendingUploads }, { status: existing ? 200 : 201 })
 }
 
 export async function syncBatchComplete(request: Request, env: Env): Promise<Response> {
@@ -246,19 +266,18 @@ export async function syncBatchComplete(request: Request, env: Env): Promise<Res
   const batch = await env.DB.prepare('SELECT * FROM ai_image_batches WHERE batch_uid = ? LIMIT 1').bind(batchUid).first<BatchRow>()
   if (!batch) return json({ error: 'Not found' }, { status: 404 })
   if (batch.source_machine_id !== actor.machine_id) return forbidden('Only the source machine can complete sync for this batch')
-  if (batch.status !== 'syncing' && batch.status !== 'pending_review') {
-    return json({ error: 'sync-complete requires batch status syncing or pending_review' }, { status: 409 })
-  }
+  const submittedGuard = submittedBatchGuard(batch)
+  if (submittedGuard) return submittedGuard
   const styleCount = await env.DB.prepare('SELECT COUNT(*) as count FROM ai_image_styles WHERE batch_uid = ?').bind(batchUid).first<{ count: number }>()
-  const aiAssetCount = await env.DB.prepare("SELECT COUNT(*) as count FROM ai_image_assets WHERE batch_uid = ? AND kind = 'ai' AND status = 'uploaded'").bind(batchUid).first<{ count: number }>()
+  const aiAssetCount = await env.DB.prepare("SELECT COUNT(*) as count FROM ai_image_assets WHERE batch_uid = ? AND kind = 'ai' AND status IN ('uploaded','pending','approved','rejected','submitted')").bind(batchUid).first<{ count: number }>()
   if (!styleCount?.count || !aiAssetCount?.count) return badRequest('sync-complete requires at least one style and one AI asset')
   if (batch.status === 'syncing') {
-    await env.DB.prepare("UPDATE ai_image_batches SET status = 'pending_review', updated_at = ? WHERE batch_uid = ?")
-      .bind(nowIso(), batchUid)
-      .run()
+    await env.DB.prepare("UPDATE ai_image_batches SET status = 'pending_review', updated_at = ? WHERE batch_uid = ? AND status = 'syncing'")
+      .bind(nowIso(), batchUid).run()
   }
+  const state = await recomputeReviewState(env, batchUid)
   await recordAudit(env, { machineId: actor.machine_id }, 'batches.sync_complete', 'ai_image_batch', batchUid, {}, request)
-  return json({ ok: true, status: 'pending_review' })
+  return json({ ok: true, status: state.batchStatus })
 }
 
 export async function getBatch(request: Request, env: Env): Promise<Response> {
@@ -272,10 +291,19 @@ export async function getBatch(request: Request, env: Env): Promise<Response> {
   const { results: assets } = await env.DB.prepare('SELECT * FROM ai_image_assets WHERE batch_uid = ? ORDER BY id ASC').bind(batchUid).all<AssetRow>()
   const { results: jobs } = await env.DB.prepare('SELECT * FROM dispatch_jobs WHERE batch_uid = ? ORDER BY id DESC').bind(batchUid).all<DispatchJobRow>()
   const { results: imageResources } = await env.DB.prepare('SELECT * FROM image_resources WHERE batch_uid = ? ORDER BY id ASC').bind(batchUid).all<ImageResourceRow>()
-  const { results: generationRequests } = await env.DB.prepare('SELECT * FROM ai_generation_requests WHERE batch_uid = ? ORDER BY id DESC').bind(batchUid).all<GenerationRequestRow>()
+  const { results: generationRequests } = await env.DB.prepare(
+    `SELECT r.*,
+        (SELECT COUNT(*) FROM ai_generation_slots s WHERE s.request_uid = r.request_uid AND s.status IN ('failed','queued')) AS retryable_count,
+        (SELECT COUNT(*) FROM ai_generation_slots s WHERE s.request_uid = r.request_uid AND s.status = 'unknown') AS unknown_count
+     FROM ai_generation_requests r WHERE r.batch_uid = ? ORDER BY r.id DESC`).bind(batchUid).all<GenerationRequestRow>()
+  const uploadReady = await readyBatchAssetUids(env, batchUid, assets)
+  const reviewableStyles = new Set(styles.filter(style => style.status !== 'skipped').map(style => style.id))
+  const missingApproved = assets.some(asset => reviewableStyles.has(asset.style_id) && asset.kind === 'ai'
+    && asset.status === 'approved' && !uploadReady.has(asset.asset_uid))
   return json({
     batch: {
       ...batch,
+      status: batch.status === 'ready_to_submit' && missingApproved ? 'pending_review' : batch.status,
       prompt_version_set: parseArray(batch.prompt_version_set_json),
       jobs: jobs.map(safeJobResponse),
       image_resources: imageResources,
@@ -288,7 +316,11 @@ export async function getBatch(request: Request, env: Env): Promise<Response> {
         image_resources: imageResources.filter((resource) => resource.style_code === style.style_code && resource.item_id === style.item_id),
         assets: assets
           .filter((asset) => asset.style_id === style.id)
-          .map((asset) => ({ ...asset, meta: fromJsonObject(asset.meta_json) })),
+          .map(({ uploaded_etag, ...asset }) => ({
+            ...asset,
+            upload_ready: uploadReady.has(asset.asset_uid),
+            meta: fromJsonObject(asset.meta_json),
+          })),
       })),
     },
   })
@@ -326,16 +358,21 @@ export async function saveAssetDecision(request: Request, env: Env): Promise<Res
   if (submittedGuard) return submittedGuard
   const asset = await env.DB.prepare('SELECT * FROM ai_image_assets WHERE asset_uid = ? LIMIT 1').bind(assetUid).first<AssetRow>()
   if (!asset || asset.batch_uid !== batchUid || asset.kind !== 'ai') return json({ error: 'Not found' }, { status: 404 })
+  if (body.content_version !== undefined && Number(body.content_version) !== (asset.content_version ?? 1)) {
+    return json({ error: 'asset version changed; refresh before reviewing' }, { status: 409 })
+  }
   if (asset.status === 'submitted') return json({ error: 'submitted AI assets cannot be reviewed again' }, { status: 409 })
   if (await hasActiveSubmitJob(env, batchUid)) return json({ error: 'review decisions are locked while a submit job is active' }, { status: 409 })
+  if (!await assetObjectReady(env, asset)) return json({ error: 'asset is waiting for upload', code: 'asset_upload_pending' }, { status: 409 })
   const now = nowIso()
   const updated = await env.DB.prepare(
     `UPDATE ai_image_assets SET status = ?, updated_at = ?
-     WHERE asset_uid = ? AND batch_uid = ? AND kind = 'ai' AND status != 'submitted'
+     WHERE asset_uid = ? AND batch_uid = ? AND kind = 'ai' AND status NOT IN ('planned','submitted') AND object_key = ?
+       AND uploaded_etag IS ? AND content_version = ?
        AND NOT EXISTS (SELECT 1 FROM ai_image_batches WHERE batch_uid = ? AND status = 'submitted')
        AND NOT EXISTS (SELECT 1 FROM dispatch_jobs WHERE batch_uid = ? AND job_type = 'submit_tmall_material_test'
                        AND status IN ('queued', 'leased', 'running', 'uploading_results', 'cancel_requested'))`,
-  ).bind(decision, now, assetUid, batchUid, batchUid, batchUid).run()
+  ).bind(decision, now, assetUid, batchUid, asset.object_key, asset.uploaded_etag ?? null, asset.content_version ?? 1, batchUid, batchUid).run()
   if (Number(updated.meta.changes ?? 0) === 0) return json({ error: 'review decision is locked' }, { status: 409 })
   await appendApprovalEvent(env, batchUid, asset.style_id, assetUid, `asset.${decision}`, actor.user.id, { decision, note: stringValue(body.note), prompt_template_version_id: asset.prompt_template_version_id, prompt_text: asset.prompt_text }, now)
   const state = await recomputeReviewState(env, batchUid)
@@ -606,6 +643,7 @@ export async function createDirectGeneration(request: Request, env: Env): Promis
   const batchUid = batchUidFromGenerateDirectPath(request)
   const body = await readJsonObject(request)
   if (containsSecretishInput(body)) return badRequest('generation request must not include secrets or data URLs')
+  if (body.retry_request_uid) return retryDirectGenerationSlots(env, batchUid, stringValue(body.retry_request_uid), actor.user.id)
   const styleId = Number(body.style_id ?? body.styleId)
   const sourceAssetUid = stringValue(body.source_asset_uid ?? body.sourceAssetUid)
   const referenceAssetUids = uniqueStrings(stringArray(body.reference_asset_uids ?? body.referenceAssetUids))
@@ -631,6 +669,7 @@ export async function createDirectGeneration(request: Request, env: Env): Promis
   const requestUid = clientRequestId
     ? `gen_${await sha256Hex(toJson([actor.user.id, batchUid, clientRequestId]))}`
     : randomToken('gen')
+  const useSlots = /^(woka|semir)\/gemini-/.test(model)
   const requestMeta = { mode: 'direct_cloud', model, size, quality, output_format: outputFormat, count }
   const requestHash = await sha256Hex(toJson([styleId, sourceAssetUid, referenceAssetUids, promptTemplateVersionId, promptText, requestMeta]))
   const readExistingRequest = async (row?: GenerationRequestRow) => {
@@ -662,6 +701,7 @@ export async function createDirectGeneration(request: Request, env: Env): Promis
   }
 
   const now = nowIso()
+  const slotWorkerToken = useSlots ? randomToken('worker') : null
   const inserted = await insertDirectGenerationRequest(env, {
     requestUid,
     batchUid,
@@ -671,9 +711,14 @@ export async function createDirectGeneration(request: Request, env: Env): Promis
     promptTemplateVersionId,
     promptText,
     status: 'running',
-    requestMeta: { ...requestMeta, request_hash: requestHash },
+    requestMeta: { ...requestMeta, request_hash: requestHash, ...(useSlots ? {
+      slot_count: count,
+      input_keys: generationAssetUids.map(uid => assets.find(asset => asset.asset_uid === uid)?.object_key),
+    } : {}) },
     actorUserId: actor.user.id,
     now,
+    slotCount: useSlots ? count : 0,
+    slotWorkerToken,
   })
   if (!inserted) return readExistingRequest()
 
@@ -686,6 +731,10 @@ export async function createDirectGeneration(request: Request, env: Env): Promis
   try {
     const generationAssets = generationAssetUids.map((assetUid) => assets.find((asset) => asset.asset_uid === assetUid)).filter((asset): asset is AssetRow => Boolean(asset))
     const imageDataUrls = await assetsToDataUrls(env, generationAssets)
+    if (slotWorkerToken) {
+      return runDirectGenerationSlots(env, details, slotWorkerToken, buildDirectGenerationPrompt(promptText, generationAssets, size, quality), imageDataUrls)
+        .catch(error => json({ error: directGenerationErrorMessage(error), request_uid: requestUid }, { status: directGenerationErrorStatus(error) }))
+    }
     startedSubmission = true
     result = await createAndPollOneXmImageTask(env, {
       model,
@@ -732,7 +781,7 @@ export async function pollDirectGeneration(request: Request, env: Env): Promise<
   const generationRequest = await loadDirectGenerationRequest(env, requestUid)
   if (!generationRequest || generationRequest.batch_uid !== batchUid) return json({ error: 'Not found' }, { status: 404 })
   if (generationRequest.dispatch_job_uid) return json({ error: 'generation request is not a direct cloud generation request' }, { status: 409 })
-  if (!['queued', 'running', 'finalizing'].includes(generationRequest.status)) {
+  if (!['queued', 'running', 'finalizing', 'partial', 'unknown'].includes(generationRequest.status)) {
     return directGenerationResponse(env, requestUid, generationRequest)
   }
   const submittedGuard = submittedBatchGuard(batch)
@@ -763,6 +812,10 @@ export async function pollDirectGeneration(request: Request, env: Env): Promise<
   }
   const audit = directGenerationAudit(env, request, actor.user.id, details, true)
   const upstreamTask = fromJsonObject(generationRequest.upstream_task_json)
+  if (requestMeta.slot_count) {
+    await recoverDirectGenerationSlots(env, details)
+    return directGenerationResponse(env, requestUid)
+  }
 
   try {
     if (isFinalizing) {
@@ -773,6 +826,8 @@ export async function pollDirectGeneration(request: Request, env: Env): Promise<
     }
     const receipt = oneXmTaskReceipt(upstreamTask)
     if (!receipt.id && !receipt.poll_url && !isFinalizing) {
+      // Compatible gateways return image bytes on the original request without a polling receipt.
+      if (/^(woka|semir)\//.test(details.model)) return directGenerationResponse(env, requestUid, generationRequest)
       if (generationRequest.updated_at <= leaseCutoff) {
         await saveDirectGenerationError(env, requestUid, '生成提交回执未知，请核对上游任务后再发起新的生成。', audit, true, generationRequest)
         return directGenerationResponse(env, requestUid)
@@ -866,7 +921,7 @@ export async function getSubmitPlan(request: Request, env: Env): Promise<Respons
   if (!batchUid) return badRequest('batch_uid is required')
   const batch = await loadBatch(env, batchUid)
   if (!batch) return json({ error: 'Not found' }, { status: 404 })
-  return json({ submit_plan: await buildSubmitPlan(env, batchUid) })
+  return json({ submit_plan: await buildSubmitPlan(env, batchUid, batch.review_revision ?? 0) })
 }
 
 export async function createSubmitJob(request: Request, env: Env): Promise<Response> {
@@ -886,35 +941,46 @@ export async function createSubmitJob(request: Request, env: Env): Promise<Respo
   if (!existing && await hasActiveSubmitJob(env, batchUid)) {
     return json({ error: 'batch already has an active submit job', code: 'batch_submit_active' }, { status: 409 })
   }
-  const reviewState = await recomputeReviewState(env, batchUid)
-  if (!reviewState.ready) {
-    return json({ error: 'every non-skipped style must have at least one approved AI asset before submit' }, { status: 409 })
+  if (existing && activeDispatchStatuses.has(existing.status)) {
+    return json({ job: existing, submit_plan: fromJsonObject(existing.payload_json).submit_plan }, { status: 200 })
   }
+  const revision = batch.review_revision ?? 0
+  if (body.review_revision !== undefined && Number(body.review_revision) !== revision) return reviewVersionConflict()
+  await recomputeReviewState(env, batchUid)
   const machine = await env.DB.prepare('SELECT * FROM task_machines WHERE machine_id = ? LIMIT 1').bind(machineId).first<MachineRow>()
   if (!machine || machine.auth_status !== 'active') return badRequest('selected machine must be active')
   if (!isFreshOnlineSubmitMachine(machine)) return json({ error: 'selected machine must be online and recently seen before submit' }, { status: 409 })
   if (!parseArray(machine.capabilities_json).includes('submit_tmall_material_test')) return badRequest('selected machine lacks submit_tmall_material_test capability')
-  const submitPlan = await buildSubmitPlan(env, batchUid)
-  if (submitPlan.assets.length === 0) return json({ error: 'submit plan requires at least one approved AI asset' }, { status: 409 })
-  const jobSpec = {
-    batchUid,
-    jobType: 'submit_tmall_material_test',
-    requestedBy: actor.user.id,
-    assignedMachineId: machineId,
-    requiredCapabilities: ['submit_tmall_material_test'],
-    priority: 40,
-    maxAttempts: 1,
-    idempotencyKey,
-    payload: { submit_plan: submitPlan },
+  const submitPlan = await buildSubmitPlan(env, batchUid, revision)
+  if (!submitPlan.ready) return json({ error: 'every non-skipped style must have at least one approved AI asset before submit' }, { status: 409 })
+  const now = nowIso()
+  const jobUid = randomToken('job')
+  const queued = await env.DB.prepare(
+    `INSERT INTO dispatch_jobs
+       (job_uid, batch_uid, job_type, status, requested_by, assigned_machine_id, required_capabilities_json,
+        priority, max_attempts, idempotency_key, payload_json, created_at, updated_at)
+     SELECT ?, ?, 'submit_tmall_material_test', 'queued', ?, ?, ?, 40, 1, ?, ?, ?, ?
+     WHERE EXISTS (SELECT 1 FROM ai_image_batches WHERE batch_uid = ? AND review_revision = ? AND status != 'submitted')
+       AND NOT EXISTS (SELECT 1 FROM dispatch_jobs WHERE batch_uid = ? AND job_type = 'submit_tmall_material_test'
+                       AND status IN ('queued','leased','running','uploading_results','cancel_requested','succeeded'))
+     ON CONFLICT(job_type, idempotency_key) DO UPDATE SET
+       status = 'queued', requested_by = excluded.requested_by, assigned_machine_id = excluded.assigned_machine_id,
+       required_capabilities_json = excluded.required_capabilities_json, priority = excluded.priority,
+       attempt_count = 0, max_attempts = excluded.max_attempts, cancel_requested = 0,
+       lease_id = NULL, lease_expires_at = NULL, payload_json = excluded.payload_json, result_json = '{}',
+       updated_at = excluded.updated_at
+     WHERE dispatch_jobs.status IN ('cancelled','retryable_failed','terminal_failed','lease_expired','blocked_needs_login','blocked_config_missing')`,
+  ).bind(jobUid, batchUid, actor.user.id, machineId, toJson(['submit_tmall_material_test']), idempotencyKey,
+    toJson({ submit_plan: submitPlan }), now, now, batchUid, revision, batchUid).run()
+  const job = await findDispatchJob(env, 'submit_tmall_material_test', idempotencyKey)
+  if (!Number(queued.meta.changes ?? 0)) {
+    if (job && activeDispatchStatuses.has(job.status)) {
+      return json({ job, submit_plan: fromJsonObject(job.payload_json).submit_plan }, { status: 200 })
+    }
+    return reviewVersionConflict()
   }
-  const reusedActiveJob = Boolean(existing && activeDispatchStatuses.has(existing.status))
-  const job = existing
-    ? reusedActiveJob
-      ? existing
-      : await requeueDispatchJob(env, existing, jobSpec)
-    : await insertDispatchJob(env, jobSpec)
   await recordAudit(env, { userId: actor.user.id }, 'jobs.submit_tmall_material_test.create', 'ai_image_batch', batchUid, { machine_id: machineId }, request)
-  return json({ job, submit_plan: submitPlan }, { status: reusedActiveJob ? 200 : 201 })
+  return json({ job, submit_plan: submitPlan }, { status: 201 })
 }
 
 export async function getSubmitResult(request: Request, env: Env): Promise<Response> {
@@ -937,14 +1003,17 @@ async function syncActor(request: Request, env: Env, body: Record<string, unknow
   return { user: actor, sourceMachineId: stringValue(body.source_machine_id) || null, createdBy: actor.user.id }
 }
 
-async function upsertStyle(env: Env, batchUid: string, style: Record<string, unknown>, now: string): Promise<number> {
+async function upsertStyle(env: Env, batchUid: string, style: Record<string, unknown>): Promise<number> {
   const styleCode = stringValue(style.style_code)
   if (!styleCode) throw new Error('style_code is required')
   const itemId = stringValue(style.item_id)
-  await env.DB.prepare(
+  const changed = await env.DB.prepare(
     `INSERT INTO ai_image_styles
        (batch_uid, style_code, item_id, skc_code, category, gender, status, missing_prompt_reason, source_summary_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+     WHERE NOT EXISTS (SELECT 1 FROM ai_image_batches WHERE batch_uid = ? AND status = 'submitted')
+       AND NOT EXISTS (SELECT 1 FROM dispatch_jobs WHERE batch_uid = ? AND job_type = 'submit_tmall_material_test'
+                       AND status IN ('queued','leased','running','uploading_results','cancel_requested'))
      ON CONFLICT(batch_uid, style_code, item_id) DO UPDATE SET
        skc_code = excluded.skc_code,
        category = excluded.category,
@@ -962,8 +1031,11 @@ async function upsertStyle(env: Env, batchUid: string, style: Record<string, unk
       stringValue(style.status) || 'pending_review',
       stringValue(style.missing_prompt_reason),
       toJson(style.source_summary ?? {}),
+      batchUid,
+      batchUid,
     )
     .run()
+  if (!Number(changed.meta.changes ?? 0)) throw new BatchSyncConflict('submission became active; retry batch sync')
   const row = await env.DB.prepare('SELECT * FROM ai_image_styles WHERE batch_uid = ? AND style_code = ? AND item_id = ? LIMIT 1')
     .bind(batchUid, styleCode, itemId)
     .first<StyleRow>()
@@ -989,7 +1061,9 @@ function safeResponseString(value: unknown): string {
   return text
 }
 
-async function upsertSyncedAsset(env: Env, batchUid: string, styleId: number, asset: Record<string, unknown>, now: string): Promise<void> {
+class BatchSyncConflict extends Error {}
+
+async function upsertSyncedAsset(env: Env, batchUid: string, styleId: number, asset: Record<string, unknown>, now: string): Promise<AssetRow> {
   const assetUid = stringValue(asset.asset_uid)
   const kind = stringValue(asset.kind)
   const filename = stringValue(asset.filename)
@@ -997,24 +1071,49 @@ async function upsertSyncedAsset(env: Env, batchUid: string, styleId: number, as
   if (!isSafeIdentifier(assetUid)) throw new Error('asset_uid must be a safe identifier')
   if (!ALLOWED_KINDS.has(kind)) throw new Error(`invalid asset kind: ${kind}`)
   const safeAssetFilename = safeFilename(filename)
-  const objectKey = batchObjectKey(batchUid, kind, `${assetUid}-${safeAssetFilename}`)
+  const contentHash = stringValue(asset.content_hash)
+  const existing = await env.DB.prepare('SELECT * FROM ai_image_assets WHERE asset_uid = ? LIMIT 1').bind(assetUid).first<AssetRow>()
+  if (existing && (existing.batch_uid !== batchUid || existing.style_id !== styleId || existing.kind !== kind)) {
+    throw new BatchSyncConflict('asset_uid already belongs to a different asset scope')
+  }
+  if (existing && (!contentHash || contentHash === existing.content_hash)) return existing
+  // Initial registration keeps the legacy key. Every changed version has a new immutable key.
+  const version = (existing?.content_version ?? 1) + 1
+  if (existing) {
+    const objectKey = await syncedVersionObjectKey(batchUid, assetUid, version, safeAssetFilename)
+    const change = env.DB.prepare(
+      `UPDATE ai_image_assets SET status = 'planned', object_key = ?, filename = ?, content_hash = ?,
+         content_version = ?, uploaded_etag = '', updated_at = ?, prompt_text = ?, prompt_template_version_id = ?, meta_json = ?
+       WHERE asset_uid = ? AND object_key = ? AND status != 'submitted'
+         AND NOT EXISTS (SELECT 1 FROM ai_image_batches WHERE batch_uid = ? AND status = 'submitted')
+         AND NOT EXISTS (SELECT 1 FROM dispatch_jobs WHERE batch_uid = ? AND job_type = 'submit_tmall_material_test'
+                         AND status IN ('queued','leased','running','uploading_results','cancel_requested'))`,
+    ).bind(objectKey, safeAssetFilename, contentHash, version, now, stringValue(asset.prompt_text),
+      numberOrNull(asset.prompt_template_version_id), toJson(sanitizedMeta(asset)), assetUid, existing.object_key, batchUid, batchUid)
+    const [updated] = await env.DB.batch([
+      change,
+      env.DB.prepare('DELETE FROM image_resources WHERE changes() = 1 AND asset_uid = ? AND object_key = ?').bind(assetUid, existing.object_key),
+    ])
+    if (!Number(updated.meta.changes ?? 0)) throw new BatchSyncConflict('asset changed or submission became active; retry batch sync')
+    return { ...existing, status: 'planned', object_key: objectKey, filename: safeAssetFilename, content_hash: contentHash, content_version: version, uploaded_etag: '' }
+  }
   await upsertAsset(env, {
-    assetUid,
-    batchUid,
-    styleId,
-    kind,
-    status: 'planned',
-    objectKey,
-    filename: safeAssetFilename,
-    contentHash: stringValue(asset.content_hash),
+    assetUid, batchUid, styleId, kind, status: 'planned',
+    objectKey: batchObjectKey(batchUid, kind, `${assetUid}-${safeAssetFilename}`),
+    filename: safeAssetFilename, contentHash,
     promptTemplateVersionId: numberOrNull(asset.prompt_template_version_id),
     promptText: stringValue(asset.prompt_text),
     parentAssetUid: nullableString(asset.parent_asset_uid),
     generationJobId: nullableString(asset.generation_job_id),
     meta: sanitizedMeta(asset),
-    statusPolicy: 'preserve-reviewed',
+    statusPolicy: 'sync-insert',
     now,
   })
+  const current = await env.DB.prepare('SELECT * FROM ai_image_assets WHERE asset_uid = ? LIMIT 1').bind(assetUid).first<AssetRow>()
+  if (!current || current.batch_uid !== batchUid || current.style_id !== styleId || current.kind !== kind || current.content_hash !== contentHash) {
+    throw new BatchSyncConflict('asset changed during batch sync; retry batch sync')
+  }
+  return current
 }
 
 async function deleteStalePlannedSyncedAssets(env: Env, batchUid: string, incomingAssetUids: Set<string>): Promise<void> {
@@ -1247,16 +1346,18 @@ async function recomputeReviewState(env: Env, batchUid: string): Promise<{ ready
   let ready = true
   let allSubmitted = true
   let hasReviewableStyle = false
+  const storedApprovals = await readyBatchAssetUids(env, batchUid, assets.filter(asset => asset.kind === 'ai' && asset.status === 'approved'))
   for (const style of styles) {
     if (style.status === 'skipped') continue
     hasReviewableStyle = true
     const styleAiAssets = assets.filter((asset) => asset.style_id === style.id && asset.kind === 'ai')
-    const approved = styleAiAssets.filter((asset) => asset.status === 'approved').length
+    const decidedApprovals = styleAiAssets.filter((asset) => asset.status === 'approved')
+    const approved = decidedApprovals.filter(asset => storedApprovals.has(asset.asset_uid)).length
     const submitted = styleAiAssets.filter((asset) => asset.status === 'submitted').length
     const rejected = styleAiAssets.filter((asset) => asset.status === 'rejected').length
-    const pending = styleAiAssets.filter((asset) => !['approved', 'rejected', 'submitted'].includes(asset.status)).length
+    const pending = styleAiAssets.length - approved - submitted - rejected
     const status = submitted > 0 ? 'submitted' : approved > 0 ? 'approved' : rejected > 0 && pending === 0 ? 'rejected' : 'pending_review'
-    if (approved + submitted === 0) ready = false
+    if (approved + submitted === 0 || approved < decidedApprovals.length) ready = false
     if (submitted === 0) allSubmitted = false
     await env.DB.prepare(
       `UPDATE ai_image_styles SET status = ?, review_summary_json = ? WHERE id = ? AND batch_uid = ?
@@ -1272,15 +1373,25 @@ async function recomputeReviewState(env: Env, batchUid: string): Promise<{ ready
   return { ready: batchStatus === 'ready_to_submit' || batchStatus === 'submitted', batchStatus }
 }
 
-async function buildSubmitPlan(env: Env, batchUid: string): Promise<{ batch_uid: string; styles: StyleRow[]; assets: Array<AssetRow & { meta: unknown }> }> {
+function reviewVersionConflict(): Response {
+  return json({ error: 'review or submission changed; refresh the batch before submitting', code: 'batch_review_changed' }, { status: 409 })
+}
+
+async function buildSubmitPlan(env: Env, batchUid: string, revision: number) {
   const { results: styles } = await env.DB.prepare('SELECT * FROM ai_image_styles WHERE batch_uid = ? ORDER BY id ASC').bind(batchUid).all<StyleRow>()
   const { results: assets } = await env.DB.prepare('SELECT * FROM ai_image_assets WHERE batch_uid = ? ORDER BY id ASC').bind(batchUid).all<AssetRow>()
-  const approvedAiAssets = assets.filter((asset) => asset.kind === 'ai' && asset.status === 'approved')
+  const reviewableStyles = styles.filter((style) => style.status !== 'skipped')
+  const candidates = assets.filter((asset) => asset.kind === 'ai' && asset.status === 'approved'
+    && reviewableStyles.some((style) => style.id === asset.style_id))
+  const ready = await readyBatchAssetUids(env, batchUid, candidates)
+  const approvedAiAssets = candidates.filter(asset => ready.has(asset.asset_uid))
   const styleIds = new Set(approvedAiAssets.map((asset) => asset.style_id))
   const sourceAssets = assets.filter((asset) => styleIds.has(asset.style_id) && ['source', 'reference'].includes(asset.kind) && asset.status === 'uploaded')
   return {
     batch_uid: batchUid,
-    styles: styles.filter((style) => styleIds.has(style.id)),
+    review_revision: revision,
+    ready: candidates.length === approvedAiAssets.length && reviewableStyles.length > 0 && reviewableStyles.every((style) => styleIds.has(style.id)),
+    styles: reviewableStyles.filter((style) => styleIds.has(style.id)),
     assets: [...sourceAssets, ...approvedAiAssets].map((asset) => ({ ...asset, meta: fromJsonObject(asset.meta_json) })),
   }
 }
@@ -1332,12 +1443,13 @@ async function requeueDispatchJob(env: Env, existing: DispatchJobRow, job: {
          priority = ?,
          attempt_count = ?,
          max_attempts = ?,
+         cancel_requested = 0,
          lease_id = NULL,
          lease_expires_at = NULL,
          payload_json = ?,
          result_json = ?,
          updated_at = ?
-     WHERE job_uid = ?`,
+     WHERE job_uid = ? AND status IN ('cancelled','retryable_failed','terminal_failed','lease_expired','blocked_needs_login','blocked_config_missing','created')`,
   )
     .bind('queued', job.assignedMachineId, toJson(job.requiredCapabilities), job.priority, 0, job.maxAttempts, toJson(job.payload), toJson({}), now, existing.job_uid)
     .run()
@@ -1368,12 +1480,26 @@ function safeJobResponse(job: DispatchJobRow): Record<string, unknown> {
 }
 
 function safeGenerationRequestResponse(row: GenerationRequestRow): Record<string, unknown> {
+  const meta = fromJsonObject(row.request_meta_json)
   return {
-    ...row,
+    request_uid: row.request_uid,
+    batch_uid: row.batch_uid,
+    style_id: row.style_id,
+    source_asset_uid: row.source_asset_uid,
+    prompt_template_version_id: row.prompt_template_version_id,
+    prompt_text: row.prompt_text,
+    status: row.status,
+    dispatch_job_uid: row.dispatch_job_uid,
     reference_asset_uids: parseArray(row.reference_asset_uids_json),
-    request_meta: redactSensitiveJson(fromJsonObject(row.request_meta_json)),
-    upstream_task: redactSensitiveJson(fromJsonObject(row.upstream_task_json)),
+    request_meta: Object.fromEntries(['mode', 'model', 'size', 'quality', 'output_format', 'count']
+      .filter(key => typeof meta[key] === 'string' || typeof meta[key] === 'number')
+      .map(key => [key, meta[key]])),
     result_asset_uids: parseArray(row.result_asset_uids_json || '[]'),
+    error_message: publicGenerationError(row.error_message),
+    retryable_count: row.retryable_count ?? 0,
+    unknown_count: row.unknown_count ?? 0,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
   }
 }
 
@@ -1389,13 +1515,16 @@ async function insertDirectGenerationRequest(env: Env, request: {
   requestMeta: Record<string, unknown>
   actorUserId: number
   now: string
+  slotCount?: number
+  slotWorkerToken: string | null
 }): Promise<boolean> {
-  const result = await env.DB.prepare(
+  const insert = env.DB.prepare(
     `INSERT INTO ai_generation_requests
        (request_uid, batch_uid, style_id, source_asset_uid, reference_asset_uids_json,
         prompt_template_version_id, prompt_text, status, dispatch_job_uid, request_meta_json,
-        upstream_task_json, result_asset_uids_json, error_message, created_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        upstream_task_json, result_asset_uids_json, error_message, created_by, created_at, updated_at,
+        slot_worker_token, slot_worker_expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(request_uid) DO NOTHING`,
   )
     .bind(
@@ -1415,8 +1544,17 @@ async function insertDirectGenerationRequest(env: Env, request: {
       request.actorUserId,
       request.now,
       request.now,
+      request.slotWorkerToken,
+      request.slotWorkerToken ? slotWorkerExpiry() : null,
     )
-    .run()
+  const result = request.slotCount
+    ? (await env.DB.batch([
+      insert,
+      env.DB.prepare(`INSERT OR IGNORE INTO ai_generation_slots (request_uid, slot_no, status)
+        SELECT ?, value, 'queued' FROM json_each(?) WHERE changes() = 1`).bind(request.requestUid,
+        toJson(Array.from({ length: request.slotCount }, (_, index) => index + 1))),
+    ]))[0]
+    : await insert.run()
   return Number(result.meta.changes ?? 0) === 1
 }
 
@@ -1443,7 +1581,7 @@ async function updateRunningDirectGeneration(env: Env, requestUid: string, upstr
   const update = env.DB.prepare(
     `UPDATE ai_generation_requests SET status = 'running', upstream_task_json = ?, error_message = ?, updated_at = ?
      WHERE ${where}`,
-  ).bind(taskJson, errorMessage, nowIso(), ...bindings)
+  ).bind(taskJson, publicGenerationError(errorMessage), nowIso(), ...bindings)
   const result = audit ? (await env.DB.batch([audit('pending', {}, where, bindings), update]))[1] : await update.run()
   return Number(result.meta.changes ?? 0) === 1
 }
@@ -1495,8 +1633,12 @@ async function saveDirectGenerationError(env: Env, requestUid: string, message: 
   return Number(result.meta.changes ?? 0) === 1
 }
 
+function publicGenerationError(message?: string): string {
+  return redactSensitiveText(message || '').replace(/https?:\/\/[^\s<>"']+/gi, '[upstream URL]')
+}
+
 function directGenerationErrorMessage(error: unknown): string {
-  return redactSensitiveText(error instanceof Error ? error.message : 'Cloud generation failed')
+  return publicGenerationError(error instanceof Error ? error.message : 'Cloud generation failed')
 }
 
 function directGenerationErrorStatus(error: unknown): number {
@@ -1507,13 +1649,25 @@ function directGenerationErrorStatus(error: unknown): number {
 async function directGenerationResponse(env: Env, requestUid: string, snapshot?: GenerationRequestRow): Promise<Response> {
   const current = snapshot ?? await loadDirectGenerationRequest(env, requestUid)
   if (!current) return json({ error: 'Not found' }, { status: 404 })
+  if (fromJsonObject(current.request_meta_json).slot_count) {
+    const slots = await loadDirectGenerationSlots(env, requestUid)
+    return json({
+      status: current.status,
+      request_uid: requestUid,
+      assets: await directGenerationResultAssets(env, current),
+      retryable_count: slots.filter(slot => slot.status === 'failed' || slot.status === 'queued').length,
+      unknown_count: slots.filter(slot => slot.status === 'unknown').length,
+      error_message: publicGenerationError(current.error_message),
+      ...(current.status === 'running' ? { next_poll_after_ms: 3000 } : {}),
+    }, { status: current.status === 'running' ? 202 : 200 })
+  }
   if (current.status === 'completed') {
     return json({ status: 'completed', request_uid: requestUid, assets: await directGenerationResultAssets(env, current) })
   }
   if (['queued', 'running', 'finalizing'].includes(current.status)) {
     return json({ status: current.status, request_uid: requestUid, next_poll_after_ms: 3000 }, { status: 202 })
   }
-  return json({ error: current.error_message || `generation request is ${current.status}`, request_uid: requestUid }, { status: 409 })
+  return json({ error: publicGenerationError(current.error_message) || `generation request is ${current.status}`, request_uid: requestUid }, { status: 409 })
 }
 
 async function directGenerationResultAssets(env: Env, generationRequest: GenerationRequestRow): Promise<Array<{ asset_uid: string; object_key: string; filename: string; status: string }>> {
@@ -1553,7 +1707,214 @@ interface StagedDirectAsset {
   objectKey: string
   filename: string
   contentHash: string
+  uploadedEtag?: string
 }
+
+interface DirectGenerationSlot {
+  slot_no: number
+  status: 'queued' | 'running' | 'stored' | 'failed' | 'unknown'
+  asset_uid: string | null
+  error_message: string
+  lease_expires_at: string | null
+}
+
+async function loadDirectGenerationSlots(env: Env, requestUid: string): Promise<DirectGenerationSlot[]> {
+  const { results } = await env.DB.prepare('SELECT * FROM ai_generation_slots WHERE request_uid = ? ORDER BY slot_no')
+    .bind(requestUid).all<DirectGenerationSlot>()
+  return results
+}
+
+function generationSlotObjectKey(details: DirectGenerationDetails, slotNo: number): string {
+  return batchObjectKey(details.batchUid, 'ai', `cloud-gen-${details.requestUid}-${slotNo}.asset`)
+}
+
+function slotWorkerExpiry(): string {
+  return new Date(Date.now() + SLOT_WORKER_LEASE_MS).toISOString()
+}
+
+function renewSlotWorker(env: Env, requestUid: string, workerToken: string): D1PreparedStatement {
+  return env.DB.prepare(`UPDATE ai_generation_requests SET slot_worker_expires_at = ?, updated_at = ?
+    WHERE request_uid = ? AND status = 'running' AND slot_worker_token = ?`)
+    .bind(slotWorkerExpiry(), nowIso(), requestUid, workerToken)
+}
+
+async function storeDirectGenerationSlot(env: Env, details: DirectGenerationDetails, slotNo: number, object: R2Object, workerToken?: string): Promise<void> {
+  const assetUid = `cloud-gen-${details.requestUid}-${slotNo}`
+  const filename = `${assetUid}.${extensionForMime(object.httpMetadata?.contentType || '', details.outputFormat)}`
+  await storeDirectGenerationAssets(env, details, [{ assetUid, objectKey: object.key, filename,
+    contentHash: object.customMetadata?.contentHash || '', uploadedEtag: object.etag }])
+  const pendingSlot = "request_uid = ? AND slot_no = ? AND status IN ('running','unknown')"
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO approval_events (batch_uid, style_id, asset_uid, event_type, actor, payload_json, created_at)
+       SELECT ?, ?, ?, 'asset.cloud_generate', ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM ai_generation_slots WHERE ${pendingSlot})`,
+    ).bind(details.batchUid, details.style.id, assetUid, `user:${details.userId}`, toJson({ request_uid: details.requestUid, slot_no: slotNo }),
+      nowIso(), details.requestUid, slotNo),
+    env.DB.prepare(`UPDATE ai_generation_slots SET status = 'stored', asset_uid = ?, error_message = '', lease_expires_at = NULL
+      WHERE ${pendingSlot}`).bind(assetUid, details.requestUid, slotNo),
+    ...(workerToken ? [renewSlotWorker(env, details.requestUid, workerToken)] : []),
+  ])
+}
+
+async function summarizeDirectGenerationSlots(env: Env, requestUid: string, mode: 'progress' | 'finished' | 'expired', owner?: string): Promise<void> {
+  const now = nowIso()
+  const guard = owner ? 'AND slot_worker_token = ?4'
+    : mode === 'expired' ? `AND status = 'running' AND (slot_worker_expires_at <= ?3 OR (slot_worker_expires_at IS NULL AND updated_at <= ?4))
+          AND NOT EXISTS (SELECT 1 FROM ai_generation_slots WHERE request_uid = ?1 AND status = 'running' AND lease_expires_at > ?3)` : ''
+  const params = [requestUid, Number(mode !== 'progress'), now]
+  if (owner) params.push(owner)
+  else if (mode === 'expired') params.push(new Date(Date.now() - SLOT_WORKER_LEASE_MS).toISOString())
+  await env.DB.prepare(`UPDATE ai_generation_requests SET
+    status = CASE
+      WHEN EXISTS (SELECT 1 FROM ai_generation_slots WHERE request_uid = ?1 AND status = 'running') THEN 'running'
+      WHEN ?2 = 0 AND EXISTS (SELECT 1 FROM ai_generation_slots WHERE request_uid = ?1 AND status = 'queued')
+        THEN status
+      WHEN NOT EXISTS (SELECT 1 FROM ai_generation_slots WHERE request_uid = ?1 AND status != 'stored') THEN 'completed'
+      WHEN EXISTS (SELECT 1 FROM ai_generation_slots WHERE request_uid = ?1 AND status = 'stored') THEN 'partial'
+      WHEN EXISTS (SELECT 1 FROM ai_generation_slots WHERE request_uid = ?1 AND status = 'unknown') THEN 'unknown'
+      ELSE 'failed' END,
+    result_asset_uids_json = (SELECT json_group_array(asset_uid) FROM
+       (SELECT asset_uid FROM ai_generation_slots WHERE request_uid = ?1 AND status = 'stored' ORDER BY slot_no)),
+    error_message = COALESCE((SELECT error_message FROM ai_generation_slots
+       WHERE request_uid = ?1 AND error_message != '' ORDER BY slot_no LIMIT 1), ''),
+    updated_at = ?3,
+    slot_worker_token = CASE WHEN ?2 THEN NULL ELSE slot_worker_token END,
+    slot_worker_expires_at = CASE WHEN ?2 THEN NULL ELSE slot_worker_expires_at END
+    WHERE request_uid = ?1 ${guard}`).bind(...params).run()
+}
+
+async function recoverDirectGenerationSlots(env: Env, details: DirectGenerationDetails): Promise<void> {
+  const slots = await loadDirectGenerationSlots(env, details.requestUid)
+  const snapshot = await loadDirectGenerationRequest(env, details.requestUid)
+  const expired = snapshot?.status === 'running' && (snapshot.slot_worker_expires_at
+    ? snapshot.slot_worker_expires_at <= nowIso()
+    : snapshot.updated_at <= new Date(Date.now() - SLOT_WORKER_LEASE_MS).toISOString())
+  let changed = false
+  for (const slot of slots) {
+    if (!['running', 'unknown'].includes(slot.status)) continue
+    const object = await env.ASSETS.head(generationSlotObjectKey(details, slot.slot_no))
+    if (object) {
+      await storeDirectGenerationSlot(env, details, slot.slot_no, object)
+      changed = true
+    } else if (slot.status === 'running' && slot.lease_expires_at && slot.lease_expires_at < nowIso()) {
+      await env.DB.prepare(`UPDATE ai_generation_slots SET status = 'unknown', error_message = ?
+        WHERE request_uid = ? AND slot_no = ? AND status = 'running' AND lease_expires_at = ?`)
+        .bind('生成提交回执未知，请核对上游。', details.requestUid, slot.slot_no, slot.lease_expires_at).run()
+      changed = true
+    }
+  }
+  if (changed || expired) {
+    await summarizeDirectGenerationSlots(env, details.requestUid, expired ? 'expired' : 'progress')
+    await recomputeReviewState(env, details.batchUid)
+  }
+}
+
+async function runDirectGenerationSlots(env: Env, details: DirectGenerationDetails, workerToken: string, prompt: string, imageDataUrls: string[]): Promise<Response> {
+  const slots = await loadDirectGenerationSlots(env, details.requestUid)
+  for (const slot of slots) {
+    if (slot.status !== 'queued') continue
+    const claim = env.DB.prepare(`UPDATE ai_generation_slots SET status = 'running', lease_expires_at = ?, error_message = ''
+      WHERE request_uid = ? AND slot_no = ? AND status = 'queued'
+        AND EXISTS (SELECT 1 FROM ai_generation_requests WHERE request_uid = ? AND status = 'running' AND slot_worker_token = ?)`)
+      .bind(slotWorkerExpiry(), details.requestUid, slot.slot_no, details.requestUid, workerToken)
+    const [claimed] = await env.DB.batch([claim, renewSlotWorker(env, details.requestUid, workerToken)])
+    if (!Number(claimed.meta.changes ?? 0)) break
+    let dataUrl: string
+    try {
+      const result = await createAndPollOneXmImageTask(env, {
+        model: details.model, size: details.size, quality: details.quality, outputFormat: details.outputFormat,
+        prompt, imageDataUrls, count: 1,
+      })
+      if (result.status !== 'completed' || !result.dataUrls[0]) throw new Error('Model returned no image.')
+      dataUrl = result.dataUrls[0]
+    } catch (error) {
+      const retryable = [400, 401, 403, 404, 422, 429].includes(directGenerationErrorStatus(error))
+      const reason = directGenerationErrorMessage(error)
+      const failed = env.DB.prepare(`UPDATE ai_generation_slots SET status = ?, error_message = ?, lease_expires_at = NULL
+        WHERE request_uid = ? AND slot_no = ? AND status IN ('running','unknown')
+          AND EXISTS (SELECT 1 FROM ai_generation_requests WHERE request_uid = ? AND slot_worker_token = ?)`)
+        .bind(retryable ? 'failed' : 'unknown', retryable ? reason : `生成提交回执未知，请核对上游。 ${reason}`,
+          details.requestUid, slot.slot_no, details.requestUid, workerToken)
+      await env.DB.batch([failed, renewSlotWorker(env, details.requestUid, workerToken)])
+      if (!retryable) break
+      continue
+    }
+    const object = await savePaidGenerationObject(env, details, slot.slot_no, dataUrl)
+    await storeDirectGenerationSlot(env, details, slot.slot_no, object, workerToken)
+    await summarizeDirectGenerationSlots(env, details.requestUid, 'progress')
+  }
+  await summarizeDirectGenerationSlots(env, details.requestUid, 'finished', workerToken)
+  await recomputeReviewState(env, details.batchUid)
+  return directGenerationResponse(env, details.requestUid)
+}
+
+async function savePaidGenerationObject(env: Env, details: DirectGenerationDetails, slotNo: number, dataUrl: string): Promise<R2Object> {
+  const key = generationSlotObjectKey(details, slotNo)
+  const bytes = dataUrlToBytes(dataUrl)
+  const options = {
+    onlyIf: { etagDoesNotMatch: '*' },
+    httpMetadata: { contentType: mimeFromDataUrl(dataUrl) },
+    customMetadata: { contentHash: await sha256Hex(dataUrl) },
+  }
+  // The immutable download object doubles as the checkpoint if the D1 write is interrupted.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const object = await env.ASSETS.put(key, bytes, options) ?? await env.ASSETS.head(key)
+      if (object) return object
+    } catch (error) {
+      const object = await env.ASSETS.head(key).catch(() => null)
+      if (object) return object
+      if (attempt === 2) throw error
+    }
+  }
+  throw new Error('Generation checkpoint could not be saved')
+}
+
+async function retryDirectGenerationSlots(env: Env, batchUid: string, requestUid: string, userId: number): Promise<Response> {
+  const row = await loadDirectGenerationRequest(env, requestUid)
+  if (!row || row.batch_uid !== batchUid || row.created_by !== userId) return json({ error: 'Not found' }, { status: 404 })
+  const meta = fromJsonObject(row.request_meta_json)
+  if (!meta.slot_count) return badRequest('generation request does not support slot retry')
+  const batch = await loadBatch(env, batchUid)
+  if (!batch || batch.status === 'submitted') return json({ error: 'batch is already submitted' }, { status: 409 })
+  if (!['partial', 'failed', 'unknown'].includes(row.status)) return directGenerationResponse(env, requestUid, row)
+  const style = await env.DB.prepare('SELECT * FROM ai_image_styles WHERE id = ? AND batch_uid = ? LIMIT 1')
+    .bind(row.style_id, batchUid).first<StyleRow>()
+  if (!style) return badRequest('generation request style was not found')
+  const { results: assets } = await env.DB.prepare('SELECT * FROM ai_image_assets WHERE batch_uid = ? ORDER BY id ASC').bind(batchUid).all<AssetRow>()
+  const uids = uniqueStrings([row.source_asset_uid, ...stringArray(parseArray(row.reference_asset_uids_json))])
+  const keys = stringArray(meta.input_keys)
+  const inputs = uids.map((uid, index) => assets.find(asset => asset.asset_uid === uid && asset.object_key === keys[index] && asset.status === 'uploaded'))
+  if (!inputs.every((asset): asset is AssetRow => Boolean(asset))) return json({ error: 'generation inputs changed; original image versions are required' }, { status: 409 })
+  const details: DirectGenerationDetails = {
+    requestUid, batchUid, style, userId, sourceAssetUid: row.source_asset_uid, promptTemplateVersionId: row.prompt_template_version_id,
+    promptText: row.prompt_text, model: stringValue(meta.model), size: stringValue(meta.size), quality: stringValue(meta.quality), outputFormat: stringValue(meta.output_format),
+  }
+  await recoverDirectGenerationSlots(env, details)
+  const retrySnapshot = await loadDirectGenerationRequest(env, requestUid)
+  if (!retrySnapshot) return json({ error: 'Not found' }, { status: 404 })
+  if (!(await loadDirectGenerationSlots(env, requestUid)).some(slot => slot.status === 'failed' || slot.status === 'queued')) {
+    return directGenerationResponse(env, requestUid)
+  }
+  const imageDataUrls = await assetsToDataUrls(env, inputs)
+  const workerToken = randomToken('worker')
+  const [claimed] = await env.DB.batch([
+    env.DB.prepare(`UPDATE ai_generation_requests SET status = 'running', updated_at = ?, slot_worker_token = ?, slot_worker_expires_at = ?
+      WHERE request_uid = ? AND status IN ('partial','failed','unknown') AND updated_at = ?`)
+      .bind(nowIso(), workerToken, slotWorkerExpiry(), requestUid, retrySnapshot.updated_at),
+    env.DB.prepare(`UPDATE ai_generation_slots SET status = 'queued', error_message = ''
+      WHERE changes() = 1 AND request_uid = ? AND status = 'failed'`).bind(requestUid),
+  ])
+  if (!Number(claimed.meta.changes ?? 0)) return directGenerationResponse(env, requestUid)
+  try {
+    return await runDirectGenerationSlots(env, details, workerToken, buildDirectGenerationPrompt(details.promptText, inputs, details.size, details.quality), imageDataUrls)
+  } catch (error) {
+    const message = directGenerationErrorMessage(error)
+    return json({ error: message, request_uid: requestUid }, { status: directGenerationErrorStatus(error) })
+  }
+}
+
 
 function directGenerationCheckpointKey(details: DirectGenerationDetails): string {
   return batchObjectKey(details.batchUid, 'generation-checkpoints', `${details.requestUid}.json`)
@@ -1621,8 +1982,8 @@ async function stageDirectGenerationAssets(
     const filename = `${assetUid}.${extensionForMime(mime, details.outputFormat)}`
     const objectKey = batchObjectKey(details.batchUid, 'ai', filename)
     const bytes = dataUrlToBytes(dataUrl)
-    await env.ASSETS.put(objectKey, bytes, { httpMetadata: { contentType: mime } })
-    assets.push({ assetUid, filename, objectKey, contentHash: await sha256Hex(dataUrl) })
+    const object = await env.ASSETS.put(objectKey, bytes, { httpMetadata: { contentType: mime } })
+    assets.push({ assetUid, filename, objectKey, contentHash: await sha256Hex(dataUrl), uploadedEtag: object?.etag })
   }
   await env.ASSETS.put(checkpointKey, toJson(assets), { httpMetadata: { contentType: 'application/json' } })
   return assets
@@ -1653,6 +2014,9 @@ async function assetToDataUrl(env: Env, asset: AssetRow): Promise<{ dataUrl: str
   if (buffer.byteLength > MAX_DIRECT_GENERATION_INPUT_BYTES) {
     throw directGenerationInputError(`source/reference image is too large: ${asset.asset_uid}`)
   }
+  if (!await verifyAssetObject(env, asset, object, buffer)) {
+    throw directGenerationInputError(`source/reference image is waiting for its registered version: ${asset.asset_uid}`)
+  }
   return {
     dataUrl: arrayBufferToDataUrl(buffer, object.httpMetadata?.contentType || mimeFromFilename(asset.filename)),
     byteLength: buffer.byteLength,
@@ -1661,7 +2025,7 @@ async function assetToDataUrl(env: Env, asset: AssetRow): Promise<{ dataUrl: str
 
 async function storeDirectGenerationAssets(env: Env, details: DirectGenerationDetails, assets: StagedDirectAsset[]): Promise<void> {
   const now = nowIso()
-  for (const { assetUid, filename, objectKey, contentHash } of assets) {
+  for (const { assetUid, filename, objectKey, contentHash, uploadedEtag } of assets) {
     await upsertAsset(env, {
       assetUid,
       batchUid: details.batchUid,
@@ -1672,6 +2036,7 @@ async function storeDirectGenerationAssets(env: Env, details: DirectGenerationDe
       objectKey,
       filename,
       contentHash,
+      uploadedEtag,
       promptTemplateVersionId: details.promptTemplateVersionId,
       promptText: details.promptText,
       parentAssetUid: details.sourceAssetUid,

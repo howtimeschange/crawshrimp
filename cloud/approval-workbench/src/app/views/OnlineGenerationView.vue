@@ -26,12 +26,15 @@ interface GenerationRequest {
   request_meta?: Record<string, unknown>
   result_asset_uids?: string[]
   error_message?: string
+  retryable_count?: number
+  unknown_count?: number
 }
 interface DirectGenerationResponse {
   status: string
   request_uid: string
   assets?: Array<{ asset_uid: string }>
   next_poll_after_ms?: number
+  error_message?: string
 }
 interface BatchDetail { batch_uid: string; title: string; status: string; styles: StyleRow[]; generation_requests?: GenerationRequest[] }
 interface PromptLibrary { id: number; name: string; status: string }
@@ -276,6 +279,8 @@ function statusLabel(status: string): string {
   if (status === 'uploading_results') return '上传结果'
   if (status === 'succeeded') return '已完成'
   if (status === 'completed') return '已完成'
+  if (status === 'partial') return '部分完成'
+  if (status === 'unknown') return '回执待核对'
   if (status === 'failed' || status === 'terminal_failed') return '失败'
   return status || '-'
 }
@@ -322,15 +327,12 @@ async function submitGeneration() {
     try { sessionStorage.setItem(storageKey, requestId) } catch { /* keep the in-memory ID */ }
 
     const result = await apiPost<DirectGenerationResponse>(path, { ...payload, client_request_id: requestId })
-    if (typeof result?.request_uid !== 'string' || !result.request_uid || !['queued', 'running', 'finalizing', 'completed'].includes(result.status)) {
+    if (typeof result?.request_uid !== 'string' || !result.request_uid || !['queued', 'running', 'finalizing', 'completed', 'partial', 'failed', 'unknown'].includes(result.status)) {
       throw new Error('生成回执未能读取，重试时会查询本次生成。')
     }
     forgetPendingSubmission(storageKey)
     if (batchUid.value !== currentBatch.batch_uid) return
-    message.value = result.status === 'completed'
-      ? `云端直接生成完成，新增 ${result.assets?.length ?? 0} 张 AI 图`
-      : '云端正在生成，完成后会自动追加到当前款式'
-    if (result.status !== 'completed') scheduleGenerationPoll(result.request_uid, result.next_poll_after_ms)
+    applyGenerationResponse(result)
     await loadBatch()
   } catch (caught) {
     const failure = caught as ApiError
@@ -383,12 +385,7 @@ async function pollGenerationRequest(requestUid: string) {
     const result = await apiPost<DirectGenerationResponse>(`/api/ai-image-batches/${encodeURIComponent(polledBatchUid)}/generation-requests/${encodeURIComponent(requestUid)}/poll`)
     if (!isMounted || polledBatchUid !== batchUid.value) return
     error.value = ''
-    if (result.status === 'completed') {
-      message.value = `云端直接生成完成，新增 ${result.assets?.length ?? 0} 张 AI 图`
-      await loadBatch()
-      return
-    }
-    scheduleGenerationPoll(requestUid, result.next_poll_after_ms)
+    applyGenerationResponse(result)
     await loadBatch()
   } catch (caught) {
     if (polledBatchUid !== batchUid.value) return
@@ -396,6 +393,38 @@ async function pollGenerationRequest(requestUid: string) {
     error.value = failure.message
     if (!failure.status || failure.status >= 500 || failure.status === 429) scheduleGenerationPoll(requestUid, 5000)
     else await loadBatch()
+  }
+}
+
+function applyGenerationResponse(result: DirectGenerationResponse) {
+  const saved = result.assets?.length ?? 0
+  if (['queued', 'running', 'finalizing'].includes(result.status)) {
+    message.value = '云端正在生成，完成后会自动追加到当前款式'
+    scheduleGenerationPoll(result.request_uid, result.next_poll_after_ms)
+  } else {
+    message.value = statusLabel(result.status) + (saved ? `，已保存 ${saved} 张 AI 图` : '')
+    error.value = result.error_message || ''
+  }
+}
+
+async function retryGeneration(item: GenerationRequest) {
+  const currentBatchUid = batch.value?.batch_uid
+  if (submitting.value || !currentBatchUid) return
+  submitting.value = true
+  error.value = ''
+  try {
+    const result = await apiPost<DirectGenerationResponse>(
+      `/api/ai-image-batches/${encodeURIComponent(currentBatchUid)}/generate-direct`,
+      { retry_request_uid: item.request_uid },
+    )
+    if (batchUid.value !== currentBatchUid) return
+    applyGenerationResponse(result)
+    await loadBatch()
+  } catch (caught) {
+    error.value = (caught as ApiError).message
+    await loadBatch()
+  } finally {
+    submitting.value = false
   }
 }
 
@@ -595,6 +624,11 @@ onUnmounted(() => {
           </div>
           <small>{{ item.request_uid }}</small>
           <p>款式 {{ item.style_id || '-' }} · {{ item.result_asset_uids?.length ? `已生成 ${item.result_asset_uids.length} 张` : item.error_message || '云端直接生成' }}</p>
+          <p v-if="item.unknown_count">有 {{ item.unknown_count }} 张回执待核对</p>
+          <button v-if="item.retryable_count && ['partial', 'failed', 'unknown'].includes(item.status)"
+            class="ghost-button" type="button" :disabled="submitting" @click="retryGeneration(item)">
+            补做 {{ item.retryable_count }} 张
+          </button>
         </article>
         <p v-if="generationRequests.length === 0" class="cloud-aiw-empty">暂无云端生成记录。</p>
       </aside>

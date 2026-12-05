@@ -30,6 +30,9 @@ async function loadExports(params = {}, fetchImpl = async () => jsonResponse({ c
     fetch: fetchImpl,
     URL,
     Blob: globalThis.Blob,
+    FormData: globalThis.FormData,
+    crypto: globalThis.crypto,
+    AbortSignal: globalThis.AbortSignal,
     URLSearchParams,
     console,
     setTimeout,
@@ -69,7 +72,17 @@ async function runScript({ params = {}, shared = {}, phase = 'main', fetchImpl, 
     fetch: fetchImpl,
     URL,
     Blob: globalThis.Blob,
+    FormData: globalThis.FormData,
+    crypto: globalThis.crypto,
+    AbortSignal: globalThis.AbortSignal,
     URLSearchParams,
+    Image: class {
+      set src(_url) {
+        this.naturalWidth = 1200
+        this.naturalHeight = 1200
+        this.onload()
+      }
+    },
     console,
     setTimeout,
     clearTimeout,
@@ -461,44 +474,120 @@ test('verifies Vipshop readback image URLs across vpimg CDN host rewrites', asyn
   )
 })
 
-test('verifies Vipshop readback slots when saved URLs are rewritten', async () => {
+test('Vipshop verifies the target usage and image index even when the CDN host changes', async () => {
   const helpers = await loadExports()
-  const readbackProduct = product({
+  const goodsCode = '20832610001501315'
+  const uploadUrl = 'http://a.vpimg2.com/upload/merchandise/pdcvis/104218/2026/0820/61/upload-main.jpg'
+  const rewrittenUrl = uploadUrl.replace('vpimg2', 'vpimg4')
+  const productDetail = product({
     itemSkuAttr: [{
-      colourGSN: '20832610001501315',
-      squareImages: [
-        {
-          imageIndex: 1,
-          imageSize: '1200x1200',
-          imageUrl: 'http://a.vpimg4.com/upload/merchandise/pdcvis/104218/2026/0820/30/saved-main.jpg',
-        },
-        {
-          imageIndex: 50,
-          imageSize: '950x1200',
-          imageUrl: 'http://a.vpimg4.com/upload/merchandise/pdcvis/104218/2026/0820/116/saved-list.jpg',
-        },
-      ],
+      colourGSN: goodsCode,
+      squareImages: [{ imageIndex: 1, imageUrl: rewrittenUrl }],
+      listImages: [{ imageIndex: 50, imageUrl: 'https://a.vpimg4.com/old-list.jpg' }],
     }],
   })
+  const record = { imageUrl: uploadUrl, imageIndex: 1, usageKey: 'main_square', asset: { targetGoodsCode: goodsCode } }
+  assert.equal(await helpers.verifyUploadRecordPersistedInDetail(record, productDetail), true)
+  assert.equal(await helpers.verifyUploadRecordPersistedInDetail({ ...record, imageIndex: 2 }, productDetail), false)
+  assert.equal(await helpers.verifyUploadRecordPersistedInDetail({ ...record, usageKey: 'list_image' }, productDetail), false)
+})
 
-  assert.equal(helpers.verifyUploadRecordPersistedInDetail({
-    imageUrl: 'http://a.vpimg2.com/upload/merchandise/pdcvis/104218/2026/0820/61/upload-main.jpg',
-    imageIndex: 1,
-    usageKey: 'main_square',
-    asset: { targetGoodsCode: '20832610001501315' },
-  }, readbackProduct), true)
-  assert.equal(helpers.verifyUploadRecordPersistedInDetail({
-    imageUrl: 'http://a.vpimg2.com/upload/merchandise/pdcvis/104218/2026/0820/66/upload-list.jpg',
-    imageIndex: 50,
-    usageKey: 'list_image',
-    asset: { targetGoodsCode: '20832610001501315' },
-  }, readbackProduct), true)
-  assert.equal(helpers.verifyUploadRecordPersistedInDetail({
-    imageUrl: 'http://a.vpimg2.com/upload/merchandise/pdcvis/104218/2026/0820/66/upload-list.jpg',
-    imageIndex: 50,
-    usageKey: 'list_image',
-    asset: { targetGoodsCode: '20832610001500317' },
-  }, readbackProduct), false)
+test('Vipshop stops automatic submission for wrong-color and same-day old images', async () => {
+  const goodsCode = '20832610001501315'
+  const productId = '2263980907443499008'
+  const uploadUrl = 'https://a.vpimg2.com/upload/merchandise/pdcvis/104218/2026/0820/61/upload-main.jpg'
+  const oldUrl = 'https://a.vpimg4.com/upload/merchandise/pdcvis/104218/2026/0820/30/old-main.jpg'
+  const job = { styleCode: '208326100015', goodsCode, rowNo: 2 }
+  const record = { imageUrl: uploadUrl, imageIndex: 1, usageKey: 'main_square', asset: { targetGoodsCode: goodsCode } }
+  for (const otherColors of [[], [{ colourGSN: '20832610001500317', squareImages: [{ imageIndex: 1, imageUrl: uploadUrl }] }]]) {
+    const calls = []
+    const result = await runScript({
+      phase: 'verify_live_job',
+      params: { execute_mode: 'live' },
+      shared: {
+        live_contexts: [{ job, vendorProductId: productId }],
+        current_live_uploads: [record],
+        live_verify_attempts: 20,
+      },
+      fetchImpl: async url => {
+        calls.push(url)
+        if (url.includes('queryVendorProductByVpIdForVc')) return jsonResponse({ code: '200', result: {
+          vendorProductId: productId,
+          status: '11',
+          itemSkuAttr: [{ colourGSN: goodsCode, squareImages: [{ imageIndex: 1, imageUrl: oldUrl }] }, ...otherColors],
+        } })
+        if (url.includes('publishProduct')) throw new Error('Publishing unrelated images')
+        return new Response(url === uploadUrl ? 'new-image' : 'old-image', { headers: { 'content-type': 'image/jpeg' } })
+      },
+    })
+    assert.equal(result.success, true)
+    assert.equal(result.meta.action, 'complete')
+    assert.equal(calls.some(url => url.includes('publishProduct')), false)
+    const evidence = result.data.find(row => row.执行结果 === '图位读回待核对')
+    assert.match(evidence.备注, /upload-main\.jpg.*old-main\.jpg/)
+  }
+})
+
+test('Vipshop saves a draft, verifies the rewritten image by content, and only then submits for review', async () => {
+  const goodsCode = '20832610001501315'
+  const productId = '2263980907443499008'
+  const uploadUrl = 'https://a.vpimg2.com/upload/merchandise/pdcvis/104218/2026/0820/61/upload-main.jpg'
+  const convertedUrl = 'https://a.vpimg4.com/upload/merchandise/pdcvis/104218/2026/0820/30/converted-main.jpg'
+  const job = { styleCode: '208326100015', goodsCode, rowNo: 2, operationScope: ['main_image'] }
+  const asset = { targetGoodsCode: goodsCode, imageIndex: 1, usageKey: 'main_square', filename: 'main.jpg', path: '/tmp/main.jpg' }
+  const calls = []
+  const editable = {
+    info: { vendorProductId: productId, sn: job.styleCode, itemSkuAttr: [{ colourGSN: goodsCode, squareImages: [] }] },
+    fromSaveAndApprove: true,
+    saveAndApprove() { assert.fail('draft save must not request review') },
+    doSave() { assert.equal(this.fromSaveAndApprove, false); calls.push('draft') },
+  }
+  let status = '11'
+  const run = options => runScript({
+    params: { execute_mode: 'live' },
+    documentOverrides: {
+      querySelectorAll: selector => String(selector) === '*' ? [{ __vue__: editable }] : [],
+      querySelector: () => ({ files: [new File(['same-image'], 'main.jpg', { type: 'image/jpeg' })] }),
+    },
+    fetchImpl: async url => {
+      if (url.includes('uploadSquareImage')) {
+        calls.push('upload')
+        return jsonResponse({ code: '200', result: uploadUrl })
+      }
+      if (url.includes('queryVendorProductByVpIdForVc')) {
+        calls.push('readback')
+        return jsonResponse({ code: '200', result: {
+          vendorProductId: productId, status,
+          itemSkuAttr: [{ colourGSN: goodsCode, squareImages: [{ imageIndex: 1, imageUrl: convertedUrl }] }],
+        } })
+      }
+      if (url.includes('publishProduct')) {
+        calls.push('publish')
+        status = '13'
+        return jsonResponse({ code: '200', result: {} })
+      }
+      assert.ok([uploadUrl, convertedUrl].includes(url), url)
+      return new Response('same-image', { headers: { 'content-type': 'image/jpeg' } })
+    },
+    ...options,
+  })
+  const draft = await run({
+    phase: 'after_files_injected',
+    shared: {
+      live_contexts: [{ job, assets: [asset], vendorProductId: productId }],
+      current_injected_assets: [asset],
+    },
+  })
+  assert.equal(draft.meta.next_phase, 'verify_live_job')
+  assert.deepEqual(calls, ['upload', 'draft'])
+  const publish = await run({ phase: draft.meta.next_phase, shared: draft.meta.shared })
+  assert.equal(publish.meta.shared.publish_fallback_called, true)
+  assert.deepEqual(calls, ['upload', 'draft', 'readback', 'publish'])
+  const verified = await run({ phase: publish.meta.next_phase, shared: publish.meta.shared })
+  assert.equal(verified.meta.action, 'complete')
+  assert.ok(verified.data.some(row => row.执行结果 === '保存并提交审核成功'))
+  const evidence = verified.data.find(row => row.执行结果 === '图位读回已确认')
+  assert.match(evidence.备注, /upload-main\.jpg.*converted-main\.jpg.*SHA-256=/)
 })
 
 test('does not count unsaved PDC page state as Vipshop readback success', async () => {

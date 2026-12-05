@@ -543,6 +543,44 @@ test('release notes accept Cloudflare markdown after GitHub fails', async () => 
   })
 })
 
+test('versioned notes skip stale GitHub and mirror responses for the pending download', async () => {
+  const calls = []
+  const result = await fetchLatestReleaseNotes({
+    version: '2.5.19',
+    mirrorUrl: 'https://mirror.test/latest-release.json',
+    fetchImpl: async url => {
+      calls.push(url)
+      if (url.endsWith('/tags/v2.5.19')) return createTextResponse('', { status: 404 })
+      if (url.includes('updates.crawshrimp.com')) {
+        return createJsonResponse({ version: '2.5.19', notes: 'New notes' })
+      }
+      return createJsonResponse({ name: '2.5.19', tag_name: 'v2.5.18', body: 'Stale notes' })
+    },
+  })
+  assert.deepEqual(calls, [
+    'https://api.github.com/repos/howtimeschange/crawshrimp/releases/tags/v2.5.19',
+    'https://api.github.com/repos/howtimeschange/crawshrimp/releases/latest',
+    'https://mirror.test/latest-release.json',
+    'https://updates.crawshrimp.com/latest-release.json',
+  ])
+  assert.equal(result.version, '2.5.19')
+  assert.equal(result.body, 'New notes')
+})
+
+test('versioned notes reject unlabelled and mismatched bodies and link to the requested release', async () => {
+  const result = await fetchLatestReleaseNotes({
+    version: 'v2.5.19',
+    githubUrl: 'https://api.github.test/releases/latest',
+    mirrorUrl: '',
+    fetchImpl: async url => url.includes('github.test')
+      ? createJsonResponse({ version: '2.5.18', body: 'Old notes' })
+      : createTextResponse('Unlabelled notes'),
+  })
+  assert.equal(result.ok, false)
+  assert.equal(result.body, undefined)
+  assert.match(result.url, /\/tag\/v2\.5\.19$/)
+})
+
 function createJsonResponse(payload, { status = 200 } = {}) {
   return {
     ok: status >= 200 && status < 300,

@@ -55,11 +55,14 @@ const publishedLabel = computed(() => {
 })
 const renderedNotes = computed(() => renderMarkdown(notes.value))
 
-async function loadNotes() {
+let notesRequest = 0
+
+async function loadNotes(version, request) {
   loading.value = true
   fetchError.value = ''
   try {
-    const result = await window.cs.fetchUpdateReleaseNotes()
+    const result = await window.cs.fetchUpdateReleaseNotes(version)
+    if (request !== notesRequest) return
     if (result?.ok) {
       notes.value = result.body || ''
       releaseUrl.value = result.url || ''
@@ -69,9 +72,9 @@ async function loadNotes() {
       releaseUrl.value = result?.url || ''
     }
   } catch (error) {
-    fetchError.value = error?.message || String(error)
+    if (request === notesRequest) fetchError.value = error?.message || String(error)
   } finally {
-    loading.value = false
+    if (request === notesRequest) loading.value = false
   }
 }
 
@@ -149,14 +152,15 @@ function confirmDownload() {
   emit('download')
 }
 
-watch(() => props.open, (openNow) => {
+watch(() => [props.open, props.version], ([openNow, version]) => {
+  const request = ++notesRequest
   if (!openNow) return
   notes.value = ''
   fetchError.value = ''
   releaseUrl.value = ''
   publishedAt.value = ''
-  loadNotes()
-})
+  void loadNotes(version, request)
+}, { immediate: true })
 </script>
 
 <style scoped>

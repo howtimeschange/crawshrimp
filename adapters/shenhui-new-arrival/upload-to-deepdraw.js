@@ -360,7 +360,7 @@
     let rows = shared.rows || []
     const selectedProducts = []
     const matchedZipFiles = []
-    resetBatchSelection(ctx)
+    if (!readQueue(ctx).length) resetBatchSelection(ctx)
 
     for (const file of Array.isArray(zipFiles) ? zipFiles : []) {
       const code = String(file.code || '')
@@ -517,15 +517,29 @@
     }))
   }
 
-  function cleanupDryRunState(ctx, codes) {
-    try {
-      if (typeof ctx.w.clearFilesQueue === 'function') ctx.w.clearFilesQueue()
-    } catch (error) {}
-    try {
-      if (ctx.w.uploader && Array.isArray(ctx.w.uploader.files) && ctx.w.uploader.files.length) {
-        ctx.w.uploader.splice(0, ctx.w.uploader.files.length)
-      }
-    } catch (error) {}
+  function matchSelectedQueueFiles(queue, expected, previousIds) {
+    if (!Array.isArray(previousIds)) return []
+    const prior = new Set(previousIds)
+    return expected.flatMap(file => {
+      const candidates = queue.filter(item => item.name === file.filename && item.id && !prior.has(item.id))
+      return candidates.length === 1 && queue.filter(item => item.id === candidates[0].id).length === 1 ? candidates : []
+    })
+  }
+
+  function cleanupDryRunState(ctx, codes, ownedIds) {
+    const uploader = ctx.w.uploader
+    for (const id of new Set(ownedIds)) {
+      const index = uploader?.files?.findIndex(file => String(file.id || '') === id) ?? -1
+      if (index < 0) continue
+      if (typeof uploader.removeFile === 'function') uploader.removeFile(uploader.files[index])
+      else if (typeof uploader.splice === 'function') uploader.splice(index, 1)
+      else throw new Error('无法按文件 ID 移除演练入队项，请在页面确认')
+    }
+    if (readQueue(ctx).some(item => ownedIds.includes(item.id))) {
+      throw new Error('演练入队项仍留在队列，请在页面确认')
+    }
+    // The modal and selected products may still be in use by pre-existing files.
+    if (readQueue(ctx).length) return
     try {
       const selector = ctx.w.batchSelector
       if (selector && typeof selector.removeItemByCode === 'function') {
@@ -533,7 +547,10 @@
       }
     } catch (error) {}
     try {
-      for (const checkbox of ctx.d.querySelectorAll('#tbodyTable input[type="checkbox"]:checked')) checkbox.click()
+      const selectedCodes = new Set(codes)
+      for (const checkbox of ctx.d.querySelectorAll('#tbodyTable input[type="checkbox"]:checked')) {
+        if (selectedCodes.has(checkbox.getAttribute('data-code') || checkbox.value)) checkbox.click()
+      }
     } catch (error) {}
     try {
       const $ = ctx.w.jQuery || ctx.w.$
@@ -610,6 +627,7 @@
       const uploadPlan = resolveUploadPlan(params, zipFiles)
       const rows = buildInitialRows(zipFiles)
       const uniqueCodes = getUniqueCodes(zipFiles)
+      if (uniqueCodes.length !== zipFiles.length) return fail('同一款号对应多份 ZIP，无法唯一确认上传文件')
       if (uniqueCodes.length > MAX_BATCH_SEARCH_CODES) {
         return fail(`深绘批量上传一次最多选择 ${MAX_BATCH_SEARCH_CODES} 个款号，请拆分任务后重试`)
       }
@@ -733,6 +751,10 @@
     if (phase === 'open_modal') {
       const ctx = getDeepdrawContext()
       if (!ctx) return nextPhase('ensure_page', 1000, shared)
+      if (readQueue(ctx).length) {
+        if (isUploadModalReady(ctx)) return nextPhase('prepare_file_chooser', 300, shared)
+        return fail('深绘已有待上传队列，且文件选择窗口不可用，已保留队列')
+      }
       openBatchModal(ctx)
       return nextPhase('await_modal', 500, {
         ...shared,
@@ -754,7 +776,7 @@
 
       const attempts = Number(shared.modal_attempts || 0)
       if (attempts < 18) {
-        if (attempts > 0 && attempts % 6 === 0 && state.selectedCount > 0) openBatchModal(ctx)
+        if (attempts > 0 && attempts % 6 === 0 && state.selectedCount > 0 && !readQueue(ctx).length) openBatchModal(ctx)
         return nextPhase('await_modal', 500, {
           ...shared,
           modal_attempts: attempts + 1,
@@ -769,6 +791,11 @@
       const ctx = getDeepdrawContext()
       if (!ctx) return nextPhase('ensure_page', 1000, shared)
       if (!isUploadModalReady(ctx)) return nextPhase('await_modal', 500, shared)
+      if (!Array.isArray(ctx.w.uploader?.files)) return fail('无法读取深绘上传队列，已中止')
+      const previousQueueIds = readQueue(ctx).map(item => item.id)
+      if (previousQueueIds.some(id => !id) || new Set(previousQueueIds).size !== previousQueueIds.length) {
+        return fail('深绘上传队列包含无法唯一识别的文件，已中止')
+      }
       const click = getFileChooserClick(ctx)
       const matchedFiles = Array.isArray(shared.matched_zip_files) ? shared.matched_zip_files : []
       return {
@@ -783,6 +810,7 @@
           shared_key: 'file_chooser_upload_result',
           shared: {
             ...shared,
+            previous_queue_ids: previousQueueIds,
             rows: (shared.rows || []).map(row => {
               const matched = matchedFiles.find(item => item.code === row['款号'])
               return matched ? { ...row, '处理阶段': '选择 ZIP 文件中' } : row
@@ -801,10 +829,18 @@
 
     if (phase === 'verify_queue') {
       const ctx = getDeepdrawContext()
-      if (!ctx) return nextPhase('ensure_page', 1000, shared)
+      if (!ctx) return fail('深绘上传页面已切换，无法确认文件入队')
       const queueFiles = readQueue(ctx)
       const expected = Array.isArray(shared.matched_zip_files) ? shared.matched_zip_files : []
-      const queuedNames = new Set(queueFiles.map(item => item.name))
+      const chooserReceipt = shared.file_chooser_upload_result
+      if (chooserReceipt?.ok !== true || chooserReceipt.items?.length !== 1
+        || chooserReceipt.items[0].success !== true || chooserReceipt.items[0].fileCount !== expected.length) {
+        return fail('缺少本次文件选择回执，已中止并保留深绘队列')
+      }
+      if (!Array.isArray(shared.previous_queue_ids)) return fail('缺少选择文件前的深绘队列快照，已中止')
+      const ownFiles = matchSelectedQueueFiles(queueFiles, expected, shared.previous_queue_ids)
+      const ownIds = ownFiles.map(item => item.id)
+      const queuedNames = new Set(ownFiles.map(item => item.name))
       const missing = expected.filter(item => !queuedNames.has(item.filename))
       const uploadPlan = shared.upload_plan || {}
 
@@ -817,27 +853,37 @@
         })
       }
 
-      if (missing.length) {
-        cleanupDryRunState(ctx, expected.map(item => item.code))
+      const hasOtherFiles = queueFiles.length !== ownFiles.length
+      if (missing.length || (uploadPlan.realUpload && hasOtherFiles)) {
+        cleanupDryRunState(ctx, expected.map(item => item.code), ownIds)
+        if (hasOtherFiles && uploadPlan.realUpload) {
+          for (const file of expected) {
+            rows = patchRows(rows, file.code, {
+              '处理阶段': '上传已中止',
+              '上传结果': '未上传',
+              '备注': '深绘队列包含本次范围以外的文件，已保留这些文件',
+            })
+          }
+        }
         return complete(rows, {
           ...shared,
           rows,
-          queue_files: queueFiles,
+          queue_files: ownFiles,
           queue_missing: missing,
         })
       }
 
       if (!uploadPlan.realUpload) {
-        cleanupDryRunState(ctx, expected.map(item => item.code))
+        cleanupDryRunState(ctx, expected.map(item => item.code), ownIds)
         rows = expected.reduce((acc, file) => patchRows(acc, file.code, {
           '处理阶段': '入队演练完成',
           '上传结果': '未上传',
-          '备注': 'dry_run 模式：已验证可入队，已清空队列，未提交生产上传',
+          '备注': 'dry_run 模式：已验证可入队，已移除本次入队文件，未提交生产上传',
         }), rows)
         return complete(rows, {
           ...shared,
           rows,
-          queue_files: queueFiles,
+          queue_files: ownFiles,
           dry_run_completed: true,
         })
       }
@@ -845,7 +891,8 @@
       return nextPhase('start_upload', 0, {
         ...shared,
         rows,
-        queue_files: queueFiles,
+        queue_files: ownFiles,
+        upload_queue_ids: ownIds,
       })
     }
 
@@ -855,9 +902,17 @@
         return fail('真实上传保护未通过，已中止')
       }
       const ctx = getDeepdrawContext()
-      if (!ctx) return nextPhase('ensure_page', 1000, shared)
-      startUpload(ctx)
+      if (!ctx) return fail('深绘上传页面已切换，已中止上传')
       const expected = Array.isArray(shared.matched_zip_files) ? shared.matched_zip_files : []
+      const queue = readQueue(ctx)
+      const verifiedIds = new Set(shared.upload_queue_ids || [])
+      const currentFiles = matchSelectedQueueFiles(queue, expected, shared.previous_queue_ids)
+      const queuedStatus = Number(ctx.w.plupload?.QUEUED || 1)
+      if (!expected.length || queue.length !== expected.length || currentFiles.length !== expected.length
+        || verifiedIds.size !== expected.length || currentFiles.some(item => !verifiedIds.has(item.id) || item.status !== queuedStatus)) {
+        return fail('深绘上传队列已变化或包含本次范围以外的文件，已中止上传')
+      }
+      startUpload(ctx)
       const rows = expected.reduce((acc, file) => patchRows(acc, file.code, {
         '处理阶段': '上传中',
         '上传结果': '处理中',
@@ -872,11 +927,11 @@
 
     if (phase === 'wait_upload') {
       const ctx = getDeepdrawContext()
-      if (!ctx) return nextPhase('ensure_page', 1000, shared)
+      if (!ctx) return fail('深绘上传已经启动，页面已切换，须核对本次上传结果')
       const queueFiles = readQueue(ctx)
       const expected = Array.isArray(shared.matched_zip_files) ? shared.matched_zip_files : []
-      const expectedNames = new Set(expected.map(item => item.filename))
-      const relevant = queueFiles.filter(item => expectedNames.has(item.name))
+      const verifiedIds = new Set(shared.upload_queue_ids || [])
+      const relevant = queueFiles.filter(item => verifiedIds.has(item.id))
       const rows = summarizeUploadRows(shared.rows || [], relevant)
       const pollCount = Number(shared.upload_poll_count || 0) + 1
       const maxPollCount = Number(shared.upload_plan?.maxPollCount || 400)

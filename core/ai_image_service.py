@@ -752,16 +752,35 @@ def _record_workbench_failed_run(
             "ok": False,
             "run_uid": run_uid,
             "error": message,
+            "error_code": "LOCAL_VALIDATION_FAILED",
         },
         [],
         tier,
     )
-    summary = _merge_run_summary(job, summary, status="failed")
-    data_sink.update_ai_image_job(_compact(job.get("job_uid")), {
-        "status": "failed",
-        "summary": summary,
-    })
+    _save_direct_image_run(job, summary, status="failed")
     return message
+
+
+def _save_direct_image_run(
+    job: Mapping[str, Any],
+    run_summary: Mapping[str, Any],
+    *,
+    status: str,
+    receipt: Mapping[str, Any] | None = None,
+) -> dict:
+    uid = job["job_uid"]
+    with _workbench_job_lock(uid):
+        latest = data_sink.get_ai_image_job(uid) or job
+        previous = dict(latest.get("summary") or {})
+        if receipt is not None:
+            run_uid = run_summary["run_uid"]
+            previous["runs"] = [run for run in previous.get("runs") or [] if run.get("run_uid") != run_uid]
+        summary = _merge_run_summary({**job, "summary": previous}, run_summary, status=status)
+        if receipt is not None:
+            summary["buyer_show_submission"] = receipt
+            summary["runs"][-1]["idempotency_key"] = receipt.get("idempotency_key", "")
+        data_sink.update_ai_image_job(uid, {"status": status, "summary": summary})
+    return summary
 
 
 def _workbench_job_lock(job_uid: str) -> threading.RLock:
@@ -1592,61 +1611,151 @@ def run_job_with_one_xm(
     job = data_sink.get_ai_image_job(job_uid)
     if not job:
         raise ValueError(f"AI image job not found: {job_uid}")
+    if _params(job).get("workflow") == "buyer_show_ai_generate":
+        with _workbench_job_lock(job_uid):
+            latest_job = data_sink.get_ai_image_job(job_uid)
+            if not latest_job:
+                raise ValueError(f"AI image job not found: {job_uid}")
+            return _run_direct_image_job(latest_job, settings, input_snapshot, runner, file_to_data_url_fn, buyer_show=True)
+    return _run_direct_image_job(job, settings, input_snapshot, runner, file_to_data_url_fn)
+
+
+def _buyer_show_receipt(job: Mapping[str, Any]) -> dict:
+    summary = job.get("summary") or {}
+    if summary.get("buyer_show_submission"):
+        return dict(summary["buyer_show_submission"])
+    if job.get("status") not in {"failed", "running", "completed"}:
+        return {}
+    # Pre-checkpoint builds saved individual runs and sometimes lost the provider handle.
+    old_runs = [run for run in reversed(summary.get("runs") or []) if isinstance(run, Mapping)]
+    handle = next((run for run in [summary, *old_runs] if run.get("task_id") or run.get("poll_url")), None)
+    last = handle or summary
+    if not handle and job.get("status") == "failed":
+        # Old clients could discard the status code and handle after a successful POST.
+        # Only positive evidence that every attempt was rejected or failed locally permits resubmission.
+        def safe_to_resubmit(record):
+            if record.get("error_code") in {"LOCAL_VALIDATION_FAILED", "PROVIDER_REJECTED"}:
+                return True
+            message = _compact(record.get("error"))
+            return message == "AI image job prompt is required" or message.startswith((
+                "设置菜单未配置 1XM 图片模型 API Key:", "设置菜单未配置图片模型 API Key:",
+                "主图文件不存在，请重新选择文件", "参考图文件不存在，请重新选择文件",
+            ))
+
+        last = next((run for run in (old_runs or [summary]) if not safe_to_resubmit(run)), None)
+        if last is None:
+            return {}
+    run_uid = last.get("run_uid") or summary.get("run_uid") or uuid4().hex
+    return {"status": "query_pending" if handle else "unknown", "run_uid": run_uid,
+            "idempotency_key": last.get("idempotency_key") or f"ai_image_{job['job_uid']}_{run_uid}",
+            "task_id": last.get("task_id") or "", "poll_url": last.get("poll_url") or "",
+            "requested_count": last.get("requested_count") or 1}
+
+
+def _run_direct_image_job(job, settings, input_snapshot, runner, file_to_data_url_fn, *, buyer_show=False):
+    job_uid = job["job_uid"]
     if input_snapshot is not None:
         job = {**job, **{key: input_snapshot[key] for key in ("title", "prompt", "model_key", "output_dir", "params") if key in input_snapshot}}
+    previous = job.get("summary") or {}
+    receipt = _buyer_show_receipt(job) if buyer_show else {}
+    receipt_status = receipt.get("status")
+    if receipt_status == "completed" and previous.get("ok") and previous.get("image_urls"):
+        return {"ok": True, "job_uid": job_uid, "summary": previous}
+    if receipt_status == "rejected":
+        receipt = {}
+    run_uid = receipt.get("run_uid") or uuid4().hex
+    idempotency_key = receipt.get("idempotency_key") or f"ai_image_{job_uid}_{run_uid}"
+    if receipt_status in {"submitting", "unknown"}:
+        summary = _safe_summary({"run_uid": run_uid, "error_code": "UNKNOWN_SUBMIT_RESULT",
+                                 "error": "远端提交回执未知，请核对原任务"}, [], _compact(previous.get("model_key_tier")))
+        summary = _save_direct_image_run(job, summary, status="pending_review", receipt={**receipt, "status": "unknown"})
+        return {"ok": False, "job_uid": job_uid, "summary": summary}
+
     resolved_settings = dict(settings or {})
     if not resolved_settings:
         from core.api_server import _resolve_one_xm_settings
 
         resolved_settings = _resolve_one_xm_settings()
-    run_uid = uuid4().hex
     api_key = ""
     tier = _compact(_params(job).get("model_key_tier"))
     try:
         tier, api_key = select_model_key(job, resolved_settings)
     except MissingModelKeyError as exc:
-        _record_workbench_failed_run(job, run_uid, exc, tier=exc.config_id)
+        if not receipt:
+            _record_workbench_failed_run(job, run_uid, exc, tier=exc.config_id)
         raise
     job = _attach_connection(job, resolved_settings, api_key, tier)
     job = {**job, '_started_at': _now_iso(), '_started_monotonic': time.monotonic()}
     assets = data_sink.list_ai_image_assets(job_uid)
     try:
-        payload = build_one_xm_payload(job, assets, file_to_data_url_fn=file_to_data_url_fn)
-        job = {**job, "_resolved_input_assets": normalize_inputs(_params(job), assets)}
-        if not payload.get("prompt"):
-            raise ValueError("AI image job prompt is required")
-        requested_count = _requested_image_count(payload)
+        if receipt:
+            payload = {}
+            requested_count = int(receipt.get("requested_count") or 1)
+        else:
+            job = {**job, "_resolved_input_assets": normalize_inputs(_params(job), assets)}
+            payload = build_one_xm_payload(job, assets, file_to_data_url_fn=file_to_data_url_fn)
+            if not payload.get("prompt"):
+                raise ValueError("AI image job prompt is required")
+            requested_count = _requested_image_count(payload)
     except (AiImageInputAssetError, FileNotFoundError, PermissionError, OSError, OneXMImageError, ValueError) as exc:
         message = _record_workbench_failed_run(job, run_uid, exc, tier=tier, secrets=[api_key])
         raise ValueError(message) from exc
 
     client = create_image_client(job, resolved_settings, api_key, legacy_factory=OneXMImageClient)
-    data_sink.update_ai_image_job(job_uid, {"status": "running"})
+    managed = bool(getattr(client, "manages_submission_retries", False))
+    runner_options = {}
+    if buyer_show:
+        def save_receipt():
+            latest = data_sink.get_ai_image_job(job_uid) or job
+            data_sink.update_ai_image_job(job_uid, {"status": "running", "summary": {
+                **(latest.get("summary") or {}), "buyer_show_submission": receipt,
+            }})
+
+        def acknowledge(task):
+            receipt.update({
+                "status": "acknowledged",
+                "task_id": task["task_id"],
+                "poll_url": task["poll_url"],
+                "provider_status": _compact(task.get("status")),
+                "image_urls": extract_image_urls(task),
+            })
+            save_receipt()
+
+        runner_options["on_receipt"] = acknowledge
+        if receipt:
+            runner_options["receipt"] = {
+                **receipt, "status": receipt.get("provider_status"),
+                "data": [{"url": url} for url in receipt.get("image_urls") or []],
+            }
+        else:
+            receipt.update({"status": "submitting", "run_uid": run_uid, "idempotency_key": idempotency_key,
+                            "requested_count": requested_count})
+            save_receipt()
+    else:
+        data_sink.update_ai_image_job(job_uid, {"status": "running"})
     try:
         result = runner(
             client,
             payload,
-            idempotency_key=f"ai_image_{job_uid}_{run_uid}",
+            idempotency_key=idempotency_key,
             task_attempts=1,
             request_retries=3,
             request_timeout_seconds=120,
             poll_timeout_seconds=600,
+            **runner_options,
         )
     except Exception as exc:
-        managed = bool(getattr(client, "manages_submission_retries", False))
-        unknown = managed and not isinstance(exc, RejectedOneXMImageError)
-        summary = _safe_summary(
-            {"ok": False, "run_uid": run_uid, "error": _sanitize_error(exc, [api_key]),
+        error_code = ""
+        if receipt.get("poll_url") or receipt.get("task_id"):
+            error_code = "RESULT_QUERY_PENDING"
+        elif (buyer_show or managed) and not isinstance(exc, RejectedOneXMImageError):
+            error_code = "UNKNOWN_SUBMIT_RESULT"
+        result = {"ok": False, "error": _sanitize_error(exc, [api_key]),
+             "task_id": receipt.get("task_id"), "poll_url": receipt.get("poll_url"),
              "submission_retries_managed": managed,
              "submission_attempts": getattr(exc, "submission_attempts", 0),
              "submission_retry_history": getattr(exc, "submission_retry_history", []),
-             **({"error_code": "UNKNOWN_SUBMIT_RESULT"} if unknown else {})},
-            [],
-            tier,
-        )
-        summary = _merge_run_summary(job, summary, status="failed")
-        data_sink.update_ai_image_job(job_uid, {"status": "failed", "summary": summary})
-        return {"ok": False, "job_uid": job_uid, "summary": summary}
+             "error_code": error_code}
 
     normalized_result = dict(result or {})
     normalized_result["submission_retries_managed"] = bool(getattr(client, "manages_submission_retries", False))
@@ -1661,12 +1770,19 @@ def run_job_with_one_xm(
     if normalized_result.get("ok") and not summary["image_urls"]:
         summary["ok"] = False
         summary["error"] = "生成任务成功返回，但没有图片地址"
+        if buyer_show:
+            summary["task_id"] = summary["task_id"] or _compact(receipt.get("task_id"))
+            summary["poll_url"] = summary["poll_url"] or _compact(receipt.get("poll_url"))
+            summary["error_code"] = "RESULT_QUERY_PENDING" if summary["task_id"] or summary["poll_url"] else "UNKNOWN_SUBMIT_RESULT"
     status = "completed" if summary.get("ok") else "failed"
-    summary = _merge_run_summary(job, summary, status=status)
-    data_sink.update_ai_image_job(job_uid, {
-        "status": status,
-        "summary": summary,
-    })
+    if buyer_show:
+        hold = {"RESULT_QUERY_PENDING": ("pending_query", "query_pending"),
+                "UNKNOWN_SUBMIT_RESULT": ("pending_review", "unknown")}
+        status, receipt_status = hold.get(summary.get("error_code"), (status, "completed" if summary.get("ok") else "rejected"))
+        receipt.update({"status": receipt_status, "task_id": summary["task_id"], "poll_url": summary["poll_url"]})
+        if receipt_status in {"completed", "rejected"}:
+            receipt.pop("image_urls", None)
+    summary = _save_direct_image_run(job, summary, status=status, receipt=receipt if buyer_show else None)
     return {"ok": bool(summary.get("ok")), "job_uid": job_uid, "summary": summary}
 
 
@@ -1709,11 +1825,7 @@ def materialize_remote_image(
             _validate_downloaded_image(Path(existing))
             return {"ok": True, "job_uid": job_uid, "path": existing}
         result = materialize_data_url_image(job_uid, source_url, filename="result", allow_unlisted=allow_unlisted)
-        latest = data_sink.get_ai_image_job(job_uid)
-        if latest:
-            summary = dict(latest.get("summary") or {})
-            summary["result_cache"] = {**summary.get("result_cache", {}), cache_key: result["path"]}
-            data_sink.update_ai_image_job(job_uid, {"summary": summary})
+        _save_result_cache_path(job_uid, cache_key, result["path"])
         return result
 
     cache_dir = runtime_paths.child_dir("ai-image-cache")
@@ -1734,16 +1846,12 @@ def materialize_remote_image(
         finally:
             temporary.unlink(missing_ok=True)
 
-    latest_job = data_sink.get_ai_image_job(job_uid)
-    if latest_job:
-        latest_summary = dict(latest_job.get("summary") or {})
-        result_cache = dict(latest_summary.get("result_cache") or {})
-        if result_cache.get(source_url) != str(target):
-            result_cache[source_url] = str(target)
-            data_sink.update_ai_image_job(job_uid, {
-                "summary": {**latest_summary, "result_cache": result_cache},
-            })
+    _save_result_cache_path(job_uid, source_url, str(target))
     return {"ok": True, "job_uid": job_uid, "url": source_url, "path": str(target)}
+
+
+def _save_result_cache_path(job_uid: str, cache_key: str, path: str) -> None:
+    data_sink.record_ai_image_cache_path(job_uid, cache_key, path)
 
 
 def _extension_from_mime(mime_type: str) -> str:

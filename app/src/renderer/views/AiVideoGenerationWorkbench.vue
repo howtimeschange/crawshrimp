@@ -355,9 +355,12 @@
             <p class="avg-cost-disclaimer">{{ costEstimate.disclaimer }}</p>
           </div>
           <div class="avg-submit-line">
-            <button class="avg-btn ghost" type="button" @click="resetForm">重置</button>
+            <button v-if="pendingSubmission" class="avg-btn ghost" type="button" :disabled="submitting" @click="discardPendingSubmission">
+              改用新提交
+            </button>
+            <button v-else class="avg-btn ghost" type="button" @click="resetForm">重置</button>
             <button class="avg-btn primary" type="button" :disabled="submitting" @click="submitJob">
-              {{ submitting ? '提交中…' : '生成视频' }}
+              {{ submitting ? '提交中…' : pendingSubmission ? '重试上次提交' : '生成视频' }}
             </button>
           </div>
           <div v-if="formError" class="avg-error-text">{{ formError }}</div>
@@ -891,6 +894,8 @@ const statusFilter = ref('all')
 const compactPane = ref('inputs')
 const isCompact = ref(false)
 const submitting = ref(false)
+const submissionStorageKey = 'crawshrimp.ai-video.pending-submission'
+const pendingSubmission = ref(readPendingSubmission())
 const formError = ref('')
 const errors = reactive({ prompt: '', assets: '', parameters: '', pixverse: '', outputDir: '' })
 const config = ref(null)
@@ -1952,6 +1957,7 @@ function isCurrentDetailVideoRequest(requestId, jobId, videoSourceKey) {
 function canRetry(job) {
   const error = job?.currentRun?.error || {}
   const code = String(error.code || '').trim().toUpperCase()
+  if (job?.displayStatus === '待查询') return false
   if (['SUBMIT_RESULT_UNKNOWN', 'UNKNOWN_SUBMIT_RESULT'].includes(code)) return false
   if (String(job?.status || '') === 'needs_config') {
     const provider = String(job?.provider || job?.currentRun?.provider || '').includes('happy')
@@ -1967,6 +1973,7 @@ function canRetry(job) {
 
 function canEdit(job) {
   const code = String(job?.currentRun?.error?.code || '').trim().toUpperCase()
+  if (job?.displayStatus === '待查询') return false
   if (['SUBMIT_RESULT_UNKNOWN', 'UNKNOWN_SUBMIT_RESULT'].includes(code)) return false
   if (canRetryArchive(job)) return false
   return ['draft', 'needs_config', 'failed', 'expired'].includes(String(job?.status || ''))
@@ -1981,6 +1988,7 @@ function canRetryArchive(job) {
 }
 
 function canDelete(job) {
+  if (job?.displayStatus === '待查询') return false
   if (isActiveStatus(job?.status)) return false
   return ['draft', 'needs_config', 'failed', 'expired', 'completed', 'cancelled'].includes(String(job?.status || ''))
 }
@@ -2413,42 +2421,82 @@ function requestUid() {
   return `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
 }
 
+function readPendingSubmission() {
+  try {
+    const pending = JSON.parse(window.localStorage.getItem(submissionStorageKey) || 'null')
+    return pending?.requestUid && pending?.payload ? pending : null
+  } catch {
+    return null
+  }
+}
+
+function savePendingSubmission(intent) {
+  window.localStorage.setItem(submissionStorageKey, intent ? JSON.stringify(intent) : '')
+  pendingSubmission.value = intent
+}
+
+function discardPendingSubmission() {
+  try {
+    savePendingSubmission(null)
+    formError.value = ''
+  } catch (error) {
+    formError.value = error?.message || String(error)
+  }
+}
+
+function showSubmittedJob(job) {
+  upsertJob(job)
+  savePendingSubmission(null)
+  editingDraftJobId.value = ''
+  formError.value = ''
+  statusFilter.value = 'all'
+  if (isCompact.value) compactPane.value = 'results'
+}
+
 async function submitJob() {
-  if (submitting.value || !activeMeta.value) return
-  if (!validateLocal()) {
+  if (submitting.value || (!pendingSubmission.value && !activeMeta.value)) return
+  if (!pendingSubmission.value && !validateLocal()) {
     formError.value = '请先修正表单错误'
     return
   }
   submitting.value = true
   formError.value = ''
   try {
-    const draftPayload = {
-      provider: backendProvider.value,
-      model: resolvedModelId.value,
-      prompt: String(form.prompt || '').trim(),
-      assets: buildAssetsPayload(),
-      parameters: buildParameters(),
-      outputDirToken: form.outputDirToken,
+    let intent = pendingSubmission.value
+    if (!intent) {
+      intent = {
+        requestUid: requestUid(),
+        draftJobId: editingDraftJobId.value,
+        draftSaved: false,
+        payload: {
+          provider: backendProvider.value,
+          model: resolvedModelId.value,
+          prompt: String(form.prompt || '').trim(),
+          assets: buildAssetsPayload(),
+          parameters: buildParameters(),
+          outputDirToken: form.outputDirToken,
+        },
+      }
+      savePendingSubmission(intent)
     }
     let result
-    if (editingDraftJobId.value) {
-      const draftJobId = editingDraftJobId.value
-      const updated = await window.cs.updateAiVideoJob(draftJobId, draftPayload)
-      if (updated?.ok === false) throw new Error(updated?.error?.message || '保存草稿失败')
-      result = await window.cs.retryAiVideoJob(draftJobId, { requestUid: requestUid() })
+    if (intent.draftJobId) {
+      if (!intent.draftSaved) {
+        const updated = await window.cs.updateAiVideoJob(intent.draftJobId, intent.payload)
+        if (updated?.ok === false) throw new Error(updated?.error?.message || '保存草稿失败')
+        intent = { ...intent, draftSaved: true }
+        savePendingSubmission(intent)
+      }
+      result = await window.cs.retryAiVideoJob(intent.draftJobId, { requestUid: intent.requestUid })
     } else {
-      result = await window.cs.createAiVideoJob({
-        requestUid: requestUid(),
-        ...draftPayload,
-      })
+      result = await window.cs.createAiVideoJob({ ...intent.payload, requestUid: intent.requestUid })
     }
     if (result?.ok === false) throw new Error(result?.error?.message || '创建失败')
     const job = result?.data?.job || result?.job
-    if (job) upsertJob(job)
-    editingDraftJobId.value = ''
-    statusFilter.value = 'all'
-    if (isCompact.value) compactPane.value = 'results'
+    if (!job?.id) throw new Error('尚未收到任务回执，可重试上次提交')
+    showSubmittedJob(job)
     await reloadJobs()
+    if (!jobs.value.some(item => item.id === job.id)) upsertJob(job)
   } catch (error) {
     formError.value = error?.message || String(error)
   } finally {
@@ -2474,6 +2522,10 @@ async function reloadJobs() {
     if (requestId !== jobsReloadSequence) return
     const list = result?.data?.jobs || result?.jobs || []
     jobs.value = Array.isArray(list) ? list : []
+    const pendingRequestUid = pendingSubmission.value?.requestUid
+    const recoveredJob = pendingRequestUid && jobs.value.find(job =>
+      job.requestUid === pendingRequestUid || job.currentRun?.requestUid === pendingRequestUid)
+    if (recoveredJob) showSubmittedJob(recoveredJob)
     if (detailJob.value?.id) {
       const previousVideoSourceKey = jobLocalVideoSourceKey(detailJob.value)
       const latest = jobs.value.find(item => item.id === detailJob.value.id)

@@ -113,6 +113,10 @@ def _task_schedule_trigger(schedule: dict) -> CronTrigger:
     raise ValueError("frequency must be daily or weekly")
 
 
+def manifest_cron_trigger(expression: str | None) -> CronTrigger:
+    return CronTrigger.from_crontab(expression or "")
+
+
 def register_adapter(manifest: AdapterManifest, run_callback: Callable) -> int:
     """
     Register all scheduled tasks for an adapter.
@@ -144,10 +148,11 @@ def register_adapter(manifest: AdapterManifest, run_callback: Callable) -> int:
             minutes = trigger.interval_minutes or 30
             apc_trigger = IntervalTrigger(minutes=minutes)
         elif trigger.type == TriggerType.cron:
-            if not trigger.cron:
-                logger.warning(f"Task {jid} has cron trigger but no cron expression, skipping")
+            try:
+                apc_trigger = manifest_cron_trigger(trigger.cron)
+            except ValueError as exc:
+                logger.error("Task %s has invalid cron %r: %s", jid, trigger.cron, exc)
                 continue
-            apc_trigger = CronTrigger.from_crontab(trigger.cron)
         else:
             continue
 
@@ -232,7 +237,10 @@ def register_task_schedule(schedule: dict, run_callback: Callable) -> int:
 def register_task_schedules(schedules: list[dict], run_callback: Callable) -> int:
     count = 0
     for schedule in schedules or []:
-        count += register_task_schedule(schedule, run_callback)
+        try:
+            count += register_task_schedule(schedule, run_callback)
+        except (TypeError, ValueError) as exc:
+            logger.error("Invalid persisted schedule %s: %s", schedule.get("schedule_uid"), exc)
     return count
 
 

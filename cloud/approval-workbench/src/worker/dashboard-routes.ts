@@ -70,7 +70,7 @@ export async function getPromptPerformance(request: Request, env: Env): Promise<
     if (!version) continue
     const current = byVersion.get(versionId) ?? { version_id: versionId, template_id: version.template_id, generated: 0, approved: 0, rejected: 0 }
     current.generated += 1
-    if (asset.status === 'approved') current.approved += 1
+    if (asset.status === 'approved' || asset.status === 'submitted') current.approved += 1
     if (asset.status === 'rejected') current.rejected += 1
     byVersion.set(versionId, current)
   }

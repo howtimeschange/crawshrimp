@@ -1323,6 +1323,21 @@
     }
   }
 
+  const SAVE_IDENTITY_FIELDS = ['productId', 'productSkcId', 'productSkuId', 'labelCode']
+
+  function careSaveIdentity(record = {}) {
+    const identity = Object.fromEntries(SAVE_IDENTITY_FIELDS.map(field => [field, Number(record[field] || 0)]))
+    return SAVE_IDENTITY_FIELDS.every(field => Number.isSafeInteger(identity[field]) && identity[field] > 0)
+      ? { ...identity, skuExtCode: compact(record.skuExtCode) }
+      : null
+  }
+
+  function matchesCareSaveIdentity(record, identity) {
+    return !!identity?.skuExtCode
+      && compact(record?.skuExtCode) === identity.skuExtCode
+      && SAVE_IDENTITY_FIELDS.every(field => Number(record?.[field]) === identity[field])
+  }
+
   function isDownloadable(record) {
     return !!(
       record?.productId
@@ -1709,12 +1724,12 @@
       carePayload: null,
       carePayloadSummary: null,
       saveResult: null,
+      postSaveIdentity: null,
       downloadResult: null,
       temuRowStatus: String(nextShared.temuRowStatus || ''),
       careQueryAttempts: 0,
       careLastError: '',
       carePayloadAttempts: 0,
-      saveAttempts: 0,
       saveLastError: '',
       postSaveLookupAttempts: 0,
       scmLookupAttempts: 0,
@@ -1817,7 +1832,8 @@
   }
 
   function shouldRetryFailure(result, reason, extra = {}, nextShared = shared) {
-    if (!excelMode() || failedSkuMaxRetries <= 0) return false
+    if (!excelMode() || failedSkuMaxRetries <= 0 || shared.saveResult?.unknown
+      || ['save_readback_failed', 'save_readback_query_failed'].includes(result)) return false
     const target = retryCandidateTarget(nextShared)
     if (!isSkuProgressTarget(target)) return false
     const text = [result, reason, extra.temuRowStatus, extra.source].map(textOf).join(' ')
@@ -3952,7 +3968,16 @@
         careInitial,
         careQueryAttempts: 0,
       }
-      if (shouldVerifySavedTemplateFieldsAfterSave()) {
+      if (shared.saveResult?.unknown) {
+        const verification = shared.carePayloadSummary && verifySavedTemplateFields(care, shared.carePayloadSummary)
+        if (!verification?.ok) {
+          return finishTargetFailure('save_readback_failed', '保存回执未知，原目标的字段尚未确认，请人工核对。', {
+            temuRowStatus: '保存后待核对', 保存字段差异: verification?.summary || '',
+          }, nextShared)
+        }
+        nextShared.saveResult = { success: true, verifiedByReadback: true }
+        nextShared.savedTemplateFieldsVerified = true
+      } else if (shouldVerifySavedTemplateFieldsAfterSave()) {
         const verification = verifySavedTemplateFields(care, shared.carePayloadSummary)
         if (!verification.ok) {
           const attempts = Number(shared.templateFieldCorrectionAttempts || 0)
@@ -3985,7 +4010,7 @@
         nextShared.temuRowStatus = '保存字段已校验'
       }
       const nextPhaseAfterExistingPdfCheck = isDownloadable(apiRecord)
-        ? (shouldResaveBeforeDownload(apiRecord) && !shared.saveResult?.success ? 'prepare_care_payload' : 'prepare_search')
+        ? (shouldResaveBeforeDownload(apiRecord) && !nextShared.saveResult?.success ? 'prepare_care_payload' : 'prepare_search')
         : (isPendingCreatable(apiRecord) ? 'prepare_care_payload' : '')
       const existingPdfCheck = existingOfficialPdfCheckAction(apiRecord, nextShared, nextPhaseAfterExistingPdfCheck)
       if (existingPdfCheck) return existingPdfCheck
@@ -3998,7 +4023,7 @@
             }, apiRecord, nextShared),
           ])
         }
-        if (shouldResaveBeforeDownload(apiRecord) && !shared.saveResult?.success) {
+        if (shouldResaveBeforeDownload(apiRecord) && !nextShared.saveResult?.success) {
           return nextPhase('prepare_care_payload', 100, {
             ...nextShared,
             resaveExistingWashLabel: true,
@@ -4136,6 +4161,14 @@
         }),
       ])
     }
+    const identity = careSaveIdentity(target)
+    if (!matchesCareSaveIdentity(target, identity)
+      || (shared.postSaveIdentity && !matchesCareSaveIdentity(target, shared.postSaveIdentity))
+      || !['productId', 'productSkcId', 'productSkuId'].every(field => Number(payload[field]) === identity[field])) {
+      return finishTargetFailure('save_target_identity_mismatch', '目标标识缺失或保存参数与目标不一致，未调用 TEMU 保存接口。', {
+        temuRowStatus: '目标标识校验失败',
+      })
+    }
     try {
       const saveEndpoint = shared.resaveExistingWashLabel && isDownloadable(target)
         ? '/visage-agent-seller/labelcode/care/edit'
@@ -4160,45 +4193,43 @@
       return nextPhase('post_save_lookup', 1200, {
         ...shared,
         saveResult: { success: true },
+        postSaveIdentity: identity,
         saveEndpoint,
-        saveAttempts: 0,
         postSaveLookupAttempts: 0,
         temuRowStatus: saveEndpoint.endsWith('/edit') ? '已调用编辑保存' : '已调用保存',
       })
     } catch (error) {
-      const attempts = Number(shared.saveAttempts || 0)
-      if (attempts < 1) {
-        return nextPhase('save_care_label', 1200, {
-          ...shared,
-          saveAttempts: attempts + 1,
-          saveLastError: safeApiError(error),
-        })
-      }
-      return finishTargetFailure('save_failed', 'TEMU 洗水唛保存接口调用失败', {
-        temuRowStatus: '保存失败',
-        API错误: safeApiError(error),
-      }, {
+      return nextPhase('post_save_lookup', 1200, {
         ...shared,
+        saveResult: { unknown: true },
+        postSaveIdentity: identity,
+        postSaveLookupAttempts: 0,
         saveLastError: safeApiError(error),
-        temuRowStatus: '保存失败',
+        temuRowStatus: '保存回执未知，回查原目标',
       })
     }
   }
 
   if (phase === 'post_save_lookup') {
     const target = apiTarget()
+    const identity = shared.postSaveIdentity
+    if (!matchesCareSaveIdentity(target, identity)) {
+      return finishTargetFailure('save_readback_failed', '保存目标标识缺失或已变化，须人工核对保存结果。', {
+        temuRowStatus: '保存后待核对',
+      })
+    }
     try {
       const response = await pagePost('/visage-agent-seller/labelcode/pageQuery', {
         page: 1,
         pageSize: API_QUERY_PAGE_SIZE,
-        skuExtCodes: [target.skuExtCode],
+        skuExtCodes: [identity.skuExtCode],
       })
       const payload = responseData(response)
       const records = (Array.isArray(payload.pageItems) ? payload.pageItems : [])
         .map(normalizeApiRecord)
-        .filter(record => record.skuExtCode === target.skuExtCode)
+        .filter(record => matchesCareSaveIdentity(record, identity))
       const downloadable = records.filter(isDownloadable)
-      if (downloadable.length === 1) {
+      if (records.length === 1 && downloadable.length === 1) {
         const apiRecord = {
           ...attachExcelTarget(downloadable[0], target),
         }
@@ -4209,7 +4240,7 @@
           apiMadeWashLabelCount: Number(shared.apiMadeWashLabelCount || 0) + 1,
           temuRowStatus: '已制作',
         }
-        if (!downloadAfterSave) {
+        if (!downloadAfterSave && !shared.saveResult?.unknown) {
           return nextPhase(advancePhaseName(), 100, nextShared, [
             resultRow('save_verified_no_download', '保存后 TEMU 回读为“已制作”，当前参数关闭下载。', {
               temuRowStatus: '已制作',
@@ -4227,13 +4258,13 @@
           temuRowStatus: '保存后等待已制作',
         })
       }
-      return finishTargetFailure('save_readback_failed', '已调用保存接口，但 TEMU 未在等待时间内回读为“已制作”。', {
-        temuRowStatus: '保存后未回读已制作',
+      return finishTargetFailure('save_readback_failed', '已调用保存接口，但原目标未在等待时间内唯一回读为“已制作”，须人工核对。', {
+        temuRowStatus: '保存后待核对',
         TEMU匹配记录数: records.length,
         TEMU可导出记录数: downloadable.length,
       }, {
         ...shared,
-        temuRowStatus: '保存后未回读已制作',
+        temuRowStatus: '保存后待核对',
       })
     } catch (error) {
       const attempts = Number(shared.postSaveLookupAttempts || 0)

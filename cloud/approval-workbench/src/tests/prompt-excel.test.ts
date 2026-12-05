@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { rowsToPromptTemplates } from '../app/promptExcel'
+import * as XLSX from 'xlsx'
+import { parsePromptWorkbook, rowsToPromptTemplates } from '../app/promptExcel'
 
 describe('prompt Excel mapping', () => {
   it('maps the row-4 header format from the AI prompt workbook', () => {
@@ -22,6 +23,19 @@ describe('prompt Excel mapping', () => {
       male_neutral_priority: 2,
     })
   })
+})
+
+it('rejects an entire workbook when a later Prompt row is missing its description', async () => {
+  const workbook = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+    ['字段名', '描述内容'],
+    ['完整字段', '有效 Prompt'],
+    [],
+    ['缺失描述', '  '],
+  ]), '模板')
+  const file = new File([XLSX.write(workbook, { type: 'array', bookType: 'xlsx' })], 'prompts.xlsx')
+
+  await expect(parsePromptWorkbook(file)).rejects.toThrow('工作表「模板」第 4 行需要填写字段名和描述内容')
 })
 
 it('reads all ten reserved fields without interpreting their business values', () => {

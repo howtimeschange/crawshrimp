@@ -59,23 +59,29 @@ export function rowsToPromptTemplates(sheetName: string, rows: unknown[][]): Pro
     male_neutral_priority: column('male_neutral_priority'),
   }
 
-  return rows.slice(headerIndex + 1).map((row) => ({
-    custom_fields: Object.fromEntries(CUSTOM_FIELDS.map(name => [name, valueAt(row, indexByHeader.get(name) ?? -1)]).filter(([, value]) => value)),
-    group_name: sheetName.trim(),
-    field_name: valueAt(row, indices.field_name),
-    source_field_id: valueAt(row, indices.source_field_id),
-    field_order: numberAt(row, indices.field_order),
-    visible: visibleAt(row, indices.visible),
-    size_label: valueAt(row, indices.size_label),
-    output_format: valueAt(row, indices.output_format) || 'jpeg',
-    reference_fields: valueAt(row, indices.reference_fields),
-    prompt_text: valueAt(row, indices.prompt_text),
-    word_count: numberAt(row, indices.word_count),
-    field_type: valueAt(row, indices.field_type),
-    female_priority: numberAt(row, indices.female_priority),
-    male_neutral_priority: numberAt(row, indices.male_neutral_priority),
-    enabled: true,
-  })).filter((row) => row.field_name && row.prompt_text)
+  return rows.slice(headerIndex + 1).flatMap((row, index) => {
+    if (!row.some(cellText)) return []
+    if (!valueAt(row, indices.field_name) || !valueAt(row, indices.prompt_text)) {
+      throw new Error(`工作表「${sheetName}」第 ${headerIndex + index + 2} 行需要填写字段名和描述内容`)
+    }
+    return [{
+      custom_fields: Object.fromEntries(CUSTOM_FIELDS.map(name => [name, valueAt(row, indexByHeader.get(name) ?? -1)]).filter(([, value]) => value)),
+      group_name: sheetName.trim(),
+      field_name: valueAt(row, indices.field_name),
+      source_field_id: valueAt(row, indices.source_field_id),
+      field_order: numberAt(row, indices.field_order),
+      visible: visibleAt(row, indices.visible),
+      size_label: valueAt(row, indices.size_label),
+      output_format: valueAt(row, indices.output_format) || 'jpeg',
+      reference_fields: valueAt(row, indices.reference_fields),
+      prompt_text: valueAt(row, indices.prompt_text),
+      word_count: numberAt(row, indices.word_count),
+      field_type: valueAt(row, indices.field_type),
+      female_priority: numberAt(row, indices.female_priority),
+      male_neutral_priority: numberAt(row, indices.male_neutral_priority),
+      enabled: true,
+    }]
+  })
 }
 
 export async function parsePromptWorkbook(file: File): Promise<PromptTemplateExcelRow[]> {
@@ -83,7 +89,7 @@ export async function parsePromptWorkbook(file: File): Promise<PromptTemplateExc
   const workbook = XLSX.read(buffer, { type: 'array' })
   return workbook.SheetNames.flatMap((sheetName) => {
     const sheet = workbook.Sheets[sheetName]
-    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, blankrows: false, defval: '' })
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, blankrows: true, defval: '', range: 0 })
     return rowsToPromptTemplates(sheetName, rows)
   })
 }
@@ -95,6 +101,7 @@ export function exportPromptWorkbook(libraryName: string, rows: PromptTemplateEx
     const groupName = row.group_name || 'Prompt'
     grouped.set(groupName, [...(grouped.get(groupName) || []), row])
   }
+  if (grouped.size === 0) grouped.set('Prompt', [])
 
   for (const [groupName, groupRows] of grouped) {
     const sheetRows = [

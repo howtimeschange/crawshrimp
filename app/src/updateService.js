@@ -269,13 +269,19 @@ function createUpdateService({
 }
 
 async function fetchLatestReleaseNotes({
+  version = '',
   fetchImpl = fetch,
   mirrorUrl = UPDATE_NOTES_MIRROR,
   cloudflareUrl = CLOUDFLARE_RELEASE_NOTES_URL,
   githubUrl = GITHUB_RELEASE_API,
   timeoutMs = 15000,
 } = {}) {
+  const targetVersion = normalizeReleaseVersion(version)
+  const githubTagUrl = targetVersion && githubUrl === GITHUB_RELEASE_API
+    ? githubUrl.replace(/\/latest$/, `/tags/${encodeURIComponent(`v${targetVersion}`)}`)
+    : ''
   const attempts = uniqueUrls([
+    githubTagUrl,
     githubUrl,
     mirrorUrl,
     cloudflareUrl,
@@ -283,15 +289,22 @@ async function fetchLatestReleaseNotes({
   let lastError = ''
   for (const url of attempts) {
     try {
-      return await fetchReleaseNotesUrl(url, { fetchImpl, timeoutMs })
+      const result = await fetchReleaseNotesUrl(url, { fetchImpl, timeoutMs, targetVersion })
+      if (targetVersion && result.version !== targetVersion) {
+        throw new Error(`此来源尚未提供 v${targetVersion} 的更新日志`)
+      }
+      return result
     } catch (error) {
       lastError = String(error?.message || error)
     }
   }
-  return { ok: false, error: lastError, url: LATEST_RELEASE_URL }
+  const releaseUrl = targetVersion
+    ? LATEST_RELEASE_URL.replace(/\/latest$/, `/tag/${encodeURIComponent(`v${targetVersion}`)}`)
+    : LATEST_RELEASE_URL
+  return { ok: false, error: lastError, url: releaseUrl }
 }
 
-async function fetchReleaseNotesUrl(url, { fetchImpl, timeoutMs }) {
+async function fetchReleaseNotesUrl(url, { fetchImpl, timeoutMs, targetVersion }) {
   const response = await fetchImpl(url, {
     headers: {
       Accept: 'application/json, text/markdown, text/plain;q=0.9, application/vnd.github+json;q=0.8',
@@ -303,31 +316,42 @@ async function fetchReleaseNotesUrl(url, { fetchImpl, timeoutMs }) {
 
   const contentType = String(response.headers?.get?.('content-type') || '')
   if (contentType.includes('json')) {
-    return normalizeReleaseNotePayload(await response.json(), url)
+    return normalizeReleaseNotePayload(await response.json(), url, targetVersion)
   }
 
   const text = await response.text()
   const trimmed = text.trim()
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
-      return normalizeReleaseNotePayload(JSON.parse(trimmed), url)
+      return normalizeReleaseNotePayload(JSON.parse(trimmed), url, targetVersion)
     } catch {}
   }
   return {
     ok: true,
-    version: '',
+    version: targetVersion
+      ? normalizeReleaseVersion(trimmed.match(/^#{1,6}\s+(v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\s*(?:\n|$)/i)?.[1])
+      : '',
     body: text,
     publishedAt: '',
     url,
   }
 }
 
-function normalizeReleaseNotePayload(payload, sourceUrl) {
-  const release = Array.isArray(payload) ? payload[0] : payload
-  const name = String(release?.version || release?.name || release?.tag_name || release?.tagName || '')
+function normalizeReleaseVersion(value) {
+  return String(value || '').trim().replace(/^v(?=\d)/i, '')
+}
+
+function readReleaseVersion(release) {
+  return normalizeReleaseVersion(release?.tag_name || release?.tagName || release?.version || release?.name)
+}
+
+function normalizeReleaseNotePayload(payload, sourceUrl, targetVersion) {
+  const release = Array.isArray(payload)
+    ? (targetVersion ? payload.find(item => readReleaseVersion(item) === targetVersion) : payload[0])
+    : payload
   return {
     ok: true,
-    version: name.replace(/^v(?=\d)/, ''),
+    version: readReleaseVersion(release),
     body: String(release?.body || release?.notes || release?.releaseNotes || release?.changelog || ''),
     publishedAt: String(release?.published_at || release?.publishedAt || release?.date || ''),
     url: String(release?.html_url || release?.url || release?.releaseUrl || sourceUrl || LATEST_RELEASE_URL),

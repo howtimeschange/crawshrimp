@@ -1,389 +1,44 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import worker from '../worker/index'
+import type { Env } from '../worker/env'
 import { sha256Hex } from '../worker/security/tokens'
+import { applyWorkflowMigrations, createD1MigrationTestDatabase, type D1MigrationTestDatabase } from './migration-test-helper'
 
-interface UserRow {
-  id: number
-  email: string
-  name: string
-  status: string
-}
+const now = '2026-01-01T00:00:00.000Z'
+const expires = '2099-01-01T00:00:00.000Z'
+const libraryPath = '/api/prompt-libraries'
+let db: D1MigrationTestDatabase
+let env: Env
+const fetchWorker = worker.fetch as unknown as (request: Request, env: Env) => Promise<Response>
 
-interface RoleRow {
-  id: number
-  role_key: string
-  name: string
-}
-
-interface UserRoleRow {
-  user_id: number
-  role_id: number
-}
-
-interface SessionRow {
-  user_id: number
-  session_hash: string
-  expires_at: string
-  revoked_at: string | null
-}
-
-interface PromptLibraryRow {
-  id: number
-  name: string
-  scenario: string
-  status: string
-  created_at: string
-  updated_at: string
-}
-
-interface PromptTemplateRow {
-  id: number
-  library_id: number
-  group_name: string
-  field_name: string
-  source_field_id: string
-  field_order: number | null
-  visible: number
-  prompt_text: string
-  size_label: string
-  output_format: string
-  quality: string
-  reference_fields_json: string
-  word_count: number | null
-  field_type: string
-  excel_meta_json: string
-  category_rules_json: string
-  gender_rules_json: string
-  priority_json: string
-  enabled: number
-  updated_at: string
-}
-
-interface PromptTemplateVersionRow {
-  id: number
-  template_id: number
-  version_no: number
-  snapshot_json: string
-  created_at: string
-  created_by: number | null
-}
-
-interface MachineRow {
-  id: number
-  machine_id: string
-  machine_name: string
-  owner_user_id: number | null
-  app_version: string
-  fingerprint_hash: string
-  capabilities_json: string
-  auth_status: string
-  health: string
-  current_job_id: string | null
-  last_seen_at: string | null
-  registered_at: string
-  updated_at: string
-}
-
-interface MachineTokenRow {
-  machine_id: string
-  token_hash: string
-  status: string
-  revoked_at: string | null
-  last_used_at: string | null
-}
-
-interface AuditRow {
-  actor_user_id: number | null
-  action: string
-  resource_type: string
-  resource_id: string
-  payload_json: string
-}
-
-interface FakeState {
-  users: UserRow[]
-  roles: RoleRow[]
-  userRoles: UserRoleRow[]
-  sessions: SessionRow[]
-  libraries: PromptLibraryRow[]
-  templates: PromptTemplateRow[]
-  versions: PromptTemplateVersionRow[]
-  machines: MachineRow[]
-  machineTokens: MachineTokenRow[]
-  audits: AuditRow[]
-}
-
-class FakeD1Statement {
-  private params: unknown[] = []
-
-  constructor(
-    private readonly state: FakeState,
-    private readonly sql: string,
-  ) {}
-
-  bind(...params: unknown[]): FakeD1Statement {
-    this.params = params
-    return this
+beforeEach(async () => {
+  db = await createD1MigrationTestDatabase()
+  await applyWorkflowMigrations(db)
+  env = { DB: db.database, ASSETS: db.assets } as Env
+  const statements = []
+  for (const [index, [role, token]] of [['prompt_manager', 'manager-token'], ['reviewer', 'reviewer-token']].entries()) {
+    const userId = index + 1
+    statements.push(
+      db.prepare('INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .bind(userId, `${role}@example.test`, role, 'unused', now, now),
+      db.prepare('INSERT OR IGNORE INTO roles (role_key, name, created_at, updated_at) VALUES (?, ?, ?, ?)').bind(role, role, now, now),
+      db.prepare('INSERT INTO user_roles (user_id, role_id, assigned_at) SELECT ?, id, ? FROM roles WHERE role_key = ?').bind(userId, now, role),
+      db.prepare('INSERT INTO sessions (user_id, session_hash, expires_at, created_at) VALUES (?, ?, ?, ?)').bind(userId, await sha256Hex(token), expires, now),
+    )
   }
+  await db.batch(statements)
+})
 
-  async first<T>(): Promise<T | null> {
-    const normalized = normalizeSql(this.sql)
-    if (normalized.includes('from sessions') && normalized.includes('join users')) {
-      const sessionHash = String(this.params[0])
-      const now = String(this.params[1])
-      const session = this.state.sessions.find((row) => row.session_hash === sessionHash && !row.revoked_at && row.expires_at > now)
-      if (!session) return null
-      return (this.state.users.find((user) => user.id === session.user_id && user.status === 'active') ?? null) as T | null
-    }
-    if (normalized.includes('from machine_tokens') && normalized.includes('join task_machines')) {
-      const tokenHash = String(this.params[0])
-      const token = this.state.machineTokens.find((row) => row.token_hash === tokenHash && row.status === 'active' && !row.revoked_at)
-      if (!token) return null
-      return (this.state.machines.find((machine) => machine.machine_id === token.machine_id) ?? null) as T | null
-    }
-    if (normalized.includes('select max(version_no)') && normalized.includes('from prompt_template_versions')) {
-      const templateId = Number(this.params[0])
-      const maxVersion = Math.max(0, ...this.state.versions.filter((row) => row.template_id === templateId).map((row) => row.version_no))
-      return { version_no: maxVersion } as T
-    }
-    if (normalized.includes('from prompt_libraries') && normalized.includes('where id = ?')) {
-      const libraryId = Number(this.params[0])
-      return (this.state.libraries.find((row) => row.id === libraryId) ?? null) as T | null
-    }
-    if (normalized.includes('from prompt_templates') && normalized.includes('where id = ?')) {
-      const templateId = Number(this.params[0])
-      return (this.state.templates.find((row) => row.id === templateId) ?? null) as T | null
-    }
-    return null
-  }
+afterEach(async () => { await db?.dispose() })
 
-  async all<T>(): Promise<{ results: T[] }> {
-    const normalized = normalizeSql(this.sql)
-    if (normalized.includes('from roles') && normalized.includes('join user_roles')) {
-      const userId = Number(this.params[0])
-      const results = this.state.userRoles
-        .filter((userRole) => userRole.user_id === userId)
-        .map((userRole) => this.state.roles.find((role) => role.id === userRole.role_id))
-        .filter((role): role is RoleRow => Boolean(role))
-      return { results: results as T[] }
-    }
-    if (normalized.includes('from prompt_libraries') && normalized.includes('left join prompt_templates')) {
-      const results = this.state.libraries.map((library) => ({
-        ...library,
-        templates: this.state.templates.filter((template) => template.library_id === library.id),
-      }))
-      return { results: results as T[] }
-    }
-    if (normalized.includes('from prompt_libraries')) {
-      return { results: this.state.libraries as T[] }
-    }
-    if (normalized.includes('from prompt_templates')) {
-      const libraryId = Number(this.params[0])
-      return { results: this.state.templates.filter((template) => template.library_id === libraryId) as T[] }
-    }
-    if (normalized.includes('from prompt_template_versions')) {
-      const templates = this.state.templates.filter((template) => template.library_id === Number(this.params[0]) && template.enabled)
-      const latest = templates.flatMap((template) => this.state.versions
-        .filter((version) => version.template_id === template.id)
-        .sort((a, b) => b.version_no - a.version_no || b.id - a.id).slice(0, 1))
-      return { results: latest as T[] }
-    }
-    return { results: [] }
-  }
-
-  async run(): Promise<D1Result> {
-    const normalized = normalizeSql(this.sql)
-    if (normalized.startsWith('insert into prompt_libraries')) {
-      const id = this.state.libraries.length + 1
-      this.state.libraries.push({
-        id,
-        name: String(this.params[0]),
-        scenario: String(this.params[1]),
-        status: String(this.params[2]),
-        created_at: String(this.params[3]),
-        updated_at: String(this.params[4]),
-      })
-      return result(1, id)
-    }
-    if (normalized.startsWith('insert into prompt_templates')) {
-      const id = this.state.templates.length + 1
-      this.state.templates.push({
-        id,
-        library_id: Number(this.params[0]),
-        group_name: String(this.params[1]),
-        field_name: String(this.params[2]),
-        source_field_id: String(this.params[3]),
-        field_order: numberOrNull(this.params[4]),
-        visible: Number(this.params[5]),
-        prompt_text: String(this.params[6]),
-        size_label: String(this.params[7]),
-        output_format: String(this.params[8]),
-        quality: String(this.params[9]),
-        reference_fields_json: String(this.params[10]),
-        word_count: numberOrNull(this.params[11]),
-        field_type: String(this.params[12]),
-        excel_meta_json: String(this.params[13]),
-        category_rules_json: String(this.params[14]),
-        gender_rules_json: String(this.params[15]),
-        priority_json: String(this.params[16]),
-        enabled: Number(this.params[17]),
-        updated_at: String(this.params[18]),
-      })
-      return result(1, id)
-    }
-    if (normalized.startsWith('update prompt_templates set')) {
-      const checksLibraryId = normalized.includes('and library_id = ?')
-      const templateId = Number(this.params[checksLibraryId ? this.params.length - 2 : this.params.length - 1])
-      const libraryId = checksLibraryId ? Number(this.params[this.params.length - 1]) : null
-      const template = this.state.templates.find((row) => row.id === templateId && (libraryId === null || row.library_id === libraryId))
-      if (!template) return result(0)
-      template.group_name = String(this.params[0])
-      template.field_name = String(this.params[1])
-      template.source_field_id = String(this.params[2])
-      template.field_order = numberOrNull(this.params[3])
-      template.visible = Number(this.params[4])
-      template.prompt_text = String(this.params[5])
-      template.size_label = String(this.params[6])
-      template.output_format = String(this.params[7])
-      template.quality = String(this.params[8])
-      template.reference_fields_json = String(this.params[9])
-      template.word_count = numberOrNull(this.params[10])
-      template.field_type = String(this.params[11])
-      template.excel_meta_json = String(this.params[12])
-      template.category_rules_json = String(this.params[13])
-      template.gender_rules_json = String(this.params[14])
-      template.priority_json = String(this.params[15])
-      template.enabled = Number(this.params[16])
-      template.updated_at = String(this.params[17])
-      return result(1)
-    }
-    if (normalized.startsWith('insert into prompt_template_versions')) {
-      const id = this.state.versions.length + 1
-      this.state.versions.push({
-        id,
-        template_id: Number(this.params[0]),
-        version_no: Number(this.params[1]),
-        snapshot_json: String(this.params[2]),
-        created_at: String(this.params[3]),
-        created_by: numberOrNull(this.params[4]),
-      })
-      return result(1, id)
-    }
-    if (normalized.startsWith('update prompt_libraries set name')) {
-      const library = this.state.libraries.find((row) => row.id === Number(this.params[4]))
-      if (!library) return result(0)
-      library.name = String(this.params[0])
-      library.scenario = String(this.params[1])
-      library.status = String(this.params[2])
-      library.updated_at = String(this.params[3])
-      return result(1)
-    }
-    if (normalized.startsWith('update prompt_libraries set status')) {
-      const library = this.state.libraries.find((row) => row.id === Number(this.params[2]))
-      if (!library) return result(0)
-      library.status = String(this.params[0])
-      library.updated_at = String(this.params[1])
-      return result(1)
-    }
-    if (normalized.startsWith('update machine_tokens set last_used_at')) {
-      const tokenHash = String(this.params[1])
-      const token = this.state.machineTokens.find((row) => row.token_hash === tokenHash)
-      if (token) token.last_used_at = String(this.params[0])
-      return result(token ? 1 : 0)
-    }
-    if (normalized.startsWith('insert into audit_logs')) {
-      this.state.audits.push({
-        actor_user_id: numberOrNull(this.params[0]),
-        action: String(this.params[2]),
-        resource_type: String(this.params[3]),
-        resource_id: String(this.params[4]),
-        payload_json: String(this.params[5]),
-      })
-    }
-    return result(1)
-  }
-}
-
-class FakeD1Database {
-  constructor(private readonly state: FakeState) {}
-
-  prepare(sql: string): FakeD1Statement {
-    return new FakeD1Statement(this.state, sql)
-  }
-}
-
-function fakeEnv(state: FakeState) {
-  return {
-    DB: new FakeD1Database(state) as unknown as D1Database,
-    ASSETS: {} as R2Bucket,
-    SESSION_TTL_SECONDS: '604800',
-  }
-}
-
-function fetchWorker(request: Request, env: ReturnType<typeof fakeEnv>): Promise<Response> {
-  return (worker.fetch as unknown as (request: Request, env: ReturnType<typeof fakeEnv>) => Promise<Response>)(request, env)
-}
-
-async function stateWithPrompts(): Promise<FakeState> {
-  const state: FakeState = {
-    users: [
-      { id: 1, email: 'manager@example.com', name: 'Manager', status: 'active' },
-      { id: 2, email: 'reviewer@example.com', name: 'Reviewer', status: 'active' },
-    ],
-    roles: [
-      { id: 1, role_key: 'prompt_manager', name: 'Prompt 管理' },
-      { id: 2, role_key: 'reviewer', name: '审图人员' },
-    ],
-    userRoles: [
-      { user_id: 1, role_id: 1 },
-      { user_id: 2, role_id: 2 },
-    ],
-    sessions: [],
-    libraries: [],
-    templates: [],
-    versions: [],
-    machines: [],
-    machineTokens: [],
-    audits: [],
-  }
-  await addSession(state, 1, 'manager-token')
-  await addSession(state, 2, 'reviewer-token')
-  return state
-}
-
-async function addMachine(state: FakeState, token: string, capabilities: string[]): Promise<void> {
-  const machineId = `machine-${state.machines.length + 1}`
-  state.machines.push({
-    id: state.machines.length + 1,
-    machine_id: machineId,
-    machine_name: 'Local task machine',
-    owner_user_id: null,
-    app_version: 'test',
-    fingerprint_hash: 'fingerprint',
-    capabilities_json: JSON.stringify(capabilities),
-    auth_status: 'active',
-    health: 'online_idle',
-    current_job_id: null,
-    last_seen_at: null,
-    registered_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  })
-  state.machineTokens.push({
-    machine_id: machineId,
-    token_hash: await sha256Hex(token),
-    status: 'active',
-    revoked_at: null,
-    last_used_at: null,
-  })
-}
-
-async function addSession(state: FakeState, userId: number, token: string): Promise<void> {
-  state.sessions.push({
-    user_id: userId,
-    session_hash: await sha256Hex(token),
-    expires_at: new Date(Date.now() + 60_000).toISOString(),
-    revoked_at: null,
-  })
+async function addMachine(token: string, capabilities: string[]): Promise<void> {
+  await db.batch([
+    db.prepare(`INSERT INTO task_machines (machine_id, machine_name, fingerprint_hash, capabilities_json, auth_status,
+      health, registered_at, updated_at) VALUES ('machine-1', 'Local task machine', 'fingerprint', ?, 'active', 'online_idle', ?, ?)`)
+      .bind(JSON.stringify(capabilities), now, now),
+    db.prepare("INSERT INTO machine_tokens (machine_id, token_hash, issued_at) VALUES ('machine-1', ?, ?)")
+      .bind(await sha256Hex(token), now),
+  ])
 }
 
 function managerHeaders(): HeadersInit {
@@ -394,7 +49,28 @@ function reviewerHeaders(): HeadersInit {
   return { cookie: 'cs_session=reviewer-token' }
 }
 
-async function createLibraryWithTemplates(state: FakeState): Promise<number> {
+const libraries = async () => (await db.prepare('SELECT * FROM prompt_libraries ORDER BY id').all<{
+  id: number; name: string; status: string; revision: number
+}>()).results
+const templates = async () => (await db.prepare('SELECT * FROM prompt_templates ORDER BY id').all<{
+  id: number; library_id: number; prompt_text: string; deleted_at: string | null
+}>()).results
+const versions = async () => (await db.prepare('SELECT * FROM prompt_template_versions ORDER BY id').all<{
+  id: number; template_id: number; snapshot_json: string
+}>()).results
+const audits = async () => (await db.prepare('SELECT * FROM audit_logs ORDER BY id').all<{
+  action: string; resource_id: string
+}>()).results
+
+const request = (path: string, body?: object, method = body === undefined ? 'GET' : 'POST', dbEnv = env) => fetchWorker(
+  new Request(`https://example.test${path}`, {
+    method, headers: managerHeaders(), body: body === undefined ? undefined : JSON.stringify(body),
+  }), dbEnv,
+)
+const template = (name: string, prompt = `Prompt ${name}`) => ({ group_name: 'main', field_name: name, prompt_text: prompt })
+const savedState = () => Promise.all([libraries(), templates(), versions(), audits()])
+
+async function createLibraryWithTemplates(): Promise<number> {
   const response = await fetchWorker(
     new Request('https://example.test/api/prompt-libraries', {
       method: 'POST',
@@ -433,44 +109,197 @@ async function createLibraryWithTemplates(state: FakeState): Promise<number> {
         ],
       }),
     }),
-    fakeEnv(state),
+    env,
   )
   expect(response.status).toBe(201)
   const body = await response.json() as { library: { id: number } }
   return body.library.id
 }
 
-function normalizeSql(sql: string): string {
-  return sql.replace(/\s+/g, ' ').trim().toLowerCase()
-}
-
-function numberOrNull(value: unknown): number | null {
-  return value === null || value === undefined ? null : Number(value)
-}
-
-function result(changes: number, lastRowId = 0): D1Result {
-  return { success: true, meta: { changes, last_row_id: lastRowId } } as D1Result
-}
-
 describe('prompt routes', () => {
+  it.each([libraryPath, `${libraryPath}/import`])('rejects an invalid later row before writing to %s', async (path) => {
+    const payload = { name: 'Two rows', scenario: '裂变图', templates: [template('A'), template('B', ' ')] }
+    const before = await savedState()
+    expect((await request(path, payload)).status).toBe(400)
+    expect((await request(path, payload)).status).toBe(400)
+    expect(await savedState()).toEqual(before)
+
+    payload.templates[1].prompt_text = 'Corrected Prompt B'
+    const response = await request(path, payload)
+    expect(response.status).toBe(201)
+    expect(await libraries()).toHaveLength(1)
+    expect((await templates()).map((row) => [row.library_id, row.prompt_text])).toEqual([
+      [1, 'Prompt A'], [1, 'Corrected Prompt B'],
+    ])
+    expect(await audits()).toHaveLength(1)
+  })
+
+  it.each([libraryPath, `${libraryPath}/import`])('rolls back writes when a later insert fails at %s', async (path) => {
+    await db.prepare(`CREATE TRIGGER reject_test_prompt BEFORE INSERT ON prompt_templates
+      WHEN NEW.field_name = 'Reject' BEGIN SELECT RAISE(ABORT, 'test constraint'); END`).run()
+    const before = await savedState()
+    const payload = { name: 'Two rows', scenario: '创意拍摄', templates: [template('A'), template('Reject')] }
+    await expect(request(path, payload)).rejects.toThrow('test constraint')
+    expect(await savedState()).toEqual(before)
+    payload.templates[1] = template('B')
+    expect((await request(path, payload)).status).toBe(201)
+    expect(await libraries()).toHaveLength(1)
+    expect(await templates()).toHaveLength(2)
+  })
+
+  it('associates concurrent library creations only with their own templates and audits', async () => {
+    const names = ['First', 'Second']
+    const responses = await Promise.all(names.map((name) => request(libraryPath, {
+      name, scenario: '裂变图', templates: [template(`${name} A`), template(`${name} B`)],
+    })))
+    expect(responses.map((response) => response.status)).toEqual([201, 201])
+    for (const [index, response] of responses.entries()) {
+      const { library } = await response.json<{ library: { id: number } }>()
+      const stored = (await templates()).filter((row) => row.library_id === library.id)
+      expect(stored.map((row) => row.prompt_text)).toEqual([`Prompt ${names[index]} A`, `Prompt ${names[index]} B`])
+      expect((await audits()).filter((row) => row.resource_id === String(library.id))).toHaveLength(1)
+    }
+  })
+
+  it('rolls back a whole bulk save for invalid rows, foreign ids and a late D1 error', async () => {
+    const libraryId = await createLibraryWithTemplates()
+    const otherLibraryId = await createLibraryWithTemplates()
+    const otherId = (await templates()).find((row) => row.library_id === otherLibraryId)!.id
+    const path = `${libraryPath}/${libraryId}/templates/bulk`
+    expect((await request(`${libraryPath}/${libraryId}/publish-version`, {})).status).toBe(200)
+    const before = await savedState()
+    const first = { id: 1, ...template('A edited') }
+    const deletion = { deleted_template_ids: [2], expected_revision: 1 }
+
+    expect((await request(path, { ...deletion, templates: [first, template('B', '')] })).status).toBe(400)
+    expect((await request(path, { ...deletion, templates: [first, { id: otherId, ...template('Foreign') }] })).status).toBe(404)
+    expect((await request(path, { ...deletion, templates: [first], deleted_template_ids: [otherId] })).status).toBe(404)
+    expect((await request(path, { ...deletion, templates: [first], deleted_template_ids: [1] })).status).toBe(400)
+    expect(await savedState()).toEqual(before)
+
+    await db.prepare(`CREATE TRIGGER reject_test_audit BEFORE INSERT ON audit_logs
+      WHEN NEW.action = 'prompts.templates.bulk_update' BEGIN SELECT RAISE(ABORT, 'test audit failure'); END`).run()
+    await expect(request(path, { ...deletion, templates: [first, template('B corrected')] })).rejects.toThrow('test audit failure')
+    expect(await savedState()).toEqual(before)
+    await db.prepare('DROP TRIGGER reject_test_audit').run()
+
+    const response = await request(path, { ...deletion, templates: [first, template('B corrected')] })
+    expect(response.status).toBe(200)
+    const { revision, templates: saved } = await response.json<{ revision: number; templates: { id: number }[] }>()
+    expect(revision).toBe(2)
+    expect(saved).toMatchObject([{ id: 1, prompt_text: 'Prompt A edited' }, { prompt_text: 'Prompt B corrected' }])
+    expect((await templates()).find((row) => row.id === 2)?.deleted_at).toBeTruthy()
+    expect((await libraries())[0].status).toBe('draft')
+    expect(await versions()).toEqual(before[2])
+    expect(await audits()).toHaveLength(before[3].length + 1)
+    expect((await request(path, { ...deletion, templates: [first, template('B corrected')] })).status).toBe(409)
+    expect((await templates()).filter((row) => row.prompt_text === 'Prompt B corrected')).toHaveLength(1)
+  })
+
+  it('deletes a middle row and the final row while preserving their published snapshots', async () => {
+    const libraryId = await createLibraryWithTemplates()
+    const path = `${libraryPath}/${libraryId}`
+    expect((await request(`${path}/publish-version`, {})).status).toBe(200)
+    const firstPublication = await versions()
+    const removedVersion = firstPublication.find((version) => version.template_id === 2)!
+    await db.batch([
+      db.prepare("INSERT INTO ai_image_batches (batch_uid, title, created_at, updated_at) VALUES ('prompt-history', 'Prompt history', ?, ?)").bind(now, now),
+      db.prepare("INSERT INTO ai_image_styles (id, batch_uid, style_code) VALUES (1, 'prompt-history', 'test-style')"),
+      ...['pending', 'approved', 'rejected', 'submitted'].map((status) => db.prepare(
+        `INSERT INTO ai_image_assets (asset_uid, batch_uid, style_id, kind, status, object_key, filename,
+          prompt_template_version_id, created_at, updated_at) VALUES (?, 'prompt-history', 1, 'ai', ?, ?, ?, ?, ?, ?)`,
+      ).bind(status, status, `${status}.jpg`, `${status}.jpg`, removedVersion.id, now, now)),
+    ])
+    const expectCurrentIds = async (ids: number[]) => {
+      const list = await (await request(libraryPath)).json<{ libraries: { id: number; templates: { id: number }[] }[] }>()
+      const exported = await (await request(`${path}/export`)).json<{ templates: { id: number }[] }>()
+      expect(list.libraries.find((row) => row.id === libraryId)?.templates.map((row) => row.id)).toEqual(ids)
+      expect(exported.templates.map((row) => row.id)).toEqual(ids)
+    }
+
+    expect((await request(`${path}/templates/bulk`, {
+      expected_revision: 1, deleted_template_ids: [2], templates: [{ id: 1, ...template('A edited') }],
+    })).status).toBe(200)
+    await expectCurrentIds([1, 3])
+    expect((await request('/api/prompt-templates/2', { prompt_text: 'Do not restore' }, 'PATCH')).status).toBe(404)
+    expect(await versions()).toEqual(firstPublication)
+    const published = await request(`${path}/publish-version`, { expected_revision: 2 })
+    expect(await published.json()).toMatchObject({ version_set: [{ template_id: 1, version_no: 2 }, { template_id: 3, version_no: 2 }] })
+    expect(await (await request(`${path}/resolved`)).json()).toMatchObject({
+      templates: [{ template_id: 3 }, { template_id: 1, prompt_text: 'Prompt A edited' }],
+    })
+
+    expect((await request(`${path}/templates/bulk`, { expected_revision: 3, deleted_template_ids: [3] })).status).toBe(200)
+    await expectCurrentIds([1])
+    expect((await request(`${path}/templates/bulk`, { expected_revision: 4, templates: [], deleted_template_ids: [1] })).status).toBe(200)
+    await expectCurrentIds([])
+    expect(await (await request(`${path}/publish-version`, { expected_revision: 5 })).json()).toMatchObject({ version_set: [] })
+    expect(await (await request(`${path}/resolved`)).json()).toMatchObject({ templates: [] })
+    expect((await versions()).slice(0, firstPublication.length)).toEqual(firstPublication)
+    expect(await versions()).toHaveLength(5)
+    const dashboard = () => request('/api/dashboard/prompt-performance')
+    const expectedPerformance = {
+      prompt_templates: [{ template_id: 2, version_id: removedVersion.id, generated: 4, approved: 2, rejected: 1, approval_rate: 0.5 }],
+    }
+    expect(await (await dashboard()).json()).toEqual(expectedPerformance)
+    await db.prepare("UPDATE ai_image_assets SET status = 'submitted' WHERE asset_uid = 'approved'").run()
+    expect(await (await dashboard()).json()).toEqual(expectedPerformance)
+  })
+
+  it('rejects a save that races after prevalidation and allows a corrected retry', async () => {
+    const libraryId = await createLibraryWithTemplates()
+    const path = `${libraryPath}/${libraryId}/templates/bulk`
+    let arrivals = 0
+    let release!: () => void
+    const bothWritesReady = new Promise<void>((resolve) => { release = resolve })
+    const synchronizedDB = {
+      prepare: db.prepare,
+      batch: async (statements: D1PreparedStatement[]) => {
+        if (statements.length === 4) {
+          arrivals += 1
+          if (arrivals === 2) release()
+          await bothWritesReady
+        }
+        return db.batch(statements)
+      },
+    } as D1Database
+    const concurrentEnv = { ...env, DB: synchronizedDB }
+    const names = ['Concurrent A', 'Concurrent B']
+    const result = await Promise.all(names.map((name) => request(path, {
+      expected_revision: 0,
+      templates: [{ id: 1, ...template(name) }, template(`${name} new`)],
+    }, 'POST', concurrentEnv)))
+    const winner = result.findIndex((item) => item.status === 200)
+    const loser = result.findIndex((item) => item.status === 409)
+    expect(winner).toBeGreaterThanOrEqual(0)
+    expect(loser).toBeGreaterThanOrEqual(0)
+    expect(await result[loser].json()).toMatchObject({ code: 'prompt_library_revision_conflict' })
+    expect((await libraries())[0].revision).toBe(1)
+    expect((await templates()).map((row) => row.prompt_text)).toEqual([
+      `Prompt ${names[winner]}`, 'published prompt B', 'boys only prompt', `Prompt ${names[winner]} new`,
+    ])
+    expect((await audits()).filter((row) => row.action === 'prompts.templates.bulk_update')).toHaveLength(1)
+    expect((await request(path, { expected_revision: 1, templates: [{ id: 1, ...template('Reconciled') }] })).status).toBe(200)
+    expect((await templates())[0].prompt_text).toBe('Prompt Reconciled')
+  })
+
   it('lets prompt_manager create a library with templates', async () => {
-    const state = await stateWithPrompts()
-    const libraryId = await createLibraryWithTemplates(state)
+    const libraryId = await createLibraryWithTemplates()
     const creativeResponse = await fetchWorker(
       new Request('https://example.test/api/prompt-libraries', {
         method: 'POST',
         headers: managerHeaders(),
         body: JSON.stringify({ name: 'Creative shoot prompts', scenario: '创意拍摄', templates: [] }),
       }),
-      fakeEnv(state),
+      env,
     )
 
     expect(libraryId).toBe(1)
     expect(creativeResponse.status).toBe(201)
-    expect(state.libraries[0]).toMatchObject({ name: 'Bala AI prompts', scenario: '裂变图', status: 'draft' })
-    expect(state.libraries[1]).toMatchObject({ name: 'Creative shoot prompts', scenario: '创意拍摄', status: 'draft' })
-    expect(state.templates).toHaveLength(3)
-    expect(state.templates[0]).toMatchObject({
+    expect((await libraries())[0]).toMatchObject({ name: 'Bala AI prompts', scenario: '裂变图', status: 'draft' })
+    expect((await libraries())[1]).toMatchObject({ name: 'Creative shoot prompts', scenario: '创意拍摄', status: 'draft' })
+    expect((await templates())).toHaveLength(3)
+    expect((await templates())[0]).toMatchObject({
       library_id: 1,
       group_name: 'main',
       field_name: 'white_background',
@@ -483,17 +312,16 @@ describe('prompt routes', () => {
   })
 
   it('lets prompt_manager update library metadata as a new draft', async () => {
-    const state = await stateWithPrompts()
-    const libraryId = await createLibraryWithTemplates(state)
+    const libraryId = await createLibraryWithTemplates()
     const publishResponse = await fetchWorker(
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/publish-version`, {
         method: 'POST',
         headers: managerHeaders(),
       }),
-      fakeEnv(state),
+      env,
     )
     expect(publishResponse.status).toBe(200)
-    expect(state.libraries[0].status).toBe('published')
+    expect((await libraries())[0].status).toBe('published')
 
     const response = await fetchWorker(
       new Request(`https://example.test/api/prompt-libraries/${libraryId}`, {
@@ -501,7 +329,7 @@ describe('prompt routes', () => {
         headers: managerHeaders(),
         body: JSON.stringify({ name: 'AI 测图提示词库 运营版', scenario: '创意拍摄' }),
       }),
-      fakeEnv(state),
+      env,
     )
 
     expect(response.status).toBe(200)
@@ -512,16 +340,15 @@ describe('prompt routes', () => {
       scenario: '创意拍摄',
       status: 'draft',
     })
-    expect(state.libraries[0]).toMatchObject({
+    expect((await libraries())[0]).toMatchObject({
       name: 'AI 测图提示词库 运营版',
       scenario: '创意拍摄',
       status: 'draft',
     })
-    expect(state.audits.some((audit) => audit.action === 'prompts.library.update' && audit.resource_id === String(libraryId))).toBe(true)
+    expect((await audits()).some((audit) => audit.action === 'prompts.library.update' && audit.resource_id === String(libraryId))).toBe(true)
   })
 
   it('imports, edits, and exports workbook-mapped prompt templates', async () => {
-    const state = await stateWithPrompts()
     const importResponse = await fetchWorker(
       new Request('https://example.test/api/prompt-libraries/import', {
         method: 'POST',
@@ -545,7 +372,7 @@ describe('prompt routes', () => {
           }],
         }),
       }),
-      fakeEnv(state),
+      env,
     )
 
     expect(importResponse.status).toBe(201)
@@ -577,7 +404,7 @@ describe('prompt routes', () => {
           }],
         }),
       }),
-      fakeEnv(state),
+      env,
     )
     expect(bulkResponse.status).toBe(200)
 
@@ -585,7 +412,7 @@ describe('prompt routes', () => {
       new Request(`https://example.test/api/prompt-libraries/${importBody.library.id}/export`, {
         headers: managerHeaders(),
       }),
-      fakeEnv(state),
+      env,
     )
 
     expect(exportResponse.status).toBe(200)
@@ -608,10 +435,9 @@ describe('prompt routes', () => {
   })
 
   it('rejects bulk updates for templates outside the URL-scoped library', async () => {
-    const state = await stateWithPrompts()
-    const libraryAId = await createLibraryWithTemplates(state)
-    const libraryBId = await createLibraryWithTemplates(state)
-    const libraryBTemplate = state.templates.find((template) => template.library_id === libraryBId)
+    const libraryAId = await createLibraryWithTemplates()
+    const libraryBId = await createLibraryWithTemplates()
+    const libraryBTemplate = (await templates()).find((template) => template.library_id === libraryBId)
     expect(libraryBTemplate).toBeDefined()
     const originalPromptText = libraryBTemplate?.prompt_text
 
@@ -628,29 +454,28 @@ describe('prompt routes', () => {
           }],
         }),
       }),
-      fakeEnv(state),
+      env,
     )
 
     expect(response.status).toBe(404)
-    expect(state.templates.find((template) => template.id === libraryBTemplate?.id)?.prompt_text).toBe(originalPromptText)
+    expect((await templates()).find((template) => template.id === libraryBTemplate?.id)?.prompt_text).toBe(originalPromptText)
   })
 
   it('lets reviewer read resolved prompts but not publish versions', async () => {
-    const state = await stateWithPrompts()
-    const libraryId = await createLibraryWithTemplates(state)
+    const libraryId = await createLibraryWithTemplates()
     await fetchWorker(
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/publish-version`, {
         method: 'POST',
         headers: managerHeaders(),
       }),
-      fakeEnv(state),
+      env,
     )
 
     const readResponse = await fetchWorker(
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/resolved?category=童装&gender=女童`, {
         headers: reviewerHeaders(),
       }),
-      fakeEnv(state),
+      env,
     )
     expect(readResponse.status).toBe(200)
     const readBody = await readResponse.json() as { templates: unknown[] }
@@ -661,19 +486,18 @@ describe('prompt routes', () => {
         method: 'POST',
         headers: reviewerHeaders(),
       }),
-      fakeEnv(state),
+      env,
     )
     expect(publishResponse.status).toBe(403)
-    expect(state.versions).toHaveLength(3)
+    expect((await versions())).toHaveLength(3)
   })
 
   it('rejects resolving a draft prompt library', async () => {
-    const state = await stateWithPrompts()
-    const libraryId = await createLibraryWithTemplates(state)
+    const libraryId = await createLibraryWithTemplates()
 
     const response = await fetchWorker(
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/resolved`, { headers: reviewerHeaders() }),
-      fakeEnv(state),
+      env,
     )
     const body = await response.json() as { code?: string }
 
@@ -682,13 +506,12 @@ describe('prompt routes', () => {
   })
 
   it('rejects a published library whose enabled templates have no immutable version', async () => {
-    const state = await stateWithPrompts()
-    const libraryId = await createLibraryWithTemplates(state)
-    state.libraries[0].status = 'published'
+    const libraryId = await createLibraryWithTemplates()
+    await db.prepare("UPDATE prompt_libraries SET status = 'published' WHERE id = ?").bind(libraryId).run()
 
     const response = await fetchWorker(
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/resolved`, { headers: reviewerHeaders() }),
-      fakeEnv(state),
+      env,
     )
     const body = await response.json() as { code?: string }
 
@@ -697,22 +520,21 @@ describe('prompt routes', () => {
   })
 
   it('lets active task machines read prompt libraries with a machine bearer token', async () => {
-    const state = await stateWithPrompts()
-    const libraryId = await createLibraryWithTemplates(state)
+    const libraryId = await createLibraryWithTemplates()
     await fetchWorker(
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/publish-version`, {
         method: 'POST',
         headers: managerHeaders(),
       }),
-      fakeEnv(state),
+      env,
     )
-    await addMachine(state, 'machine-token', ['generate_ai_image'])
+    await addMachine('machine-token', ['generate_ai_image'])
 
     const listResponse = await fetchWorker(
       new Request('https://example.test/api/prompt-libraries', {
         headers: { authorization: 'Bearer machine-token' },
       }),
-      fakeEnv(state),
+      env,
     )
     expect(listResponse.status).toBe(200)
     const listBody = await listResponse.json() as { libraries: Array<Record<string, unknown>> }
@@ -722,7 +544,7 @@ describe('prompt routes', () => {
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/resolved?category=童装&gender=女童`, {
         headers: { authorization: 'Bearer machine-token' },
       }),
-      fakeEnv(state),
+      env,
     )
     expect(resolveResponse.status).toBe(200)
     const resolveBody = await resolveResponse.json() as { templates: Array<Record<string, unknown>> }
@@ -733,22 +555,21 @@ describe('prompt routes', () => {
   })
 
   it('publishes immutable prompt_template_versions', async () => {
-    const state = await stateWithPrompts()
-    const libraryId = await createLibraryWithTemplates(state)
+    const libraryId = await createLibraryWithTemplates()
 
     const response = await fetchWorker(
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/publish-version`, {
         method: 'POST',
         headers: managerHeaders(),
       }),
-      fakeEnv(state),
+      env,
     )
 
     expect(response.status).toBe(200)
     const body = await response.json() as { version_set: Array<{ template_id: number, version_id: number, version_no: number }> }
     expect(body.version_set).toHaveLength(3)
-    expect(state.versions).toHaveLength(3)
-    expect(JSON.parse(state.versions[0].snapshot_json)).toMatchObject({
+    expect((await versions())).toHaveLength(3)
+    expect(JSON.parse((await versions())[0].snapshot_json)).toMatchObject({
       template_id: 1,
       group_name: 'main',
       field_name: 'white_background',
@@ -758,21 +579,20 @@ describe('prompt routes', () => {
   })
 
   it('resolves prompts by category and gender ordered by priority', async () => {
-    const state = await stateWithPrompts()
-    const libraryId = await createLibraryWithTemplates(state)
+    const libraryId = await createLibraryWithTemplates()
     await fetchWorker(
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/publish-version`, {
         method: 'POST',
         headers: managerHeaders(),
       }),
-      fakeEnv(state),
+      env,
     )
 
     const response = await fetchWorker(
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/resolved?category=童装&gender=女童&limit=1`, {
         headers: reviewerHeaders(),
       }),
-      fakeEnv(state),
+      env,
     )
 
     expect(response.status).toBe(200)
@@ -793,14 +613,13 @@ describe('prompt routes', () => {
   })
 
   it('does not mutate published snapshot when a template draft is updated', async () => {
-    const state = await stateWithPrompts()
-    const libraryId = await createLibraryWithTemplates(state)
+    const libraryId = await createLibraryWithTemplates()
     await fetchWorker(
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/publish-version`, {
         method: 'POST',
         headers: managerHeaders(),
       }),
-      fakeEnv(state),
+      env,
     )
 
     const updateResponse = await fetchWorker(
@@ -809,7 +628,7 @@ describe('prompt routes', () => {
         headers: managerHeaders(),
         body: JSON.stringify({ prompt_text: 'draft prompt B changed after publish', priority: 1, custom_fields: { 自定义1: '草稿修改' } }),
       }),
-      fakeEnv(state),
+      env,
     )
     expect(updateResponse.status).toBe(200)
 
@@ -817,25 +636,24 @@ describe('prompt routes', () => {
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/resolved?category=童装&gender=女童`, {
         headers: reviewerHeaders(),
       }),
-      fakeEnv(state),
+      env,
     )
 
     const body = await response.json() as { templates: Array<Record<string, unknown>> }
     expect(body.templates.map((template) => template.prompt_text)).toContain('published prompt B')
     expect(body.templates.map((template) => template.prompt_text)).not.toContain('draft prompt B changed after publish')
     expect(body.templates.find((template) => template.prompt_text === 'published prompt B')?.custom_fields).toEqual({})
-    expect(JSON.parse(state.versions.find((version) => version.template_id === 2)?.snapshot_json || '{}').prompt_text).toBe('published prompt B')
+    expect(JSON.parse((await versions()).find((version) => version.template_id === 2)?.snapshot_json || '{}').prompt_text).toBe('published prompt B')
   })
 
   it('excludes a disabled template even when it has a published version', async () => {
-    const state = await stateWithPrompts()
-    const libraryId = await createLibraryWithTemplates(state)
+    const libraryId = await createLibraryWithTemplates()
     await fetchWorker(
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/publish-version`, {
         method: 'POST',
         headers: managerHeaders(),
       }),
-      fakeEnv(state),
+      env,
     )
 
     const updateResponse = await fetchWorker(
@@ -844,7 +662,7 @@ describe('prompt routes', () => {
         headers: managerHeaders(),
         body: JSON.stringify({ enabled: false }),
       }),
-      fakeEnv(state),
+      env,
     )
     expect(updateResponse.status).toBe(200)
 
@@ -852,12 +670,12 @@ describe('prompt routes', () => {
       new Request(`https://example.test/api/prompt-libraries/${libraryId}/resolved?category=童装&gender=女童`, {
         headers: reviewerHeaders(),
       }),
-      fakeEnv(state),
+      env,
     )
 
     const body = await response.json() as { templates: Array<Record<string, unknown>> }
     expect(body.templates.map((template) => template.template_id)).toEqual([1])
     expect(body.templates.map((template) => template.prompt_text)).not.toContain('published prompt B')
-    expect(state.versions.some((version) => version.template_id === 2)).toBe(true)
+    expect((await versions()).some((version) => version.template_id === 2)).toBe(true)
   })
 })

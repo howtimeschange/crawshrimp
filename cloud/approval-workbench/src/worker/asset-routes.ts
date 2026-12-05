@@ -4,6 +4,8 @@ import { badRequest, forbidden, json, readJsonObject } from './http'
 import { requirePermission } from './auth-routes'
 import { requireActiveMachine } from './machine-routes'
 import type { Permission } from './security/rbac'
+import { arrayBufferToDataUrl } from './one-xm-image'
+import { sha256Hex } from './security/tokens'
 
 const ALLOWED_KINDS = new Set(['source', 'reference', 'ai', 'table', 'log', 'result'])
 const ALLOWED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.csv', '.xlsx', '.xls', '.json', '.txt', '.log'])
@@ -44,6 +46,8 @@ interface AssetRow {
   filename: string
   content_hash: string
   meta_json: string
+  uploaded_etag?: string | null
+  content_version?: number
 }
 
 interface StyleRow {
@@ -74,6 +78,101 @@ export function batchObjectKey(batchUid: string, kind: string, filename: string)
   return `batches/${safePathSegment(batchUid)}/${safePathSegment(kind)}/${safeFilename(filename)}`
 }
 
+function fileSha256(asset: AssetRow): string {
+  return /^[a-f0-9]{64}$/i.test(asset.content_hash) ? asset.content_hash.toLowerCase() : ''
+}
+
+function isDirectCloudImage(asset: AssetRow): boolean {
+  const meta = fromJsonObject(asset.meta_json)
+  return asset.kind === 'ai' && meta.direct_cloud_generation === true && typeof meta.request_uid === 'string'
+    && asset.asset_uid.startsWith(`cloud-gen-${meta.request_uid}-`)
+}
+
+function hex(buffer: ArrayBuffer): string {
+  return Array.from(new Uint8Array(buffer), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+export async function verifyAssetObject(env: Env, asset: AssetRow, object: R2Object | null, bytes?: ArrayBuffer): Promise<boolean> {
+  if (!object || asset.status === 'planned' || asset.uploaded_etag === '') return false
+  if (asset.uploaded_etag) return asset.uploaded_etag === object.etag
+  const expected = fileSha256(asset)
+  if (!expected) return true
+
+  const direct = isDirectCloudImage(asset)
+  const r2Checksum = !direct && object.checksums?.sha256
+  let digest = r2Checksum ? hex(r2Checksum) : ''
+  if (!digest) {
+    let buffer = bytes
+    let mime = object.httpMetadata?.contentType
+    if (!buffer) {
+      const current = await env.ASSETS.get(asset.object_key)
+      if (!current || current.etag !== object.etag) return false
+      mime = current.httpMetadata?.contentType || mime
+      const { DigestStream } = crypto as Crypto & {
+        DigestStream?: new (algorithm: string) => WritableStream<Uint8Array> & { digest: Promise<ArrayBuffer> }
+      }
+      if (!direct && DigestStream) {
+        const stream = new DigestStream('SHA-256')
+        await current.body.pipeTo(stream)
+        digest = hex(await stream.digest)
+      } else {
+        buffer = await current.arrayBuffer()
+      }
+    }
+    if (buffer && direct) {
+      // Historical direct generation fingerprints its data URL, including the MIME prefix and base64 text.
+      const url = arrayBufferToDataUrl(buffer, mime || 'image/png')
+      digest = await sha256Hex(url)
+      if (digest !== expected && url.endsWith('=')) digest = await sha256Hex(url.replace(/=+$/, ''))
+    } else if (buffer) {
+      digest = hex(await crypto.subtle.digest('SHA-256', buffer))
+    }
+  }
+  if (digest !== expected) return false
+  const pinned = await env.DB.prepare(`UPDATE ai_image_assets SET uploaded_etag = ?1
+    WHERE asset_uid = ?2 AND object_key = ?3 AND content_hash = ?4 AND status != 'planned'
+      AND (uploaded_etag IS NULL OR uploaded_etag = ?1)`)
+    .bind(object.etag, asset.asset_uid, asset.object_key, asset.content_hash).run()
+  if (!Number(pinned.meta.changes)) return false
+  asset.uploaded_etag = object.etag
+  return true
+}
+
+export async function assetObjectReady(env: Env, asset: AssetRow): Promise<boolean> {
+  if (asset.status === 'planned' || asset.uploaded_etag === '') return false
+  return verifyAssetObject(env, asset, await env.ASSETS.head(asset.object_key))
+}
+
+export async function readyBatchAssetUids(env: Env, batchUid: string, assets: AssetRow[]): Promise<Set<string>> {
+  const ready = new Set<string>()
+  let remaining = assets.filter(asset => asset.status !== 'planned' && asset.uploaded_etag !== '')
+  const prefix = `batches/${safePathSegment(batchUid)}/`
+  const scoped = remaining.filter(asset => asset.object_key.startsWith(prefix))
+  const keys = new Set(scoped.map(asset => asset.object_key))
+  // A prefix listing returns up to 1,000 ETags per call for a large batch.
+  if (keys.size > 30) {
+    const objects = new Map<string, R2Object>()
+    let cursor: string | undefined
+    do {
+      const page = await env.ASSETS.list({ prefix, limit: 1000, cursor })
+      for (const object of page.objects) {
+        if (keys.delete(object.key)) objects.set(object.key, object)
+      }
+      cursor = page.truncated ? page.cursor : undefined
+    } while (cursor && keys.size)
+    for (const asset of scoped) {
+      if (await verifyAssetObject(env, asset, objects.get(asset.object_key) ?? null)) ready.add(asset.asset_uid)
+    }
+    remaining = remaining.filter(asset => !asset.object_key.startsWith(prefix))
+  }
+  for (let start = 0; start < remaining.length; start += 6) {
+    await Promise.all(remaining.slice(start, start + 6).map(async asset => {
+      if (await assetObjectReady(env, asset)) ready.add(asset.asset_uid)
+    }))
+  }
+  return ready
+}
+
 export async function createAssetUploadPlan(request: Request, env: Env): Promise<Response> {
   const body = await readJsonObject(request) as AssetUploadBody
   const actor = await requireMachineOrUserPermission(request, env, 'machines:write')
@@ -89,6 +188,8 @@ export async function createAssetUploadPlan(request: Request, env: Env): Promise
   if (!isSafeIdentifier(batchUid) || !isSafeIdentifier(assetUid)) return badRequest('batch_uid and asset_uid must be safe identifiers')
   if (!ALLOWED_KINDS.has(kind)) return badRequest('invalid asset kind')
   if (!hasAllowedSuffix(filename)) return badRequest('asset filename suffix is not allowed')
+  let syncAsset: AssetRow | undefined
+  let alreadyStored = false
   if (isMachineActor(actor)) {
     const lease = leaseFields(request, body)
     if (lease.jobUid || lease.leaseId) {
@@ -101,18 +202,20 @@ export async function createAssetUploadPlan(request: Request, env: Env): Promise
       const job = await requireMachineLeaseForBatch(request, env, actor.machine_id, batchUid, body)
       if (job instanceof Response) return job
     } else {
-      const syncScope = await requireMachineSyncUploadPlan(env, actor.machine_id, { assetUid, batchUid, styleId, kind, filename: safeFilename(filename) })
+      const syncScope = await requireMachineSyncUploadPlan(env, actor.machine_id, { assetUid, batchUid, styleId, kind, filename: safeFilename(filename), contentHash: stringValue(body.content_hash) })
       if (syncScope instanceof Response) return syncScope
+      syncAsset = syncScope.asset
+      alreadyStored = syncScope.alreadyStored
     }
   }
 
-  const objectKey = batchObjectKey(batchUid, kind, `${safePathSegment(assetUid)}-${safeFilename(filename)}`)
+  const objectKey = syncAsset?.object_key ?? batchObjectKey(batchUid, kind, `${safePathSegment(assetUid)}-${safeFilename(filename)}`)
   if (!objectKey.startsWith(`batches/${safePathSegment(batchUid)}/`) || objectKey.includes('..')) {
     return badRequest('invalid object key')
   }
   const now = nowIso()
   try {
-    await upsertAsset(env, {
+    if (!syncAsset) await upsertAsset(env, {
       assetUid,
       batchUid,
       styleId,
@@ -134,10 +237,11 @@ export async function createAssetUploadPlan(request: Request, env: Env): Promise
     throw error
   }
   const lease = isMachineActor(actor) ? leaseFields(request, body) : null
+  const uploadUrl = uploadUrlForObjectKey(objectKey, lease && lease.jobUid && lease.leaseId ? lease : null)
   return json({
     asset_uid: assetUid,
     object_key: objectKey,
-    upload_url: uploadUrlForObjectKey(objectKey, lease && lease.jobUid && lease.leaseId ? lease : null),
+    upload_url: alreadyStored && syncAsset ? `${uploadUrl}?unchanged=${encodeURIComponent(syncAsset.content_hash)}` : uploadUrl,
     method: 'PUT',
     headers: {},
   })
@@ -148,10 +252,11 @@ export async function uploadAsset(request: Request, env: Env): Promise<Response>
   if (actor instanceof Response) return actor
   const objectKey = objectKeyFromUploadPath(request)
   if (!isValidUploadObjectKey(objectKey)) return badRequest('invalid object key')
-  const asset = await env.DB.prepare('SELECT asset_uid, batch_uid, style_id, kind, status, object_key, filename, content_hash, meta_json FROM ai_image_assets WHERE object_key = ? LIMIT 1')
+  const asset = await env.DB.prepare('SELECT asset_uid, batch_uid, style_id, kind, status, object_key, filename, content_hash, meta_json, uploaded_etag, content_version FROM ai_image_assets WHERE object_key = ? LIMIT 1')
     .bind(objectKey)
     .first<AssetRow>()
   if (!asset) return json({ error: 'Asset upload plan not found' }, { status: 404 })
+  let syncUpload = false
   if (isMachineActor(actor)) {
     const lease = leaseFields(request)
     if (lease.jobUid || lease.leaseId) {
@@ -164,20 +269,53 @@ export async function uploadAsset(request: Request, env: Env): Promise<Response>
       const job = await requireMachineLeaseForBatch(request, env, actor.machine_id, asset.batch_uid)
       if (job instanceof Response) return job
     } else {
-      const syncScope = await requireMachineSyncUploadObject(env, actor.machine_id, asset)
+      const unchangedHash = new URL(request.url).searchParams.get('unchanged') || ''
+      const syncScope = await requireMachineSyncUploadObject(env, actor.machine_id, asset, unchangedHash)
       if (syncScope instanceof Response) return syncScope
+      if (asset.object_key !== objectKey) return json({ error: 'asset version changed; retry the upload plan' }, { status: 409 })
+      if (syncScope === 'stored') {
+        const index = await uploadedImageResourceStatement(env, asset, actor, nowIso())
+        if (index) await index.run()
+        return json({ ok: true, object_key: objectKey })
+      }
+      syncUpload = true
     }
   }
-  await env.ASSETS.put(objectKey, request.body, {
+  if (!syncUpload && asset.status !== 'planned') return json({ error: 'asset upload is already complete' }, { status: 409 })
+  const contentHash = fileSha256(asset) || undefined
+  const previous = syncUpload && asset.status !== 'planned' ? await env.ASSETS.head(objectKey) : null
+  const options: R2PutOptions = {
+    onlyIf: previous && contentHash && previous.etag !== asset.uploaded_etag
+      ? { etagMatches: previous.etag } : { etagDoesNotMatch: '*' },
+    sha256: contentHash,
+    customMetadata: { registeredHash: asset.content_hash },
     httpMetadata: {
       contentType: request.headers.get('content-type') || 'application/octet-stream',
     },
-  })
+  }
+  let object: R2Object | null
+  try {
+    object = await env.ASSETS.put(objectKey, request.body, options)
+    if (!object) {
+      object = await env.ASSETS.head(objectKey)
+      if (!object || object.customMetadata?.registeredHash !== asset.content_hash) {
+        return json({ error: 'stored object does not match the upload plan; resync the asset' }, { status: 409 })
+      }
+    }
+  } catch (error) {
+    if (/sha256|checksum/i.test(String(error))) return badRequest('uploaded bytes do not match the registered content hash')
+    throw error
+  }
   const now = nowIso()
-  await env.DB.prepare("UPDATE ai_image_assets SET status = ?, updated_at = ? WHERE object_key = ?")
-    .bind('uploaded', now, objectKey)
-    .run()
-  await upsertImageResourceForUploadedAsset(env, asset, actor, now)
+  const sameReviewedContent = Boolean(contentHash || (asset.uploaded_etag && asset.uploaded_etag === object.etag))
+  const complete = env.DB.prepare(
+    `UPDATE ai_image_assets SET status = CASE
+       WHEN status = 'planned' OR (status IN ('approved','rejected') AND ?6 = 0) THEN ?1 ELSE status END,
+       updated_at = ?2, uploaded_etag = ?3 WHERE object_key = ?4 AND content_hash = ?5`,
+  ).bind('uploaded', now, object.etag, objectKey, asset.content_hash, Number(sameReviewedContent))
+  const index = await uploadedImageResourceStatement(env, asset, actor, now)
+  const [updated] = await env.DB.batch(index ? [complete, index] : [complete])
+  if (!Number(updated.meta.changes ?? 0)) return json({ error: 'asset version changed during upload; retry batch sync' }, { status: 409 })
   return json({ ok: true, object_key: objectKey })
 }
 
@@ -189,7 +327,7 @@ export async function getAssetDownload(request: Request, env: Env): Promise<Resp
   }
   const assetUid = new URL(request.url).pathname.match(/^\/api\/assets\/([^/]+)\/download$/)?.[1] || ''
   if (!assetUid) return badRequest('asset_uid is required')
-  const asset = await env.DB.prepare('SELECT asset_uid, batch_uid, style_id, kind, object_key, filename, content_hash, meta_json FROM ai_image_assets WHERE asset_uid = ? LIMIT 1')
+  const asset = await env.DB.prepare('SELECT asset_uid, batch_uid, style_id, kind, status, object_key, filename, content_hash, meta_json, uploaded_etag FROM ai_image_assets WHERE asset_uid = ? LIMIT 1')
     .bind(decodeURIComponent(assetUid))
     .first<AssetRow>()
   if (!asset) return json({ error: 'Not found' }, { status: 404 })
@@ -202,6 +340,7 @@ export async function getAssetDownload(request: Request, env: Env): Promise<Resp
   }
   const object = await env.ASSETS.get(asset.object_key)
   if (!object) return json({ error: 'Asset object not found' }, { status: 404 })
+  if (!await verifyAssetObject(env, asset, object)) return json({ error: 'asset is waiting for upload', code: 'asset_upload_pending' }, { status: 409 })
   return new Response(object.body, {
     headers: {
       'content-type': object.httpMetadata?.contentType || 'application/octet-stream',
@@ -249,10 +388,10 @@ async function requireMachineLeaseForBatch(request: Request, env: Env, machineId
 async function requireMachineSyncUploadPlan(
   env: Env,
   machineId: string,
-  asset: { assetUid: string; batchUid: string; styleId: number; kind: string; filename: string },
-): Promise<true | Response> {
+  asset: { assetUid: string; batchUid: string; styleId: number; kind: string; filename: string; contentHash: string },
+): Promise<{ asset: AssetRow; alreadyStored: boolean } | Response> {
   const existing = await env.DB.prepare(
-    `SELECT asset_uid, batch_uid, style_id, kind, status, object_key, filename, content_hash, meta_json
+    `SELECT asset_uid, batch_uid, style_id, kind, status, object_key, filename, content_hash, meta_json, uploaded_etag, content_version
      FROM ai_image_assets
      WHERE asset_uid = ?
      LIMIT 1`,
@@ -260,34 +399,66 @@ async function requireMachineSyncUploadPlan(
     .bind(asset.assetUid)
     .first<AssetRow>()
   if (!existing) return forbidden('Machine sync upload requires a planned synced asset')
-  if (existing.batch_uid !== asset.batchUid || existing.style_id !== asset.styleId || existing.kind !== asset.kind || existing.filename !== asset.filename) {
+  if (existing.batch_uid !== asset.batchUid || existing.style_id !== asset.styleId || existing.kind !== asset.kind
+    || (!asset.contentHash && existing.filename !== asset.filename)
+    || (asset.contentHash && existing.content_hash && existing.content_hash !== asset.contentHash)) {
     return forbidden('Machine sync upload does not match the planned asset')
   }
-  return requireMachineSyncUploadObject(env, machineId, existing)
+  const allowed = await requireMachineSyncUploadObject(env, machineId, existing, asset.contentHash)
+  return allowed instanceof Response ? allowed : { asset: existing, alreadyStored: allowed === 'stored' }
 }
 
-async function requireMachineSyncUploadObject(env: Env, machineId: string, asset: AssetRow): Promise<true | Response> {
+async function requireMachineSyncUploadObject(
+  env: Env, machineId: string, asset: AssetRow, unchangedHash = '',
+): Promise<'upload' | 'stored' | Response> {
   const batch = await env.DB.prepare('SELECT batch_uid, status, source_machine_id FROM ai_image_batches WHERE batch_uid = ? LIMIT 1')
     .bind(asset.batch_uid)
     .first<BatchRow>()
   if (!batch || batch.source_machine_id !== machineId) return forbidden('Machine cannot upload assets for this batch')
-  if (!['syncing', 'pending_review'].includes(batch.status)) return forbidden('Machine sync upload is closed for this batch')
-  if (asset.status !== 'planned') return forbidden('Machine sync upload requires a planned asset')
-  return true
+  if (batch.status === 'submitted') return forbidden('Machine sync upload is closed for this batch')
+  if (asset.status === 'planned') return 'upload'
+  const object = await env.ASSETS.head(asset.object_key)
+  if (!await verifyAssetObject(env, asset, object)) {
+    if (object && asset.uploaded_etag == null && fileSha256(asset) && !isDirectCloudImage(asset)) {
+      // The legacy writer could replace the registered hash while retaining the old reviewed bytes.
+      // Keep those bytes and the old decision on their immutable version, then request a new review.
+      const version = (asset.content_version ?? 1) + 1
+      const key = await syncedVersionObjectKey(asset.batch_uid, asset.asset_uid, version, asset.filename)
+      const [moved] = await env.DB.batch([
+        env.DB.prepare(`UPDATE ai_image_assets SET status = 'planned', object_key = ?, content_version = ?, uploaded_etag = '', updated_at = ?
+          WHERE asset_uid = ? AND object_key = ? AND content_hash = ? AND content_version = ? AND uploaded_etag IS NULL
+            AND status != 'submitted' AND NOT EXISTS (SELECT 1 FROM ai_image_batches WHERE batch_uid = ? AND status = 'submitted')
+            AND NOT EXISTS (SELECT 1 FROM dispatch_jobs WHERE batch_uid = ? AND job_type = 'submit_tmall_material_test'
+              AND status IN ('queued','leased','running','uploading_results','cancel_requested'))`)
+          .bind(key, version, nowIso(), asset.asset_uid, asset.object_key, asset.content_hash, version - 1, asset.batch_uid, asset.batch_uid),
+        env.DB.prepare('DELETE FROM image_resources WHERE changes() = 1 AND asset_uid = ? AND object_key = ?').bind(asset.asset_uid, asset.object_key),
+      ])
+      if (!Number(moved.meta.changes)) return json({ error: 'asset or submission changed; retry batch sync' }, { status: 409 })
+      Object.assign(asset, { status: 'planned', object_key: key, content_version: version, uploaded_etag: '' })
+    }
+    return 'upload'
+  }
+  if (asset.content_hash && unchangedHash === asset.content_hash) return 'stored'
+  return forbidden('Machine sync upload requires an incomplete asset')
 }
 
-async function upsertImageResourceForUploadedAsset(env: Env, asset: AssetRow, actor: unknown, now: string): Promise<void> {
-  if (!['source', 'reference', 'ai', 'result'].includes(asset.kind)) return
+export async function syncedVersionObjectKey(batchUid: string, assetUid: string, version: number, filename: string): Promise<string> {
+  return batchObjectKey(batchUid, 'asset-versions', `${await sha256Hex(toJson([assetUid, version]))}-${filename}`)
+}
+
+export async function uploadedImageResourceStatement(env: Env, asset: AssetRow, actor: unknown, now: string): Promise<D1PreparedStatement | null> {
+  if (!['source', 'reference', 'ai', 'result'].includes(asset.kind)) return null
   const style = await env.DB.prepare('SELECT id, batch_uid, style_code, item_id FROM ai_image_styles WHERE id = ? AND batch_uid = ? LIMIT 1')
     .bind(asset.style_id, asset.batch_uid)
     .first<StyleRow>()
   const meta = fromJsonObject(asset.meta_json)
   const sourceLabel = stringValue(meta.source_label) || stringValue(meta.label) || stringValue(meta.source_path_label)
-  await env.DB.prepare(
+  return env.DB.prepare(
     `INSERT INTO image_resources
        (resource_uid, batch_uid, style_code, item_id, kind, asset_uid, object_key, filename, content_hash,
         source_label, created_by_machine_id, created_by_user_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+     WHERE EXISTS (SELECT 1 FROM ai_image_assets WHERE asset_uid = ? AND object_key = ? AND content_hash = ? AND status != 'planned')
      ON CONFLICT(resource_uid) DO UPDATE SET
        batch_uid = excluded.batch_uid,
        style_code = excluded.style_code,
@@ -300,7 +471,8 @@ async function upsertImageResourceForUploadedAsset(env: Env, asset: AssetRow, ac
        source_label = excluded.source_label,
        created_by_machine_id = excluded.created_by_machine_id,
        created_by_user_id = excluded.created_by_user_id,
-       updated_at = excluded.updated_at`,
+       updated_at = excluded.updated_at
+     WHERE image_resources.object_key != excluded.object_key OR image_resources.content_hash != excluded.content_hash`,
   )
     .bind(
       asset.asset_uid,
@@ -317,8 +489,10 @@ async function upsertImageResourceForUploadedAsset(env: Env, asset: AssetRow, ac
       userIdForActor(actor),
       now,
       now,
+      asset.asset_uid,
+      asset.object_key,
+      asset.content_hash,
     )
-    .run()
 }
 
 function leaseFields(request: Request, body?: { job_uid?: unknown; jobUid?: unknown; lease_id?: unknown; leaseId?: unknown } | null): { jobUid: string; leaseId: string } {
@@ -407,12 +581,13 @@ export async function upsertAsset(env: Env, asset: {
   objectKey: string
   filename: string
   contentHash: string
+  uploadedEtag?: string
   promptTemplateVersionId: number | null
   promptText: string
   parentAssetUid: string | null
   generationJobId: string | null
   meta: Record<string, unknown>
-  statusPolicy?: 'replace' | 'preserve-existing' | 'preserve-reviewed'
+  statusPolicy?: 'replace' | 'preserve-existing' | 'sync-insert'
   now: string
 }): Promise<void> {
   const existing = await env.DB.prepare(
@@ -427,24 +602,26 @@ export async function upsertAsset(env: Env, asset: {
     existing.batch_uid !== asset.batchUid
     || existing.style_id !== asset.styleId
     || existing.kind !== asset.kind
-    || existing.object_key !== asset.objectKey
+    || (asset.statusPolicy !== 'sync-insert' && existing.object_key !== asset.objectKey)
   )) {
     throw new AssetUidConflictError()
   }
+  if (existing && asset.statusPolicy === 'sync-insert') return
   const nextStatus = nextAssetStatus(existing?.status, asset.status, asset.statusPolicy)
   const result = await env.DB.prepare(
     `INSERT INTO ai_image_assets
        (asset_uid, batch_uid, style_id, kind, status, object_key, filename, content_hash,
-        prompt_template_version_id, prompt_text, parent_asset_uid, generation_job_id, meta_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        prompt_template_version_id, prompt_text, parent_asset_uid, generation_job_id, meta_json, created_at, updated_at, uploaded_etag)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(asset_uid) DO UPDATE SET
        batch_uid = excluded.batch_uid,
        style_id = excluded.style_id,
        kind = excluded.kind,
-       status = excluded.status,
+       status = CASE WHEN ? = 'preserve-existing' THEN ai_image_assets.status ELSE excluded.status END,
        object_key = excluded.object_key,
        filename = excluded.filename,
        content_hash = excluded.content_hash,
+       uploaded_etag = COALESCE(excluded.uploaded_etag, ai_image_assets.uploaded_etag),
        prompt_template_version_id = excluded.prompt_template_version_id,
        prompt_text = excluded.prompt_text,
        parent_asset_uid = excluded.parent_asset_uid,
@@ -454,7 +631,9 @@ export async function upsertAsset(env: Env, asset: {
      WHERE ai_image_assets.batch_uid = excluded.batch_uid
        AND ai_image_assets.style_id = excluded.style_id
        AND ai_image_assets.kind = excluded.kind
-       AND ai_image_assets.object_key = excluded.object_key`,
+       AND ai_image_assets.object_key = excluded.object_key
+       AND ? != 'sync-insert'
+       AND (? != 'planned' OR ai_image_assets.status = 'planned')`,
   )
     .bind(
       asset.assetUid,
@@ -472,15 +651,17 @@ export async function upsertAsset(env: Env, asset: {
       toJson(asset.meta),
       asset.now,
       asset.now,
+      asset.uploadedEtag ?? null,
+      asset.statusPolicy ?? '',
+      asset.statusPolicy ?? '',
+      asset.status,
     )
     .run()
-  if (Number(result.meta.changes ?? 0) === 0) throw new AssetUidConflictError()
+  if (Number(result.meta.changes ?? 0) === 0 && asset.statusPolicy !== 'sync-insert') throw new AssetUidConflictError()
 }
 
-function nextAssetStatus(existingStatus: string | undefined, requestedStatus: string, statusPolicy: 'replace' | 'preserve-existing' | 'preserve-reviewed' | undefined): string {
-  if (!existingStatus || statusPolicy === 'replace' || !statusPolicy) return requestedStatus
-  if (statusPolicy === 'preserve-existing') return existingStatus
-  return ['approved', 'rejected', 'submitted'].includes(existingStatus) ? existingStatus : requestedStatus
+function nextAssetStatus(existingStatus: string | undefined, requestedStatus: string, statusPolicy: 'replace' | 'preserve-existing' | 'sync-insert' | undefined): string {
+  return existingStatus && statusPolicy === 'preserve-existing' ? existingStatus : requestedStatus
 }
 
 export function assetUidConflictResponse(error: unknown): Response | null {

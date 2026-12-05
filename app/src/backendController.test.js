@@ -174,7 +174,7 @@ test('stop waits for asynchronous process-tree cleanup before resolving', async 
     attempts: 20,
   })
 
-  const startup = controller.ensureReady()
+  const startupCanceled = assert.rejects(controller.ensureReady(), /startup canceled/)
   await new Promise(resolve => setTimeout(resolve, 1))
   const stopPromise = controller.stop()
   await stopStartedPromise
@@ -185,7 +185,7 @@ test('stop waits for asynchronous process-tree cleanup before resolving', async 
   releaseStop()
   await stopPromise
 
-  await assert.rejects(startup, /startup canceled/)
+  await startupCanceled
   assert.equal(controller.getState(), 'stopped')
 })
 

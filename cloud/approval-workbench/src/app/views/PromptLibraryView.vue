@@ -19,6 +19,7 @@ interface PromptLibrary {
   name: string
   scenario: string
   status: string
+  revision: number
   created_at?: string
   updated_at?: string
   templates: PromptTemplate[]
@@ -31,10 +32,13 @@ const selectedLibraryId = ref<number | null>(null)
 const viewMode = ref<ViewMode>('list')
 const message = ref('')
 const error = ref('')
+const loading = ref(false)
+const creating = ref(false)
 const importing = ref(false)
 const saving = ref(false)
 const savingLibrary = ref(false)
 const publishing = ref(false)
+const deletedTemplateIdsByLibrary = new Map<number, number[]>()
 const creatingLibrary = ref(false)
 const groupFilter = ref('all')
 const keyword = ref('')
@@ -46,6 +50,7 @@ const props = defineProps<{ permissions?: string[] }>()
 const scenarioOptions = ['裂变图', '创意拍摄']
 
 const selectedLibrary = computed(() => libraries.value.find((library) => library.id === selectedLibraryId.value) ?? null)
+const libraryBusy = computed(() => loading.value || creating.value || importing.value || saving.value || savingLibrary.value || publishing.value)
 const editableTemplates = computed(() => selectedLibrary.value?.templates ?? [])
 const canEditPrompts = computed(() => props.permissions?.includes('prompts:write') ?? false)
 const isListView = computed(() => viewMode.value === 'list')
@@ -89,6 +94,8 @@ watch(selectedLibraryId, () => {
 watch(displayTemplates, resizePromptTextareas, { flush: 'post' })
 
 async function load() {
+  loading.value = true
+  error.value = ''
   try {
     const previousId = selectedLibraryId.value
     const data = await apiGet<{ libraries: PromptLibrary[] }>('/api/prompt-libraries')
@@ -96,6 +103,7 @@ async function load() {
       ...library,
       templates: library.templates.map(normalizeTemplate),
     }))
+    deletedTemplateIdsByLibrary.clear()
     if (previousId && libraries.value.some((library) => library.id === previousId)) {
       selectedLibraryId.value = previousId
     } else {
@@ -105,15 +113,20 @@ async function load() {
     syncLibraryDraft()
   } catch (caught) {
     error.value = (caught as ApiError).message
+  } finally {
+    loading.value = false
   }
 }
 
 async function createLibrary() {
+  if (libraryBusy.value) return
   if (!canEditPrompts.value) {
     error.value = '当前账号没有 Prompt 编辑权限'
     return
   }
+  creating.value = true
   error.value = ''
+  message.value = ''
   try {
     const response = await apiPost<{ library: { id: number } }>('/api/prompt-libraries', {
       ...newLibrary.value,
@@ -138,10 +151,13 @@ async function createLibrary() {
     syncLibraryDraft()
   } catch (caught) {
     error.value = (caught as ApiError).message
+  } finally {
+    creating.value = false
   }
 }
 
 async function importWorkbook(event: Event) {
+  if (libraryBusy.value) return
   if (!canEditPrompts.value) {
     error.value = '当前账号没有 Prompt 导入权限'
     return
@@ -150,6 +166,7 @@ async function importWorkbook(event: Event) {
   if (!file) return
   importing.value = true
   error.value = ''
+  message.value = ''
   try {
     const rows = await parsePromptWorkbook(file)
     const response = await apiPost<{ library: { id: number } }>('/api/prompt-libraries/import', {
@@ -172,20 +189,24 @@ async function importWorkbook(event: Event) {
 }
 
 async function saveLibraryMeta() {
-  if (!selectedLibrary.value) return
+  const library = selectedLibrary.value
+  if (!library || libraryBusy.value) return
   if (!canEditPrompts.value) {
     error.value = '当前账号没有 Prompt 库管理权限'
     return
   }
   savingLibrary.value = true
   error.value = ''
+  message.value = ''
   try {
-    await apiPatch(`/api/prompt-libraries/${selectedLibrary.value.id}`, {
+    const data = await apiPatch<{ library: Omit<PromptLibrary, 'templates'> }>(`/api/prompt-libraries/${library.id}`, {
       name: libraryDraft.value.name,
       scenario: libraryDraft.value.scenario,
+      expected_revision: library.revision,
     })
+    Object.assign(library, data.library)
+    syncLibraryDraft()
     message.value = '库信息已保存，当前版本已回到草稿'
-    await load()
   } catch (caught) {
     error.value = (caught as ApiError).message
   } finally {
@@ -194,23 +215,37 @@ async function saveLibraryMeta() {
 }
 
 async function saveTable() {
-  if (!selectedLibrary.value) return
+  const library = selectedLibrary.value
+  if (!library || libraryBusy.value) return
   if (!canEditPrompts.value) {
     error.value = '当前账号没有 Prompt 编辑权限'
     return
   }
+  const deletedIds = deletedTemplateIdsByLibrary.get(library.id) ?? []
+  if (library.templates.length === 0 && deletedIds.length === 0) return
   saving.value = true
   error.value = ''
+  message.value = ''
   try {
-    await apiPost(`/api/prompt-libraries/${selectedLibrary.value.id}/templates/bulk`, {
-      templates: selectedLibrary.value.templates.map((template) => ({
-        ...template,
-        reference_fields: template.reference_fields,
-        enabled: Boolean(template.enabled),
-      })),
-    })
+    const data = await apiPost<{ revision: number, updated_at: string, templates: PromptTemplate[] }>(
+      `/api/prompt-libraries/${library.id}/templates/bulk`,
+      {
+        expected_revision: library.revision,
+        deleted_template_ids: deletedIds,
+        templates: library.templates,
+      },
+    )
+    library.status = 'draft'
+    library.revision = data.revision
+    library.updated_at = data.updated_at
+    library.templates = data.templates.map(normalizeTemplate).sort((left, right) => (
+      (left.field_order ?? 999999) - (right.field_order ?? 999999) || (left.id ?? 0) - (right.id ?? 0)
+    ))
+    deletedTemplateIdsByLibrary.delete(library.id)
+    if (groupFilter.value !== 'all' && !groupSummaries.value.some((group) => group.name === groupFilter.value)) {
+      groupFilter.value = 'all'
+    }
     message.value = 'Prompt 表格已保存'
-    await load()
   } catch (caught) {
     error.value = (caught as ApiError).message
   } finally {
@@ -232,17 +267,23 @@ async function exportWorkbook() {
 }
 
 async function publishLibrary() {
-  if (!selectedLibrary.value) return
+  const library = selectedLibrary.value
+  if (!library || libraryBusy.value) return
   if (!canEditPrompts.value) {
     error.value = '当前账号没有 Prompt 发布权限'
     return
   }
   publishing.value = true
   error.value = ''
+  message.value = ''
   try {
-    await apiPost(`/api/prompt-libraries/${selectedLibrary.value.id}/publish-version`)
+    const data = await apiPost<{ revision: number, updated_at: string }>(
+      `/api/prompt-libraries/${library.id}/publish-version`, { expected_revision: library.revision },
+    )
+    library.status = 'published'
+    library.revision = data.revision
+    library.updated_at = data.updated_at
     message.value = '新版本已发布'
-    await load()
   } catch (caught) {
     error.value = (caught as ApiError).message
   } finally {
@@ -251,7 +292,7 @@ async function publishLibrary() {
 }
 
 function addRow() {
-  if (!selectedLibrary.value) return
+  if (!selectedLibrary.value || libraryBusy.value) return
   if (!canEditPrompts.value) {
     error.value = '当前账号没有 Prompt 编辑权限'
     return
@@ -281,12 +322,18 @@ function addRow() {
 }
 
 function deletePromptRow(template: PromptTemplate) {
-  if (!selectedLibrary.value) return
+  const library = selectedLibrary.value
+  if (!library || libraryBusy.value) return
   if (!canEditPrompts.value) {
     error.value = '当前账号没有 Prompt 编辑权限'
     return
   }
-  selectedLibrary.value.templates = selectedLibrary.value.templates.filter((row) => row !== template)
+  if (template.id !== undefined) {
+    const deletedIds = deletedTemplateIdsByLibrary.get(library.id) ?? []
+    deletedIds.push(template.id)
+    deletedTemplateIdsByLibrary.set(library.id, deletedIds)
+  }
+  library.templates = library.templates.filter((row) => row !== template)
 }
 
 function syncLibraryDraft() {
@@ -325,7 +372,7 @@ function normalizeTemplate(template: Partial<PromptTemplate>): PromptTemplate {
     field_type: template.field_type || '',
     female_priority: template.female_priority ?? null,
     male_neutral_priority: template.male_neutral_priority ?? null,
-    enabled: template.enabled !== false,
+    enabled: template.enabled !== false && Number(template.enabled) !== 0,
     quality: template.quality || 'auto',
     category_rules: template.category_rules || [],
     gender_rules: template.gender_rules || [],
@@ -426,7 +473,7 @@ onUpdated(resizePromptTextareas)
           <p>{{ activeLibraryMeta }}</p>
         </div>
         <div class="prompt-primary-actions">
-          <button class="ghost-button" type="button" @click="load">刷新</button>
+          <button class="ghost-button" type="button" :disabled="libraryBusy" @click="load">刷新</button>
           <button v-if="canEditPrompts" class="ghost-button" type="button" @click="creatingLibrary = !creatingLibrary">
             {{ creatingLibrary ? '收起建库' : '新建库' }}
           </button>
@@ -451,7 +498,7 @@ onUpdated(resizePromptTextareas)
             <option v-for="scenario in scenarioOptions" :key="scenario">{{ scenario }}</option>
           </select>
         </label>
-        <button class="primary-button" type="button" @click="createLibrary">确认创建</button>
+        <button class="primary-button" type="button" :disabled="libraryBusy" @click="createLibrary">确认创建</button>
       </div>
 
       <p v-if="!canEditPrompts" class="permission-note">当前账号可以查看 Prompt 库，但不能新建、导入、编辑或发布。需要编辑权限时请让管理员分配 prompts:write。</p>
@@ -529,11 +576,11 @@ onUpdated(resizePromptTextareas)
         <div class="library-manager-grid">
           <label class="field library-name-field">
             <span>库名称</span>
-            <input v-model="libraryDraft.name" :disabled="!canEditPrompts || !selectedLibrary" />
+            <input v-model="libraryDraft.name" :disabled="!canEditPrompts || !selectedLibrary || libraryBusy" />
           </label>
           <label class="field compact">
             <span>场景</span>
-            <select v-model="libraryDraft.scenario" :disabled="!canEditPrompts || !selectedLibrary">
+            <select v-model="libraryDraft.scenario" :disabled="!canEditPrompts || !selectedLibrary || libraryBusy">
               <option v-for="scenario in scenarioOptions" :key="scenario">{{ scenario }}</option>
             </select>
           </label>
@@ -543,13 +590,13 @@ onUpdated(resizePromptTextareas)
           </label>
           <div class="library-actions">
             <button class="ghost-button" type="button" :disabled="!selectedLibrary" @click="exportWorkbook">导出 Excel</button>
-            <button v-if="canEditPrompts" class="ghost-button" type="button" :disabled="importing" @click="fileInput?.click()">
+            <button v-if="canEditPrompts" class="ghost-button" type="button" :disabled="libraryBusy" @click="fileInput?.click()">
               {{ importing ? '导入中' : '导入 Excel 建库' }}
             </button>
-            <button v-if="canEditPrompts" class="ghost-button" type="button" :disabled="!selectedLibrary || publishing" @click="publishLibrary">
+            <button v-if="canEditPrompts" class="ghost-button" type="button" :disabled="!selectedLibrary || libraryBusy" @click="publishLibrary">
               {{ publishing ? '发布中' : '发布新版本' }}
             </button>
-            <button v-if="canEditPrompts" class="primary-button" type="button" :disabled="savingLibrary || !selectedLibrary" @click="saveLibraryMeta">
+            <button v-if="canEditPrompts" class="primary-button" type="button" :disabled="libraryBusy || !selectedLibrary" @click="saveLibraryMeta">
               {{ savingLibrary ? '保存中' : '保存库信息' }}
             </button>
           </div>
@@ -562,8 +609,8 @@ onUpdated(resizePromptTextareas)
           </div>
           <div class="prompt-detail-actions">
             <span class="badge">{{ displayTemplates.length }} 条</span>
-            <button v-if="canEditPrompts" class="ghost-button" type="button" :disabled="!selectedLibrary" @click="addRow">新增 Prompt</button>
-            <button v-if="canEditPrompts" class="primary-button" type="button" :disabled="saving || !selectedLibrary" @click="saveTable">
+            <button v-if="canEditPrompts" class="ghost-button" type="button" :disabled="!selectedLibrary || libraryBusy" @click="addRow">新增 Prompt</button>
+            <button v-if="canEditPrompts" class="primary-button" type="button" :disabled="libraryBusy || !selectedLibrary" @click="saveTable">
               {{ saving ? '保存中' : '保存 Prompt' }}
             </button>
           </div>
@@ -583,36 +630,36 @@ onUpdated(resizePromptTextareas)
               <div v-for="(template, index) in displayTemplates" :key="templateRowKey(template, index)" class="prompt-template-row" :class="{ disabled: !template.enabled }">
                 <div class="prompt-template-cell status">
                   <label class="prompt-switch" :class="{ readonly: !canEditPrompts }">
-                    <input v-model="template.enabled" type="checkbox" :disabled="!canEditPrompts" aria-label="启用 Prompt" />
+                    <input v-model="template.enabled" type="checkbox" :disabled="!canEditPrompts || libraryBusy" aria-label="启用 Prompt" />
                     <span class="prompt-switch-track" aria-hidden="true"></span>
                     <strong>{{ enabledLabel(template) }}</strong>
                   </label>
                 </div>
                 <div class="prompt-template-cell">
-                  <input v-model="template.group_name" :disabled="!canEditPrompts" aria-label="分组" />
+                  <input v-model="template.group_name" :disabled="!canEditPrompts || libraryBusy" aria-label="分组" />
                 </div>
                 <div class="prompt-template-cell">
-                  <input v-model="template.field_name" :disabled="!canEditPrompts" aria-label="字段名" />
+                  <input v-model="template.field_name" :disabled="!canEditPrompts || libraryBusy" aria-label="字段名" />
                 </div>
                 <div class="prompt-template-cell compact">
-                  <input v-model.number="template.female_priority" type="number" :disabled="!canEditPrompts" aria-label="女优先" />
+                  <input v-model.number="template.female_priority" type="number" :disabled="!canEditPrompts || libraryBusy" aria-label="女优先" />
                 </div>
                 <div class="prompt-template-cell compact">
-                  <input v-model.number="template.male_neutral_priority" type="number" :disabled="!canEditPrompts" aria-label="男/中优先" />
+                  <input v-model.number="template.male_neutral_priority" type="number" :disabled="!canEditPrompts || libraryBusy" aria-label="男/中优先" />
                 </div>
                 <div class="prompt-template-cell prompt">
                   <textarea
                     ref="promptTextareas"
                     v-model="template.prompt_text"
                     rows="2"
-                    :disabled="!canEditPrompts"
+                    :disabled="!canEditPrompts || libraryBusy"
                     aria-label="Prompt"
                     placeholder="输入完整生图 Prompt"
                     @input="resizePromptTextarea"
                   ></textarea>
                 </div>
                 <div class="prompt-template-cell action">
-                  <button class="ghost-button danger compact-action" type="button" :disabled="!canEditPrompts" @click="deletePromptRow(template)">删除</button>
+                  <button class="ghost-button danger compact-action" type="button" :disabled="!canEditPrompts || libraryBusy" @click="deletePromptRow(template)">删除</button>
                 </div>
               </div>
             </div>

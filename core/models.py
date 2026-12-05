@@ -110,7 +110,7 @@ class TaskParam(BaseModel):
     options: Optional[List[ParamOption]] = None  # radio / select / checkbox 用
     default_model: Optional[dict[str, Any]] = None  # model_chain 用：主模型 select 配置
     fallback_models: Optional[List[dict[str, Any]]] = None  # model_chain 用：备选模型 select 配置
-    visible_when: Optional[dict[str, Any]] = None  # GUI 可选：按其他字段值控制显示
+    visible_when: dict[str, Any] | list[dict[str, Any]] | None = None  # 多条规则须全部满足
     hidden: bool = False                  # GUI 可选：内部参数不在表单展示，但后端仍注入默认值
     include_file_listing: bool = False          # directory 用：选择目录后把递归文件清单随参数注入
     required: bool = False

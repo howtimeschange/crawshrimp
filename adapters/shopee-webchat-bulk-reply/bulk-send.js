@@ -14,6 +14,10 @@
   const MAX_BATCH_SIZE = 500
   const MAX_SEARCH_WAIT_RETRY = 6
   const MAX_OPEN_RETRY = 2
+  const MAX_SEND_READBACK_RETRY = 4
+  const BUYER_NAME_SELECTOR = '[data-buyer-username], [data-username], div.RWr1KSlda2'
+  const CONVERSATION_HEADER_SELECTOR = '[data-conversation-header], [data-testid="conversation-header"], header'
+  const MESSAGE_ID_SELECTOR = '[data-message-id], [data-msg-id]'
   const TEXT = {
     selectAll: '选择全部',
     confirm: '确认',
@@ -152,7 +156,7 @@
     }
 
     for (const [code, aliases] of Object.entries(candidates)) {
-      if (aliases.some(alias => normalized === compact(alias) || normalized.startsWith(compact(alias)))) {
+      if (aliases.some(alias => normalized === compact(alias))) {
         return code
       }
     }
@@ -174,6 +178,8 @@
         site_code: normalizeSiteCode(site),
         store,
         buyer_id: buyerId,
+        buyer_account_id: String(columnValue(row, ['买家账号ID', 'buyer_account_id', 'buyerAccountId']) || '').trim(),
+        conversation_id: String(columnValue(row, ['会话ID', 'conversation_id', 'conversationId']) || '').trim(),
         message,
       }
     })
@@ -540,25 +546,40 @@
     return candidates[0]?.el || null
   }
 
+  function identityText(value) {
+    return String(value ?? '').trim().toLowerCase()
+  }
+
+  function fieldAttribute(node, ...names) {
+    for (const name of names) {
+      const value = String(node?.getAttribute?.(name) || '').trim()
+      if (value) return value
+    }
+    return ''
+  }
+
+  function conversationIdentity(node, name, label, fallback = null) {
+    const labelMatch = label.match(/^\(([^)]+)\)\s*(.+)$/)
+    const attribute = (...names) => fieldAttribute(node, ...names) || fieldAttribute(fallback, ...names)
+    return {
+      name: attribute('data-buyer-username', 'data-username') || name,
+      buyerAccountId: attribute('data-buyer-id', 'data-buyer-account-id'),
+      conversationId: attribute('data-conversation-id', 'data-chat-id'),
+      site_code: normalizeSiteCode(attribute('data-site-code', 'data-site') || (labelMatch ? labelMatch[1] : '')),
+      store: attribute('data-shop-name', 'data-store-name') || (labelMatch ? labelMatch[2].trim() : label),
+    }
+  }
+
   function parseBuyerResultCard(section) {
     const card = section.querySelector('div.SW7LUhQFDH') || section
-    const nameEl = section.querySelector('div.RWr1KSlda2')
-    const labelEl = section.querySelector('div.VDgFLd0Nkb')
-    const name = readText(nameEl)
-    const label = readText(labelEl)
-    const labelMatch = String(label || '').match(/^\(([^)]+)\)\s*(.+)$/)
-    const siteCode = labelMatch ? normalizeSiteCode(labelMatch[1]) : ''
-    const store = labelMatch ? labelMatch[2].trim() : label
-
+    const nameEl = section.querySelector(BUYER_NAME_SELECTOR)
+    const label = readText(section.querySelector('div.VDgFLd0Nkb'))
+    const name = fieldAttribute(nameEl, 'data-buyer-username', 'data-username') || readText(nameEl)
+    const identity = conversationIdentity(card, name, label, section)
     return {
-      section,
+      ...identity,
       card,
-      name,
-      label,
-      site_code: siteCode,
-      store,
-      summary: [name, label].filter(Boolean).join(' '),
-      text: compact(section.textContent),
+      summary: [identity.name, label].filter(Boolean).join(' '),
       box: boxOf(card) || boxOf(section),
     }
   }
@@ -570,91 +591,30 @@
       .filter(item => item.box && item.box.x <= LEFT_PANE_MAX_X && item.box.y >= 120 && item.box.w >= 180)
   }
 
-  function textMatchesNeedle(value, needle) {
-    const haystack = compact(value)
-    const target = compact(needle)
-    if (!target) return true
-    if (!haystack) return false
-    return haystack.includes(target) || target.includes(haystack)
+  function stableBuyerMatch(row, item) {
+    if (row.conversation_id || row.buyer_account_id) {
+      return (!row.conversation_id || row.conversation_id === item.conversationId)
+        && (!row.buyer_account_id || row.buyer_account_id === item.buyerAccountId)
+    }
+    return !!row.buyer_id && row.buyer_id === item.buyerAccountId
   }
 
-  function cardMatchesRow(row, item) {
-    const buyerNeedle = row?.buyer_id || ''
-    const storeNeedle = row?.store || ''
-    const siteNeedle = row?.site_code || ''
+  function buyerMatchesRow(row, item) {
+    return stableBuyerMatch(row, item) || (!row.conversation_id && !row.buyer_account_id
+      && !!row.buyer_id && identityText(row.buyer_id) === identityText(item.name))
+  }
 
-    const buyerOk =
-      textMatchesNeedle(item.name, buyerNeedle) ||
-      textMatchesNeedle(item.summary, buyerNeedle) ||
-      textMatchesNeedle(item.text, buyerNeedle)
-
-    const storeOk =
-      !storeNeedle ||
-      textMatchesNeedle(item.store, storeNeedle) ||
-      textMatchesNeedle(item.label, storeNeedle) ||
-      textMatchesNeedle(item.summary, storeNeedle) ||
-      textMatchesNeedle(item.text, storeNeedle)
-
-    const siteOk =
-      !siteNeedle ||
-      compact(item.site_code) === compact(siteNeedle) ||
-      textMatchesNeedle(item.label, `(${siteNeedle})`) ||
-      textMatchesNeedle(item.summary, `(${siteNeedle})`) ||
-      textMatchesNeedle(item.text, `(${siteNeedle})`)
-
-    return buyerOk && storeOk && siteOk
+  function siteAndStoreMatch(row, item) {
+    return !!row.site_code && row.site_code === item.site_code
+      && !!row.store && identityText(row.store) === identityText(item.store)
   }
 
   function matchConversationCard(row) {
-    const buyerNeedle = row?.buyer_id || ''
-    const storeNeedle = row?.store || ''
-    const siteNeedle = row?.site_code || ''
-    const cards = collectBuyerResultCards().filter(item =>
-      textMatchesNeedle(item.name, buyerNeedle) ||
-      textMatchesNeedle(item.summary, buyerNeedle) ||
-      textMatchesNeedle(item.text, buyerNeedle)
-    )
-
-    if (!cards.length) {
-      return { match: null, cards }
-    }
-
-    if (cards.length > 1 && !storeNeedle && !siteNeedle) {
-      return { match: null, cards }
-    }
-
-    const scored = cards
-      .map(item => {
-        let score = 0
-        if (textMatchesNeedle(item.name, buyerNeedle)) score += 120
-        if (textMatchesNeedle(item.summary, buyerNeedle)) score += 80
-        if (storeNeedle) {
-          if (textMatchesNeedle(item.store, storeNeedle) || textMatchesNeedle(item.label, storeNeedle) || textMatchesNeedle(item.summary, storeNeedle)) {
-            score += 70
-          } else {
-            score -= 120
-          }
-        }
-        if (siteNeedle) {
-          if (compact(item.site_code) === compact(siteNeedle) || textMatchesNeedle(item.label, `(${siteNeedle})`) || textMatchesNeedle(item.summary, `(${siteNeedle})`)) {
-            score += 50
-          } else {
-            score -= 80
-          }
-        }
-        if (hasReactClick(item.card)) score += 80
-        if (item.box.w >= 240 && item.box.w <= 380) score += 10
-        if (item.box.h >= 45 && item.box.h <= 120) score += 20
-        return { ...item, score }
-      })
-      .sort((a, b) => b.score - a.score || a.box.y - b.box.y)
-
-    const strongest = scored[0] || null
-    if (!strongest || !cardMatchesRow(row, strongest)) {
-      return { match: null, cards: scored }
-    }
-
-    return { match: strongest, cards: scored }
+    const cards = collectBuyerResultCards().filter(item => buyerMatchesRow(row, item))
+    const exact = cards.filter(item => siteAndStoreMatch(row, item))
+    const stable = exact.filter(item => stableBuyerMatch(row, item))
+    const candidates = stable.length ? stable : exact
+    return { match: candidates.length === 1 ? candidates[0] : null, cards }
   }
 
   function findRestartButton() {
@@ -711,19 +671,42 @@
       }) || null
   }
 
-  function findOutgoingMessage(text) {
-    const needle = compact(text)
+  function readConversationMessages() {
     const textarea = findMessageTextarea()
-    const textareaY = textarea ? boxOf(textarea)?.y ?? Number.POSITIVE_INFINITY : Number.POSITIVE_INFINITY
-
-    return [...document.querySelectorAll('div,span')]
+    const composerY = textarea ? boxOf(textarea).y : Number.POSITIVE_INFINITY
+    const messages = [...document.querySelectorAll(MESSAGE_ID_SELECTOR)]
       .filter(visible)
-      .find(el => {
+      .filter(el => {
         const box = boxOf(el)
-        if (!box || box.x <= LEFT_PANE_MAX_X || box.y < 150) return false
-        if (box.y >= textareaY - 24) return false
-        return compact(readText(el)).includes(needle)
-      }) || null
+        return box && box.x > LEFT_PANE_MAX_X && box.y >= 150 && box.y < composerY
+      })
+      .map(el => {
+        const content = el.querySelector('[data-message-content], [data-testid="message-content"]')
+        const outgoing = fieldAttribute(el, 'data-is-outgoing') === 'true'
+          || /^(outgoing|sent|seller|self)$/.test(fieldAttribute(el, 'data-message-direction', 'data-direction', 'data-sender-type').toLowerCase())
+        return {
+          id: fieldAttribute(el, 'data-message-id', 'data-msg-id'),
+          text: (content?.textContent ?? fieldAttribute(el, 'data-message-text') ?? '').trim(),
+          outgoing,
+          status: fieldAttribute(el, 'data-message-status', 'data-send-status', 'data-status').toLowerCase(),
+        }
+      })
+      .filter(message => message.id)
+    const empty = [...document.querySelectorAll('[data-chat-empty="true"], [data-testid="empty-conversation"]')]
+      .filter(visible)
+      .some(el => boxOf(el)?.x > LEFT_PANE_MAX_X)
+    return { messages, empty }
+  }
+
+  function hasNewSentMessage(text, before) {
+    if (!before || (!before.latestId && !before.empty)) return false
+    const { messages } = readConversationMessages()
+    const anchor = messages.findIndex(item => item.id === before.latestId)
+    if (before.latestId && anchor < 0) return false
+    const existingIds = new Set(before.existingIds)
+    const matching = messages.slice(anchor + 1).filter(item => item.outgoing && !existingIds.has(item.id)
+      && item.text === text && /^(sent|delivered|read|success)$/.test(item.status))
+    return matching.length === 1 && messages.filter(item => item.id === matching[0].id).length === 1
   }
 
   function availableTexts(items) {
@@ -734,42 +717,31 @@
       .join(' | ')
   }
 
-  function collectRightPaneTexts(maxY = 260) {
-    return [...document.querySelectorAll('div,span,h1,h2,h3,p')]
-      .filter(visible)
-      .map(el => ({ text: readText(el), box: boxOf(el) }))
-      .filter(item => item.box && item.box.x > LEFT_PANE_MAX_X && item.box.y >= 40 && item.box.y <= maxY && item.text)
-      .map(item => item.text)
-      .join(' ')
-  }
-
   function getConversationState(row) {
-    const headerText = collectRightPaneTexts(200)
-    const contextText = collectRightPaneTexts(320)
-    const combinedText = compact(`${headerText} ${contextText}`)
-    const matchedName = String(shared.last_match_name || '').trim()
-    const matchedStore = String(shared.last_match_store || '').trim()
-
-    const buyerCandidates = [row?.buyer_id, matchedName]
-      .map(value => compact(value))
-      .filter(Boolean)
-    const storeCandidates = [row?.store, matchedStore]
-      .map(value => compact(value))
-      .filter(Boolean)
-    const siteCandidate = compact(row?.site_code || '')
-
-    const buyerOk = buyerCandidates.some(value => combinedText.includes(value))
-    const storeOk = !storeCandidates.length || storeCandidates.some(value => combinedText.includes(value))
-    const siteOk = !siteCandidate || combinedText.includes(siteCandidate)
-
-    return {
-      buyerOk,
-      storeOk,
-      siteOk,
-      matched: buyerOk && storeOk && siteOk,
-      headerText,
-      contextText,
-    }
+    const headers = [...document.querySelectorAll(CONVERSATION_HEADER_SELECTOR)]
+      .filter(visible)
+      .filter(el => {
+        const box = boxOf(el)
+        return box && box.x > LEFT_PANE_MAX_X && box.y >= 40 && box.y <= 200 && box.h <= 160
+      })
+    const matches = headers.filter(el => {
+      const username = el.querySelector(BUYER_NAME_SELECTOR)
+      const shopLabel = el.querySelector('[data-conversation-shop], [data-testid="conversation-shop"], div.VDgFLd0Nkb')
+      const identity = conversationIdentity(el,
+        fieldAttribute(username, 'data-buyer-username', 'data-username') || readText(username),
+        readText(shopLabel))
+      const bound = shared.matched_conversation
+      if (!bound || !siteAndStoreMatch(row, identity) || !siteAndStoreMatch(row, bound)) return false
+      const hasStableBinding = !!(bound.conversationId && identity.conversationId || bound.buyerAccountId && identity.buyerAccountId)
+      if (identity.conversationId && bound.conversationId && bound.conversationId !== identity.conversationId) return false
+      if (identity.buyerAccountId && bound.buyerAccountId && bound.buyerAccountId !== identity.buyerAccountId) return false
+      const explicitStable = !!(row.conversation_id || row.buyer_account_id)
+      return buyerMatchesRow(row, bound) && (explicitStable
+        ? stableBuyerMatch(row, identity)
+        : hasStableBinding || buyerMatchesRow(row, identity))
+    })
+    const headerText = headers.map(readText).join(' | ')
+    return { matched: matches.length === 1, headerText }
   }
 
   try {
@@ -800,7 +772,6 @@
         last_filter_key: '',
         filter_retry: 0,
         wait_retry: 0,
-        send_retry: 0,
         composer_retry: 0,
         search_retry: 0,
         search_retype_retry: 0,
@@ -814,8 +785,8 @@
       if (index >= Number(shared.chunk_end || 0)) {
         return completePage([], !!chunk.has_more)
       }
-      if (!row?.buyer_id || !row?.message) {
-        return emitRowAndAdvance(row || { row_no: index + 1 }, 'failed', '缺少必填列：买家ID或发送话术')
+      if (!row?.buyer_id || !row?.message || !row?.site_code || !row?.store) {
+        return emitRowAndAdvance(row || { row_no: index + 1 }, 'failed', '缺少必填列：站点、店铺、买家ID或发送话术')
       }
 
       return nextPhase('search_buyer', 100, {
@@ -827,16 +798,15 @@
         current_store: row.store,
         current_site: row.site_code,
         wait_retry: 0,
-        send_retry: 0,
         composer_retry: 0,
         search_retry: 0,
         search_retype_retry: 0,
         search_signature: '',
         open_retry: 0,
         duplicate_retry: 0,
-        last_match_name: '',
-        last_match_store: '',
-        last_match_text: '',
+        matched_conversation: null,
+        send_readback: null,
+        send_readback_retry: 0,
       })
     }
 
@@ -1111,8 +1081,8 @@
         return emitRowAndAdvance(row, 'failed', '未找到买家搜索框')
       }
 
-      const inputValue = compact(input.value || '')
-      if (inputValue !== compact(row.buyer_id)) {
+      const inputValue = identityText(input.value)
+      if (inputValue !== identityText(row.buyer_id)) {
         const retry = Number(shared.search_retype_retry || 0)
         if (retry < 2) {
           return nextPhase('search_buyer', 300, {
@@ -1124,20 +1094,10 @@
       }
 
       const cards = collectBuyerResultCards()
-      const buyerCards = cards.filter(item =>
-        textMatchesNeedle(item.name, row.buyer_id) ||
-        textMatchesNeedle(item.summary, row.buyer_id) ||
-        textMatchesNeedle(item.text, row.buyer_id)
-      )
+      const buyerCards = cards.filter(item => buyerMatchesRow(row, item))
 
       const retry = Number(shared.search_retry || 0)
       if (!buyerCards.length) {
-        if (cards.length && retry < 2) {
-          return nextPhase('search_buyer', 350, {
-            ...shared,
-            search_retry: retry + 1,
-          })
-        }
         if (retry < MAX_SEARCH_WAIT_RETRY) {
           return nextPhase('wait_search_results', 650, {
             ...shared,
@@ -1147,7 +1107,7 @@
         return emitRowAndAdvance(row, 'failed', cards.length ? `搜索结果未匹配到当前买家：${availableTexts(cards)}` : `未搜索到买家：${row.buyer_id}`)
       }
 
-      const signature = buyerCards.slice(0, 4).map(item => compact(item.summary || item.text)).join('|')
+      const signature = JSON.stringify(buyerCards.map(item => [item.name, item.store, item.site_code, item.buyerAccountId, item.conversationId]))
       if (shared.search_signature !== signature && retry < MAX_SEARCH_WAIT_RETRY) {
         return nextPhase('wait_search_results', 350, {
           ...shared,
@@ -1167,12 +1127,20 @@
       const { match, cards } = matchConversationCard(row)
       if (!match) {
         const reason = cards.length
-          ? `搜索到买家但未找到匹配店铺/站点的会话：${availableTexts(cards)}`
+          ? `搜索结果无法唯一确认目标站点和店铺下的会话：${availableTexts(cards)}`
           : `未搜索到买家：${row.buyer_id}`
         return emitRowAndAdvance(row, 'failed', reason)
       }
 
-      const coord = rectCenter(match.card) || (match.box ? { x: match.box.x + match.box.w / 2, y: match.box.y + match.box.h / 2 } : null)
+      const { card, box } = match
+      const identity = {
+        name: match.name,
+        buyerAccountId: match.buyerAccountId,
+        conversationId: match.conversationId,
+        site_code: match.site_code,
+        store: match.store,
+      }
+      const coord = rectCenter(card) || (box ? { x: box.x + box.w / 2, y: box.y + box.h / 2 } : null)
       if (coord) {
         return cdpPhase([
           {
@@ -1182,19 +1150,15 @@
           }
         ], 'wait_conversation', 1400, {
           ...shared,
-          last_match_name: match.name,
-          last_match_store: match.store,
-          last_match_text: match.summary,
+          matched_conversation: identity,
           wait_retry: 0,
         })
       }
 
-      if (activateElement(match.card)) {
+      if (activateElement(card)) {
         return nextPhase('wait_conversation', 1400, {
           ...shared,
-          last_match_name: match.name,
-          last_match_store: match.store,
-          last_match_text: match.summary,
+          matched_conversation: identity,
           wait_retry: 0,
         })
       }
@@ -1222,7 +1186,7 @@
           })
         }
 
-        return emitRowAndAdvance(row, 'failed', `会话未稳定打开；头部信息：${state.headerText || state.contextText || '(空)'}`)
+        return emitRowAndAdvance(row, 'failed', `会话未稳定打开；头部信息：${state.headerText || '(空)'}`)
       }
 
       const restartButton = findRestartButton()
@@ -1231,14 +1195,12 @@
         if (coord) {
           return cdpPhase([{ ...coord, delay_ms: 150, label: '重新启动对话' }], 'wait_composer', 1200, {
             ...shared,
-            send_retry: Number(shared.send_retry || 0),
             composer_retry: 0,
           })
         }
         if (activateElement(restartButton)) {
           return nextPhase('wait_composer', 1200, {
             ...shared,
-            send_retry: Number(shared.send_retry || 0),
             composer_retry: 0,
           })
         }
@@ -1251,7 +1213,7 @@
     if (phase === 'wait_composer') {
       const state = getConversationState(row)
       if (!state.matched) {
-        return emitRowAndAdvance(row, 'failed', `重新启动对话后会话上下文异常：${state.headerText || state.contextText || '(空)'}`)
+        return emitRowAndAdvance(row, 'failed', `重新启动对话后会话上下文异常：${state.headerText || '(空)'}`)
       }
 
       const textarea = findMessageTextarea()
@@ -1267,7 +1229,6 @@
       }
       return nextPhase('prepare_message', 100, {
         ...shared,
-        send_retry: Number(shared.send_retry || 0),
         composer_retry: 0,
       })
     }
@@ -1275,7 +1236,7 @@
     if (phase === 'prepare_message') {
       const state = getConversationState(row)
       if (!state.matched) {
-        return emitRowAndAdvance(row, 'failed', `准备发送前会话校验失败：${state.headerText || state.contextText || '(空)'}`)
+        return emitRowAndAdvance(row, 'failed', `准备发送前会话校验失败：${state.headerText || '(空)'}`)
       }
 
       const textarea = findMessageTextarea()
@@ -1301,23 +1262,37 @@
     }
 
     if (phase === 'send_message') {
+      if (shared.send_readback) return nextPhase('post_send', 150, shared)
       const state = getConversationState(row)
       if (!state.matched) {
-        return emitRowAndAdvance(row, 'failed', `发送前会话目标不一致：${state.headerText || state.contextText || '(空)'}`)
+        return emitRowAndAdvance(row, 'failed', `发送前会话目标不一致：${state.headerText || '(空)'}`)
       }
 
+      if (String(findMessageTextarea()?.value || '') !== row.message) {
+        return emitRowAndAdvance(row, 'failed', '发送前输入框话术已变化')
+      }
       const sendIcon = findSendIcon()
       if (!sendIcon) {
         return emitRowAndAdvance(row, 'failed', '未定位到发送按钮/图标')
       }
 
+      const { messages, empty } = readConversationMessages()
+      const nextShared = {
+        ...shared,
+        send_readback: {
+          existingIds: messages.map(item => item.id),
+          latestId: messages.at(-1)?.id || '',
+          empty,
+        },
+        send_readback_retry: 0,
+      }
       const coord = rectCenter(sendIcon)
       if (coord) {
-        return cdpPhase([{ ...coord, delay_ms: 150, label: '发送消息' }], 'post_send', 900, shared)
+        return cdpPhase([{ ...coord, delay_ms: 0, label: '发送消息' }], 'post_send', 900, nextShared)
       }
 
       if (activateElement(sendIcon)) {
-        return nextPhase('post_send', 900, shared)
+        return nextPhase('post_send', 900, nextShared)
       }
 
       return emitRowAndAdvance(row, 'failed', '发送按钮坐标为空')
@@ -1326,30 +1301,7 @@
     if (phase === 'post_send') {
       const state = getConversationState(row)
       if (!state.matched) {
-        return emitRowAndAdvance(row, 'failed', `发送后会话目标异常：${state.headerText || state.contextText || '(空)'}`)
-      }
-
-      const restartButton = findRestartButton()
-      if (restartButton) {
-        const retry = Number(shared.send_retry || 0)
-        if (retry < 1) {
-          const coord = rectCenter(restartButton)
-          if (coord) {
-            return cdpPhase([{ ...coord, delay_ms: 150, label: '重新启动对话' }], 'wait_composer', 1200, {
-              ...shared,
-              send_retry: retry + 1,
-              composer_retry: 0,
-            })
-          }
-          if (activateElement(restartButton)) {
-            return nextPhase('wait_composer', 1200, {
-              ...shared,
-              send_retry: retry + 1,
-              composer_retry: 0,
-            })
-          }
-        }
-        return emitRowAndAdvance(row, 'failed', '发送后需要重新启动对话，但重试后仍未恢复')
+        return emitRowAndAdvance(row, '待核对', `已点击发送，会话身份无法确认：${state.headerText || '(空)'}`)
       }
 
       const duplicateDialog = findDuplicateMessageDialog()
@@ -1377,25 +1329,25 @@
         return emitRowAndAdvance(row, 'failed', `检测到${TEXT.duplicateMessageTitle}弹窗，但“${TEXT.edit}”按钮无法点击`)
       }
 
-      const textarea = findMessageTextarea()
-      const cleared = textarea ? String(textarea.value || '') === '' : false
-      const echoed = !!findOutgoingMessage(row.message)
-      if (cleared || echoed) {
-        return emitRowAndAdvance(row, 'success', '发送成功')
+      if (hasNewSentMessage(row.message, shared.send_readback)) {
+        return emitRowAndAdvance(row, 'success', '发送成功，已读回本次新增的我方消息')
       }
-
-      return emitRowAndAdvance(row, 'failed', '点击发送后未观察到成功信号')
+      const retry = Number(shared.send_readback_retry || 0)
+      if (retry < MAX_SEND_READBACK_RETRY) {
+        return nextPhase('post_send', 750, { ...shared, send_readback_retry: retry + 1 })
+      }
+      return emitRowAndAdvance(row, '待核对', '已点击发送，未读回已发送的本次消息')
     }
 
     if (phase === 'verify_duplicate_message_dismissed') {
       const state = getConversationState(row)
       if (!state.matched) {
-        return emitRowAndAdvance(row, 'failed', `关闭重复消息弹窗后会话目标异常：${state.headerText || state.contextText || '(空)'}`)
+        return emitRowAndAdvance(row, 'failed', `关闭重复消息弹窗后会话目标异常：${state.headerText || '(空)'}`)
       }
 
       const duplicateDialog = findDuplicateMessageDialog()
       if (!duplicateDialog) {
-        return emitRowAndAdvance(row, 'success', '检测到重复消息弹窗，已点击“编辑”关闭并跳过重复发送')
+        return emitRowAndAdvance(row, '已跳过', '检测到重复消息弹窗，已点击“编辑”关闭')
       }
 
       const retry = Number(shared.duplicate_retry || 0)
@@ -1429,7 +1381,6 @@
         ...shared,
         index: nextIndex,
         wait_retry: 0,
-        send_retry: 0,
         composer_retry: 0,
         search_retry: 0,
         search_retype_retry: 0,

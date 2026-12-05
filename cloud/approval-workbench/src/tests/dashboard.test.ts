@@ -96,12 +96,19 @@ describe('dashboard routes', () => {
 
   it('returns prompt template approval rates', async () => {
     const { state, viewerCookie } = await baseState()
+    state.assets = [
+      asset(1, 'ai-1', 'batch-1', 'approved', 100, null),
+      asset(2, 'ai-2', 'batch-1', 'submitted', 100, null),
+      asset(3, 'ai-3', 'batch-1', 'rejected', 100, null),
+      asset(4, 'ai-4', 'batch-1', 'pending_review', 100, null),
+      asset(5, 'ai-5', 'batch-2', 'submitted', 101, null),
+    ]
     const response = await fetchWorker(new Request('https://example.test/api/dashboard/prompt-performance', { headers: { cookie: viewerCookie } }), fakeEnv(state))
     const body = await response.json() as { prompt_templates: Array<{ template_id: number; generated: number; approved: number; approval_rate: number }> }
     expect(response.status).toBe(200)
     expect(body.prompt_templates).toEqual([
-      { template_id: 10, version_id: 100, generated: 4, approved: 3, rejected: 1, approval_rate: 0.75 },
-      { template_id: 11, version_id: 101, generated: 2, approved: 0, rejected: 0, approval_rate: 0 },
+      { template_id: 10, version_id: 100, generated: 4, approved: 2, rejected: 1, approval_rate: 0.5 },
+      { template_id: 11, version_id: 101, generated: 1, approved: 1, rejected: 0, approval_rate: 1 },
     ])
   })
 

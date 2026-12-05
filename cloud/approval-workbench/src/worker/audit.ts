@@ -24,11 +24,13 @@ export function prepareAudit(
   actor: AuditActor | null,
   action: string,
   resourceType: string,
-  resourceId: string,
+  resourceId: string | { sql: string },
   payload: unknown,
   request: Request,
   condition?: { sql: string; bindings: unknown[] },
 ): D1PreparedStatement {
+  const resourceBinding = typeof resourceId === 'string' ? [resourceId] : []
+  const resourceExpression = typeof resourceId === 'string' ? '?' : resourceId.sql
   return env.DB.prepare(
     `INSERT INTO audit_logs (
       actor_user_id,
@@ -40,14 +42,14 @@ export function prepareAudit(
       ip_address,
       user_agent,
       created_at
-    ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?${condition ? ` WHERE ${condition.sql}` : ''}`,
+    ) SELECT ?, ?, ?, ?, ${resourceExpression}, ?, ?, ?, ?${condition ? ` WHERE ${condition.sql}` : ''}`,
   )
     .bind(
       actor?.userId ?? null,
       actor?.machineId ?? null,
       action,
       resourceType,
-      resourceId,
+      ...resourceBinding,
       toJson(redactSensitiveJson(payload)),
       request.headers.get('cf-connecting-ip') || '',
       request.headers.get('user-agent') || '',

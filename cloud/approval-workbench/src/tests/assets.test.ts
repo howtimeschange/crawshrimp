@@ -265,7 +265,7 @@ class FakeD1Statement {
       return result(1, id)
     }
     if (normalized.startsWith('update ai_image_assets set status')) {
-      const asset = this.state.assets.find((row) => row.object_key === String(this.params[2]))
+      const asset = this.state.assets.find((row) => row.object_key === String(this.params[3]))
       if (!asset) return result(0)
       asset.status = String(this.params[0])
       asset.updated_at = String(this.params[1])
@@ -318,12 +318,19 @@ class FakeD1Database {
   prepare(sql: string): FakeD1Statement {
     return new FakeD1Statement(this.state, sql)
   }
+
+  async batch(statements: FakeD1Statement[]) {
+    const results = []
+    for (const statement of statements) results.push(await statement.run())
+    return results
+  }
 }
 
 function fakeEnv(state: FakeState) {
   return {
     DB: new FakeD1Database(state) as unknown as D1Database,
     ASSETS: {
+      async head(key: string) { return state.r2Objects[key] ? { key, etag: 'fake-etag' } : null },
       async get(key: string) {
         state.r2Gets.push(key)
         const object = state.r2Objects[key]
@@ -352,7 +359,7 @@ function fakeEnv(state: FakeState) {
           body,
           contentType,
         })
-        return null
+        return { key, etag: 'fake-etag' }
       },
     } as unknown as R2Bucket,
     SESSION_TTL_SECONDS: '604800',
@@ -605,7 +612,7 @@ describe('asset upload planning routes', () => {
     expect(state.assets[0].status).toBe('uploaded')
   })
 
-  it('rejects source-machine sync uploads for assets that are not still planned', async () => {
+  it('rejects source-machine sync uploads for an asset already stored', async () => {
     const { state, machineToken } = await baseState()
     state.assets.push(assetRow({
       asset_uid: 'sync-source-1',
@@ -614,6 +621,7 @@ describe('asset upload planning routes', () => {
       object_key: 'batches/batch-20260707/source/sync-source-1-source.jpg',
       filename: 'source.jpg',
     }))
+    state.r2Objects['batches/batch-20260707/source/sync-source-1-source.jpg'] = { body: 'present', contentType: 'image/jpeg' }
     const response = await fetchWorker(new Request('https://example.test/api/assets/presign', {
       method: 'POST',
       headers: { authorization: `Bearer ${machineToken}` },

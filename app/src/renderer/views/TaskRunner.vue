@@ -1624,7 +1624,7 @@ const executeModeParam = computed(() =>
     p?.id === 'execute_mode' &&
     p?.type === 'radio' &&
     (p?.options || []).some(opt => opt?.value === 'plan') &&
-    (p?.options || []).some(opt => opt?.value === 'live')
+    (p?.options || []).some(opt => ['live', 'live_publish'].includes(opt?.value))
   ) || null
 )
 
@@ -2842,19 +2842,27 @@ async function stopCurrentTask() {
   }
 }
 
-async function startTaskRun(params, pendingMessage) {
+async function startTaskRun(params, pendingMessage, precheck = null) {
   const token = runAbortToken
-  const currentTabId = await resolveCurrentTabId(params)
-  const runInstanceUid = await ensureTaskInstanceForRun(params)
+  const currentTabId = precheck ? precheck.currentTabId : await resolveCurrentTabId(params)
+  const runInstanceUid = precheck?.instanceUid || await ensureTaskInstanceForRun(params)
+  if (token !== runAbortToken) return { status: 'cancelled' }
   await window.cs.updateTaskInstance(runInstanceUid, { params })
+  if (token !== runAbortToken) return { status: 'cancelled' }
+  precheck?.assertUnchanged?.()
   const r = await window.cs.runTaskInstance(runInstanceUid, {
     params,
     current_tab_id: currentTabId,
+    ...(precheck ? { precheck_stage: precheck.stage, precheck_run_id: precheck.runId } : {}),
   })
   if (!r.ok) throw new Error(r.message || JSON.stringify(r))
+  if (token !== runAbortToken) return { status: 'cancelled' }
+  if (precheck && !r.run_id) throw new Error('未收到本次运行编号，请重新预检')
+  currentRunId = r.run_id ?? null
   logs.value.push(`[${now()}] ${pendingMessage}`)
-  applyLocalLiveStatus({ status: 'running' })
-  emit('status-change', { status: 'running' })
+  applyLocalLiveStatus({ status: 'running', run_id: currentRunId })
+  emit('status-change', { status: 'running', run_id: currentRunId })
+  if (precheck) return waitForRunResult(token, { runId: currentRunId, instanceUid: runInstanceUid })
   await new Promise(res => setTimeout(res, 600))
   const initStatus = await window.cs.getTaskStatus(props.adapterId, props.task.task_id, runInstanceUid)
   if (token !== runAbortToken) return { status: 'cancelled' }
@@ -2862,12 +2870,12 @@ async function startTaskRun(params, pendingMessage) {
   return waitForRunResult(token)
 }
 
-async function waitForRunResult(token) {
+async function waitForRunResult(token, expected = null) {
   while (token === runAbortToken) {
     await new Promise(resolve => setTimeout(resolve, 800))
     if (token !== runAbortToken) break
     try {
-      const result = await pollStatusOnce(token)
+      const result = await pollStatusOnce(token, expected)
       if (result) return result
     } catch (error) {
       console.warn('读取任务进度失败，将重试', error)
@@ -2876,10 +2884,11 @@ async function waitForRunResult(token) {
   return { status: 'cancelled' }
 }
 
-async function pollStatusOnce(token) {
-  const r = await window.cs.getTaskStatus(props.adapterId, props.task.task_id, effectiveInstanceUid.value)
-  const live = r.live
-  const logR = await window.cs.getTaskLogs(props.adapterId, props.task.task_id, effectiveInstanceUid.value)
+async function pollStatusOnce(token, expected = null) {
+  const instanceUid = expected?.instanceUid ?? effectiveInstanceUid.value
+  const r = await window.cs.getTaskStatus(props.adapterId, props.task.task_id, instanceUid)
+  const live = expected && r.live?.run_id !== expected.runId ? null : r.live
+  const logR = await window.cs.getTaskLogs(props.adapterId, props.task.task_id, instanceUid)
   if (token !== runAbortToken) return null
 
   if (logR.logs) logs.value = logR.logs
@@ -2905,13 +2914,14 @@ async function pollStatusOnce(token) {
   if (!live) {
     const last = r.last_run
     // 还没有 run_id（任务刚提交还没写入）→ 继续等
-    if (!currentRunId) return null
+    const runId = expected?.runId ?? currentRunId
+    if (!runId) return null
     // last_run 不是当前任务 → 继续等
-    if (!last || last.id !== currentRunId) return null
+    if (!last || last.id !== runId) return null
     // last_run 是当前任务但还在跑 → 继续等
     if (isTaskActiveStatus(last.status)) return null
     // last_run 是当前任务且已完成 → 用 last 作为结果
-    const syntheticLive = { status: last.status, records: last.records_count, error: last.error, run_id: last.id }
+    const syntheticLive = { status: last.status, records: last.records_count, error: last.error, run_id: last.id, instance_uid: instanceUid }
     applyLocalLiveStatus(syntheticLive)
     return syntheticLive
   }
@@ -3112,13 +3122,16 @@ async function finishRunAndSyncOdps(result) {
   }
 }
 
-async function inspectLatestPlanOutput() {
-  const files = await refreshOutputFiles()
-  const xlsx = files.find(f => String(f || '').toLowerCase().endsWith('.xlsx'))
-  if (!xlsx) {
-    return { pass: false, summary: '未找到预检结果文件' }
+async function inspectPlanOutput(result) {
+  const { run_id: runId, instance_uid: instanceUid } = result
+  const detail = runId && instanceUid && await window.cs.getTaskInstance(instanceUid)
+  const matches = (detail?.artifacts || []).filter(artifact =>
+    artifact?.meta?.run_id === runId && String(artifact.path || '').toLowerCase().endsWith('.xlsx')
+  )
+  if (matches.length !== 1) {
+    return { pass: false, summary: '找不到本次运行唯一的预检结果表，请重新预检' }
   }
-  const sheet = await window.cs.readExcel(xlsx)
+  const sheet = await window.cs.readExcel(matches[0].path)
   const rows = Array.isArray(sheet?.rows) ? sheet.rows : []
   if (!rows.length) {
     return { pass: false, summary: '预检结果为空' }
@@ -3128,13 +3141,21 @@ async function inspectLatestPlanOutput() {
 
 async function runValidationOnly() {
   if (isRunning.value) return
+  const token = runAbortToken
   isRunning.value = true
   resetRunUi()
   runStage.value = 'plan'
   try {
-    const result = await startTaskRun(await prepareRunParams({ execute_mode: 'plan' }), 'Excel 预检已启动…')
+    const params = await prepareRunParams({ execute_mode: 'plan' })
+    const currentTabId = await resolveCurrentTabId(params)
+    if (token !== runAbortToken) return
+    const result = await startTaskRun(params, '预检已启动…', {
+      stage: 'plan',
+      currentTabId,
+    })
     if (result.status === 'cancelled') return
-    const gate = result.status === 'done' ? await inspectLatestPlanOutput() : null
+    const gate = result.status === 'done' ? await inspectPlanOutput(result) : null
+    if (token !== runAbortToken) return
     if (result.status === 'done') {
       await finishRun(result, {
         ok: gate?.pass !== false,
@@ -3146,6 +3167,7 @@ async function runValidationOnly() {
     }
     await finishRun(result)
   } catch (e) {
+    if (token !== runAbortToken) return
     isRunning.value = false
     runStage.value = ''
     currentRunId = null
@@ -3177,15 +3199,49 @@ async function runTask(options = {}) {
 
   isRunning.value = true
   resetRunUi()
+  const token = runAbortToken
+  let stopWatchingInputs
   try {
     runStage.value = 'plan'
-    const planResult = await startTaskRun(await prepareRunParams({ execute_mode: 'plan' }), 'Excel 预检已启动…')
+    const initialParams = buildRunParams({ execute_mode: 'plan' })
+    const generatedListings = new Set(taskParams.value
+      .filter(param => param.type === 'directory' && param.include_file_listing)
+      .map(param => param.id + '_files'))
+    const editableInputKey = params => JSON.stringify(Object.fromEntries(
+      Object.entries(params).filter(([key]) => !generatedListings.has(key))
+    ))
+    const [params, currentTabId] = await Promise.all([
+      prepareRunParams({ execute_mode: 'plan' }),
+      resolveCurrentTabId(initialParams),
+    ])
+    if (token !== runAbortToken) return
+    if (editableInputKey(params) !== editableInputKey(initialParams)) {
+      throw new Error('预检期间任务输入已变化，请重新预检')
+    }
+    const liveMode = (executeModeParam.value?.options || []).find(opt => ['live', 'live_publish'].includes(opt?.value))?.value
+    const serializedSnapshot = JSON.stringify(params)
+    let inputsChanged = false
+    const initialInstanceUid = String(props.instanceUid || '')
+    stopWatchingInputs = watch(
+      () => [String(props.instanceUid || ''), JSON.stringify(buildRunParams({ execute_mode: 'plan' }))],
+      ([instanceUid, serializedParams]) => {
+        if (serializedParams !== serializedSnapshot || (initialInstanceUid && instanceUid !== initialInstanceUid)) {
+          inputsChanged = true
+        }
+      },
+      { flush: 'sync' },
+    )
+    const assertUnchanged = () => {
+      if (inputsChanged || token !== runAbortToken) throw new Error('预检期间任务输入已变化，请重新预检')
+    }
+    const planResult = await startTaskRun(params, '预检已启动…', { stage: 'plan', currentTabId, assertUnchanged })
     if (planResult.status === 'cancelled') return
     if (planResult.status !== 'done') {
       await finish(planResult)
       return
     }
-    const gate = await inspectLatestPlanOutput()
+    const gate = await inspectPlanOutput(planResult)
+    if (token !== runAbortToken) return
     logs.value.push(`[${now()}] 预检结果：${gate.summary}`)
     scrollToBottom()
     if (!gate.pass) {
@@ -3196,16 +3252,26 @@ async function runTask(options = {}) {
       return
     }
 
+    assertUnchanged()
     runStage.value = 'live'
-    const liveResult = await startTaskRun(await prepareRunParams({ execute_mode: 'live' }), '预检通过，开始 live 执行…')
+    const liveResult = await startTaskRun({ ...params, execute_mode: liveMode }, '预检通过，开始正式执行…', {
+      stage: 'live',
+      currentTabId,
+      instanceUid: planResult.instance_uid,
+      runId: planResult.run_id,
+      assertUnchanged,
+    })
     if (liveResult.status === 'cancelled') return
     await finish(liveResult)
   } catch (e) {
+    if (token !== runAbortToken) return
     isRunning.value = false
     runStage.value = ''
     currentRunId = null
     lastResult.value = { ok: false, msg: `✗ 失败: ${e?.message || String(e)}` }
     logs.value.push(`[错误] ${e?.message || String(e)}`)
+  } finally {
+    stopWatchingInputs?.()
   }
 }
 

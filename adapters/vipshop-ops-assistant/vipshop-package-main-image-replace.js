@@ -3952,6 +3952,22 @@
       detailOptions.detailApplyResult = anchored
     }
 
+    for (const record of uploadRecords) {
+      const targetGoodsCode = normalizeCode(record.asset?.targetGoodsCode || context.job.goodsCode)
+      if (record.usageKey === 'detail_slice') {
+        const slots = (detailOptions.detailApplyResult?.images || []).filter(item => imageUrlFromRecord(item) === record.imageUrl)
+        if (slots.length !== 1) throw new Error('无法唯一确认商品详情切片将保存的图位')
+        record.readbackTargets = (merged ? goodsCodesFromColors(detailTargetColors) : [normalizeCode(context.job.goodsCode)])
+          .map(goodsCode => ({ goodsCode, imageIndex: slots[0].imageIndex, sharedDetail: !merged }))
+      } else if (record.usageKey === 'package_micro_square') {
+        record.readbackTargets = goodsCodesFromColors(microTargetColors.length ? microTargetColors : [targetColor])
+          .map(goodsCode => ({ goodsCode, imageIndex: record.imageIndex }))
+      } else {
+        record.readbackTargets = [{ goodsCode: targetGoodsCode, imageIndex: record.imageIndex }]
+      }
+      if (!record.readbackTargets.length) throw new Error('缺少图片保存目标货号')
+    }
+
     if (editable && typeof editable.$nextTick === 'function') editable.$nextTick(() => {})
     return {
       editableFound: !!editable,
@@ -4434,27 +4450,32 @@
     return preview
   }
 
-  function callSaveAndApprove(context) {
+  function callSaveDraft(context) {
     const editable = findEditableProductVue(context.vendorProductId)
-    if (!editable) throw new Error('PDC 编辑组件未进入可保存状态')
+    const editableProductId = compact(editable?.info?.vendorProductId || editable?.$data?.info?.vendorProductId)
+    if (!editableProductId || editableProductId !== compact(context.vendorProductId)) {
+      throw new Error('PDC 编辑组件未匹配目标商品，未保存草稿')
+    }
     const detailModuleSanitize = sanitizePdcItemDetailModulesBeforeSave(context)
     if (!detailModuleSanitize.ok) {
       throw new Error(`唯品会保存前自定义模块仍存在无效项：${detailModuleSanitize.remainingInvalid.slice(0, 3).map(item => compact([item.name || '(空模块名)', item.reason].join(':'))).join('；')}`)
     }
-    editable.fromSaveAndApprove = true
+    const doSave = pdcVueMethod(editable, 'doSave')
+    if (!doSave) throw new Error('PDC 编辑组件缺少独立的草稿保存方法')
+    editable.fromSaveAndApprove = false
     editable.__timeStart = +new Date()
-    const saveAndApprove = pdcVueMethod(editable, 'saveAndApprove')
-    if (saveAndApprove) saveAndApprove()
-    else throw new Error('PDC 编辑组件缺少 saveAndApprove 方法')
+    doSave()
     return true
   }
 
   function continueEditPreCheckIfVisible(context) {
     const editable = findEditableProductVue(context.vendorProductId)
-    if (!editable) return false
+    const editableProductId = compact(editable?.info?.vendorProductId || editable?.$data?.info?.vendorProductId)
+    if (!editableProductId || editableProductId !== compact(context.vendorProductId)) return false
     const preview = editable.editPreCheck?.previewData || editable.$data?.editPreCheck?.previewData || []
     const doSave = pdcVueMethod(editable, 'doSave')
     if (Array.isArray(preview) && preview.length && doSave) {
+      editable.fromSaveAndApprove = false
       doSave()
       return true
     }
@@ -4524,7 +4545,7 @@
     if (!raw) return ''
     try {
       const parsed = new URL(raw, location.href)
-      if (/vpimg\d*\.com$/i.test(parsed.hostname)) return parsed.pathname
+      if (/(?:^|\.)vpimg\d*\.com$/i.test(parsed.hostname)) return parsed.pathname
       return parsed.href
     } catch (error) {
       return raw.replace(/^https?:\/\/a\.vpimg\d+\.com/i, '')
@@ -4540,66 +4561,97 @@
     return text.replace(/https?:\/\/a\.vpimg\d+\.com/gi, '').includes(normalizedUrl)
   }
 
-  function vipshopPdcvisUploadBatchPrefix(url) {
-    const normalized = normalizeVipshopReadbackImageUrl(url)
-    const match = normalized.match(/\/upload\/merchandise\/pdcvis\/[^/]+\/\d{4}\/\d{4}\//i)
-    return match ? match[0] : ''
-  }
-
-  function readbackImageUrl(item = {}) {
-    return compact(item.imageUrl || item.url || item.src)
-  }
-
-  function readbackColorImages(color = {}) {
-    const lists = [
-      color.squareImages,
-      color.squareMainImages,
-      color.listImages,
-      color.listPics,
-      color.$images,
-      color.colourImages,
-      color.detailImages,
-      color.detailPics,
-      color.list_5_7,
-      color.list_5_7_Pics,
-    ]
-    const seen = new Set()
-    const result = []
-    for (const list of lists) {
-      for (const item of Array.isArray(list) ? list : []) {
-        const url = readbackImageUrl(item)
-        const key = `${item?.imageIndex || ''}:${url}`
-        if (!url || seen.has(key)) continue
-        seen.add(key)
-        result.push(item)
+  function readbackImagesForUsage(color, product, usageKey, sharedDetail) {
+    let lists
+    if (usageKey === 'detail_slice') {
+      if (sharedDetail) {
+        if ([false, 0, '0', 'false'].includes(product.shareDetailPic)) return []
+        lists = [product.detailImages, product.detailPics, product.proDetailPics]
+      } else {
+        lists = [color.detailImages, color.detailPics, color.proDetailPics]
       }
+    } else if (usageKey === 'main_square' || usageKey === 'package_micro_square') {
+      lists = [color.squareMainImages, color.squareImages]
+    } else if (usageKey === 'list_image') {
+      lists = [color.listImages, color.listPics, color.list_5_7, color.list_5_7_Pics]
+    } else {
+      return []
     }
-    return result
+    const populated = lists.filter(list => Array.isArray(list) && list.length)
+    if (populated.length) return populated.flat()
+    if (sharedDetail) return []
+    // PDC detail can expose the indexed image groups in a composite list.
+    return [color.colourImages, color.$images, ...(usageKey === 'list_image' ? [color.squareImages] : [])]
+      .filter(Array.isArray).flat()
   }
 
-  function expectedReadbackImageSize(record = {}) {
-    if (record.usageKey === 'main_square') return '1200x1200'
-    if (record.usageKey === 'list_image') return '950x1200'
-    if (record.usageKey === 'package_micro_square') return '1200x1200'
-    return ''
+  async function vipshopReadbackFingerprint(url, fingerprints) {
+    if (fingerprints.has(url)) return fingerprints.get(url)
+    const fingerprint = (async () => {
+      try {
+        const parsed = new URL(url, location.href)
+        if (!['https:', 'http:'].includes(parsed.protocol) || !/(?:^|\.)vpimg\d*\.com$/i.test(parsed.hostname)) return ''
+        parsed.protocol = 'https:'
+        const response = await fetch(parsed.href, { credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(5000) })
+        if (!response.ok || !response.headers.get('content-type')?.startsWith('image/')) return ''
+        const bytes = await response.arrayBuffer()
+        if (!bytes.byteLength) return ''
+        const digest = await crypto.subtle.digest('SHA-256', bytes)
+        return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+      } catch (error) {
+        return ''
+      }
+    })()
+    fingerprints.set(url, fingerprint)
+    return fingerprint
   }
 
-  function verifyUploadRecordPersistedInDetail(record = {}, product = {}) {
-    if (verifyImageUrlInDetail(record.imageUrl, product)) return true
-    const goodsCode = normalizeCode(record?.asset?.targetGoodsCode)
-    const color = goodsCode ? findTargetColor(product, goodsCode) : null
-    if (!color) return false
-    const expectedIndex = Number(record.imageIndex)
-    if (!Number.isFinite(expectedIndex)) return false
-    const batchPrefix = vipshopPdcvisUploadBatchPrefix(record.imageUrl)
-    if (!batchPrefix) return false
-    const expectedSize = expectedReadbackImageSize(record)
-    return readbackColorImages(color).some(item => {
-      const url = readbackImageUrl(item)
-      if (!url || Number(item?.imageIndex) !== expectedIndex) return false
-      if (expectedSize && compact(item?.imageSize) && compact(item.imageSize) !== expectedSize) return false
-      return normalizeVipshopReadbackImageUrl(url).includes(batchPrefix)
-    })
+  function isExpectedImageSlot(usageKey, imageIndex) {
+    if (usageKey === 'main_square') return imageIndex === 1
+    if (usageKey === 'list_image') return imageIndex === 50
+    if (usageKey === 'package_micro_square') return VIPSHOP_PACKAGE_MICRO_DISPLAY_INDEXES.includes(imageIndex)
+    return usageKey === 'detail_slice' && imageIndex >= 601 && imageIndex <= 650
+  }
+
+  async function readbackUploadRecordSlots(record = {}, product = {}, context = {}, fingerprints = new Map()) {
+    const expectedUrl = compact(record.imageUrl)
+    const productId = compact(context.vendorProductId || record.vendorProductId)
+    const targets = Array.isArray(record.readbackTargets) && record.readbackTargets.length
+      ? record.readbackTargets
+      : [{ goodsCode: record.asset?.targetGoodsCode, imageIndex: record.imageIndex }]
+    return Promise.all(targets.map(async target => {
+      const goodsCode = normalizeCode(target.goodsCode)
+      const imageIndex = Number(target.imageIndex)
+      const evidence = { goodsCode, imageIndex, usageKey: record.usageKey, expectedUrl, actualUrls: [], match: '' }
+      if (!expectedUrl || !goodsCode || !Number.isSafeInteger(imageIndex) || !isExpectedImageSlot(record.usageKey, imageIndex)
+        || (productId && productId !== compact(product.vendorProductId))) return evidence
+      const colors = productColorList(product).filter(color => normalizeCode(color.colourGSN) === goodsCode)
+      if (colors.length !== 1) return evidence
+      const images = readbackImagesForUsage(colors[0], product, record.usageKey, target.sharedDetail)
+        .filter(item => Number(item?.imageIndex) === imageIndex)
+      const urls = [...new Set(images.map(imageUrlFromRecord).filter(Boolean))]
+      evidence.actualUrls = urls
+      if (!urls.length) return evidence
+      const expectedPath = normalizeVipshopReadbackImageUrl(expectedUrl)
+      const actualPaths = [...new Set(urls.map(normalizeVipshopReadbackImageUrl))]
+      if (actualPaths.length !== 1) return evidence
+      if (actualPaths[0] === expectedPath) return { ...evidence, match: 'image_url' }
+
+      const [expectedFingerprint, actualFingerprint] = await Promise.all([
+        vipshopReadbackFingerprint(expectedUrl, fingerprints),
+        vipshopReadbackFingerprint(urls[0], fingerprints),
+      ])
+      return {
+        ...evidence,
+        expectedFingerprint,
+        actualFingerprint,
+        match: expectedFingerprint && expectedFingerprint === actualFingerprint ? 'sha256' : '',
+      }
+    }))
+  }
+
+  async function verifyUploadRecordPersistedInDetail(record, product, context) {
+    return (await readbackUploadRecordSlots(record, product, context)).every(item => item.match)
   }
 
   function buildJobContexts(parsed, merchandiseResult, assetFiles, rawParams = params) {
@@ -4814,7 +4866,6 @@
       isSemirCloudLoginPageVisible,
       normalizeVipshopReadbackImageUrl,
       verifyImageUrlInDetail,
-      vipshopPdcvisUploadBatchPrefix,
       verifyUploadRecordPersistedInDetail,
       normalizePdcCustomDetailModuleName,
       sanitizePdcCustomDetailModules,
@@ -5304,8 +5355,7 @@
           existingDetailImages: shared.current_detail_existing_images || [],
         })
         const savePayloadPreview = assertPdcSavePayloadContainsUploads(context, result.uploadRecords)
-        callSaveAndApprove(context)
-        clickVisibleAlertConfirm()
+        callSaveDraft(context)
         const rows = result.uploadRecords.map(record => {
           const recordColor = findTargetColor(context.product, record.asset?.targetGoodsCode || context.job.goodsCode) || context.color || {}
           return buildOutputRow(context.job, {
@@ -5371,7 +5421,7 @@
             removedInvalidItemDetailModules: savePayloadPreview.itemDetailModules?.removed || [],
             currentItemDetailModules: savePayloadPreview.itemDetailModules?.currentModules || [],
           },
-          current_store: `保存提交读回：${context.vendorProductId}`,
+          current_store: `草稿保存读回：${context.vendorProductId}`,
         })
       } catch (error) {
         return advanceLiveJob(buildLiveContextRows(context, '上传/保存触发失败', error.message || String(error)), shared)
@@ -5385,13 +5435,16 @@
       if (!shared.precheck_continued && continueEditPreCheckIfVisible(context)) {
         return nextPhase('verify_live_job', VIPSHOP_SAVE_WAIT_MS, { ...shared, precheck_continued: true, live_verify_attempts: attempts + 1 })
       }
-      clickVisibleAlertConfirm()
       const product = await queryProductDetail(context.vendorProductId, context.vendorType)
       const uploads = Array.isArray(shared.current_live_uploads) ? shared.current_live_uploads : []
-      const missingRecords = uploads.filter(record => !verifyUploadRecordPersistedInDetail(record, product))
+      const fingerprints = new Map()
+      const slotEvidence = (await Promise.all(uploads.map(record => readbackUploadRecordSlots(record, product, context, fingerprints)))).flat()
+      const verified = slotEvidence.length > 0 && slotEvidence.every(item => item.match)
+      const missingCount = slotEvidence.filter(item => !item.match).length
       const status = compact(product.status)
       const submitted = ['12', '13'].includes(status)
-      if (!missingRecords.length && !submitted && attempts >= 3 && !shared.publish_fallback_called && params.allow_publish_fallback !== false) {
+      const publishEnabled = params.allow_publish_fallback !== false
+      if (verified && !submitted && !shared.publish_fallback_called && publishEnabled) {
         try {
           await publishProduct(context.vendorProductId, context.vendorType, params.operator_id || '')
         } catch (error) {
@@ -5403,19 +5456,27 @@
           live_verify_attempts: attempts + 1,
         })
       }
-      if ((missingRecords.length || !submitted) && attempts < 20) {
+      if ((!verified || (publishEnabled && !submitted)) && attempts < 20) {
         return nextPhase('verify_live_job', 1500, { ...shared, live_verify_attempts: attempts + 1 })
       }
       const rows = buildLiveContextRows(
         context,
-        !missingRecords.length && submitted ? '保存并提交审核成功' : '保存读回异常',
+        verified ? (submitted ? '保存并提交审核成功' : (publishEnabled ? '已验证保存，提审待确认' : '保存并读回成功')) : '保存读回异常',
         compact([
           `读回状态=${statusLabel(status)}`,
-          missingRecords.length ? `未在详情读回中找到 ${missingRecords.length} 个目标图位新图` : `已读回 ${uploads.length} 个目标图位新图`,
-          shared.publish_fallback_called ? '已调用提交审核兜底接口' : '',
+          verified ? `已读回 ${slotEvidence.length} 个目标图位新图` : `未确认目标图位新图，待核对 ${missingCount} 个图位`,
+          shared.publish_fallback_called ? '已调用提交审核接口' : '',
         ].filter(Boolean).join('；')),
       )
-      return advanceLiveJob(rows, shared)
+      const evidenceRows = slotEvidence.map(item => buildOutputRow(context.job, {
+        vendorSpuId: context.vendorProductId,
+        colorCode: item.goodsCode,
+        task: item.usageKey,
+        imageIndex: item.imageIndex,
+        status: item.match ? '图位读回已确认' : '图位读回待核对',
+        note: `预期图=${item.expectedUrl}；实读图=${item.actualUrls.join('、') || '无'}${item.match === 'sha256' ? `；SHA-256=${item.actualFingerprint}` : ''}`,
+      }))
+      return advanceLiveJob([...rows, ...evidenceRows], shared)
     }
 
     return { success: false, error: `未知执行相位：${phase}` }

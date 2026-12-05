@@ -89,6 +89,28 @@ class TaskSchedulesApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail["params"]["__task_instance_uid"], result["instance_uid"])
         self.assertEqual(detail["params"]["sync_to_cloud"], ["enabled"])
 
+    async def test_saved_cloud_toggle_controls_the_actual_export_for_create_and_patch(self):
+        base = Path(self.tmp.name)
+        from openpyxl import Workbook
+        workbook = base / "input.xlsx"
+        Workbook().save(workbook)
+        with (patch.object(api_server.sched_module, "register_task_schedule"),
+              patch.object(api_server, "sync_tmall_material_test_workbook_to_cloud", return_value={}) as cloud):
+            created = api_server.create_task_schedule_endpoint(api_server.TaskScheduleCreateRequest(
+                title="导出", frequency="daily", time_of_day="09:30", params={"output_dir": str(base)},
+                sync_to_cloud=False,
+            ))
+            uid = created["schedule_uid"]
+            for switch, expected in ((None, 0), (True, 1), (False, 1)):
+                if switch is not None:
+                    api_server.patch_task_schedule_endpoint(uid, api_server.TaskSchedulePatchRequest(sync_to_cloud=switch))
+                saved = data_sink.get_task_schedule_detail(uid)["params"]
+                run = api_server._create_instance_for_task_schedule(uid)["run_params"]
+                self.assertEqual(saved.get("sync_to_cloud"), run.get("sync_to_cloud"))
+                self.assertEqual(run["output_dir"], str(base))
+                api_server._finalize_tmall_material_test_data_export_outputs([], [str(workbook)], run, None)
+                self.assertEqual(cloud.call_count, expected)
+
     async def test_run_now_rejects_active_task_before_creating_instance(self):
         created = data_sink.create_task_schedule(
             adapter_id="tmall-ops-assistant",

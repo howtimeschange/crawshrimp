@@ -391,7 +391,9 @@ class FakeD1Database {
 function fakeEnv(state: FakeState) {
   return {
     DB: new FakeD1Database(state) as unknown as D1Database,
-    ASSETS: {} as R2Bucket,
+    ASSETS: { async head(key: string) {
+      return state.assets.some(asset => asset.object_key === key && asset.status !== 'planned') ? { key } : null
+    } } as R2Bucket,
     SESSION_TTL_SECONDS: '604800',
   }
 }
@@ -543,7 +545,7 @@ describe('batch sync routes', () => {
 
     expect(replay.status).toBe(200)
     expect(state.styles[0].status).toBe('approved')
-    expect(state.assets.find((asset) => asset.asset_uid === 'asset-source-1')?.status).toBe('planned')
+    expect(state.assets.find((asset) => asset.asset_uid === 'asset-source-1')?.status).toBe('uploaded')
     expect(state.assets.find((asset) => asset.asset_uid === 'asset-ai-1')?.status).toBe('approved')
   })
 
@@ -953,7 +955,7 @@ describe('batch sync routes', () => {
 
     expect(response.status).toBe(200)
     expect(state.assets.map((asset) => asset.asset_uid)).toEqual(['asset-source-1', 'asset-ai-1'])
-    expect(state.assets.map((asset) => asset.status)).toEqual(['planned', 'approved'])
+    expect(state.assets.map((asset) => asset.status)).toEqual(['uploaded', 'approved'])
   })
 
   it('keeps pending_review sync-complete idempotent', async () => {
@@ -976,7 +978,7 @@ describe('batch sync routes', () => {
     expect(state.batches[0].status).toBe('pending_review')
   })
 
-  it('rejects sync-complete for non-syncing reviewed batches without changing status', async () => {
+  it('allows sync completion to converge a reviewed batch and preserves the submitted lock', async () => {
     for (const status of ['ready_to_submit', 'submitted', 'rejected']) {
       const { state, machineToken } = await baseState()
       const env = fakeEnv(state)
@@ -992,11 +994,15 @@ describe('batch sync routes', () => {
         method: 'POST',
         headers: { authorization: `Bearer ${machineToken}` },
       }), env)
-      const body = await response.json() as { error: string }
-
-      expect(response.status).toBe(409)
-      expect(body.error).toContain('status syncing')
-      expect(state.batches[0].status).toBe(status)
+      const body = await response.json() as { error?: string; status?: string }
+      if (status === 'submitted') {
+        expect(response.status).toBe(409)
+        expect(body.error).toContain('already been submitted')
+        expect(state.batches[0].status).toBe('submitted')
+      } else {
+        expect(response.status).toBe(200)
+        expect(body.status).toBe('pending_review')
+      }
     }
   })
 

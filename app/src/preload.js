@@ -252,7 +252,7 @@ contextBridge.exposeInMainWorld('cs', {
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
   downloadUpdate: () => ipcRenderer.invoke('update:download'),
   installUpdate:  () => ipcRenderer.invoke('update:install'),
-  fetchUpdateReleaseNotes: () => ipcRenderer.invoke('update:fetch-release-notes'),
+  fetchUpdateReleaseNotes: version => ipcRenderer.invoke('update:fetch-release-notes', version),
   onUpdateStatus: (cb) => {
     const listener = (_, data) => cb(data)
     ipcRenderer.on('update-status', listener)
@@ -453,7 +453,7 @@ contextBridge.exposeInMainWorld('cs', {
     async () => upsertLocalPromptFallbackLibrary(payload || {})),
   saveLocalPromptLibrary: (libraryUid, payload) => invokeWithApiFallback('save-local-prompt-library', [libraryUid, payload || {}],
     async () => upsertLocalPromptFallbackLibrary({ ...(payload || {}), library_uid: libraryUid })),
-  syncLocalPromptLibraryToCloud: (libraryUid) => invokeWithApiFallback('sync-local-prompt-library-to-cloud', [libraryUid],
+  syncLocalPromptLibraryToCloud: (libraryUid, revision) => invokeWithApiFallback('sync-local-prompt-library-to-cloud', [libraryUid, revision],
     async () => {
       throw new Error('请重启抓虾客户端后再同步线上提示词库')
     }),

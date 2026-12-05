@@ -95,15 +95,16 @@ def test_no_images_is_failure():
 
 
 def test_data_results_materialize_and_export(tmp_path, monkeypatch):
-    monkeypatch.setenv('CRAWSHRIMP_DATA', str(tmp_path / 'data'))
-    runtime_paths.reset_runtime_data_root_cache()
-    job = {'job_uid': 'provider-job', 'summary': {'image_urls': [DATA]}}
-    with patch.object(data_sink, 'get_ai_image_job', return_value=job), patch.object(data_sink, 'update_ai_image_job'), patch.object(data_sink, 'list_ai_image_assets', return_value=[]):
-        result = ai_image_service.materialize_remote_image('provider-job', DATA)
-        assert Path(result['path']).read_bytes() == base64.b64decode(PNG)
-        exported = ai_image_service.copy_assets_to_directory([{'url': DATA}], tmp_path / 'export')
-        assert Path(exported[0]).read_bytes() == base64.b64decode(PNG)
-    runtime_paths.reset_runtime_data_root_cache()
+    monkeypatch.setattr(runtime_paths, 'data_root', lambda: tmp_path)
+    data_sink.init_db()
+    job = data_sink.create_ai_image_job({'job_uid': 'provider-job', 'summary': {'image_urls': [DATA]}})
+    result = ai_image_service.materialize_remote_image(job['job_uid'], DATA)
+    assert Path(result['path']).read_bytes() == base64.b64decode(PNG)
+    saved = data_sink.get_ai_image_job(job['job_uid'])['summary']
+    assert saved['image_urls'] == [DATA]
+    assert list(saved['result_cache'].values()) == [result['path']]
+    exported = ai_image_service.copy_assets_to_directory([{'url': DATA}], tmp_path / 'export')
+    assert Path(exported[0]).read_bytes() == base64.b64decode(PNG)
 
 
 def test_tmall_data_url_list_and_download(tmp_path):

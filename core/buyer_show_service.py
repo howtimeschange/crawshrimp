@@ -558,12 +558,16 @@ def _run_buyer_show_ai_job_with_retry(
         summary = last_result.get("summary") if isinstance(last_result.get("summary"), Mapping) else {}
         if last_result.get("ok"):
             return last_result
-        if summary.get("error_code") == "UNKNOWN_SUBMIT_RESULT" or summary.get("submission_retries_managed"):
+        error_code = summary.get("error_code")
+        if error_code == "UNKNOWN_SUBMIT_RESULT" or (
+            summary.get("submission_retries_managed") and error_code != "RESULT_QUERY_PENDING"
+        ):
             return last_result
         error = summary.get("error") or "AI 生图失败"
         if attempt >= safe_attempts:
             return last_result
-        log(f"[buyer-show] AI 生图失败，自动重跑 {attempt + 1}/{safe_attempts}: {label} / {_brief_error(error)}")
+        action = "继续查询原任务" if error_code == "RESULT_QUERY_PENDING" else "自动重跑"
+        log(f"[buyer-show] {action} {attempt + 1}/{safe_attempts}: {label} / {_brief_error(error)}")
         time.sleep(min(2 * attempt, 8))
     return last_result
 
@@ -932,18 +936,26 @@ def _prepare_buyer_show_resume_row(
         _mark_existing_buyer_show_output(row, existing, run_params=run_params, log=log)
         return True
 
-    job = data_sink.find_completed_buyer_show_ai_image_job(
+    job = data_sink.find_buyer_show_ai_image_job_for_resume(
         style_color_code=_compact(row.get("款色号")),
         main_image_path=_compact(row.get("模拍本地文件")),
         reference_image_path=_compact(row.get("平铺本地文件")),
+        output_dir=_compact(row.get("本地图包文件夹")),
+        model_cloud_path=_compact(row.get("模拍云盘路径")),
+        reference_cloud_path=_compact(row.get("平铺云盘路径")),
+        unique_value=_compact(row.get("唯一值")),
     )
     if not job:
         return False
 
     summary = job.get("summary") if isinstance(job.get("summary"), Mapping) else {}
+    if _compact(job.get("status")) != "completed":
+        row["__resume_ai_job_uid"] = _compact(job.get("job_uid"))
+        return False
     urls = _result_image_urls(summary)
     if not urls:
-        log(f"[buyer-show] 续跑找到已完成 AI 任务但缺少图片链接，将重新生成: {_buyer_show_row_label(row)}")
+        row["__resume_ai_job_uid"] = _compact(job.get("job_uid"))
+        log(f"[buyer-show] 续跑找到已完成 AI 任务但缺少图片链接，重新核对原任务: {_buyer_show_row_label(row)}")
         return False
 
     row["AI任务ID"] = _compact(job.get("job_uid"))
@@ -968,8 +980,13 @@ def _prepare_buyer_show_generation_row(
     target_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        prompt = build_buyer_show_prompt(row, run_params)
-        job = _create_buyer_show_job(row, run_params, prompt, target_dir)
+        resume_uid = _compact(row.pop("__resume_ai_job_uid", ""))
+        job = data_sink.get_ai_image_job(resume_uid) if resume_uid else None
+        if resume_uid and not job:
+            raise ValueError("找不到本次续跑的原 AI 生图任务")
+        prompt = _compact((job or {}).get("prompt")) or build_buyer_show_prompt(row, run_params)
+        if not job:
+            job = _create_buyer_show_job(row, run_params, prompt, target_dir)
         job_uid = _compact(job.get("job_uid"))
         row["AI任务ID"] = job_uid
         result = _run_buyer_show_ai_job_with_retry(
@@ -982,7 +999,9 @@ def _prepare_buyer_show_generation_row(
         summary = result.get("summary") if isinstance(result.get("summary"), Mapping) else {}
         row["1XM任务ID"] = _created_run_task_id(summary)
         if not result.get("ok"):
-            row["生图结果"] = "生成失败"
+            row["生图结果"] = {"RESULT_QUERY_PENDING": "待查询", "UNKNOWN_SUBMIT_RESULT": "待核对"}.get(
+                summary.get("error_code"), "生成失败",
+            )
             row["备注"] = _append_note(row.get("备注"), summary.get("error") or "AI 生图失败")
             log(f"[buyer-show] 生成失败: {label} / {_brief_error(summary.get('error') or 'AI 生图失败')}")
             return row

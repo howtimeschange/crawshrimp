@@ -387,7 +387,6 @@ function clearScheduleOutputDir() {
 function schedulePayload() {
   const params = {}
   if (scheduleForm.value.output_dir) params.output_dir = scheduleForm.value.output_dir
-  if (scheduleForm.value.sync_to_cloud) params.sync_to_cloud = ['enabled']
   return {
     adapter_id: 'tmall-ops-assistant',
     task_id: 'tmall_material_test_data_export',
@@ -395,6 +394,7 @@ function schedulePayload() {
     frequency: scheduleForm.value.frequency,
     time_of_day: scheduleForm.value.time_of_day,
     weekday: scheduleForm.value.frequency === 'weekly' ? Number(scheduleForm.value.weekday || 1) : null,
+    sync_to_cloud: Boolean(scheduleForm.value.sync_to_cloud),
     params,
     notify_channel: 'dingtalk',
     notify_template: scheduleForm.value.notify_template || defaultNotifyTemplate,

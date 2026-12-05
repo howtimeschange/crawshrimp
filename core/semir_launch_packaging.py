@@ -8,6 +8,7 @@ import shutil
 import sys
 import unicodedata
 import zipfile
+from contextlib import closing
 from copy import copy
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -142,19 +143,20 @@ def write_still_package_report(*, data_rows, source, output):
             values = (None, None, '未核验', '同一款色的核验结果冲突')
         index[key] = values
 
-    workbook = load_workbook(source)
     matched = set()
-    try:
+    with (closing(load_workbook(source)) as workbook,
+          closing(load_workbook(source, read_only=True, data_only=True)) as cached):
         for sheet in workbook.worksheets:
-            headers = {str(cell.value or '').strip(): cell.column for cell in sheet[1]}
+            rows = cached[sheet.title].values
+            headers = {str(val or '').strip(): col for col, val in enumerate(next(rows, ()), 1)}
             season = next((col for name, col in headers.items() if name.startswith('Q季') or name in ('季度', '上新季', '上市季')), None)
             launch = headers.get('电商上市日期') or headers.get('上市日期')
             if not season or not launch or not all(key in headers for key in ('款号', '款色', '批次')):
                 continue
             receipts = []
-            for row_number in range(2, sheet.max_row + 1):
+            for row_number, row in enumerate(rows, 2):
                 def value(col):
-                    return sheet.cell(row_number, col).value if col else None
+                    return row[col - 1] if col and col <= len(row) else None
 
                 batch = str(value(season) or '').strip() + str(value(headers['批次']) or '').strip()
                 date = value(launch) or value(headers.get('上市日期'))
@@ -203,8 +205,6 @@ def write_still_package_report(*, data_rows, source, output):
             raise ValueError(f'有 {len(set(index) - matched)} 条核验结果无法准确回填原始上架表')
         output.parent.mkdir(parents=True, exist_ok=True)
         workbook.save(output)
-    finally:
-        workbook.close()
     return str(output)
 
 

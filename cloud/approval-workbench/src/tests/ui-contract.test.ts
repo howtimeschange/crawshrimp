@@ -199,7 +199,9 @@ describe('cloud approval UI contract', () => {
     ]) {
       expect(prompts).toContain(marker)
     }
-    expect(prompts).toContain("apiPatch(`/api/prompt-libraries/${selectedLibrary.value.id}`")
+    const saveMeta = prompts.match(/async function saveLibraryMeta\(\) \{[\s\S]*?\n\}/)?.[0] ?? ''
+    expect(saveMeta).toContain('apiPatch')
+    expect(saveMeta).toContain('`/api/prompt-libraries/${library.id}`')
     expect(prompts).toContain('保存 Prompt')
     expect(prompts).not.toContain('编辑 Prompt 库')
   })

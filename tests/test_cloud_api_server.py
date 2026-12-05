@@ -6,7 +6,7 @@ from unittest.mock import patch
 from core import data_sink
 from core import api_server
 from core.cloud_approval_url import CloudApprovalUrlResolution
-from core.config import DEFAULT_CONFIG, save_config
+from core.config import DEFAULT_CONFIG, patch_config, save_config
 
 
 class FakeCloudMachineAgent:
@@ -317,6 +317,16 @@ class CloudApiServerTests(unittest.TestCase):
 
         self.assertFalse(payload["status"]["running"])
         self.assertTrue(FakeCloudMachineAgent.run_calls[0].is_set())
+
+    def test_stop_preserves_concurrent_machine_rename(self):
+        patch_config({"cloud_approval": {"machine_name": "old", "machine_enabled": True}})
+        def interleaved(patch):
+            patch_config({"cloud_approval": {"machine_name": "new"}})
+            return patch_config(patch)
+        with patch.object(api_server, "patch_config", side_effect=interleaved):
+            status = api_server.stop_cloud_machine()["status"]
+        self.assertEqual(status["machine_name"], "new")
+        self.assertFalse(status["machine_enabled"])
 
 
 if __name__ == "__main__":

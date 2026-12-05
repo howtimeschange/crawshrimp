@@ -1,6 +1,8 @@
+import base64
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -68,6 +70,59 @@ class AiImageWorkbenchBatchTests(unittest.TestCase):
     @staticmethod
     def _settings():
         return {"base_url": "https://api.example/v1", "2k": "unit-key", "4k": "unit-key-4k"}
+
+    def test_caching_old_image_cannot_discard_concurrent_batch_or_deduplication(self):
+        png = bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+            "1f15c4890000000a49444154789c6360000002000154a24f5d00000000"
+            "49454e44ae426082"
+        )
+        urls = ["https://images.example/old.png", "data:image/png;base64," + base64.b64encode(png).decode()]
+        for index, url in enumerate(urls):
+            with self.subTest(url_kind=url.split(":")[0]):
+                job = data_sink.create_ai_image_job({
+                    "model_key": "gpt-image-2", "params": self.job["params"],
+                    "summary": {"image_urls": [url], "runs": [{
+                        "run_uid": "old", "request_uid": "old-request", "status": "completed",
+                        "task_id": "old-provider-task", "image_urls": [url],
+                    }]},
+                })
+                uid = job["job_uid"]
+                client = FakeWorkbenchClient()
+                cache_writing = threading.Event()
+                batch_done = threading.Event()
+                record_path = data_sink.record_ai_image_cache_path
+
+                def intercepted_cache(job_uid, cache_key, path):
+                    cache_writing.set()
+                    self.assertTrue(batch_done.wait(timeout=2))
+                    record_path(job_uid, cache_key, path)
+
+                def submit():
+                    try:
+                        return ai_image_service.submit_workbench_batch(
+                            uid, [{"prompt": "new batch"}], request_uid=f"new-request-{index}", settings=self._settings(),
+                            client_factory=lambda *_args, **_kwargs: client, poll_submitter=lambda *_args: None,
+                        )
+                    finally:
+                        batch_done.set()
+
+                with patch.object(data_sink, "record_ai_image_cache_path", side_effect=intercepted_cache), \
+                        ThreadPoolExecutor(max_workers=2) as pool:
+                    cache_future = pool.submit(ai_image_service.materialize_remote_image, uid, url,
+                                               downloader=lambda _url, path: path.write_bytes(png))
+                    self.assertTrue(cache_writing.wait(timeout=2))
+                    batch_future = pool.submit(submit)
+                    cached = cache_future.result(timeout=3)
+                    submitted = batch_future.result(timeout=3)
+
+                saved = data_sink.get_ai_image_job(uid)["summary"]
+                self.assertEqual([run["task_id"] for run in saved["runs"]], ["old-provider-task", "task-new-batch"])
+                self.assertIn(cached["path"], saved["result_cache"].values())
+                replayed = submit()
+                self.assertTrue(replayed["deduplicated"])
+                self.assertEqual(replayed["batch_uid"], submitted["batch_uid"])
+                self.assertEqual(len(client.created_payloads), 1)
 
     def test_batch_submits_all_prompts_concurrently_and_persists_task_handles(self):
         main_path = self.root / "main.png"

@@ -84,6 +84,20 @@ def init_db():
         _ensure_column(conn, "task_runs", "last_seen_at", "TEXT")
         _ensure_column(conn, "task_runs", "phase", "TEXT DEFAULT ''")
         _ensure_column(conn, "task_runs", "current_row", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "task_runs", "queued_request_id", "TEXT")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS task_run_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id TEXT NOT NULL UNIQUE,
+                adapter_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                instance_uid TEXT NOT NULL,
+                params_json TEXT NOT NULL,
+                runtime_options_json TEXT NOT NULL,
+                enqueued_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_task_run_queue_fifo ON task_run_queue(adapter_id, task_id, id)")
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_task_runs_adapter_task
             ON task_runs (adapter_id, task_id)
@@ -796,11 +810,15 @@ def list_ai_image_jobs(limit: int = 100) -> list[dict]:
     return [item for row in rows if (item := _ai_image_job_from_row(row))]
 
 
-def find_completed_buyer_show_ai_image_job(
+def find_buyer_show_ai_image_job_for_resume(
     *,
     style_color_code: str,
     main_image_path: str,
     reference_image_path: str = "",
+    output_dir: str = "",
+    model_cloud_path: str = "",
+    reference_cloud_path: str = "",
+    unique_value: str = "",
 ) -> Optional[dict]:
     style_color = str(style_color_code or "").strip()
     main_path = str(main_image_path or "").strip()
@@ -811,16 +829,30 @@ def find_completed_buyer_show_ai_image_job(
     sql = """
         SELECT *
         FROM ai_image_jobs
-        WHERE lower(status) = 'completed'
-          AND json_extract(params_json, '$.workflow') = ?
+        WHERE json_extract(params_json, '$.workflow') = ?
           AND json_extract(params_json, '$.style_color_code') = ?
-          AND json_extract(params_json, '$.main_image_path') = ?
+          AND (lower(status) = 'completed'
+               OR (output_dir = NULLIF(?, '') AND (
+                    json_extract(summary_json, '$.buyer_show_submission.status') IN ('submitting', 'acknowledged', 'query_pending', 'unknown')
+                    OR (json_extract(summary_json, '$.buyer_show_submission') IS NULL AND lower(status) IN ('running', 'failed')))))
+          AND (
+            (json_extract(params_json, '$.main_image_path') = ?
     """
-    params: list[Any] = ["buyer_show_ai_generate", style_color, main_path]
+    params: list[Any] = ["buyer_show_ai_generate", style_color, output_dir, main_path]
     if reference_path:
         sql += " AND json_extract(params_json, '$.reference_image_paths[0]') = ?"
         params.append(reference_path)
-    sql += " ORDER BY updated_at DESC, id DESC LIMIT 1"
+    sql += ")"
+    if output_dir and model_cloud_path and reference_cloud_path and unique_value:
+        sql += """
+            OR (output_dir = ?
+                AND json_extract(params_json, '$.unique_value') = ?
+                AND json_extract(params_json, '$.model_cloud_path') = ?
+                AND json_extract(params_json, '$.reference_cloud_path') = ?)
+        """
+        params.extend([output_dir, unique_value, model_cloud_path, reference_cloud_path])
+    sql += ") ORDER BY (output_dir = ?) DESC, updated_at DESC, id DESC LIMIT 1"
+    params.append(output_dir)
     with _get_conn() as conn:
         row = conn.execute(sql, params).fetchone()
     return _ai_image_job_from_row(row)
@@ -858,9 +890,26 @@ def update_ai_image_job(job_uid: str, payload: Optional[Mapping[str, Any]] = Non
     uid = str(job_uid or "").strip()
     assignments = ", ".join(f"{key}=?" for key in updates)
     with _get_conn() as conn:
+        if "summary_json" in updates:
+            # Cache entries may have arrived on another connection since this summary was read.
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT json_extract(summary_json, '$.result_cache') FROM ai_image_jobs WHERE job_uid=?", (uid,)).fetchone()
+            cache = _json_loads_object(row[0]) if row and row[0] else {}
+            if cache:
+                summary = json.loads(updates["summary_json"])
+                summary["result_cache"] = {**(summary.get("result_cache") or {}), **cache}
+                updates["summary_json"] = _json_dumps(summary)
         conn.execute(f"UPDATE ai_image_jobs SET {assignments} WHERE job_uid=?", [*updates.values(), uid])
         conn.commit()
     return get_ai_image_job(uid) or {}
+
+
+def record_ai_image_cache_path(job_uid: str, cache_key: str, path: str) -> None:
+    with _get_conn() as conn:
+        conn.execute("""
+            UPDATE ai_image_jobs SET summary_json=json_patch(summary_json, json_object('result_cache', json_object(?, ?))),
+                updated_at=? WHERE job_uid=?
+        """, (cache_key, path, _now_iso(), job_uid))
 
 
 def set_ai_image_job_pinned(job_uid: str, pinned: bool) -> dict:
@@ -1410,10 +1459,13 @@ def list_active_ai_video_runs() -> list[dict]:
     with _get_conn() as conn:
         rows = conn.execute(
             """
-            SELECT *
-            FROM ai_video_runs
-            WHERE lower(status) IN ('queued', 'running', 'downloading')
-            ORDER BY updated_at ASC, id ASC
+            SELECT r.* FROM ai_video_runs r
+            JOIN ai_video_jobs j ON j.job_uid = r.job_uid AND j.current_run_uid = r.run_uid
+            WHERE COALESCE(j.deleted_at, '') = '' AND (
+                lower(r.status) IN ('queued', 'running', 'downloading')
+                OR (lower(r.status) = 'expired' AND r.provider_task_id != ''
+                    AND json_extract(r.error_json, '$.code') = 'PROVIDER_TIMEOUT'))
+            ORDER BY r.updated_at ASC, r.id ASC
             """
         ).fetchall()
     return [item for row in rows if (item := _ai_video_run_from_row(row))]
@@ -1782,7 +1834,7 @@ def get_task_instance_detail(instance_uid: str) -> dict:
     with _get_conn() as conn:
         runs = conn.execute("""
             SELECT tir.*, tr.adapter_id, tr.task_id, tr.status, tr.started_at, tr.finished_at,
-                   tr.records_count, tr.error, tr.output_files
+                   tr.records_count, tr.error, tr.output_files, tr.queued_request_id
             FROM task_instance_runs tir
             LEFT JOIN task_runs tr ON tr.id = tir.run_id
             WHERE tir.instance_uid=?
@@ -2227,16 +2279,111 @@ def record_task_schedule_run(
     return update_task_schedule(schedule_uid, **fields)
 
 
-def begin_run(adapter_id: str, task_id: str) -> int:
+def enqueue_task_run(item: dict, *, instance_active: bool = False) -> None:
+    params = _json_dumps(item["params"])
+    with _get_conn() as conn:
+        conn.execute("""
+            INSERT INTO task_run_queue
+                (request_id, adapter_id, task_id, instance_uid, params_json, runtime_options_json, enqueued_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (item["request_id"], item["adapter_id"], item["task_id"], item["instance_uid"],
+              params, _json_dumps(item["runtime_options"]), item["enqueued_at"]))
+        if item["instance_uid"] and not instance_active:
+            conn.execute("""
+                UPDATE task_instances SET status='queued', current_step='config', params_json=?,
+                    completed_at=NULL, updated_at=? WHERE instance_uid=? AND archived=0
+            """, (params, item["enqueued_at"], item["instance_uid"]))
+
+
+def recover_queued_instances(adapter_id: str, task_ids: tuple[str, str]) -> None:
+    now = _now_iso()
+    with _get_conn() as conn:
+        conn.execute("""
+            UPDATE task_instances SET status='queued', updated_at=?, completed_at=NULL
+            WHERE instance_uid IN (SELECT instance_uid FROM task_run_queue) AND archived=0
+        """, (now,))
+        # Older releases acknowledged in-memory requests without a durable payload.
+        conn.execute("""
+            UPDATE task_instances SET status='stopped', completed_at=?, updated_at=?,
+                summary_json=json_set(CASE WHEN json_valid(summary_json) THEN summary_json ELSE '{}' END,
+                                      '$.interruption_reason', '旧版运行缺少排队回执，请核对原任务')
+            WHERE adapter_id=? AND task_id IN (?, ?) AND status='running' AND archived=0
+              AND NOT EXISTS (SELECT 1 FROM task_runs WHERE id=task_instances.last_run_id
+                              AND status IN ('running', 'pausing', 'paused', 'stopping'))
+        """, (now, now, adapter_id, *task_ids))
+
+
+def queued_task_groups() -> list[tuple[str, str]]:
+    with _get_conn() as conn:
+        return [tuple(row) for row in conn.execute(
+            "SELECT DISTINCT adapter_id, task_id FROM task_run_queue"
+        )]
+
+
+def list_queued_task_runs(adapter_id: str, task_id: str) -> list[dict]:
+    with _get_conn() as conn:
+        rows = conn.execute("""
+            SELECT request_id, adapter_id, task_id, instance_uid, enqueued_at FROM task_run_queue
+            WHERE adapter_id=? AND task_id=? ORDER BY id
+        """, (adapter_id, task_id))
+        return [dict(row, status="queued", position=index) for index, row in enumerate(rows, 1)]
+
+
+def next_queued_task(adapter_id: str, task_id: str) -> dict | None:
+    with _get_conn() as conn:
+        row = conn.execute("""
+            SELECT * FROM task_run_queue WHERE adapter_id=? AND task_id=? ORDER BY id LIMIT 1
+        """, (adapter_id, task_id)).fetchone()
+        if row:
+            return {**dict(row), "params": json.loads(row["params_json"]),
+                    "runtime_options": json.loads(row["runtime_options_json"])}
+        return None
+
+
+def begin_run(adapter_id: str, task_id: str, *, queued_request_id: str = "") -> int:
     """Record a task run start, return run_id"""
     now = datetime.now().isoformat()
     with _get_conn() as conn:
+        if queued_request_id:
+            conn.execute("BEGIN IMMEDIATE")
+            item = conn.execute("""
+                SELECT request_id, instance_uid, params_json FROM task_run_queue
+                WHERE adapter_id=? AND task_id=? ORDER BY id LIMIT 1
+            """, (adapter_id, task_id)).fetchone()
+            if not item or item["request_id"] != queued_request_id:
+                raise ValueError("排队请求已领取或不在队首")
+            conn.execute("DELETE FROM task_run_queue WHERE request_id=?", (queued_request_id,))
         cur = conn.execute("""
-            INSERT INTO task_runs (adapter_id, task_id, status, started_at, last_seen_at, phase, current_row)
-            VALUES (?, ?, 'running', ?, ?, '', 0)
-        """, (adapter_id, task_id, now, now))
+            INSERT INTO task_runs (adapter_id, task_id, status, started_at, last_seen_at, phase, current_row, queued_request_id)
+            VALUES (?, ?, 'running', ?, ?, '', 0, ?)
+        """, (adapter_id, task_id, now, now, queued_request_id or None))
+        if queued_request_id and item["instance_uid"]:
+            uid = item["instance_uid"]
+            conn.execute("""
+                INSERT INTO task_instance_runs (instance_uid, run_id, purpose, created_at)
+                VALUES (?, ?, 'main', ?)
+            """, (uid, cur.lastrowid, now))
+            conn.execute("""
+                UPDATE task_instances SET last_run_id=?, status='running', params_json=?,
+                    updated_at=?, completed_at=NULL WHERE instance_uid=? AND archived=0
+            """, (cur.lastrowid, item["params_json"], now, uid))
         conn.commit()
         return cur.lastrowid
+
+
+def fail_unfinished_queued_run(run_id: int, reason: str) -> None:
+    """Record a dispatch failure without overwriting an executor's final receipt."""
+    now = _now_iso()
+    with _get_conn() as conn:
+        changed = conn.execute("""
+            UPDATE task_runs SET status='error', error=?, finished_at=?, last_seen_at=?
+            WHERE id=? AND queued_request_id IS NOT NULL AND status='running'
+        """, (reason, now, now, run_id))
+        if changed.rowcount:
+            conn.execute("""
+                UPDATE task_instances SET status='failed', updated_at=?, summary_json=?
+                WHERE last_run_id=? AND archived=0
+            """, (now, _json_dumps({"run_id": run_id, "error": reason}), run_id))
 
 
 def heartbeat_run(run_id: int, phase: str = "", current_row: int = 0, records_count: Optional[int] = None):

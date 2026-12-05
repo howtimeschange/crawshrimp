@@ -108,8 +108,25 @@ test('TaskCenter schedule dialog can auto-sync material export results to cloud'
   assert.match(view, /scheduleForm\.sync_to_cloud/)
   assert.match(view, /自动同步云端/)
   assert.match(view, /sync_to_cloud:\s*true/)
-  assert.match(view, /params\.sync_to_cloud\s*=\s*\['enabled'\]/)
+  const payload = new Function('scheduleForm', 'defaultNotifyTemplate', functionBlock(view, 'schedulePayload'))
+  for (const checked of [false, true]) {
+    const data = payload({ value: { sync_to_cloud: checked } }, '')
+    assert.equal(data.sync_to_cloud, checked)
+  }
   assert.match(view, /schedule\.params\?\.sync_to_cloud/)
+})
+
+test('SDK single and multiple visibility rules are evaluated by the task form', () => {
+  const runner = fs.readFileSync('app/src/renderer/views/TaskRunner.vue', 'utf8')
+  const values = { value: { mode: 'live', enable_advanced: 'yes' } }
+  const normalize = new Function('value', functionBlock(runner, 'normalizeRuleValues'))
+  const match = new Function('values', 'normalizeRuleValues', 'rule', functionBlock(runner, 'matchesVisibleWhen')).bind(null, values, normalize)
+  const visible = new Function('matchesVisibleWhen', 'param', functionBlock(runner, 'isParamVisibleByRule')).bind(null, match)
+  const rules = [{ id: 'mode', in: ['live', 'debug'] }, { id: 'enable_advanced', equals: 'yes' }]
+  assert.equal(visible({ visible_when: rules }), true)
+  values.value.enable_advanced = 'no'
+  assert.equal(visible({ visible_when: rules }), false)
+  assert.equal(visible({ visible_when: rules[0] }), true)
 })
 
 test('Preload task center APIs fall back to local HTTP when IPC handlers are missing', () => {

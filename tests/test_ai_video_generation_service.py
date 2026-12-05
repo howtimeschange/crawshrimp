@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -1348,6 +1349,51 @@ class AiVideoGenerationServiceTests(unittest.TestCase):
         self.assertEqual(run["error"]["code"], "UNKNOWN_SUBMIT_RESULT")
         self.assertFalse(run["error"]["retryable"])
 
+    def test_create_502_preserves_intent_while_business_rejection_can_be_edited(self):
+        for index, (response, expected) in enumerate([
+            ("HTTP 502: bad gateway", "UNKNOWN_SUBMIT_RESULT"),
+            ("HTTP 400: InvalidParameter: duration not supported", "INVALID_VIDEO_PARAMETERS"),
+        ]):
+            with self.subTest(response=response):
+                request_uid = f"create-error-{index}"
+                payload = {
+                    "requestUid": request_uid, "provider": "seedance", "model": svc.SEEDANCE_MODEL,
+                    "prompt": "first submission", "parameters": {"ratio": "9:16", "resolution": "720p", "duration": 5},
+                    "outputDirToken": self._capability("directory", "output", self.output_dir),
+                }
+                with patch.object(svc, "provider_status", return_value=READY_PROVIDER_STATUS), \
+                        patch.object(svc, "ensure_worker_started"), patch.object(svc.threading, "Thread", _ImmediateThread), \
+                        patch.object(svc, "provider_env", return_value=({}, [])), patch.object(svc, "node_runtime", return_value=("node", {})), \
+                        patch.object(svc.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", response)) as cli:
+                    created = svc.create_job(payload)
+                    job_id = created["data"]["job"]["id"]
+                    run_id = created["data"]["run"]["id"]
+                    run = data_sink.get_ai_video_run(run_id)
+                    self.assertEqual(run["requestUid"], request_uid)
+                    self.assertEqual(run["error"]["code"], expected)
+                    self.assertEqual(svc.create_job(payload)["data"]["run"]["id"], run_id)
+                    if expected == "UNKNOWN_SUBMIT_RESULT":
+                        with self.assertRaises(svc.AiVideoError) as blocked:
+                            svc.retry_job(job_id, "would-charge-again")
+                        self.assertEqual(blocked.exception.code, expected)
+                        # Older clients stored the same ambiguous create as an ordinary failure.
+                        data_sink.update_ai_video_run(run_id, {
+                            "status": "failed", "providerStatus": "submitting", "providerTaskId": "",
+                            "error": {"code": "PROVIDER_REJECTED", "providerMessage": response, "retryable": True},
+                        })
+                        old = svc.public_run(data_sink.get_ai_video_run(run_id))
+                        self.assertEqual((old["error"]["code"], old["error"]["retryable"]), (expected, False))
+                        for action in [lambda: svc.retry_job(job_id, "legacy-retry"),
+                                       lambda: svc.update_job(job_id, {"prompt": "changed"})]:
+                            with self.assertRaises(svc.AiVideoError) as blocked:
+                                action()
+                            self.assertEqual(blocked.exception.code, expected)
+                    else:
+                        edited = svc.update_job(job_id, {"prompt": "corrected input"})
+                        self.assertEqual(edited["data"]["job"]["prompt"], "corrected input")
+                    cli.assert_called_once()
+                    self.assertEqual(len(data_sink.list_ai_video_runs(job_id)), 1)
+
     def test_crash_after_provider_acceptance_is_not_resubmitted_during_recovery(self):
         created = data_sink.create_ai_video_job_with_run(
             job_payload={
@@ -1613,14 +1659,18 @@ class AiVideoGenerationServiceTests(unittest.TestCase):
         )
 
         def transient_get(**_kwargs):
-            raise svc.AiVideoError("temporary timeout", code="PROVIDER_TIMEOUT", retryable=True)
+            raise svc.AiVideoError("bad gateway", code="PROVIDER_REJECTED", provider_message="HTTP 502")
 
         svc.set_cli_runner(transient_get)
         svc._poll_until_terminal_or_once(created["run"]["id"], once=True)
         run = data_sink.get_ai_video_run(created["run"]["id"])
         self.assertEqual(run["status"], "running")
         self.assertEqual(run["providerTaskId"], "remote-task-still-running")
-        self.assertEqual(run["error"]["code"], "PROVIDER_TIMEOUT")
+        self.assertEqual(run["error"]["code"], "RESULT_QUERY_PENDING")
+        self.assertFalse(run["error"]["retryable"])
+        with self.assertRaises(svc.AiVideoError):
+            svc.retry_job(created["job"]["id"], "retry-must-not-create")
+        self.assertEqual(len(data_sink.list_ai_video_runs(created["job"]["id"])), 1)
 
     def test_recent_happyhorse_unknown_can_recover_to_running_then_succeeded(self):
         created = data_sink.create_ai_video_job_with_run(
@@ -1673,7 +1723,7 @@ class AiVideoGenerationServiceTests(unittest.TestCase):
         self.assertEqual(succeeded["status"], "downloading")
         self.assertEqual(succeeded["providerStatus"], "SUCCEEDED")
 
-    def test_once_recovery_expires_a_run_using_its_persisted_submission_time(self):
+    def test_once_recovery_defers_old_run_and_queries_original_task_after_restart(self):
         created = data_sink.create_ai_video_job_with_run(
             job_payload={
                 "requestUid": "persisted-poll-window",
@@ -1691,7 +1741,7 @@ class AiVideoGenerationServiceTests(unittest.TestCase):
                 "model": "happyhorse-1.1-t2v",
                 "providerTaskId": "old-happyhorse-task",
                 "providerStatus": "RUNNING",
-                "submittedAt": "2000-01-01T00:00:00",
+                "submittedAt": (datetime.now() - timedelta(minutes=31)).isoformat(),
                 "inputSnapshot": {},
             },
         )
@@ -1702,11 +1752,54 @@ class AiVideoGenerationServiceTests(unittest.TestCase):
             }}],
         })
 
-        svc._poll_until_terminal_or_once(created["run"]["id"], once=True)
+        svc.recover_active_runs(once=True)
 
         recovered = data_sink.get_ai_video_run(created["run"]["id"])
-        self.assertEqual(recovered["status"], "expired")
-        self.assertEqual(recovered["error"]["code"], "PROVIDER_TIMEOUT")
+        self.assertEqual(recovered["status"], "running")
+        self.assertEqual(recovered["error"]["code"], "RESULT_QUERY_PENDING")
+        self.assertEqual(svc.public_run(recovered)["displayStatus"], "待查询")
+        polled_tasks = []
+
+        def completed_cli(**options):
+            polled_tasks.append(options["args"][1:])
+            return {"objects": [{"output": {"task_status": "SUCCEEDED", "video_url": "https://test.invalid/old.mp4"}}]}
+
+        data_sink.init_db()
+        svc.set_cli_runner(completed_cli)
+
+        def fake_download(*, url, target_path):
+            self.assertEqual(url, "https://test.invalid/old.mp4")
+            target = Path(target_path)
+            target.write_bytes(b"recovered video fixture")
+            return target
+
+        svc.set_downloader(fake_download)
+        svc.recover_active_runs(once=True)
+        self.assertEqual(polled_tasks, [])
+        with patch.object(svc, "DELAYED_POLL_INTERVAL_SECONDS", 0):
+            svc.recover_active_runs(once=True)
+        self.assertEqual(polled_tasks, [["get", "old-happyhorse-task"]])
+        completed = data_sink.get_ai_video_run(recovered["id"])
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(Path(completed["output"]["localVideoPath"]).read_bytes(), b"recovered video fixture")
+
+        # Records written by the old local timeout still refer to the same paid task.
+        data_sink.update_ai_video_run(recovered["id"], {
+            "status": "expired", "providerStatus": "RUNNING", "error": {"code": "PROVIDER_TIMEOUT"},
+        })
+        with self.assertRaises(svc.AiVideoError):
+            svc.retry_job(created["job"]["id"], "would-charge-again")
+        svc.recover_active_runs(once=True)
+        self.assertEqual(polled_tasks, [["get", "old-happyhorse-task"]] * 2)
+        self.assertEqual(len(data_sink.list_ai_video_runs(created["job"]["id"])), 1)
+        data_sink.update_ai_video_run(recovered["id"], {
+            "status": "expired", "providerStatus": "RUNNING", "error": {"code": "PROVIDER_TIMEOUT"},
+        })
+        data_sink.soft_delete_ai_video_job(created["job"]["id"])
+        self.assertEqual(data_sink.list_active_ai_video_runs(), [])
+        svc.process_run(recovered["id"], once=True)
+        self.assertEqual(data_sink.get_ai_video_run(recovered["id"])["status"], "expired")
+        self.assertEqual(len(polled_tasks), 2)
 
     def test_recovery_is_single_flight_per_run(self):
         created = data_sink.create_ai_video_job_with_run(

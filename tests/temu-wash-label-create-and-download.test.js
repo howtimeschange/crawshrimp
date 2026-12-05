@@ -2097,29 +2097,79 @@ test('save phase can resave an already made wash label before export', async () 
   assert.equal(result.meta.next_phase, 'post_save_lookup')
 })
 
-test('post-save lookup waits until TEMU reports downloadable and uses page SKU filename', async () => {
-  const apiTarget = {
-    ...PENDING_TARGET,
-    excelStyle: EXCEL_TARGET.style,
-    excelSkuCode: EXCEL_TARGET.skuCode,
-    excelSkuNo: EXCEL_TARGET.skuNo,
-    outputFilename: EXCEL_TARGET.outputFilename,
+test('post-save lookup retains the saved SKU when a sibling under the same enterprise code is already made', async () => {
+  const apiTarget = { ...PENDING_TARGET, excelStyle: EXCEL_TARGET.style, excelSkuCode: EXCEL_TARGET.skuCode }
+  const sibling = { ...READY_TARGET, skuExtCode: apiTarget.skuExtCode }
+  const params = { execute_mode: 'create_and_download', allow_save: true, failed_sku_max_retries: 2 }
+  const requests = []
+  let made = false
+  const postImpl = async request => {
+    requests.push(request)
+    if (request.requestPath.endsWith('/care/create')) return { res: {} }
+    if (request.requestPath.endsWith('/pageQuery')) {
+      return { res: { total: 2, pageItems: [
+        makePageItem(sibling),
+        makePageItem({ ...apiTarget, cosmeticLabelStatus: made ? 2 : 1 }),
+      ] } }
+    }
+    assert.equal(request.requestPath, '/visage-agent-seller/labelcode/care/query')
+    return careQueryResponse({ productId: apiTarget.productId, productSkuId: apiTarget.productSkuId, productSkcId: apiTarget.productSkcId })
   }
-  const result = await runAdapter({
-    phase: 'post_save_lookup',
-    params: { execute_mode: 'create_and_download', allow_save: true },
+  const saved = await runAdapter({
+    phase: 'save_care_label', params, postImpl,
     shared: {
       apiTarget,
       excelTargets: [EXCEL_TARGET],
       excelTarget: EXCEL_TARGET,
-      carePayloadSummary: { width: 35, len: 235, padding: 10 },
+      carePayload: { productId: apiTarget.productId, productSkuId: apiTarget.productSkuId, productSkcId: apiTarget.productSkcId },
     },
-    postImpl: async () => ({ res: { total: 1, pageItems: [makePageItem({ ...PENDING_TARGET, cosmeticLabelStatus: 2 })] } }),
   })
+  assert.equal(saved.meta.shared.postSaveIdentity.labelCode, apiTarget.labelCode)
+  const waiting = await runAdapter({ phase: saved.meta.next_phase, params, postImpl, shared: saved.meta.shared })
+  assert.equal(waiting.meta.next_phase, 'post_save_lookup')
+  assert.equal(waiting.meta.shared.apiTarget.productSkuId, apiTarget.productSkuId)
+  assert.equal(requests.length, 2)
 
-  assert.equal(result.meta.next_phase, 'api_care_query')
-  assert.equal(result.meta.shared.apiTarget.outputFilename, '76096921633-9950019805299.pdf')
-  assert.equal(result.meta.shared.apiTarget.cosmeticLabelStatus, 2)
+  const timedOut = await runAdapter({
+    phase: 'post_save_lookup', params, postImpl,
+    shared: { ...waiting.meta.shared, postSaveLookupAttempts: 10 },
+  })
+  assert.equal(timedOut.data[0].结果, 'save_readback_failed')
+  assert.equal(timedOut.data[0].TEMU行状态, '保存后待核对')
+  assert.equal(timedOut.meta.shared.excelTargets.length, 1)
+
+  made = true
+  const ready = await runAdapter({ phase: waiting.meta.next_phase, params, postImpl, shared: waiting.meta.shared })
+  assert.equal(ready.meta.next_phase, 'api_care_query')
+  assert.equal(ready.meta.shared.apiTarget.outputFilename, '76096921633-9950019805299.pdf')
+  assert.equal(ready.meta.shared.apiTarget.labelCode, apiTarget.labelCode)
+  const detailed = await runAdapter({ phase: ready.meta.next_phase, params, postImpl, shared: ready.meta.shared })
+  assert.equal(detailed.meta.next_phase, 'prepare_search')
+  assert.equal(detailed.meta.shared.apiTarget.productSkuId, apiTarget.productSkuId)
+  assert.equal(requests.at(-1).payload.productSkuId, apiTarget.productSkuId)
+})
+
+test('an interrupted save receipt queries the original SKU without automatically resubmitting it', async () => {
+  const target = { ...PENDING_TARGET, excelStyle: EXCEL_TARGET.style }
+  const params = { execute_mode: 'create_and_download', allow_save: true, download_after_save: false, failed_sku_max_retries: 2 }
+  const calls = []
+  async function postImpl({ requestPath }) {
+    calls.push(requestPath.split('/').pop())
+    if (requestPath.endsWith('/create')) throw new Error('response interrupted')
+    if (requestPath.endsWith('/pageQuery')) return { res: { pageItems: [makePageItem({ ...target, cosmeticLabelStatus: 2 })] } }
+    return careQueryResponse(target)
+  }
+  const saved = await runAdapter({ phase: 'save_care_label', params, postImpl, shared: {
+    apiTarget: target, excelTargets: [EXCEL_TARGET], excelTarget: EXCEL_TARGET, carePayload: target,
+  } })
+  assert.equal(saved.meta.next_phase, 'post_save_lookup')
+  assert.equal(saved.meta.shared.saveResult.unknown, true)
+  const queried = await runAdapter({ phase: saved.meta.next_phase, params, postImpl, shared: saved.meta.shared })
+  assert.equal(queried.meta.next_phase, 'api_care_query')
+  const checked = await runAdapter({ phase: queried.meta.next_phase, params, postImpl, shared: queried.meta.shared })
+  assert.equal(checked.data[0].结果, 'save_readback_failed')
+  assert.equal(checked.meta.shared.excelTargets.length, 1)
+  assert.deepEqual(calls, ['create', 'pageQuery', 'query'])
 })
 
 test('saved template fields must match TEMU care query before download', async () => {

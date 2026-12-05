@@ -80,6 +80,24 @@ class TaskSchedulesSchedulerTests(unittest.TestCase):
             ],
         )
 
+    def test_legacy_bad_cron_and_invalid_saved_schedule_leave_valid_jobs_runnable(self):
+        calls = []
+        async def run(*args):
+            calls.append(args)
+        manifest = AdapterManifest(id="mixed", name="mixed", entry_url="https://example.test", tasks=[
+            TaskDefinition(id=name, name=name, script="run.js", trigger=TaskTrigger(type="cron", cron=expr))
+            for name, expr in [("bad", "0 8 * *"), ("good", "0 8 * * *")]
+        ])
+        with self.assertLogs(sched_module.logger, "ERROR"):
+            self.assertEqual(sched_module.register_adapter(manifest, run), 1)
+            self.assertEqual(sched_module.register_task_schedules([
+                {"schedule_uid": uid, "frequency": "daily", "time_of_day": hour, "enabled": 1}
+                for uid, hour in [("bad", "31:04"), ("good", "10:00")]
+            ], run), 1)
+        for jid in ("mixed::good", "schedule::good"):
+            self._run_scheduler_job(sched_module.get_scheduler().get_job(jid))
+        self.assertEqual(calls, [("mixed", "good"), ("good",)])
+
     def test_runtime_operation_empty_begin_token_skips_callback_without_end(self):
         calls = []
         begin_calls = []

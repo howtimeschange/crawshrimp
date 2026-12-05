@@ -187,7 +187,7 @@ class OneXMImageClient:
             timeout=timeout,
         )
         if status < 200 or status >= 300:
-            if status in RETRYABLE_STATUS_CODES:
+            if status in RETRYABLE_STATUS_CODES or 500 <= status < 600:
                 raise RetryableOneXMImageError(_error_message(body, f"HTTP {status}"))
             raise RejectedOneXMImageError(_error_message(body, f"HTTP {status}"))
         return body if isinstance(body, dict) else {}
@@ -295,6 +295,8 @@ def run_image_task_until_done(
     poll_interval_seconds: float = 5.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
+    receipt: Optional[Mapping[str, Any]] = None,
+    on_receipt: Optional[Callable[[Mapping[str, Any]], None]] = None,
 ) -> dict[str, Any]:
     max_attempts = max(1, int(task_attempts or 1))
     base_key = _compact(idempotency_key)
@@ -307,19 +309,28 @@ def run_image_task_until_done(
 
     for attempt in range(1, max_attempts + 1):
         task_key = base_key if attempt == 1 else f"{base_key}-retry{attempt}"
-        create_attempts += 1
-        task = client.create_task(
-            payload,
-            idempotency_key=task_key,
-            timeout=max(30, int(request_timeout_seconds or 120)),
-            request_retries=request_retries,
-            retry_delay_seconds=retry_delay_seconds,
-            sleep_fn=sleep_fn,
-        )
+        if receipt is not None:
+            task = receipt
+        else:
+            create_attempts += 1
+            task = client.create_task(
+                payload,
+                idempotency_key=task_key,
+                timeout=max(30, int(request_timeout_seconds or 120)),
+                request_retries=1 if on_receipt is not None and not getattr(client, "manages_submission_retries", False)
+                else request_retries,
+                retry_delay_seconds=retry_delay_seconds,
+                sleep_fn=sleep_fn,
+            )
         task_id = _compact(task.get("task_id")) or _compact(task.get("id"))
         poll_url = _compact(task.get("poll_url")) or (f"/images/tasks/{task_id}" if task_id else "")
+        if receipt is None and on_receipt is not None:
+            on_receipt({**task, "task_id": task_id, "poll_url": poll_url, "idempotency_key": task_key})
         started = monotonic_fn()
         current = dict(task)
+        if receipt is not None and _compact(current.get("status")).lower() in SUCCESS_STATUSES and not extract_image_urls(current):
+            # A completed acknowledgement can precede publication of its result URLs.
+            current["status"] = "pending"
 
         while True:
             status = _compact(current.get("status")).lower()
@@ -339,9 +350,15 @@ def run_image_task_until_done(
                 last_error = _error_message(current, f"1XM task {status}")
                 break
             if monotonic_fn() - started > max(1, int(poll_timeout_seconds or 1)):
+                if on_receipt is not None:
+                    return {"ok": False, "task_id": task_id, "poll_url": poll_url,
+                            "error_code": "RESULT_QUERY_PENDING", "error": "1XM task polling timed out"}
                 last_error = "1XM task polling timed out"
                 break
             if not poll_url:
+                if on_receipt is not None:
+                    return {"ok": False, "error_code": "UNKNOWN_SUBMIT_RESULT",
+                            "error": "1XM task did not return a query handle"}
                 last_error = "1XM task did not return poll_url"
                 break
             wait_seconds = float(current.get("poll_after") or poll_interval_seconds or 5)
@@ -356,8 +373,8 @@ def run_image_task_until_done(
 
     return {
         "ok": False,
-        "task_id": "",
-        "poll_url": "",
+        "task_id": task_id,
+        "poll_url": poll_url,
         "status": "failed",
         "image_urls": [],
         "raw": {},

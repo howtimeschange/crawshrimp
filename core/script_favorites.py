@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from core.config import load_config, save_config
+from core.config import load_config, update_config
 
 
 def _normalize(raw: object) -> dict[str, str]:
@@ -27,20 +27,24 @@ def list_favorites() -> dict[str, str]:
     return _normalize(load_config().get("script_favorites"))
 
 
-def _save_favorites(favorites: dict[str, str]) -> dict[str, str]:
-    config = load_config()
-    config["script_favorites"] = favorites
-    save_config(config)
-    return favorites
+def _update_favorite(adapter_id: str, timestamp: str | None) -> dict[str, str]:
+    key = str(adapter_id or "").strip()
+
+    def update(config: dict) -> dict:
+        items = _normalize(config.get("script_favorites"))
+        if timestamp is None:
+            items.pop(key, None)
+        else:
+            items[key] = timestamp
+        config["script_favorites"] = items
+        return config
+
+    return update_config(update)["script_favorites"]
 
 
 def favorite(adapter_id: str, now: datetime | None = None) -> dict[str, str]:
-    favorites = list_favorites()
-    favorites[str(adapter_id).strip()] = (now or datetime.now(timezone.utc)).isoformat()
-    return _save_favorites(favorites)
+    return _update_favorite(adapter_id, (now or datetime.now(timezone.utc)).isoformat())
 
 
 def unfavorite(adapter_id: str) -> dict[str, str]:
-    favorites = list_favorites()
-    favorites.pop(str(adapter_id or "").strip(), None)
-    return _save_favorites(favorites)
+    return _update_favorite(adapter_id, None)

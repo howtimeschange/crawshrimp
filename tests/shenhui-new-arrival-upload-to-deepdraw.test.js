@@ -409,30 +409,97 @@ test('ensure_page uses CDP click when the DeepDraw upload menu is visible', asyn
   assert.equal(result.meta.clicks[0].y, 151)
 })
 
-test('start_upload phase starts when upload mode selected without confirmation text', async () => {
-  let started = false
-  const result = await runScript(
-    { upload_mode: 'upload' },
-    'start_upload',
-    {
-      upload_plan: { realUpload: true },
-      matched_zip_files: [{ code: '208226103201', filename: '208226103201.zip' }],
-      rows: [{ '款号': '208226103201', '处理阶段': '已入队', '上传结果': '' }],
+function uploadFixture(initialFiles = []) {
+  const files = [...initialFiles]
+  const calls = { start: 0, wholeQueueCleanup: 0, reinitialize: 0 }
+  const contentWindow = {
+    uploader: {
+      files,
+      start: () => { calls.start += 1 },
+      removeFile: file => files.splice(files.indexOf(file), 1),
     },
-    null,
-    {
+    clearFilesQueue: () => { calls.wholeQueueCleanup += 1; files.splice(0) },
+    prevCheck: () => { calls.reinitialize += 1; files.splice(0) },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+  }
+  const rect = { left: 20, top: 200, width: 80, height: 35 }
+  const modal = { classList: { remove() {} }, setAttribute() {}, style: {}, getBoundingClientRect: () => rect }
+  const button = { getBoundingClientRect: () => rect }
+  const contentDocument = {
+    querySelector: selector => ({
+      '#uploadBatchModal': modal,
+      '#selectFilesButton': button,
+      '#uploadFilesButton': { disabled: false },
+    })[selector] || null,
+    querySelectorAll: () => [],
+  }
+  return {
+    files,
+    calls,
+    frame: {
       src: 'https://www.deepdraw.biz/authorized/merchant/product/uploadPictures',
       getBoundingClientRect: () => ({ left: 0, top: 0 }),
-      contentDocument: {
-        querySelector: (selector) => selector === '#uploadFilesButton' ? { disabled: false } : null,
-      },
-      contentWindow: {
-        uploader: { start: () => { started = true } },
-      },
+      contentDocument,
+      contentWindow,
     },
-  )
+  }
+}
 
-  assert.equal(result.success, true)
-  assert.equal(result.meta.next_phase, 'wait_upload')
-  assert.equal(started, true)
+async function enterUploadQueue(mode, fixture) {
+  const shared = {
+    upload_plan: { realUpload: mode === 'upload' },
+    matched_zip_files: [{ code: 'AB100', filename: 'AB100.zip', path: '/tmp/AB100.zip' }],
+    rows: [{ 款号: 'AB100' }],
+  }
+  const params = { upload_mode: mode }
+  const opened = await runScript(params, 'open_modal', shared, null, fixture.frame)
+  assert.equal(opened.success, true)
+  assert.equal(opened.meta.next_phase, fixture.files.length ? 'prepare_file_chooser' : 'await_modal')
+  const choose = await runScript(params, 'prepare_file_chooser', opened.meta.shared, null, fixture.frame)
+  assert.equal(choose.meta.action, 'file_chooser_upload')
+  fixture.files.push({ id: 'automation', name: 'AB100.zip', status: 1 })
+  const checked = await runScript(params, 'verify_queue', {
+    ...choose.meta.shared,
+    file_chooser_upload_result: { ok: true, items: [{ success: true, fileCount: 1 }] },
+  }, null, fixture.frame)
+  return { checked, params }
+}
+
+test('dry run and live both preserve the existing manual file and never start the mixed queue', async () => {
+  for (const mode of ['dry_run', 'upload']) {
+    const manual = { id: 'manual', name: 'AB200.zip' }
+    const fixture = uploadFixture([manual])
+    const { checked } = await enterUploadQueue(mode, fixture)
+    assert.equal(checked.success, true)
+    assert.equal(checked.meta.has_more, false)
+    assert.equal(checked.data[0].上传结果, '未上传')
+    assert.equal(checked.meta.shared.queue_files[0].id, 'automation')
+    assert.equal(fixture.calls.start, 0)
+    assert.equal(fixture.calls.wholeQueueCleanup, 0)
+    assert.equal(fixture.calls.reinitialize, 0)
+    assert.deepEqual(fixture.files, [manual])
+  }
+})
+
+test('live starts the exact verified queue and rejects files added after verification', async () => {
+  for (const queueChanged of [false, true]) {
+    const fixture = uploadFixture()
+    const { checked, params } = await enterUploadQueue('upload', fixture)
+    assert.equal(checked.meta.next_phase, 'start_upload')
+    if (queueChanged) fixture.files.push({ id: 'manual', name: 'AB200.zip' })
+    const started = await runScript(params, 'start_upload', checked.meta.shared, null, fixture.frame)
+    assert.equal(fixture.calls.start, queueChanged ? 0 : 1)
+    if (queueChanged) {
+      assert.equal(started.success, false)
+      assert.equal(fixture.files.length, 2)
+    } else {
+      assert.equal(started.meta.next_phase, 'wait_upload')
+      fixture.files[0].status = 5
+      fixture.files.push({ id: 'other', name: 'AB100.zip', status: 4 })
+      const readback = await runScript(params, 'wait_upload', started.meta.shared, null, fixture.frame)
+      assert.equal(readback.meta.shared.upload_completed, true)
+      assert.equal(readback.meta.shared.queue_files.length, 1)
+      assert.equal(readback.meta.shared.queue_files[0].id, 'automation')
+    }
+  }
 })

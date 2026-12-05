@@ -100,20 +100,35 @@ jobs:
           done
           npm ci
 
-      - name: Run app tests
-        working-directory: app
-        run: npm test
-
-      - name: Run adapter JavaScript tests
-        run: node --test tests/*.test.js
-
       - name: Setup Python
+        id: test-python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install Python deps
         run: python -m pip install -r core/requirements.txt -r tests/requirements.txt
+
+      - name: Run app tests
+        working-directory: app
+        env:
+          CRAWSHRIMP_TEST_PYTHON: ${{ steps.test-python.outputs.python-path }}
+        run: npm test
+
+      - name: Run adapter JavaScript tests
+        run: node --test tests/*.test.js
+
+      - name: Install cloud approval dependencies
+        working-directory: cloud/approval-workbench
+        run: npm ci
+
+      - name: Check cloud approval types and tests
+        working-directory: cloud/approval-workbench
+        run: npm run typecheck && npm test
+
+      - name: Test the image proxy
+        working-directory: cloud/one-xm-proxy
+        run: npm test
 
       - name: Run Python tests
         env:

@@ -237,6 +237,19 @@ class FakeD1Statement {
       }
       return result(1, id)
     }
+    if (sql.startsWith('insert into dispatch_jobs') && sql.includes('review_revision')) {
+      const [jobUid, batchUid, userId, machineId, capabilities, idempotencyKey, payload, now] = this.params.map(String)
+      const existing = this.state.dispatchJobs.find(row => row.idempotency_key === idempotencyKey)
+      const row = dispatchJob({
+        ...existing, job_uid: existing?.job_uid ?? jobUid, batch_uid: batchUid, job_type: 'submit_tmall_material_test',
+        status: 'queued', requested_by: Number(userId), assigned_machine_id: machineId, required_capabilities_json: capabilities,
+        priority: 40, attempt_count: 0, max_attempts: 1, idempotency_key: idempotencyKey, lease_id: null, lease_expires_at: null,
+        payload_json: payload, result_json: '{}', updated_at: now,
+      })
+      if (existing) Object.assign(existing, row)
+      else this.state.dispatchJobs.push(row)
+      return result(1, row.id)
+    }
     if (sql.startsWith('insert into dispatch_jobs')) {
       const jobType = String(this.params[2])
       const idempotencyKey = String(this.params[9])
@@ -407,7 +420,11 @@ class FakeR2Bucket {
 function fakeEnv(state: State) {
   return {
     DB: new FakeD1Database(state) as unknown as D1Database,
-    ASSETS: new FakeR2Bucket(state) as unknown as R2Bucket,
+    ASSETS: Object.assign(new FakeR2Bucket(state), {
+      async head(key: string) {
+        return state.assets.some(asset => asset.object_key === key && asset.status !== 'planned') ? { key } : null
+      },
+    }) as unknown as R2Bucket,
     SESSION_TTL_SECONDS: '604800',
     ONE_XM_API_KEY: 'sk-test',
     ONE_XM_IMAGE_MAX_POLLS: '1',

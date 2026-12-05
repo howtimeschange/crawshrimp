@@ -202,6 +202,24 @@ function buildParams() {
   }
 }
 
+test('precheck treats different discount amounts as distinct valid voucher inputs', async () => {
+  for (const amount of ['20', '30']) {
+    const params = buildParams()
+    params.execute_mode = 'plan'
+    params.input_file.rows[0].折扣值 = amount
+    params.input_file.rows[0].促销名称 = `TH Regular Voucher ${amount}%`
+    const result = await runScript({
+      phase: 'main',
+      params,
+      document: new FakeDocument(),
+      href: 'https://sellercenter.lazada.co.th/',
+    })
+    assert.equal(result.success, true)
+    assert.equal(result.data[0].状态, 'ready_for_live')
+    assert.equal(result.data[0].促销名称, `TH Regular Voucher ${amount}%`)
+  }
+})
+
 test('resolve_existing_promotions treats matched list URL with extra query as already on target page', async () => {
   const document = new FakeDocument({ bodyText: 'Promotion List' })
   document.setSelector('tbody, .next-table-body, .next-table', [new FakeElement({ tagName: 'tbody' })])

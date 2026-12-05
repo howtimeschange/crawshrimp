@@ -19,7 +19,7 @@
             {{ importing ? '导入中...' : '导入更新' }}
           </button>
           <button type="button" class="lpl-secondary" :disabled="busy || !selectedLocalLibrary" @click="saveLocalEdits">保存编辑</button>
-          <button type="button" class="lpl-primary" :disabled="busy || !selectedLocalLibrary" @click="syncSelectedLibrary">
+          <button type="button" class="lpl-primary" :disabled="busy || syncing || !selectedLocalLibrary" @click="syncSelectedLibrary">
             {{ syncing ? '同步中...' : '同步到线上' }}
           </button>
         </template>
@@ -225,8 +225,10 @@ const cloudError = ref('')
 const cloudStatus = ref(null)
 const promptTextareas = ref([])
 const componentMounted = ref(false)
+const savedLocalEditorKeys = new Map()
+const localEditorDrafts = new Map()
 
-const busy = computed(() => loading.value || saving.value || importing.value || syncing.value)
+const busy = computed(() => loading.value || saving.value || importing.value)
 const libraries = computed(() => [...localLibraries.value, ...cloudLibraries.value])
 const libraryRows = computed(() => [...libraries.value].sort((left, right) => {
   const rightTime = Date.parse(right.created_at || right.updated_at || '') || 0
@@ -277,7 +279,7 @@ async function loadLibraries() {
       loadCloudLibraries,
       loadCloudOnInit: false,
       onLocalReady: libraries => {
-        localLibraries.value = libraries
+        replaceLocalLibraries(libraries)
         ensureSelectedLibrary()
         syncLibraryDraft()
         loading.value = false
@@ -292,8 +294,25 @@ async function loadLibraries() {
 
 async function loadLocalLibraries() {
   const payload = await window.cs.listLocalPromptLibraries()
-  localLibraries.value = (Array.isArray(payload?.libraries) ? payload.libraries : [])
-    .map(library => normalizePromptLibrary({ ...library, source_type: 'local' }))
+  replaceLocalLibraries((Array.isArray(payload?.libraries) ? payload.libraries : [])
+    .map(library => normalizePromptLibrary({ ...library, source_type: 'local' })))
+}
+
+function replaceLocalLibraries(libraries) {
+  rememberSelectedLocalDraft()
+  savedLocalEditorKeys.clear()
+  localLibraries.value = libraries.map(library => {
+    const uid = library.library_uid
+    const persistedKey = localEditorContentKey(localEditorSnapshot(library, library.templates))
+    savedLocalEditorKeys.set(uid, persistedKey)
+    const draft = localEditorDrafts.get(uid)
+    if (!draft || localEditorContentKey(draft) === persistedKey) {
+      localEditorDrafts.delete(uid)
+      return library
+    }
+    return { ...library, ...draft, status: 'draft' }
+  })
+  if (selectedLocalLibrary.value) syncLibraryDraft()
 }
 
 async function refreshCloudApprovalStatus() {
@@ -332,7 +351,7 @@ async function loadCloudLibraries(options = {}) {
     if (componentMounted.value) {
       cloudLoading.value = false
       ensureSelectedLibrary()
-      syncLibraryDraft()
+      if (selectedCloudLibrary.value) syncLibraryDraft()
     }
   }
 }
@@ -413,42 +432,66 @@ async function readPromptWorkbookTemplates(selected) {
   return parsePromptWorkbookImportCandidates(candidates)
 }
 
+function localEditorSnapshot(draft = libraryDraft.value, rows = templates.value) {
+  return {
+    name: draft.name.trim() || DEFAULT_PROMPT_LIBRARY_NAME,
+    scenario: draft.scenario || PROMPT_SCENARIOS[0],
+    templates: rows.map(normalizePromptTemplate),
+  }
+}
+
+function localEditorContentKey(snapshot) {
+  return JSON.stringify({
+    ...snapshot,
+    templates: snapshot.templates.map(({ updated_at, ...template }) => template),
+  })
+}
+
+function rememberSelectedLocalDraft() {
+  const uid = selectedLocalLibrary.value?.library_uid
+  if (!uid) return
+  const current = localEditorSnapshot()
+  if (localEditorContentKey(current) === savedLocalEditorKeys.get(uid)) localEditorDrafts.delete(uid)
+  else localEditorDrafts.set(uid, current)
+}
+
 async function saveLocalEdits() {
-  if (!selectedLocalLibrary.value) return
+  const libraryUid = selectedLocalLibrary.value?.library_uid
+  if (!libraryUid || saving.value) return false
   saving.value = true
   error.value = ''
   message.value = ''
   try {
-    const response = await window.cs.saveLocalPromptLibrary(selectedLocalLibrary.value.library_uid, {
-      name: libraryDraft.value.name || DEFAULT_PROMPT_LIBRARY_NAME,
-      scenario: libraryDraft.value.scenario || PROMPT_SCENARIOS[0],
-      templates: templates.value.map(normalizePromptTemplate),
-    })
+    const response = await window.cs.saveLocalPromptLibrary(libraryUid, localEditorSnapshot())
+    if (!response?.ok) throw new Error(response?.error || '本地提示词库保存失败')
     await loadLocalLibraries()
-    selectedLibraryUid.value = response?.library?.library_uid || selectedLibraryUid.value
-    viewMode.value = 'detail'
     message.value = '本地提示词库已保存'
+    return response
   } catch (err) {
     error.value = err?.message || String(err)
+    return false
   } finally {
     saving.value = false
   }
 }
 
 async function syncSelectedLibrary() {
-  if (!selectedLocalLibrary.value) return
+  const libraryUid = selectedLocalLibrary.value?.library_uid
+  if (!libraryUid || syncing.value) return
   syncing.value = true
   error.value = ''
   message.value = ''
   try {
-    await saveLocalEdits()
-    const response = await window.cs.syncLocalPromptLibraryToCloud(selectedLocalLibrary.value.library_uid)
+    const saved = await saveLocalEdits()
+    if (!saved) return
+    const response = await window.cs.syncLocalPromptLibraryToCloud(libraryUid, saved.library?.revision)
+    if (!response?.ok) throw new Error(response?.error || '同步到云端提示词库失败')
     await loadLocalLibraries()
     await loadCloudLibraries({ silent: true })
-    selectedLibraryUid.value = response?.library?.library_uid || selectedLibraryUid.value
-    viewMode.value = 'detail'
     const cloudId = response?.cloud?.library?.id || response?.library?.cloud_library_id
-    message.value = cloudId ? `已同步到云端提示词库 #${cloudId}` : '已同步到云端提示词库'
+    message.value = response.pending_local_changes || localEditorDrafts.has(libraryUid)
+      ? '上传已完成，新的本地编辑待同步'
+      : cloudId ? `已同步到云端提示词库 #${cloudId}` : '已同步到云端提示词库'
   } catch (err) {
     error.value = err?.message || String(err)
   } finally {
@@ -512,6 +555,7 @@ async function copyCloudLibraryToLocal() {
 }
 
 function enterLibraryDetail(library) {
+  rememberSelectedLocalDraft()
   selectedLibraryUid.value = library?.library_uid || ''
   viewMode.value = 'detail'
   groupFilter.value = 'all'

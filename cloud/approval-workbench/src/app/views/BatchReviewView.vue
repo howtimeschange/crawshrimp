@@ -11,6 +11,8 @@ interface AssetRow {
   filename: string
   prompt_text: string
   parent_asset_uid: string | null
+  content_version?: number
+  upload_ready?: boolean
 }
 
 interface ImageResourceRow {
@@ -64,6 +66,7 @@ interface BatchDetail {
   status: string
   styles: StyleRow[]
   jobs?: DispatchJob[]
+  review_revision?: number
 }
 
 interface MachineRow {
@@ -144,6 +147,10 @@ const submitValidationMessage = computed(() => {
   if (!batch.value) return '请先从审批批次进入审图详情'
   if (batch.value.status === 'submitted' || hasSubmittedResults.value) return '批次已提交，可查看任务回传结果'
   if (activeSubmitJob.value) return `提交任务${jobStatusLabel(activeSubmitJob.value.status)}，等待任务机回传结果`
+  if (styles.value.some(style => style.status !== 'skipped' && style.assets.some(asset =>
+    asset.kind === 'ai' && asset.status === 'approved' && !uploadReady(asset)))) {
+    return '已审批的 AI 图缺少对应文件，请在来源任务机补传后提交'
+  }
   const missingStyles = styles.value.filter((style) => style.status !== 'skipped' && statsForStyle(style).approved === 0)
   if (missingStyles.length > 0) {
     return `每个款式至少确认 1 张 AI 图后才能提交：${missingStyles.map((style) => style.style_code || style.item_id || `款式 ${style.id}`).join('、')}`
@@ -215,14 +222,15 @@ function defaultAssetUid(style: StyleRow | null): string {
 
 function reviewStats(assets: AssetRow[]): ReviewStats {
   const aiRows = assets.filter((asset) => asset.kind === 'ai')
-  const approved = aiRows.filter((asset) => asset.status === 'approved').length
+  const approved = aiRows.filter((asset) => asset.status === 'approved' && uploadReady(asset)).length
   const submitted = aiRows.filter((asset) => asset.status === 'submitted').length
+  const rejected = aiRows.filter((asset) => asset.status === 'rejected').length
   return {
     total: aiRows.length,
     approved: approved + submitted,
     submitted,
-    rejected: aiRows.filter((asset) => asset.status === 'rejected').length,
-    pending: aiRows.filter((asset) => !['approved', 'rejected', 'submitted'].includes(asset.status)).length,
+    rejected,
+    pending: aiRows.length - approved - submitted - rejected,
   }
 }
 
@@ -240,10 +248,19 @@ function styleStateClass(style: StyleRow): string {
 }
 
 function canReviewAsset(asset: AssetRow): boolean {
-  return asset.kind === 'ai' && asset.status !== 'submitted' && batch.value?.status !== 'submitted' && !activeSubmitJob.value
+  return asset.kind === 'ai' && uploadReady(asset) && asset.status !== 'submitted' && batch.value?.status !== 'submitted' && !activeSubmitJob.value
+}
+
+function uploadReady(asset: AssetRow): boolean {
+  return asset.upload_ready ?? asset.status !== 'planned'
+}
+
+function reviewAssetStatus(asset: AssetRow): string {
+  return uploadReady(asset) ? asset.status : 'planned'
 }
 
 function reviewLockMessage(asset: AssetRow): string {
+  if (!uploadReady(asset)) return '素材待上传完成后才能审批'
   if (asset.status === 'submitted' || batch.value?.status === 'submitted') return '已提交图片不能重新审批'
   if (activeSubmitJob.value) return '提交任务执行中，暂时不能修改审批结果'
   return '当前图片不能审批'
@@ -277,7 +294,7 @@ async function decide(asset: AssetRow, decision: 'approved' | 'rejected' | 'pend
     return
   }
   try {
-    await apiPatch(`/api/ai-image-batches/${encodeURIComponent(batch.value.batch_uid)}/assets/${encodeURIComponent(asset.asset_uid)}/decision`, { decision })
+    await apiPatch(`/api/ai-image-batches/${encodeURIComponent(batch.value.batch_uid)}/assets/${encodeURIComponent(asset.asset_uid)}/decision`, { decision, content_version: asset.content_version })
     message.value = `${asset.filename} 已标记为 ${decisionLabel(decision)}`
     await loadBatch({ styleId: selectedStyleId.value, assetUid: asset.asset_uid })
   } catch (caught) {
@@ -296,7 +313,7 @@ async function bulkDecide(decision: 'approved' | 'rejected') {
   let completed = 0
   try {
     for (const asset of assets) {
-      await apiPatch(`/api/ai-image-batches/${encodeURIComponent(batch.value.batch_uid)}/assets/${encodeURIComponent(asset.asset_uid)}/decision`, { decision })
+      await apiPatch(`/api/ai-image-batches/${encodeURIComponent(batch.value.batch_uid)}/assets/${encodeURIComponent(asset.asset_uid)}/decision`, { decision, content_version: asset.content_version })
       completed += 1
     }
     message.value = `已批量标记 ${assets.length} 张 AI 图为 ${decisionLabel(decision)}`
@@ -317,11 +334,13 @@ async function submitJob() {
   }
   try {
     error.value = ''
-    await apiPost(`/api/ai-image-batches/${encodeURIComponent(batch.value.batch_uid)}/submit`, { machine_id: selectedMachineId.value })
+    await apiPost(`/api/ai-image-batches/${encodeURIComponent(batch.value.batch_uid)}/submit`, { machine_id: selectedMachineId.value, review_revision: batch.value.review_revision })
     message.value = '提交创建测图任务已派发'
     await loadBatch({ styleId: selectedStyleId.value, assetUid: selectedAssetUid.value })
   } catch (caught) {
-    error.value = (caught as ApiError).message
+    const failure = caught as ApiError
+    if (failure.status === 409) await loadBatch({ styleId: selectedStyleId.value, assetUid: selectedAssetUid.value })
+    error.value = failure.message
   }
 }
 
@@ -650,7 +669,7 @@ onMounted(() => {
               :class="[asset.status, { active: selectedAsset?.asset_uid === asset.asset_uid, selected: selectedAiAssetUids.includes(asset.asset_uid) }]"
             >
               <button class="review-image-button" type="button" @click="selectAsset(asset)">
-                <img v-if="isPreviewable(asset)" :src="assetDownloadUrl(asset)" :alt="asset.filename" />
+                <img v-if="uploadReady(asset) && isPreviewable(asset)" :src="assetDownloadUrl(asset)" :alt="asset.filename" />
                 <span v-else class="file-placeholder">AI 图</span>
               </button>
               <div class="review-card-meta">
@@ -663,7 +682,7 @@ onMounted(() => {
                   />
                   <span>{{ asset.filename }}</span>
                 </label>
-                <span class="review-status-ribbon" :class="assetStatusClass(asset.status)">{{ decisionLabel(asset.status) }}</span>
+                <span class="review-status-ribbon" :class="assetStatusClass(asset.status)">{{ decisionLabel(reviewAssetStatus(asset)) }}</span>
               </div>
               <div class="review-card-actions">
                 <button class="small-button approve-action" type="button" :disabled="!canReviewAsset(asset)" @click="decide(asset, 'approved')">确认通过</button>
@@ -678,7 +697,7 @@ onMounted(() => {
       <aside class="review-inspector">
         <template v-if="selectedAsset">
           <section class="inspector-preview">
-            <img v-if="isPreviewable(selectedAsset)" :src="assetDownloadUrl(selectedAsset)" :alt="selectedAsset.filename" />
+            <img v-if="uploadReady(selectedAsset) && isPreviewable(selectedAsset)" :src="assetDownloadUrl(selectedAsset)" :alt="selectedAsset.filename" />
             <span v-else class="file-placeholder large">{{ kindLabel(selectedAsset.kind) }}</span>
           </section>
 
@@ -688,7 +707,7 @@ onMounted(() => {
                 <h3>{{ kindLabel(selectedAsset.kind) }}</h3>
                 <span>{{ selectedAsset.filename }}</span>
               </div>
-              <span class="status-pill" :class="assetStatusClass(selectedAsset.status)">{{ decisionLabel(selectedAsset.status) }}</span>
+              <span class="status-pill" :class="assetStatusClass(selectedAsset.status)">{{ decisionLabel(reviewAssetStatus(selectedAsset)) }}</span>
             </div>
             <div class="inspector-jobs" v-if="selectedAssetJobs.length">
               <span v-for="job in selectedAssetJobs" :key="job.job_uid" class="badge">{{ job.job_type }} / {{ job.status }}</span>
@@ -706,7 +725,7 @@ onMounted(() => {
             <button class="ghost-button" type="button" :disabled="!canReviewAsset(selectedAsset)" @click="decide(selectedAsset, 'pending')">待审批</button>
           </section>
 
-          <a class="ghost-button download-link" :href="assetDownloadUrl(selectedAsset)" target="_blank" rel="noopener">下载当前图</a>
+          <a v-if="uploadReady(selectedAsset)" class="ghost-button download-link" :href="assetDownloadUrl(selectedAsset)" target="_blank" rel="noopener">下载当前图</a>
         </template>
         <div v-else class="inspector-empty">选择一张图片后查看审批动作和任务结果。</div>
       </aside>

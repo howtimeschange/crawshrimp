@@ -1584,6 +1584,7 @@ function normalizeLocalPromptLibrary(library = {}) {
     name: String(library.name || 'AI 测图提示词库 本地版').trim() || 'AI 测图提示词库 本地版',
     scenario: normalizeLocalScenario(library.scenario),
     status: String(library.status || 'draft'),
+    revision: String(library.revision || ''),
     cloud_library_id: library.cloud_library_id ?? null,
     cloud_synced_at: String(library.cloud_synced_at || ''),
     import_source_path: String(library.import_source_path || ''),
@@ -1599,8 +1600,9 @@ function readLocalPromptLibraryState() {
     const parsed = JSON.parse(raw)
     const libraries = Array.isArray(parsed?.libraries) ? parsed.libraries : []
     return { libraries: libraries.map(normalizeLocalPromptLibrary) }
-  } catch {
-    return { libraries: [] }
+  } catch (error) {
+    if (error.code === 'ENOENT') return { libraries: [] }
+    throw error
   }
 }
 
@@ -1608,7 +1610,13 @@ function writeLocalPromptLibraryState(state) {
   const storePath = localPromptLibraryStorePath()
   fs.mkdirSync(path.dirname(storePath), { recursive: true })
   const libraries = (Array.isArray(state?.libraries) ? state.libraries : []).map(normalizeLocalPromptLibrary)
-  fs.writeFileSync(storePath, JSON.stringify({ libraries }, null, 2), 'utf8')
+  const tempPath = `${storePath}.${crypto.randomUUID()}.tmp`
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify({ libraries }, null, 2), { encoding: 'utf8', flag: 'wx' })
+    fs.renameSync(tempPath, storePath)
+  } finally {
+    try { fs.rmSync(tempPath, { force: true }) } catch {}
+  }
   return { libraries }
 }
 
@@ -1632,6 +1640,7 @@ function upsertLocalPromptLibrary(payload = {}) {
     ...payload,
     library_uid: existing.library_uid || libraryUid || localPromptUid('library'),
     status: 'draft',
+    revision: crypto.randomUUID(),
     created_at: existing.created_at || now,
     updated_at: now,
     cloud_library_id: existing.cloud_library_id ?? null,
@@ -1668,6 +1677,7 @@ function saveLocalPromptLibrary(libraryUid, payload = {}) {
     ...payload,
     library_uid: existing.library_uid,
     status: existing.status === 'synced' ? 'draft' : existing.status || 'draft',
+    revision: crypto.randomUUID(),
     cloud_library_id: existing.cloud_library_id ?? null,
     cloud_synced_at: existing.cloud_synced_at || '',
     created_at: existing.created_at,
@@ -1682,7 +1692,7 @@ function localPromptLibraryForSync(libraryUid) {
   const state = readLocalPromptLibraryState()
   const library = state.libraries.find(item => item.library_uid === String(libraryUid || '').trim())
   if (!library) throw new Error('本地提示词库不存在')
-  return { state, library }
+  return library
 }
 
 function cloudPromptPayloadForLibrary(library) {
@@ -1792,25 +1802,30 @@ async function cloudApprovalUserApiCall(baseUrl, method, apiPath, body = null) {
   })
 }
 
-async function syncLocalPromptLibraryToCloud(libraryUid) {
-  const { state, library } = localPromptLibraryForSync(libraryUid)
+async function syncLocalPromptLibraryToCloud(libraryUid, revision) {
+  const library = localPromptLibraryForSync(libraryUid)
+  if (revision && library.revision !== revision) {
+    throw new Error('提示词库已再次保存，请重新同步最新版')
+  }
   const payload = cloudPromptPayloadForLibrary(library)
   const status = await apiCall('GET', '/cloud-approval/status')
   const baseUrl = String(status?.base_url || '').trim()
   if (!baseUrl) throw new Error('请先在设置里配置云端审批地址')
   const cloud = await cloudApprovalUserApiCall(baseUrl, 'POST', '/api/prompt-libraries/import', payload)
-  const now = localPromptNow()
-  const next = normalizeLocalPromptLibrary({
-    ...library,
-    status: 'synced',
-    cloud_library_id: cloud?.library?.id ?? library.cloud_library_id ?? null,
-    cloud_synced_at: now,
-    updated_at: now,
-  })
+  const state = readLocalPromptLibraryState()
   const index = state.libraries.findIndex(item => item.library_uid === library.library_uid)
-  if (index >= 0) state.libraries[index] = next
-  writeLocalPromptLibraryState(state)
-  return { ok: true, library: next, cloud }
+  const latest = state.libraries[index]
+  const matchesRevision = !!latest && latest.revision === library.revision
+  if (matchesRevision) {
+    state.libraries[index] = {
+      ...latest,
+      status: 'synced',
+      cloud_library_id: cloud?.library?.id ?? latest.cloud_library_id ?? null,
+      cloud_synced_at: localPromptNow(),
+    }
+    writeLocalPromptLibraryState(state)
+  }
+  return { ok: true, library: state.libraries[index] || null, cloud, pending_local_changes: !matchesRevision }
 }
 
 async function cloudApprovalBaseUrlForDesktop() {
@@ -2491,7 +2506,7 @@ secureHandle('update:download', async () => {
   return updateService.getStatus()
 })
 secureHandle('update:install', async () => updateCoordinator.requestInstall())
-secureHandle('update:fetch-release-notes', async () => fetchLatestReleaseNotes())
+secureHandle('update:fetch-release-notes', async (_, version) => fetchLatestReleaseNotes({ version }))
 
 secureHandle('launch-chrome', async (_, customPath) => launchChrome(customPath || ''))
 secureHandle('check-chrome', async () => ({ ok: (await probeChromeCdp()).ok }))
@@ -2947,7 +2962,7 @@ secureHandle('list-local-prompt-libraries', async () => listLocalPromptLibraries
 secureHandle('create-local-prompt-library', async (_, payload) => createLocalPromptLibrary(payload || {}))
 secureHandle('import-local-prompt-library', async (_, payload) => upsertLocalPromptLibrary(payload || {}))
 secureHandle('save-local-prompt-library', async (_, libraryUid, payload) => saveLocalPromptLibrary(libraryUid, payload || {}))
-secureHandle('sync-local-prompt-library-to-cloud', async (_, libraryUid) => syncLocalPromptLibraryToCloud(libraryUid))
+secureHandle('sync-local-prompt-library-to-cloud', async (_, libraryUid, revision) => syncLocalPromptLibraryToCloud(libraryUid, revision))
 
 secureHandle('get-settings', async () => {
   const cfg = await apiCall('GET', '/settings')
