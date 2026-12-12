@@ -799,7 +799,7 @@ def _workbench_job_is_active(job: Mapping[str, Any]) -> bool:
         return True
     summary = job.get("summary") if isinstance(job.get("summary"), Mapping) else {}
     return any(
-        _compact(run.get("status")).lower() in active_statuses
+        _workbench_run_needs_query(run)
         for run in summary.get("runs") or []
         if isinstance(run, Mapping)
     )
@@ -890,6 +890,7 @@ def _workbench_run_patch(
     *,
     fallback_status: str = "queued",
     requested_count: int = 1,
+    existing_handle: str = "",
 ) -> dict[str, Any]:
     provider_status = _compact(task.get("status")).lower() or fallback_status
     task_id = _compact(task.get("task_id") or task.get("id"))
@@ -908,11 +909,14 @@ def _workbench_run_patch(
     if poll_url:
         patch["poll_url"] = poll_url
     if provider_status in SUCCESS_STATUSES:
-        patch.update({
-            "status": "completed",
-            "image_urls": extract_image_urls(task)[:max(1, int(requested_count or 1))],
-            "error": "",
-        })
+        urls = extract_image_urls(task)[:max(1, int(requested_count or 1))]
+        if urls:
+            patch.update({"status": "completed", "image_urls": urls, "error": "", "warning": ""})
+        elif poll_url or existing_handle:
+            patch.update({"status": "running", "image_urls": [], "error": "",
+                          "warning": "已收到成功状态，正在等待图片回执"})
+        else:
+            patch.update(_unknown_submission_patch("Provider 回执显示成功，但没有图片或任务句柄"))
     elif provider_status in FAILED_STATUSES:
         patch.update({
             "status": "failed",
@@ -922,6 +926,15 @@ def _workbench_run_patch(
     else:
         patch["status"] = "running" if provider_status == "running" else "queued"
     return patch
+
+
+def _workbench_run_needs_query(run: Mapping[str, Any]) -> bool:
+    status = _compact(run.get("status")).lower()
+    if status in {"queued", "running"}:
+        return True
+    # Older versions marked success with an empty result as completed.
+    return (status == "completed" and bool(run.get("task_id") or run.get("poll_url"))
+            and not (run.get("image_urls") or run.get("output_files")))
 
 
 def _is_transient_workbench_failure(error: Any) -> bool:
@@ -1117,6 +1130,7 @@ def _workbench_poll_error_patch(run: Mapping[str, Any], exc: Exception, api_key:
     """A failed status query is not evidence that the provider task failed."""
     failures = int(run.get("poll_error_count") or 0) + 1
     return {
+        **({"status": "running"} if run.get("status") == "completed" else {}),
         "poll_error_count": failures,
         "poll_after": min(60, 5 * (2 ** min(failures - 1, 4))),
         "last_poll_error": _sanitize_error(exc, [api_key]),
@@ -1144,7 +1158,7 @@ def poll_workbench_run(
         ), None)
         if not run:
             return {"ok": False, "job_uid": job_uid, "run_uid": run_uid, "error": "AI image run not found"}
-        if _compact(run.get("status")).lower() in {"completed", "failed"}:
+        if not _workbench_run_needs_query(run):
             return {"ok": run.get("status") == "completed", "job_uid": job_uid, "run_uid": run_uid, "run": run}
         poll_url = _compact(run.get("poll_url") or run.get("task_id"))
         if not poll_url:
@@ -1170,6 +1184,7 @@ def poll_workbench_run(
                 current,
                 fallback_status=_compact(run.get("provider_status")) or "queued",
                 requested_count=int(run.get("requested_count") or 1),
+                existing_handle=poll_url,
             )
             if patch.get("status") == "failed" and (stop_event is None or not stop_event.is_set()):
                 updated = _retry_transient_workbench_failure(job, run, patch, client)
@@ -1221,7 +1236,7 @@ def refresh_workbench_run_once(
             (target_run_uid and _compact(run.get("run_uid")) == target_run_uid)
             or (
                 not target_run_uid
-                and _compact(run.get("status")).lower() in {"queued", "running"}
+                and _workbench_run_needs_query(run)
             )
         )
     ]
@@ -1236,8 +1251,7 @@ def refresh_workbench_run_once(
 
     updated_job = job
     for run in target_runs:
-        status = _compact(run.get("status")).lower()
-        if status in {"completed", "failed"}:
+        if not _workbench_run_needs_query(run):
             continue
         poll_url = _compact(run.get("poll_url") or run.get("task_id"))
         if not poll_url:
@@ -1266,6 +1280,7 @@ def refresh_workbench_run_once(
             current,
             fallback_status=_compact(run.get("provider_status")) or "queued",
             requested_count=int(run.get("requested_count") or 1),
+            existing_handle=poll_url,
         )
         patch.update({"poll_error_count": 0, "last_poll_error": ""})
         if patch.get("status") == "failed" and _is_transient_workbench_failure(patch.get("error")):
@@ -1384,9 +1399,11 @@ def recover_workbench_runs(*, settings=None, client_factory=OneXMImageClient, po
             return
         uid = job['job_uid']
         for run in (job.get('summary') or {}).get('runs') or []:
-            if run.get('status') not in {'queued', 'running'}:
+            if not isinstance(run, Mapping) or not _workbench_run_needs_query(run):
                 continue
-            run_uid = run['run_uid']
+            run_uid = _compact(run.get('run_uid'))
+            if not run_uid:
+                continue
             if not (run.get('task_id') or run.get('poll_url')):
                 with _workbench_job_lock(uid):
                     if (uid, run_uid) not in _WORKBENCH_ACTIVE_SUBMISSIONS:
@@ -1418,6 +1435,7 @@ def ensure_workbench_worker_started() -> None:
     with _WORKBENCH_RECOVERY_LOCK:
         if _WORKBENCH_RECOVERY_THREAD and _WORKBENCH_RECOVERY_THREAD.is_alive() and not _WORKBENCH_STOP.is_set():
             return
+        data_sink.mark_orphaned_ai_image_jobs_for_review()
         _WORKBENCH_STOP = stop = threading.Event()
         def recover():
             while not stop.is_set():
@@ -1556,7 +1574,9 @@ def submit_workbench_batch(
             if legacy_run:
                 previous_runs.append(legacy_run)
         rebuilt, _ = _rebuild_workbench_summary(latest_summary, [*previous_runs, *batch_runs])
-        data_sink.update_ai_image_job(job_uid, {"status": "running", "summary": rebuilt})
+        fields = {key: job[key] for key in ("title", "prompt", "model_key", "output_dir", "params")
+                  if input_snapshot is not None and key in input_snapshot}
+        data_sink.update_ai_image_job(job_uid, {**fields, "status": "running", "summary": rebuilt})
         _WORKBENCH_ACTIVE_SUBMISSIONS.update((job_uid, run['run_uid']) for run in batch_runs)
 
     def create_one(run: Mapping[str, Any]) -> dict:

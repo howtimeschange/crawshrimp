@@ -1191,6 +1191,9 @@
 
       const restartButton = findRestartButton()
       if (restartButton) {
+        if (previewOnly) {
+          return emitRowAndAdvance(row, 'success', '预演已核对目标会话，实际发送时需重新启动对话')
+        }
         const coord = rectCenter(restartButton)
         if (coord) {
           return cdpPhase([{ ...coord, delay_ms: 150, label: '重新启动对话' }], 'wait_composer', 1200, {
@@ -1244,6 +1247,10 @@
         return emitRowAndAdvance(row, 'failed', '未找到消息输入框')
       }
 
+      if (previewOnly) {
+        return emitRowAndAdvance(row, 'success', '预演已核对站点、店铺、买家会话和消息输入框')
+      }
+
       textarea.focus()
       setNativeValue(textarea, row.message)
       textarea.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'v' }))
@@ -1251,11 +1258,6 @@
 
       if (String(textarea.value || '') !== row.message) {
         return emitRowAndAdvance(row, 'failed', '消息输入回读不一致')
-      }
-
-      if (previewOnly) {
-        setNativeValue(textarea, '')
-        return emitRowAndAdvance(row, 'success', '预演成功：已验证站点切换、店铺选择、买家搜索、会话打开和消息输入，未实际发送')
       }
 
       return nextPhase('send_message', 150, shared)

@@ -927,11 +927,20 @@
 
     if (phase === 'wait_upload') {
       const ctx = getDeepdrawContext()
-      if (!ctx) return fail('深绘上传已经启动，页面已切换，须核对本次上传结果')
-      const queueFiles = readQueue(ctx)
+      const queueFiles = ctx ? readQueue(ctx) : []
       const expected = Array.isArray(shared.matched_zip_files) ? shared.matched_zip_files : []
       const verifiedIds = new Set(shared.upload_queue_ids || [])
-      const relevant = queueFiles.filter(item => verifiedIds.has(item.id))
+      const knownFiles = new Map((shared.queue_files || [])
+        .filter(item => verifiedIds.has(item.id))
+        .map(item => [item.id, item]))
+      for (const item of queueFiles) {
+        if (!verifiedIds.has(item.id)) continue
+        const previous = knownFiles.get(item.id)
+        if (previous && previous.name !== item.name) continue
+        if (previous?.failed || (previous?.done && !item.failed)) continue
+        knownFiles.set(item.id, item)
+      }
+      const relevant = [...knownFiles.values()]
       const rows = summarizeUploadRows(shared.rows || [], relevant)
       const pollCount = Number(shared.upload_poll_count || 0) + 1
       const maxPollCount = Number(shared.upload_plan?.maxPollCount || 400)
@@ -945,12 +954,14 @@
         })
       }
 
-      if (pollCount >= maxPollCount) {
-        const timeoutRows = expected.reduce((acc, file) => patchRows(acc, file.code, {
-          '处理阶段': '等待超时',
-          '上传结果': '处理中',
-          '备注': '已提交上传，但等待深绘处理结果超时，请在页面继续确认',
-        }), rows)
+      if (!ctx || pollCount >= maxPollCount) {
+        const finishedNames = new Set(relevant.filter(item => item.done || item.failed).map(item => item.name))
+        const timeoutRows = expected.filter(file => !finishedNames.has(file.filename))
+          .reduce((acc, file) => patchRows(acc, file.code, {
+            '处理阶段': ctx ? '等待超时' : '页面已切换',
+            '上传结果': '待核对',
+            '备注': '已提交上传，请在深绘页面核对该文件的处理结果',
+          }), rows)
         return complete(timeoutRows, {
           ...shared,
           rows: timeoutRows,

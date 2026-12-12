@@ -964,6 +964,55 @@ class AiVideoGenerationServiceTests(unittest.TestCase):
                         "outputDirToken": token,
                     })
 
+    def test_lookup_submission_allows_original_request_to_survive_reissued_capabilities(self):
+        from fastapi import HTTPException
+        from core import api_server
+
+        image = self._write_image("video-input.jpg")
+        payload = {
+            "requestUid": "pending-before-restart", "provider": "seedance", "model": "seedance-2.0",
+            "prompt": "opening shot", "parameters": {"ratio": "9:16", "resolution": "720p", "duration": 5},
+            "outputDirToken": self._capability("directory", "output", self.output_dir),
+            "assets": [{"fileToken": self._capability("file", "input", image), "role": "reference_image"}],
+        }
+
+        def submit(fields):
+            return api_server.ai_video_create_job(api_server.AiVideoCreateJobRequest(**fields))
+
+        with (
+            patch.dict(os.environ, {"CRAWSHRIMP_AI_VIDEO_CAPABILITY_SECRET": "8f" * 32}),
+            patch.object(api_server, "_require_ai_worker_owner"),
+            patch.object(svc, "ensure_worker_started"),
+            patch.object(svc, "process_run"),
+            patch.object(svc.threading, "Thread", _ImmediateThread),
+        ):
+            self.assertEqual(api_server.ai_video_lookup_submission(payload["requestUid"])["data"],
+                             {"job": None, "run": None})
+            with self.assertRaises(HTTPException) as invalid:
+                submit(payload)
+            self.assertEqual(invalid.exception.detail["error"]["code"], "PATH_CAPABILITY_INVALID")
+            self.assertIsNone(api_server.ai_video_lookup_submission(payload["requestUid"])["data"]["job"])
+
+            renewed = {**payload, "outputDirToken": self._capability("directory", "output", self.output_dir),
+                       "assets": [{"fileToken": self._capability("file", "input", image), "role": "reference_image"}]}
+            created = submit(renewed)["data"]
+            acknowledgment = api_server.ai_video_lookup_submission(payload["requestUid"])["data"]
+            self.assertEqual(acknowledgment["job"]["id"], created["job"]["id"])
+            self.assertEqual(acknowledgment["run"]["id"], created["run"]["id"])
+            self.assertEqual(submit(payload)["data"]["run"]["id"], created["run"]["id"])
+
+            expired = {**renewed, "requestUid": "pending-expired",
+                       "outputDirToken": self._capability(
+                           "directory", "output", self.output_dir,
+                           issued_at=int((time.time() - 25 * 60 * 60) * 1000),
+                       )}
+            with self.assertRaises(HTTPException) as elapsed:
+                submit(expired)
+            self.assertEqual(elapsed.exception.detail["error"]["code"], "PATH_CAPABILITY_EXPIRED")
+            self.assertIsNone(api_server.ai_video_lookup_submission(expired["requestUid"])["data"]["run"])
+            recovered = submit({**renewed, "requestUid": expired["requestUid"]})["data"]
+            self.assertEqual(recovered["run"]["requestUid"], expired["requestUid"])
+
     def test_input_capability_rejects_symlink_after_signing(self):
         image = self._write_image("real-image.jpg")
         symlink = self.root / "linked-image.jpg"

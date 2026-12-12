@@ -397,10 +397,12 @@ export function createDevCsBridge() {
         ? apiCall('POST', `/task-instances/${encodePathPart(uid)}/stop`)
         : apiCall('POST', `/tasks/${encodePathPart(aid)}/${encodePathPart(tid)}/stop`)
     },
-    getTaskStatus: (aid, tid, instanceUid = '') => {
+    getTaskStatus: (aid, tid, instanceUid = '', queuedRequestId = '') => {
       const uid = String(instanceUid || '').trim()
+      const request = String(queuedRequestId || '').trim()
+      const query = request ? `?queued_request_id=${encodePathPart(request)}` : ''
       return uid
-        ? apiCall('GET', `/task-instances/${encodePathPart(uid)}/run-status`)
+        ? apiCall('GET', `/task-instances/${encodePathPart(uid)}/run-status${query}`)
         : apiCall('GET', `/tasks/${encodePathPart(aid)}/${encodePathPart(tid)}/status`)
     },
     getTaskLogs: (aid, tid, instanceUid = '') => {

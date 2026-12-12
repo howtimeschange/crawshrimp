@@ -445,6 +445,33 @@ function uploadFixture(initialFiles = []) {
   }
 }
 
+test('DeepDraw preserves terminal file IDs and their error across the upload timeout', async () => {
+  const files = [
+    { id: 'a', name: 'AB100.zip', status: 5 },
+    { id: 'b', name: 'AB200.zip', status: 4, handleError: '文件校验不通过' },
+    { id: 'c', name: 'AB300.zip', status: 1 },
+  ]
+  const fixture = uploadFixture(files)
+  const matched = files.map(file => ({ code: file.name.split('.')[0], filename: file.name }))
+  const params = { upload_mode: 'upload' }
+  const before = await runScript(params, 'wait_upload', {
+    upload_queue_ids: files.map(file => file.id),
+    matched_zip_files: matched,
+    rows: matched.map(file => ({ 款号: file.code })),
+    upload_plan: { realUpload: true, maxPollCount: 400 },
+    upload_poll_count: 398,
+  }, null, fixture.frame)
+  assert.deepEqual(Array.from(before.meta.shared.rows, row => row.上传结果), ['成功', '失败', '处理中'])
+
+  // A completed file disappears and an unrelated file with the same name appears.
+  fixture.files.splice(0, 2, { id: 'manual', name: 'AB200.zip', status: 5 })
+  const after = await runScript(params, 'wait_upload', before.meta.shared, null, fixture.frame)
+  assert.deepEqual(Array.from(after.data, row => row.上传结果), ['成功', '失败', '待核对'])
+  assert.equal(after.data[0].备注, before.meta.shared.rows[0].备注)
+  assert.equal(after.data[1].备注, '文件校验不通过')
+  assert.equal(after.meta.shared.upload_timeout, true)
+})
+
 async function enterUploadQueue(mode, fixture) {
   const shared = {
     upload_plan: { realUpload: mode === 'upload' },

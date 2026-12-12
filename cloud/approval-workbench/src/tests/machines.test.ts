@@ -237,59 +237,6 @@ class FakeD1Statement {
       return { results: Array.from(counts.entries()).map(([status, count]) => ({ status, count })) as T[] }
     }
     if (normalized.includes('from task_machines')) return { results: this.state.machines as T[] }
-    if (normalized.includes('from dispatch_jobs') && normalized.includes('cancel_requested = 1')) {
-      const cutoff = String(this.params[0])
-      const results = this.state.jobs
-        .filter((job) => job.cancel_requested === 1
-          && ['leased', 'running', 'uploading_results', 'cancel_requested'].includes(job.status)
-          && Boolean(job.lease_expires_at)
-          && String(job.lease_expires_at) < cutoff)
-        .map((job) => ({
-          job_uid: job.job_uid,
-          status: job.status,
-          assigned_machine_id: job.assigned_machine_id,
-          lease_id: job.lease_id,
-        }))
-      return { results: results as T[] }
-    }
-    if (normalized.includes('from dispatch_jobs')
-      && normalized.includes('lease_expires_at < ?')
-      && normalized.includes('attempt_count < max_attempts')
-      && normalized.includes('cancel_requested != 1')) {
-      const cutoff = String(this.params[0])
-      const results = this.state.jobs
-        .filter((job) => ['leased', 'running', 'uploading_results', 'cancel_requested'].includes(job.status)
-          && job.cancel_requested !== 1
-          && Boolean(job.lease_expires_at)
-          && String(job.lease_expires_at) < cutoff
-          && job.attempt_count < job.max_attempts)
-        .map((job) => ({
-          job_uid: job.job_uid,
-          status: job.status,
-          assigned_machine_id: job.assigned_machine_id,
-          lease_id: job.lease_id,
-        }))
-      return { results: results as T[] }
-    }
-    if (normalized.includes('from dispatch_jobs')
-      && normalized.includes('lease_expires_at < ?')
-      && normalized.includes('attempt_count >= max_attempts')) {
-      const cutoff = String(this.params[0])
-      return {
-        results: this.state.jobs.filter((job) => ['leased', 'running', 'uploading_results', 'cancel_requested'].includes(job.status)
-          && job.cancel_requested !== 1
-          && Boolean(job.lease_expires_at)
-          && String(job.lease_expires_at) < cutoff
-          && job.attempt_count >= job.max_attempts).map((job) => ({ ...job })) as T[],
-      }
-    }
-    if (normalized.includes('from dispatch_jobs')
-      && normalized.includes("status = 'retryable_failed'")
-      && normalized.includes('attempt_count >= max_attempts')) {
-      return {
-        results: this.state.jobs.filter((job) => job.status === 'retryable_failed' && job.attempt_count >= job.max_attempts).map((job) => ({ ...job })) as T[],
-      }
-    }
     if (normalized.includes('from dispatch_jobs')) {
       const machineId = String(this.params[0])
       const excludesCancelRequested = normalized.includes('cancel_requested != 1')
@@ -309,6 +256,35 @@ class FakeD1Statement {
     return { results: [] }
   }
 
+  private eligibleLease(sql: string, bindingStart: number): DispatchJobRow | undefined {
+    const [uid, leaseId, machineId, ...conditions] = this.params.slice(bindingStart)
+    const expiry = String(conditions.pop())
+    return this.state.jobs.find(job => job.job_uid === uid && job.lease_id === leaseId
+      && job.assigned_machine_id === machineId && conditions.includes(job.status)
+      && Boolean(job.lease_expires_at) && String(job.lease_expires_at) > expiry
+      && (!sql.includes('cancel_requested = 0') || !job.cancel_requested))
+  }
+
+  private cancelCandidate(bindingStart: number): DispatchJobRow | undefined {
+    const [uid, status, leaseId] = this.params.slice(bindingStart)
+    const job = this.state.jobs.find(row => row.job_uid === uid)
+    if (job && this.state.cancelRaceStatus) job.status = this.state.cancelRaceStatus
+    return job?.status === status && job?.lease_id === leaseId ? job : undefined
+  }
+
+  private recoverableJobs(sql: string, cutoff: unknown): DispatchJobRow[] {
+    return this.state.jobs.filter((job) => {
+      const exhausted = job.attempt_count >= job.max_attempts
+      if (sql.includes('attempt_count >= max_attempts') && !exhausted) return false
+      if (sql.includes('attempt_count < max_attempts') && exhausted) return false
+      if (sql.includes("status = 'retryable_failed'")) return job.status === 'retryable_failed'
+      const cancelled = sql.includes('cancel_requested = 1')
+      return ['leased', 'running', 'uploading_results', 'cancel_requested'].includes(job.status)
+        && (job.cancel_requested === 1) === cancelled
+        && Boolean(job.lease_expires_at)
+        && String(job.lease_expires_at) < String(cutoff)
+    })
+  }
   async run(): Promise<D1Result> {
     const normalized = normalizeSql(this.sql)
     if (normalized.startsWith('insert into machine_enrollment_tokens')) {
@@ -381,6 +357,30 @@ class FakeD1Statement {
       return result(1, id)
     }
     if (normalized.startsWith('insert into dispatch_job_events')) {
+      if (normalized.includes("coalesce(lease_id, ''), 'cancel_requested'")) {
+        const job = this.cancelCandidate(2)
+        if (!job) return result(0)
+        this.state.events.push({
+          job_uid: job.job_uid, machine_id: job.assigned_machine_id ?? '', lease_id: job.lease_id ?? '',
+          event_type: 'cancel_requested', message: '', payload_json: String(this.params[0]), created_at: String(this.params[1]),
+        })
+        return result(1)
+      }
+      if (normalized.includes('select ?, ?, ?, ?, ?, ?, ? where exists') && !this.eligibleLease(normalized, 7)) return result(0)
+      if (normalized.includes('select job_uid, coalesce')) {
+        const [event, reason, now, cutoff] = this.params
+        const jobs = this.recoverableJobs(normalized, cutoff)
+        for (const job of jobs) this.state.events.push({
+          job_uid: job.job_uid,
+          machine_id: job.assigned_machine_id || '',
+          lease_id: job.lease_id || '',
+          event_type: String(event),
+          message: '',
+          payload_json: JSON.stringify({ reason, previous_status: job.status }),
+          created_at: String(now),
+        })
+        return result(jobs.length)
+      }
       this.state.events.push({
         job_uid: String(this.params[0]),
         machine_id: String(this.params[1]),
@@ -396,6 +396,14 @@ class FakeD1Statement {
       const machine = this.state.machines.find((row) => row.machine_id === String(this.params[2]))
       if (machine) machine.auth_status = String(this.params[0])
       return result(machine ? 1 : 0)
+    }
+    if (normalized.startsWith("update task_machines set health = 'online_busy'")) {
+      const machine = this.state.machines.find(row => row.machine_id === this.params[2] && row.current_job_id === this.params[3])
+      if (!machine || !this.eligibleLease(normalized, 4)) return result(0)
+      machine.health = 'online_busy'
+      machine.last_seen_at = String(this.params[0])
+      machine.updated_at = String(this.params[1])
+      return result(1)
     }
     if (normalized.startsWith('update task_machines set health')) {
       const machineId = String(this.params[6])
@@ -514,18 +522,25 @@ class FakeD1Statement {
       return result(1)
     }
     if (normalized.startsWith('update task_machines set current_job_id = null')) {
-      if (normalized.includes('where current_job_id in')) {
-        const jobUids = new Set(this.params.slice(1).map(String))
-        let changes = 0
-        for (const machine of this.state.machines) {
-          if (machine.current_job_id && jobUids.has(machine.current_job_id)) {
-            machine.current_job_id = null
-            machine.health = 'online_idle'
-            machine.updated_at = String(this.params[0])
-            changes += 1
-          }
+      if (normalized.includes('lease_id is ?')) {
+        if (!this.cancelCandidate(3)) return result(0)
+        for (const machine of this.state.machines.filter(row => row.current_job_id === this.params[2])) {
+          machine.current_job_id = null
+          machine.health = String(this.params[0])
+          machine.updated_at = String(this.params[1])
         }
-        return result(changes)
+        return result(1)
+      }
+      if (normalized.includes('assigned_machine_id = task_machines.machine_id')) {
+        const jobs = this.recoverableJobs(normalized, this.params[1])
+        const machines = this.state.machines.filter(machine =>
+          jobs.some(job => machine.current_job_id === job.job_uid && machine.machine_id === job.assigned_machine_id))
+        for (const machine of machines) {
+          machine.current_job_id = null
+          machine.health = 'online_idle'
+          machine.updated_at = String(this.params[0])
+        }
+        return result(machines.length)
       }
       if (normalized.includes('and current_job_id = ?')) {
         const machine = this.state.machines.find((row) => row.machine_id === String(this.params[1]) && row.current_job_id === String(this.params[2]))
@@ -543,6 +558,16 @@ class FakeD1Statement {
       return result(1)
     }
     if (normalized.startsWith('update task_machines set current_job_id')) {
+      if (normalized.includes('last_seen_at = case')) {
+        const machine = this.state.machines.find(row => row.machine_id === this.params[5]
+          && (!row.current_job_id || row.current_job_id === this.params[6]))
+        if (!machine || !this.eligibleLease(normalized, 7)) return result(0)
+        machine.current_job_id = this.params[0] == null ? null : String(this.params[0])
+        machine.health = String(this.params[1])
+        if (machine.health === 'online_busy') machine.last_seen_at = String(this.params[3])
+        machine.updated_at = String(this.params[4])
+        return result(1)
+      }
       const hasLastSeen = normalized.includes('last_seen_at')
       const literalBusy = normalized.includes("health = 'online_busy'")
       const machineId = String(literalBusy ? this.params[3] : hasLastSeen ? this.params[4] : this.params[3])
@@ -566,25 +591,16 @@ class FakeD1Statement {
       return result(1)
     }
     if (normalized.startsWith('update dispatch_jobs set lease_expires_at')) {
-      const jobUid = String(this.params[2])
-      const leaseId = String(this.params[3])
-      const machineId = String(this.params[4])
-      const job = this.state.jobs.find((row) => row.job_uid === jobUid && row.lease_id === leaseId && row.assigned_machine_id === machineId && ['leased', 'running', 'uploading_results', 'cancel_requested'].includes(row.status))
+      const job = this.eligibleLease(normalized, 2)
       if (!job) return result(0)
-      if (normalized.includes('lease_expires_at > ?') && (!job.lease_expires_at || String(job.lease_expires_at) <= String(this.params[5]))) return result(0)
       job.lease_expires_at = String(this.params[0])
       job.updated_at = String(this.params[1])
       return result(1)
     }
     if (normalized.startsWith('update dispatch_jobs set cancel_requested')) {
       const status = String(this.params[0])
-      const jobUid = String(this.params[2])
-      const expectedStatus = normalized.includes('and status = ?') ? String(this.params[3]) : ''
-      const job = this.state.jobs.find((row) => row.job_uid === jobUid)
+      const job = this.cancelCandidate(2)
       if (!job) return result(0)
-      if (this.state.cancelRaceStatus) job.status = this.state.cancelRaceStatus
-      if (!['queued', 'leased', 'running', 'uploading_results', 'cancel_requested'].includes(job.status)) return result(0)
-      if (expectedStatus && job.status !== expectedStatus) return result(0)
       job.cancel_requested = 1
       job.status = status
       job.updated_at = String(this.params[1])
@@ -604,7 +620,7 @@ class FakeD1Statement {
             ? ['leased', 'running', 'uploading_results', 'cancel_requested']
             : ['leased', 'running', 'uploading_results']
       const job = this.state.jobs.find((row) => row.job_uid === jobUid && row.lease_id === leaseId && row.assigned_machine_id === machineId && allowedStatuses.includes(row.status))
-      if (!job) return result(0)
+      if (!job || (normalized.includes('cancel_requested = 0') && job.cancel_requested)) return result(0)
       if (normalized.includes('lease_expires_at > ?') && (!job.lease_expires_at || String(job.lease_expires_at) <= String(this.params[this.params.length - 1]))) return result(0)
       job.status = status
       job.result_json = String(this.params[1])
@@ -612,6 +628,19 @@ class FakeD1Statement {
       return result(1)
     }
     if (normalized.startsWith('update ai_generation_requests set status')) {
+      if (normalized.includes('dispatch_job_uid in (select job_uid')) {
+        const jobs = this.recoverableJobs(normalized, this.params[1]).filter(job => job.job_type === 'generate_ai_image')
+        const requests = this.state.generationRequests.filter(request => jobs.some(job => request.dispatch_job_uid === job.job_uid))
+        for (const request of requests) {
+          request.status = normalized.includes("set status = 'cancelled'") ? 'cancelled' : 'failed'
+          request.updated_at = String(this.params[0])
+        }
+        return result(requests.length)
+      }
+      if (normalized.includes('exists (select 1 from dispatch_jobs')) {
+        const job = normalized.includes('lease_id is ?') ? this.cancelCandidate(3) : this.eligibleLease(normalized, 3)
+        if (job?.job_type !== 'generate_ai_image') return result(0)
+      }
       const status = String(this.params[0])
       const jobUid = String(this.params[2])
       const request = this.state.generationRequests.find((row) => row.dispatch_job_uid === jobUid)
@@ -626,6 +655,12 @@ class FakeD1Statement {
 
 class FakeD1Database {
   constructor(private readonly state: FakeState) {}
+
+  async batch(statements: FakeD1Statement[]) {
+    const results = []
+    for (const statement of statements) results.push(await statement.run())
+    return results
+  }
 
   prepare(sql: string): FakeD1Statement {
     return new FakeD1Statement(this.state, sql)
@@ -1346,6 +1381,7 @@ describe('machine routes', () => {
     state.jobs.push(jobRow({
       job_uid: 'job-submit',
       job_type: 'submit_tmall_material_test',
+      payload_json: JSON.stringify({ submit_plan: { checkpoint_version: 1 } }),
       required_capabilities_json: JSON.stringify(['submit_tmall_material_test']),
     }))
 
@@ -1361,6 +1397,7 @@ describe('machine routes', () => {
       new Request('https://example.test/api/machines/jobs/claim', {
         method: 'POST',
         headers: bearer(machineToken),
+        body: JSON.stringify({ submit_checkpoint_version: 1 }),
       }),
       fakeEnv(state),
     )
@@ -1383,6 +1420,7 @@ describe('machine routes', () => {
       new Request('https://example.test/api/machines/jobs/claim', {
         method: 'POST',
         headers: bearer(machineToken),
+        body: JSON.stringify({ submit_checkpoint_version: 1 }),
       }),
       fakeEnv(state),
     )

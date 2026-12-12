@@ -595,18 +595,59 @@ jobs:
 
           if gh release view desktop-latest >/dev/null 2>&1; then
             gh release view desktop-latest --json assets --jq '.assets[].name' | sort > existing-desktop-latest-assets.txt
+            # Keep the old manifests and everything they reference available until
+            # every versioned file is present and verified, including on reruns.
+            packages=()
+            manifests=()
+            missing=()
+            for file in "${bridge_assets[@]}"; do
+              case "${file##*/}" in
+                latest.yml|latest-mac.yml) manifests+=("$file") ;;
+                *)
+                  packages+=("$file")
+                  if ! grep -Fxq -- "${file##*/}" existing-desktop-latest-assets.txt; then
+                    missing+=("$file")
+                  fi
+                  ;;
+              esac
+            done
+            if (( ${#missing[@]} )); then
+              gh release upload desktop-latest "${missing[@]}"
+            fi
+            verify_files() {
+              local file
+              for file in "$@"; do
+                gh release download desktop-latest --pattern "${file##*/}" --output - | cmp "$file" -
+              done
+            }
+            verify_files "${packages[@]}"
+            check_pointers
+            mkdir -p previous-manifests
+            for file in "${manifests[@]}"; do
+              if grep -Fxq -- "${file##*/}" existing-desktop-latest-assets.txt; then
+                gh release download desktop-latest --pattern "${file##*/}" --dir previous-manifests
+              fi
+            done
+            restore_manifests() {
+              local old
+              for old in previous-manifests/*.yml; do
+                gh release upload desktop-latest "$old" --clobber || echo "::error::Could not restore $old"
+              done
+            }
+            trap restore_manifests EXIT
+            gh release upload desktop-latest "${manifests[@]}" --clobber
+            verify_files "${manifests[@]}"
+            trap - EXIT
+            gh release edit desktop-latest \
+              --title "抓虾 Desktop Latest v${APP_VERSION}" \
+              --notes-file release-notes.md \
+              --latest=false
+            check_pointers
             comm -23 existing-desktop-latest-assets.txt expected-bridge-assets.txt | while IFS= read -r asset_name; do
               if [ -n "${asset_name}" ]; then
                 gh release delete-asset desktop-latest "${asset_name}" --yes
               fi
             done
-            gh release edit desktop-latest \
-              --title "抓虾 Desktop Latest v${APP_VERSION}" \
-              --notes-file release-notes.md \
-              --latest=false
-            gh release upload desktop-latest \
-              "${bridge_assets[@]}" \
-              --clobber
           else
             gh release create desktop-latest \
               --target "${RELEASE_SHA}" \

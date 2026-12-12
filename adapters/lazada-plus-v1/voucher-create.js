@@ -720,6 +720,7 @@
       站点: row.site_code || '',
       优惠工具: row.tool_label || '',
       促销名称: row.promotion_name || '',
+      活动ID: '',
       当前URL: location.href || row.create_url || '',
       执行状态: '',
       错误原因: '',
@@ -771,7 +772,8 @@
     const runtimeWarnings = mergeWarnings(ctx?.shared?.runtime_warnings, extras.runtime_warnings)
     const result = buildResultBase(ctx.execItem, runtimeWarnings)
     result.当前URL = location.href || result.当前URL || ''
-    result.执行状态 = error ? '失败' : '成功'
+    result.活动ID = extras.promotion_id || ''
+    result.执行状态 = extras.pending ? '待核对' : error ? '失败' : '成功'
     result.错误原因 = error || ''
     return {
       success: true,
@@ -1582,10 +1584,15 @@
     return warnings
   }
 
-  async function findConflictRowAcrossPages({ row, promotionId, maxPages = 20 }) {
+  async function findConflictRowAcrossPages({ row, promotionId, previousPromotionIds, maxPages = 20 }) {
     let scanned = 0
     while (scanned < maxPages) {
-      await waitForPromotionListReady(8000)
+      if (!await waitForPromotionListReady(8000)) throw new Error('冲突列表页加载超时')
+      if (previousPromotionIds) {
+        for (const info of promotionRows().map(parsePromotionRow).filter(info => matchesPromotion(info, row))) {
+          previousPromotionIds.add(info.id)
+        }
+      }
       const info = promotionId
         ? findPromotionIdOnCurrentPage(promotionId)
         : findSameNameOverlapOnCurrentPage(row)
@@ -1805,17 +1812,34 @@
     return /\/apps\/voucher\/create/.test(href)
   }
 
-  function successDetected(row, messages) {
-    const href = location.href || ''
+  function matchesPromotion(info, row) {
+    return !!info.id && rowMatchesTool(info, row) && samePromotionName(info.name, row.promotion_name)
+      && !!info.start_at && normalizeDateTimeInput(info.start_at) === normalizeDateTimeInput(row.voucher_start_at)
+      && !!info.end_at && normalizeDateTimeInput(info.end_at) === normalizeDateTimeInput(row.voucher_end_at)
+  }
+
+  function currentSellerId() {
+    const query = safeUrl(location.href)?.searchParams
+    return norm(document.body?.dataset?.sellerId || document.body?.dataset?.shopId
+      || query?.get('sellerId') || query?.get('shopId') || '')
+  }
+
+  function submitPageError(row) {
+    const url = safeUrl(location.href)
     const body = norm(document.body?.innerText || '')
-    const msgText = messages.join(' | ')
-    if (!isCreatePage(row)) return { ok: true, reason: 'url_changed' }
-    if (row.tool_key === 'STORE_NEW_BUYER_VOUCHER' && /One last step to feature your Store New Buyer Voucher/i.test(body)) {
-      return { ok: true, reason: 'new_buyer_feature_popup' }
-    }
-    if (/successfully|created successfully|success/i.test(msgText)) return { ok: true, reason: msgText || 'success_message' }
-    if (/promotion created|created successfully|submit successfully/i.test(body)) return { ok: true, reason: 'body_success' }
-    return { ok: false, reason: msgText }
+    if (/\/(?:login|signin|auth)(?:[/.]|$)/i.test(url?.pathname || '')
+      || /session (?:has )?expired|please (?:log|sign) in again/i.test(body)) return 'Lazada 登录状态失效'
+    if (siteCodeFromHref(location.href) !== row.site_code) return 'Lazada 页面已离开目标站点'
+    if (shared.submit_seller_id && currentSellerId() !== shared.submit_seller_id) return 'Lazada 店铺身份已变化或无法确认'
+    return ''
+  }
+
+  function createdPromotionId(messages) {
+    const ids = messages.filter(message => /\b(?:created successfully|successfully created|promotion created|voucher created)\b/i.test(message))
+      .flatMap(message => [...message.matchAll(/\b(?:promotion|campaign|voucher)\s*ID\s*[:#]?\s*(\d+)\b/gi)].map(match => match[1]))
+      .filter(id => !(shared.previous_promotion_ids || []).includes(id))
+    const uniqueIds = [...new Set(ids)]
+    return uniqueIds.length === 1 ? uniqueIds[0] : ''
   }
 
   try {
@@ -1889,11 +1913,14 @@
         return finishRow(ctx, '冲突清理次数过多，请检查是否存在无法自动处理的活动状态')
       }
 
+      const previousPromotionIds = new Set(shared.previous_promotion_ids || [])
       const conflictRow = await findConflictRowAcrossPages({
         row: ctx.row,
         promotionId: exactConflictId || '',
+        previousPromotionIds,
         maxPages: exactConflictId ? 20 : 5,
       })
+      ctx.shared = { ...ctx.shared, previous_promotion_ids: [...previousPromotionIds] }
 
       if (!conflictRow) {
         if (exactConflictId) {
@@ -2010,8 +2037,12 @@
     }
 
     if (phase === 'submit') {
+      const pageError = submitPageError(ctx.row)
+      if (pageError || !isCreatePage(ctx.row)) return finishRow(ctx, pageError || 'Lazada 创建表单已切换')
+      if (Number(shared.submit_clicked || 0)) return nextPhase('post_submit', 0, ctx)
       const button = submitButton(ctx.row)
       if (!button) return finishRow(ctx, '未找到 Submit 按钮')
+      ctx.shared = { ...ctx.shared, submit_seller_id: currentSellerId(), messages_before_submit: readMessages() }
       if (ctx.row.tool_key === 'FLEXI_COMBO') {
         if (reactClickSoon(button)) {
           return nextPhase('post_submit', 2200, ctx, {
@@ -2038,26 +2069,11 @@
     }
 
     if (phase === 'post_submit') {
-      const confirmBtn = dialogConfirmButton(ctx.row)
-      if (confirmBtn && Number(shared.dialog_confirm_clicked || 0) < 2) {
-        if (!reactClickSoon(confirmBtn)) singleClickSoon(confirmBtn)
-        return nextPhase('post_submit', 1500, ctx, {
-          dialog_confirm_clicked: Number(shared.dialog_confirm_clicked || 0) + 1,
-        })
-      }
-
-      const messages = readMessages()
-      const successState = successDetected(ctx.row, messages)
-      if (successState.ok) {
-        if (newBuyerFeaturePopup() && !Number(shared.new_buyer_popup_dismissed || 0)) {
-          if (dismissNewBuyerFeaturePopupSoon()) {
-            return nextPhase('post_submit', 1200, ctx, { new_buyer_popup_dismissed: 1 })
-          }
-        }
-        return finishRow(ctx)
-      }
-
-      const conflictPromotionId = extractConflictPromotionId(messages)
+      const pageError = submitPageError(ctx.row)
+      if (pageError) return finishRow(ctx, pageError)
+      const messages = readMessages().filter(message => !(shared.messages_before_submit || []).includes(message))
+      const submitted = Number(shared.submit_clicked || 0) > 0
+      const conflictPromotionId = submitted && isCreatePage(ctx.row) ? extractConflictPromotionId(messages) : ''
       if (conflictPromotionId) {
         const retryState = nextConflictRetryState(shared, conflictPromotionId)
         return nextPhase('resolve_existing_promotions', 200, ctx, {
@@ -2068,15 +2084,56 @@
           ...retryState,
         })
       }
+      const errorMessage = messages.find(message =>
+        /\b(?:error|failed|failure|unsuccessful|duplicate|already exists|required|invalid|exceed|must)\b|not (?:created|successful)/i.test(message))
+      const body = norm(document.body?.innerText || '')
+      const bodyError = body.match(/(?:creation|submission) (?:was )?(?:unsuccessful|failed)|failed to (?:create|submit)|could not (?:create|submit)/i)
+      if (errorMessage || bodyError) return finishRow(ctx, errorMessage || bodyError[0])
+      if (!submitted) return finishRow(ctx, '缺少本次创建提交记录', { pending: true })
+      const promotionId = createdPromotionId(messages) || shared.verified_promotion_id
+      if (promotionId) {
+        if (newBuyerFeaturePopup() && !Number(shared.new_buyer_popup_dismissed || 0)) {
+          if (dismissNewBuyerFeaturePopupSoon()) {
+            return nextPhase('post_submit', 1200, ctx, {
+              new_buyer_popup_dismissed: 1, verified_promotion_id: promotionId,
+            })
+          }
+        }
+        return finishRow(ctx, '', { promotion_id: promotionId })
+      }
 
       const tries = Number(shared.post_submit_retry || 0)
-      if (messages.length && /error|failed|duplicate|already exists|required|invalid|exceed|must/i.test(messages.join(' '))) {
-        return finishRow(ctx, messages.join(' | '))
-      }
-      if (tries < 8) {
+      const accepted = messages.some(message => /\b(?:created|submitted) successfully\b/i.test(message)) || !!newBuyerFeaturePopup()
+      if (isCreatePage(ctx.row) && !accepted && tries < 8) {
+        const confirmBtn = dialogConfirmButton(ctx.row)
+        if (confirmBtn && !Number(shared.dialog_confirm_clicked || 0)) {
+          if (!reactClickSoon(confirmBtn)) singleClickSoon(confirmBtn)
+          return nextPhase('post_submit', 1500, ctx, { dialog_confirm_clicked: 1 })
+        }
         return nextPhase('post_submit', 1000, ctx, { post_submit_retry: tries + 1 })
       }
-      return finishRow(ctx, `提交后未检测到成功信号；最近消息：${messages.join(' | ') || '无明显反馈'}`)
+      if (!Array.isArray(shared.previous_promotion_ids) || !ctx.row.list_url) {
+        return finishRow(ctx, '缺少本次活动号与提交前列表记录，请核对创建结果', { pending: true })
+      }
+      if (!urlSemanticallyMatches(location.href, ctx.row.list_url)) navigateSoon(ctx.row.list_url)
+      return nextPhase('verify_created_promotion', 1000, ctx)
+    }
+
+    if (phase === 'verify_created_promotion') {
+      const pageError = submitPageError(ctx.row)
+      if (pageError) return finishRow(ctx, pageError)
+      if (!Number(shared.submit_clicked || 0) || !Array.isArray(shared.previous_promotion_ids)) {
+        return finishRow(ctx, '缺少创建请求与列表快照，请核对创建结果', { pending: true })
+      }
+      if (urlSemanticallyMatches(location.href, ctx.row.list_url)) {
+        const candidates = promotionRows().map(parsePromotionRow)
+          .filter(info => matchesPromotion(info, ctx.row) && !shared.previous_promotion_ids.includes(info.id))
+        if (candidates.length === 1) return finishRow(ctx, '', { promotion_id: candidates[0].id })
+        if (candidates.length > 1) return finishRow(ctx, '目标站点列表出现多条新活动，请核对创建结果', { pending: true })
+      }
+      const tries = Number(shared.verify_promotion_retry || 0)
+      if (tries < 5) return nextPhase(phase, 1000, ctx, { verify_promotion_retry: tries + 1 })
+      return finishRow(ctx, '目标站点列表未回读到本次活动，请核对创建结果', { pending: true })
     }
 
     return finishRow(ctx, `未知 phase: ${phase}`)

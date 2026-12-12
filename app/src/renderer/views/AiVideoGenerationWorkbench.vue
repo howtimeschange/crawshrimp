@@ -344,7 +344,7 @@
           </div>
         </div>
 
-        <footer v-if="activeMeta" class="avg-control-footer">
+        <footer v-if="activeMeta || pendingSubmission" class="avg-control-footer">
           <div class="avg-payload-note" :title="payloadNote">{{ payloadNote }}</div>
           <div v-if="showCostEstimate" class="avg-cost-card" aria-live="polite">
             <div class="avg-cost-main">
@@ -360,7 +360,7 @@
             </button>
             <button v-else class="avg-btn ghost" type="button" @click="resetForm">重置</button>
             <button class="avg-btn primary" type="button" :disabled="submitting" @click="submitJob">
-              {{ submitting ? '提交中…' : pendingSubmission ? '重试上次提交' : '生成视频' }}
+              {{ submitting ? '提交中…' : pendingSubmission?.reauthorize ? '重新授权并继续' : pendingSubmission ? '确认上次提交' : '生成视频' }}
             </button>
           </div>
           <div v-if="formError" class="avg-error-text">{{ formError }}</div>
@@ -1323,6 +1323,7 @@ function normalizeSelectedAsset(item) {
     mimeType: String(item?.mimeType || '').trim() || undefined,
     role: String(item?.role || '').trim() || undefined,
     size: Number.isFinite(Number(item?.size)) ? Number(item.size) : undefined,
+    mtimeMs: item?.mtimeMs != null && Number.isFinite(Number(item.mtimeMs)) ? Number(item.mtimeMs) : undefined,
   }
 }
 
@@ -2453,6 +2454,52 @@ function showSubmittedJob(job) {
   if (isCompact.value) compactPane.value = 'results'
 }
 
+async function lookupPendingVideoJob(intent) {
+  const receipt = await window.cs.lookupAiVideoSubmission(intent.requestUid)
+  if (!receipt?.ok || !receipt.data) throw new Error('读取原提交回执失败')
+  const job = receipt.data.job
+  if (job && intent.draftJobId && job.id !== intent.draftJobId) {
+    throw new Error('原请求号已关联其他视频任务')
+  }
+  return job
+}
+
+async function renewPendingVideoPaths(intent) {
+  const directory = await window.cs.selectAiVideoDirectory({
+    scope: 'output',
+    title: intent.outputDirName ? `重新选择输出目录 · ${intent.outputDirName}` : '重新选择原视频任务的输出目录',
+  })
+  if (!directory?.directoryToken) return null
+  if (intent.outputDirName && directory.name !== intent.outputDirName) {
+    throw new Error(`请选择原输出目录「${intent.outputDirName}」。`)
+  }
+  const assets = []
+  for (const [index, asset] of (intent.payload.assets || []).entries()) {
+    const previous = intent.assetLabels?.[index]
+    const mediaKind = previous?.kind || (asset.role === 'video_url' ? 'video'
+      : ['base', 'feature'].includes(asset.role) ? 'image-video' : 'image')
+    const selected = await window.cs.selectAiVideoMedia({
+      maxCount: 1,
+      mediaKind,
+      title: `重新选择原素材 ${index + 1} · ${previous?.name || asset.role}`,
+    })
+    const replacement = normalizeSelectedAsset(selected?.items?.[0])
+    if (!replacement) return null
+    const differentAsset = previous && (
+      replacement.name !== previous.name || assetKind(replacement) !== previous.kind
+      || (previous.size !== undefined && replacement.size !== previous.size)
+      || (previous.mtimeMs !== undefined && replacement.mtimeMs !== previous.mtimeMs)
+    )
+    if (differentAsset) throw new Error(`第 ${index + 1} 项与原素材「${previous.name}」不一致，请重新选择。`)
+    assets.push({ ...asset, fileToken: replacement.fileToken })
+  }
+  return {
+    ...intent,
+    reauthorize: false,
+    payload: { ...intent.payload, outputDirToken: directory.directoryToken, assets },
+  }
+}
+
 async function submitJob() {
   if (submitting.value || (!pendingSubmission.value && !activeMeta.value)) return
   if (!pendingSubmission.value && !validateLocal()) {
@@ -2463,16 +2510,42 @@ async function submitJob() {
   formError.value = ''
   try {
     let intent = pendingSubmission.value
-    if (!intent) {
+    if (intent) {
+      const existing = await lookupPendingVideoJob(intent)
+      if (existing) {
+        showSubmittedJob(existing)
+        return
+      }
+      if (intent.reauthorize) {
+        const renewed = await renewPendingVideoPaths(intent)
+        if (!renewed) {
+          formError.value = '尚未重新授权，请选择原输出目录和素材后继续。'
+          return
+        }
+        savePendingSubmission(renewed)
+        intent = renewed
+      }
+    } else {
+      const assets = buildAssetsPayload()
       intent = {
         requestUid: requestUid(),
         draftJobId: editingDraftJobId.value,
         draftSaved: false,
+        outputDirName: outputDirectoryName.value,
+        assetLabels: assets.map(({ fileToken }) => {
+          const asset = form.assets.find(item => assetFileToken(item) === fileToken)
+          return asset ? {
+            name: assetDisplayName(asset),
+            kind: assetKind(asset),
+            size: asset.size,
+            mtimeMs: asset.mtimeMs,
+          } : null
+        }),
         payload: {
           provider: backendProvider.value,
           model: resolvedModelId.value,
           prompt: String(form.prompt || '').trim(),
-          assets: buildAssetsPayload(),
+          assets,
           parameters: buildParameters(),
           outputDirToken: form.outputDirToken,
         },
@@ -2483,7 +2556,7 @@ async function submitJob() {
     if (intent.draftJobId) {
       if (!intent.draftSaved) {
         const updated = await window.cs.updateAiVideoJob(intent.draftJobId, intent.payload)
-        if (updated?.ok === false) throw new Error(updated?.error?.message || '保存草稿失败')
+        if (updated?.ok === false) throw updated.error || new Error('保存草稿失败')
         intent = { ...intent, draftSaved: true }
         savePendingSubmission(intent)
       }
@@ -2491,13 +2564,28 @@ async function submitJob() {
     } else {
       result = await window.cs.createAiVideoJob({ ...intent.payload, requestUid: intent.requestUid })
     }
-    if (result?.ok === false) throw new Error(result?.error?.message || '创建失败')
+    if (result?.ok === false) throw result.error || new Error('创建失败')
     const job = result?.data?.job || result?.job
     if (!job?.id) throw new Error('尚未收到任务回执，可重试上次提交')
     showSubmittedJob(job)
     await reloadJobs()
     if (!jobs.value.some(item => item.id === job.id)) upsertJob(job)
   } catch (error) {
+    const intent = pendingSubmission.value
+    if (intent && isPathCapabilityError(error)) {
+      try {
+        const existing = await lookupPendingVideoJob(intent)
+        if (existing) showSubmittedJob(existing)
+        else {
+          savePendingSubmission({ ...intent, reauthorize: true, draftSaved: false })
+          formError.value = '原提交尚无记录，路径授权已失效。请重新选择原输出目录和素材，再用原请求号继续。'
+        }
+        return
+      } catch (lookupError) {
+        formError.value = lookupError?.message || String(lookupError)
+        return
+      }
+    }
     formError.value = error?.message || String(error)
   } finally {
     submitting.value = false
@@ -2835,6 +2923,17 @@ async function activateWorkbench() {
   if (requestId !== activationSequence) return
   await restoreSavedLibraryDirectory()
   await reloadJobs()
+  const pending = pendingSubmission.value
+  if (pending && requestId === activationSequence) {
+    try {
+      const recorded = await lookupPendingVideoJob(pending)
+      if (recorded && requestId === activationSequence && pendingSubmission.value === pending) {
+        showSubmittedJob(recorded)
+      }
+    } catch {
+      // A failed readback leaves the original submission available to confirm.
+    }
+  }
   if (workbenchActive && requestId === activationSequence) startPolling()
 }
 

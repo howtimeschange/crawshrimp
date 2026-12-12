@@ -73,7 +73,7 @@ from core.dev_harness_models import DevHarnessCaptureRequest, DevHarnessEvalRequ
 from core.knowledge_service import ensure_knowledge_index, rebuild_knowledge_index, search_knowledge
 from core.image_providers import provider_settings, create_image_client, split_model
 from core.one_xm_image import DEFAULT_BASE_URL as ONE_XM_DEFAULT_BASE_URL
-from core.one_xm_image import OneXMImageClient, OneXMImageError, file_to_data_url, run_image_task_until_done
+from core.one_xm_image import OneXMImageClient, OneXMImageError, RejectedOneXMImageError, file_to_data_url, run_image_task_until_done
 from core.probe_models import ProbeRequest
 from core.probe_service import read_probe_bundle, read_probe_bundle_full, run_probe_request
 from core.runtime_install_guard import InstallRuntimeBusy, RuntimeInstallGuard, UpdateDrainActive
@@ -6531,12 +6531,13 @@ def _prepare_one_xm_payload(row: dict) -> dict:
         if raw_payload.get(optional_key):
             payload[optional_key] = raw_payload.get(optional_key)
 
-    if 'input_assets' in raw_payload or 'main_image_paths' in raw_payload:
+    if any(key in raw_payload for key in ("input_assets", "main_image_path", "main_image_paths", "reference_image_paths")):
         from core.image_inputs import normalize_inputs, compile_input_prompt
         inputs = normalize_inputs(raw_payload)
-        payload['image'] = [file_to_data_url(item['path']) for item in inputs]
-        payload['prompt'] = compile_input_prompt(payload['prompt'], raw_payload, inputs)
-        return payload
+        if inputs:
+            payload['image'] = [file_to_data_url(item['path'], verify_image=True) for item in inputs]
+            payload['prompt'] = compile_input_prompt(payload['prompt'], raw_payload, inputs)
+            return payload
 
     reference_paths = _parse_internal_list(row.get("__1xm_reference_paths")) or _parse_internal_list(row.get("参考图文件"))
     images = []
@@ -6545,13 +6546,13 @@ def _prepare_one_xm_payload(row: dict) -> dict:
         raise ValueError(f"输入图片共 {len(reference_paths)} 张，最多支持 10 张，请减少后重试")
     for raw_path in reference_paths:
         try:
-            images.append(file_to_data_url(raw_path))
+            images.append(file_to_data_url(raw_path, verify_image=True))
         except Exception as exc:
             image_errors.append(f"{Path(raw_path).name}: {exc}")
     if images:
         payload["image"] = images
     if image_errors:
-        row["备注"] = "；".join([str(row.get("备注") or "").strip(), f"参考图读取失败：{'；'.join(image_errors)}"]).strip("；")
+        raise ValueError(f"参考图读取失败：{'；'.join(image_errors)}")
 
     return payload
 
@@ -6559,7 +6560,17 @@ def _prepare_one_xm_payload(row: dict) -> dict:
 def _run_one_xm_generation_row(row: dict, run_params: dict, one_xm_settings: dict) -> dict:
     patched = dict(row)
     tier = _normalize_one_xm_key_tier(patched, run_params)
-    payload = _prepare_one_xm_payload(patched)
+    # A receipt belongs to the already accepted request. Polling it needs
+    # neither the source files nor a second create, even after a restart.
+    receipt = dict(patched.get("__1xm_receipt") or {})
+    try:
+        if receipt:
+            payload = {"model": receipt["model"], "size": receipt["size"]}
+        else:
+            payload = _prepare_one_xm_payload(patched)
+    except (ValueError, OSError, OneXMImageError) as exc:
+        patched.update({"执行结果": "参数缺失", "备注": str(exc)})
+        return patched
     try:
         selected_key_id, api_key = ai_image_service.select_model_key({
             "model_key": payload.get("model"),
@@ -6571,23 +6582,63 @@ def _run_one_xm_generation_row(row: dict, run_params: dict, one_xm_settings: dic
         patched["备注"] = str(exc)
         return patched
 
-    if not payload.get("prompt"):
+    if not receipt and not payload.get("prompt"):
         patched["执行结果"] = "参数缺失"
         patched["备注"] = "缺少最终提示词"
         return patched
 
     client = create_image_client({"model_key": payload.get("model")}, one_xm_settings, api_key, legacy_factory=OneXMImageClient)
-    payload["model"] = split_model(payload.get("model"))[1]
-    result = run_image_task_until_done(
-        client,
-        payload,
-        idempotency_key=str(patched.get("__1xm_idempotency_key") or "").strip() or f"tmall_ai_{secrets.token_hex(8)}",
-        task_attempts=max(1, int(run_params.get("compensate_attempts") or 2)),
-        request_retries=max(1, int(run_params.get("retry_attempts") or 3)),
-        request_timeout_seconds=max(30, int(float(run_params.get("request_timeout_seconds") or 120))),
-        retry_delay_seconds=1.5,
-        poll_timeout_seconds=max(60, int(float(run_params.get("poll_timeout_minutes") or 10) * 60)),
-    )
+    model = payload["model"]
+    payload["model"] = split_model(model)[1]
+    key = str(receipt.get("idempotency_key") or patched.get("__1xm_idempotency_key") or "").strip() or f"tmall_ai_{secrets.token_hex(8)}"
+    patched["__1xm_idempotency_key"] = key
+
+    def acknowledge(task):
+        receipt.update({
+            "model": model, "size": payload.get("size"), "idempotency_key": task.get("idempotency_key") or key,
+            "task_id": task.get("task_id") or "", "poll_url": task.get("poll_url") or "",
+        })
+        patched.update({"__1xm_receipt": receipt, "__1xm_idempotency_key": receipt["idempotency_key"],
+                        "1XM任务ID": receipt["task_id"], "1XM轮询URL": receipt["poll_url"]})
+        save = run_params.get("_on_tmall_receipt")
+        if callable(save):
+            save(dict(receipt))
+
+    try:
+        result = run_image_task_until_done(
+            client,
+            payload,
+            idempotency_key=key,
+            task_attempts=1 if receipt else max(1, int(run_params.get("compensate_attempts") or 1)),
+            request_retries=max(1, int(run_params.get("retry_attempts") or 3)),
+            request_timeout_seconds=max(30, int(float(run_params.get("request_timeout_seconds") or 120))),
+            retry_delay_seconds=1.5,
+            poll_timeout_seconds=max(60, int(float(run_params.get("poll_timeout_minutes") or 10) * 60)),
+            receipt=receipt or None,
+            on_receipt=acknowledge,
+            on_compensation=lambda next_key: acknowledge({"idempotency_key": next_key}),
+        )
+    except (OneXMImageError, OSError) as exc:
+        if not (receipt.get("task_id") or receipt.get("poll_url")) and isinstance(exc, RejectedOneXMImageError):
+            patched.pop("__1xm_receipt", None)
+            patched.update({"执行结果": "生成失败", "备注": str(exc)})
+            return patched
+        result = {"ok": False, "error_code": "RESULT_QUERY_PENDING" if receipt else "UNKNOWN_SUBMIT_RESULT"}
+
+    if result.get("error_code") in {"RESULT_QUERY_PENDING", "UNKNOWN_SUBMIT_RESULT"} or (
+        result.get("ok") and not result.get("image_urls")
+    ):
+        if not receipt:
+            acknowledge({})
+        queryable = bool(receipt.get("task_id") or receipt.get("poll_url"))
+        patched.update({
+            "执行结果": "待查询" if queryable else "待核对",
+            "备注": "生图结果尚未就绪，请继续查询原任务" if queryable else (
+                f"未取得生图任务号，请按请求号 {receipt['idempotency_key']} 核对，勿重复提交"
+                if receipt.get("idempotency_key") else "缺少生图任务号和请求号，请人工核对，勿重复提交"
+            ),
+        })
+        return patched
 
     if result.get("ok"):
         urls = result.get("image_urls") or []
@@ -6595,6 +6646,7 @@ def _run_one_xm_generation_row(row: dict, run_params: dict, one_xm_settings: dic
         patched["1XM轮询URL"] = result.get("poll_url") or ""
         patched["生成图URL"] = "\n".join(urls)
         patched["生成图数量"] = len(urls)
+        patched.pop("__1xm_receipt", None)
         patched["执行结果"] = "已生成"
         patched["__1xm_key_tier"] = selected_key_id
         retry_note = []
@@ -6605,6 +6657,7 @@ def _run_one_xm_generation_row(row: dict, run_params: dict, one_xm_settings: dic
         patched["备注"] = "；".join(retry_note)
         return patched
 
+    patched.pop("__1xm_receipt", None)
     patched["执行结果"] = "生成失败"
     patched["备注"] = str(result.get("error") or "1XM 任务失败")
     return patched
@@ -8661,32 +8714,31 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
     run_started_at = datetime.now().isoformat()
     reserved_run_id = (run_control or {}).get("queued_run_id") or (run_control or {}).get("precheck_execution_run_id")
     run_id = reserved_run_id or data_sink.begin_run(adapter_id, task_id)
-    run_params["__task_run_id"] = run_id
-    run_params["__task_started_at"] = run_started_at
-    try:
-        data_sink.heartbeat_run(run_id, phase="starting", current_row=0, records_count=0)
-    except Exception as heartbeat_error:
-        logger.debug("task heartbeat update failed for %s: %s", jid, heartbeat_error)
-    if instance_uid and not reserved_run_id:
-        data_sink.link_task_instance_run(instance_uid, run_id, purpose="main")
-    _merge_live_status(live_jids, {
-        'run_id': run_id,
-        'adapter_id': adapter_id,
-        'task_id': task_id,
-        'instance_uid': instance_uid,
-        'last_seen_at': datetime.now().isoformat(),
-        'current_row': 0,
-        'phase': 'starting',
-        'queued_request_id': queued_request_id,
-        'queued_enqueued_at': queued_enqueued_at,
-    })
     runner = None
     data = []
     output_files = []
-    runtime_artifact_dir = data_sink.prepare_artifact_dir(adapter_id, task_id, run_id, "runtime")
     semir_screen_token = None
-
     try:
+        run_params["__task_run_id"] = run_id
+        run_params["__task_started_at"] = run_started_at
+        try:
+            data_sink.heartbeat_run(run_id, phase="starting", current_row=0, records_count=0)
+        except Exception as heartbeat_error:
+            logger.debug("task heartbeat update failed for %s: %s", jid, heartbeat_error)
+        if instance_uid and not reserved_run_id:
+            data_sink.link_task_instance_run(instance_uid, run_id, purpose="main")
+        _merge_live_status(live_jids, {
+            'run_id': run_id,
+            'adapter_id': adapter_id,
+            'task_id': task_id,
+            'instance_uid': instance_uid,
+            'last_seen_at': datetime.now().isoformat(),
+            'current_row': 0,
+            'phase': 'starting',
+            'queued_request_id': queued_request_id,
+            'queued_enqueued_at': queued_enqueued_at,
+        })
+        runtime_artifact_dir = data_sink.prepare_artifact_dir(adapter_id, task_id, run_id, "runtime")
         log(f"[{adapter_id}/{task_id}] Starting...")
 
         runtime_options = runtime_options or {}
@@ -12416,6 +12468,14 @@ def ai_video_list_jobs(status: str = "", provider: str = "", limit: int = 50):
         raise _ai_video_http_error(exc) from exc
 
 
+@app.get("/ai-video/jobs/by-request/{request_uid}")
+def ai_video_lookup_submission(request_uid: str):
+    try:
+        return ai_video_generation_service.lookup_submission(request_uid)
+    except Exception as exc:
+        raise _ai_video_http_error(exc) from exc
+
+
 @app.get("/ai-video/jobs/{job_id}")
 def ai_video_get_job(job_id: str):
     try:
@@ -12622,6 +12682,7 @@ class TmallApprovalGenerateRequest(BaseModel):
 
 
 class TmallApprovalGenerationConfirmRequest(BaseModel):
+    query_pending: bool = False
     items: List[dict] = []
     execution_mode: str = ""
 
@@ -12637,10 +12698,10 @@ def _update_tmall_generation_task_instance(batch_id: str, result: dict) -> None:
         "generated": int(result.get("generated") or 0),
         "generation_failed": int(result.get("failed") or 0),
     })
-    status = "waiting_approval" if result.get("status") == "pending_approval" else (
+    status = "waiting_approval" if result.get("status") in {"pending_approval", "generation_pending"} else (
         "running" if result.get("status") == "generating" else "generation_failed"
     )
-    current_step = "approval" if result.get("status") in {"pending_approval", "generating"} else "confirm"
+    current_step = "approval" if result.get("status") in {"pending_approval", "generation_pending", "generating"} else "confirm"
     data_sink.update_task_instance(
         instance["instance_uid"],
         status=status,
@@ -12703,6 +12764,14 @@ async def _run_tmall_generation_confirmation_job(batch_id: str, batch: dict) -> 
         logger.exception("Tmall AI image generation confirmation job failed: %s", batch_id)
         try:
             failed_batch = _load_tmall_approval_batch(batch_id)
+            if failed_batch.get("generation_query_only") or batch.get("generation_status") == "pending_query":
+                failed_batch.update(status="generation_pending", generation_status="pending_query",
+                                    submit_progress={"status": "pending_query", "message": str(exc)})
+                module.save_approval_batch(failed_batch)
+                _update_tmall_generation_task_instance(batch_id, {
+                    "status": "generation_pending", **(failed_batch.get("generation_summary") or {}),
+                })
+                return
             failed_batch["status"] = "generation_failed"
             failed_batch["submit_progress"] = {
                 **dict(failed_batch.get("submit_progress") or {}),
@@ -12730,7 +12799,7 @@ async def _run_tmall_generation_confirmation_job(batch_id: str, batch: dict) -> 
     run_params = result_batch.get("run_params") if isinstance(result_batch.get("run_params"), dict) else {}
     execution_mode = str(result_batch.get("execution_mode") or run_params.get("execute_mode") or "").strip()
     generated = int(result.get("generated") or 0) if isinstance(result, dict) else 0
-    if execution_mode != "direct_create" or generated <= 0:
+    if execution_mode != "direct_create" or generated <= 0 or result_batch.get("status") == "generation_pending":
         _update_tmall_generation_task_instance(batch_id, result)
         return
 
@@ -12813,6 +12882,9 @@ def _safe_tmall_generation_confirmation_items(batch: dict, items: list[dict]) ->
 def get_tmall_ai_image_approval_batch(batch_id: str, token: str = ""):
     batch = _load_tmall_approval_batch(batch_id)
     _validate_tmall_approval_token(batch, token)
+    _recover_interrupted_tmall_generation(batch)
+    if batch.get("status") == "generation_pending":
+        batch["manual_generation_checks"] = _manual_tmall_generation_checks(batch)
     from core.tmall_face_swap_submission import blocked_assets, UNKNOWN_MESSAGE
     blocked = blocked_assets(batch)
     for item in batch.get('items', []):
@@ -12984,44 +13056,115 @@ async def generate_tmall_ai_image_approval_asset(batch_id: str, req: TmallApprov
         raise HTTPException(400, str(exc)) from exc
 
 
+_tmall_confirmation_lock = threading.Lock()
+_tmall_generation_owner = uuid4().hex
+
+
+def _manual_tmall_generation_checks(batch: dict) -> list[str]:
+    checks = []
+    for item in batch.get("items") or []:
+        for index, prompt in enumerate(item.get("generation_prompts") or [], start=1):
+            if prompt.get("status") != "pending_query":
+                continue
+            row = prompt.get("generation_row") or {}
+            receipt = row.get("__1xm_receipt") or {}
+            if receipt.get("task_id") or receipt.get("poll_url"):
+                continue
+            key = receipt.get("idempotency_key") or row.get("__1xm_idempotency_key")
+            target = item.get("style_code") or item.get("item_id") or "未知款号"
+            checks.append(f"{target} · Prompt {index} · " + (f"请求号 {key}" if key else "历史记录缺少请求号"))
+    return checks
+
+
+def _recover_interrupted_tmall_generation(batch: dict) -> None:
+    # A worker from a previous owner cannot be running under this backend's
+    # exclusive data-directory lock. Never recreate an interrupted prompt.
+    if batch.get("status") != "generating" or batch.get("generation_owner") == _tmall_generation_owner:
+        return
+    pending = 0
+    for item in batch.get("items") or []:
+        for prompt in item.get("generation_prompts") or []:
+            if prompt.get("status") not in {"generating", "pending_query"}:
+                continue
+            row = prompt.setdefault("generation_row", {})
+            receipt = row.setdefault("__1xm_receipt", {
+                "idempotency_key": row.get("__1xm_idempotency_key") or "",
+                "task_id": row.get("1XM任务ID") or "", "poll_url": row.get("1XM轮询URL") or "",
+                "model": row.get("模型") or "gpt-image-2", "size": row.get("尺寸") or "1024x1024",
+            })
+            prompt.update(status="pending_query", error="上次生图中断，待核对原任务")
+            row["执行结果"] = "待查询" if receipt.get("task_id") or receipt.get("poll_url") else "待核对"
+            pending += 1
+        item["assets"] = [asset for asset in item.get("assets") or [] if not asset.get("placeholder")]
+    if pending:
+        batch.setdefault("generation_summary", {})["pending"] = pending
+        batch.update(status="generation_pending", generation_status="pending_query",
+                     submit_progress={"status": "pending_query", "message": "生图中断，请核对原任务，未重新提交"})
+
+
 @app.post("/tmall-ai-image-approval/api/{batch_id}/submit-generation")
 async def submit_tmall_ai_image_generation_confirmation(batch_id: str, req: TmallApprovalGenerationConfirmRequest, token: str = ""):
-    batch = _load_tmall_approval_batch(batch_id)
-    _validate_tmall_approval_token(batch, token)
-    module = _load_tmall_ai_image_chain_module()
-    try:
-        safe_items = _safe_tmall_generation_confirmation_items(batch, list(req.items or []))
-        if safe_items or str(req.execution_mode or "").strip():
-            batch = module.update_generation_confirmation(
-                batch,
-                safe_items,
-                execution_mode=req.execution_mode,
-            )
-        batch = module.prepare_generation_confirmation_placeholders(batch)
-        _update_tmall_generation_task_instance(batch_id, {
-            "status": "generating",
-            "generated": 0,
-            "failed": 0,
-        })
-        asyncio.create_task(_run_tmall_generation_confirmation_job(batch_id, batch))
-        return {
-            "ok": True,
-            "accepted": True,
-            "status": "generating",
-            "generated": 0,
-            "failed": 0,
-            "batch": batch,
-        }
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(400, str(exc)) from exc
+    _require_ai_worker_owner()
+    # The owner runs a single event loop. Keep load, reservation and scheduling
+    # together, without yielding, and also serialize calls from other threads.
+    with _tmall_confirmation_lock:
+        batch = _load_tmall_approval_batch(batch_id)
+        _validate_tmall_approval_token(batch, token)
+        _recover_interrupted_tmall_generation(batch)
+        if batch.get("status") == "generating" or (
+            (batch.get("generation_run_uid") or batch.get("status") == "generation_pending") and not req.query_pending
+        ):
+            summary = batch.get("generation_summary") or {}
+            return {
+                "ok": True, "accepted": False, "duplicate": True, "status": batch["status"],
+                "generated": int(summary.get("generated") or 0), "failed": int(summary.get("failed") or 0),
+                "batch": batch,
+            }
+        module = _load_tmall_ai_image_chain_module()
+        batch["generation_owner"] = _tmall_generation_owner
+        try:
+            if req.query_pending:
+                if batch.get("status") != "generation_pending":
+                    raise HTTPException(409, "当前没有待核对的生图任务")
+                batch.update(status="generating", generation_query_only=True)
+                module.save_approval_batch(batch)
+            else:
+                if batch.get("status") and batch["status"] != module.GENERATION_CONFIRMATION_STATUS:
+                    raise HTTPException(409, "当前批次已提交，请刷新进度")
+                safe_items = _safe_tmall_generation_confirmation_items(batch, list(req.items or []))
+                if safe_items or str(req.execution_mode or "").strip():
+                    batch = module.update_generation_confirmation(
+                        batch,
+                        safe_items,
+                        execution_mode=req.execution_mode,
+                    )
+                batch = module.prepare_generation_confirmation_placeholders(batch)
+            asyncio.create_task(_run_tmall_generation_confirmation_job(batch_id, batch))
+            _update_tmall_generation_task_instance(batch_id, {
+                "status": "generating",
+                "generated": int((batch.get("generation_summary") or {}).get("generated") or 0),
+                "failed": int((batch.get("generation_summary") or {}).get("failed") or 0),
+            })
+            return {
+                "ok": True,
+                "accepted": True,
+                "status": "generating",
+                "generated": 0,
+                "failed": 0,
+                "batch": batch,
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 @app.post("/tmall-ai-image-approval/api/{batch_id}/submit")
 async def submit_tmall_ai_image_approval_batch(batch_id: str, token: str = ""):
     batch = _load_tmall_approval_batch(batch_id)
     _validate_tmall_approval_token(batch, token)
+    if batch.get("status") in {"generating", "generation_pending"}:
+        raise HTTPException(409, "请先核对本批次生图结果")
     module = _load_tmall_ai_image_chain_module()
     try:
         result = await module.upload_approved_tmall_batch(batch, log=logger.info)
@@ -13033,14 +13176,10 @@ async def submit_tmall_ai_image_approval_batch(batch_id: str, token: str = ""):
 
 @app.get("/tmall-ai-image-approval/{batch_id}")
 def get_tmall_ai_image_approval_board(batch_id: str, token: str = ""):
-    batch = _load_tmall_approval_batch(batch_id)
-    _validate_tmall_approval_token(batch, token)
-    board_path = Path(str(batch.get("board_path") or "")).expanduser()
-    if not board_path.is_file():
-        module = _load_tmall_ai_image_chain_module()
-        board_path = Path(str(batch.get("json_path") or "")).with_name(f"tmall-ai-image-approval-board-{batch.get('batch_id', batch_id)}.html")
-        board_path.write_text(module.render_approval_board_html(batch), encoding="utf-8")
-    return FileResponse(board_path, media_type="text/html; charset=utf-8")
+    # A cached HTML snapshot can predate a receipt or refer to a stopped worker.
+    batch = get_tmall_ai_image_approval_batch(batch_id, token)
+    module = _load_tmall_ai_image_chain_module()
+    return HTMLResponse(module.render_approval_board_html(batch), headers={"Cache-Control": "no-store"})
 
 
 # ─── Health ───
@@ -14119,6 +14258,12 @@ async def _run_task_background(
             })
             if instance_uid:
                 data_sink.update_task_instance(instance_uid, status="failed", summary={"error": str(exc)})
+            schedule_uid = str((params or {}).get("__task_schedule_uid") or "").strip()
+            if schedule_uid:
+                data_sink.record_task_schedule_run(
+                    schedule_uid, instance_uid=instance_uid, status="failed",
+                    run_id=reserved_id or precheck_execution_run_id, error=str(exc),
+                )
         _run_logs.setdefault(jid, []).append(f"[{adapter_id}/{task_id}] FATAL: {exc}")
         logger.exception("Background task crashed before cleanup: %s", jid)
     finally:
@@ -14404,13 +14549,21 @@ def task_status(adapter_id: str, task_id: str):
 
 
 @app.get("/task-instances/{instance_uid}/run-status")
-def task_instance_run_status(instance_uid: str):
+def task_instance_run_status(instance_uid: str, queued_request_id: str = ""):
     instance = _get_task_instance_or_404(instance_uid)
     jid = _instance_jid(instance_uid)
     live = _run_status.get(jid)
-    last = _latest_instance_run(instance_uid)
     task_jid = _task_jid(instance["adapter_id"], instance["task_id"])
     queue = [item for item in _task_queue_snapshot(task_jid) if item["instance_uid"] == instance_uid]
+    if queued_request_id:
+        if not live or live.get("queued_request_id") != queued_request_id:
+            live = None
+        last = data_sink.get_task_instance_run_for_request(instance_uid, queued_request_id)
+        if last:
+            last = {**last, "id": last.get("id") or last.get("run_id")}
+        queue = [item for item in queue if item["request_id"] == queued_request_id]
+    else:
+        last = _latest_instance_run(instance_uid)
     return {"live": live, "last_run": last, "queue": queue}
 
 
@@ -14616,6 +14769,10 @@ class CloudMachineLoopController:
                 self.last_health = "stopped"
             return False
 
+    def is_stopping(self) -> bool:
+        with self._lock:
+            return bool(self._thread and self._thread.is_alive() and self._stop_event and self._stop_event.is_set())
+
     def start(self, agent: CloudMachineAgent) -> bool:
         with self._lock:
             if self._thread and self._thread.is_alive():
@@ -14652,7 +14809,7 @@ class CloudMachineLoopController:
             stop_event.set()
         thread.join(timeout=2.0)
         with self._lock:
-            if not thread.is_alive():
+            if self._thread is thread and not thread.is_alive():
                 self._thread = None
                 self._stop_event = None
                 self.last_health = "stopped"
@@ -14777,6 +14934,8 @@ def _cloud_approval_status(*, refresh: bool = False) -> dict:
     token_present = bool(str(saved.get("machine_token") or "").strip())
     running = cloud_machine_controller.is_running()
     health = "running" if running and cloud_machine_controller.last_health == "stopped" else cloud_machine_controller.last_health
+    if running and cloud_machine_controller.is_stopping():
+        health = "stopping"
     return {
         **resolution.status_fields(),
         "running": running,
@@ -14886,7 +15045,8 @@ def start_cloud_machine():
     if not status["token_present"]:
         raise HTTPException(400, "machine enrollment is required before start")
     client = _build_cloud_client()
-    cloud_machine_controller.start(_cloud_machine_agent(client))
+    if not cloud_machine_controller.start(_cloud_machine_agent(client)) and cloud_machine_controller.is_stopping():
+        raise HTTPException(409, "任务机正在停止，请等待当前操作结束后再启动")
     patch_config({"cloud_approval": {"machine_enabled": True}})
     return {"ok": True, "status": _cloud_approval_status()}
 
@@ -14906,7 +15066,8 @@ def _start_cloud_machine_if_enabled() -> bool:
 def stop_cloud_machine():
     cloud_machine_controller.stop()
     patch_config({"cloud_approval": {"machine_enabled": False}})
-    return {"ok": True, "status": _cloud_approval_status()}
+    status = _cloud_approval_status()
+    return {"ok": not status["running"], "stopping": status["running"], "status": status}
 
 
 _AI_VIDEO_PRIVATE_SETTING_FIELDS = frozenset({

@@ -2507,6 +2507,16 @@ def list_jobs(status: str = "", provider: str = "", limit: int = 50) -> dict:
     return {"ok": True, "data": {"jobs": [public_job(job) for job in jobs]}}
 
 
+def lookup_submission(request_uid: str) -> dict:
+    """Find the exact persisted receipt for a create or retry submission."""
+    run = data_sink.get_ai_video_run_by_request_uid(request_uid)
+    job = data_sink.get_ai_video_job(run["jobId"]) if run else data_sink.get_ai_video_job_by_request_uid(request_uid)
+    return {"ok": True, "data": {
+        "job": public_job(job) if job else None,
+        "run": public_run(run) if run else None,
+    }}
+
+
 def get_job(job_id: str) -> dict:
     job = data_sink.get_ai_video_job(job_id)
     if not job or job.get("deletedAt"):

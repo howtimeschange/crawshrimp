@@ -144,6 +144,13 @@ class FakeD1Statement {
     if (sql.includes('from ai_generation_requests') && sql.includes('request_uid = ?')) return (this.state.generationRequests.find((row) => row.request_uid === String(this.params[0])) ?? null) as T | null
     if (sql.includes('from dispatch_jobs') && sql.includes("job_type = 'submit_tmall_material_test'")) {
       const batchUid = String(this.params[0])
+      if (sql.includes("checkpoint_version")) {
+        const legacy = this.state.dispatchJobs.find((row) => row.batch_uid === batchUid
+          && row.job_type === 'submit_tmall_material_test'
+          && JSON.parse(row.payload_json).submit_plan?.checkpoint_version !== 1
+          && (row.attempt_count > 0 || row.status === 'queued'))
+        return (legacy ? { id: legacy.id } : null) as T | null
+      }
       if (sql.includes("status = 'succeeded'")) {
         const succeeded = this.state.dispatchJobs.find((row) => row.batch_uid === batchUid && row.job_type === 'submit_tmall_material_test' && row.status === 'succeeded')
         return (succeeded ? { id: succeeded.id } : null) as T | null
@@ -254,7 +261,29 @@ class FakeD1Statement {
       const jobType = String(this.params[2])
       const idempotencyKey = String(this.params[9])
       const existing = this.state.dispatchJobs.find((row) => row.job_type === jobType && row.idempotency_key === idempotencyKey)
-      if (existing) return result(0, existing.id)
+      if (existing) {
+        if (!sql.includes("json_set(excluded.payload_json") || !['cancelled', 'retryable_failed', 'terminal_failed',
+          'lease_expired', 'blocked_needs_login', 'blocked_config_missing', 'created'].includes(existing.status)) {
+          return result(0, existing.id)
+        }
+        const payload = JSON.parse(String(this.params[10]))
+        const priorUid = JSON.parse(existing.payload_json).request_uid
+          || this.state.generationRequests.find(row => row.dispatch_job_uid === existing.job_uid)?.request_uid
+        Object.assign(existing, {
+          status: 'queued',
+          assigned_machine_id: stringOrNull(this.params[5]),
+          required_capabilities_json: String(this.params[6]),
+          priority: Number(this.params[7]),
+          attempt_count: 0,
+          max_attempts: Number(this.params[8]),
+          lease_id: null,
+          lease_expires_at: null,
+          payload_json: JSON.stringify({ ...payload, request_uid: priorUid || payload.request_uid }),
+          result_json: '{}',
+          updated_at: String(this.params[12]),
+        })
+        return result(1, existing.id)
+      }
       const id = this.state.dispatchJobs.length + 1
       this.state.dispatchJobs.push({
         id,
@@ -294,6 +323,19 @@ class FakeD1Statement {
       job.result_json = String(this.params[7])
       job.updated_at = String(this.params[8])
       return result(1, job.id)
+    }
+    if (sql.startsWith('insert into ai_generation_requests') && sql.includes('from dispatch_jobs j')) {
+      const [styleId, sourceId, refs, templateId, prompt, now, key] = this.params
+      const job = this.state.dispatchJobs.find(row => row.job_type === 'generate_ai_image' && row.idempotency_key === key)
+      if (!job || job.status !== 'queued' || this.state.generationRequests.some(row => row.dispatch_job_uid === job.job_uid)) return result(0)
+      const id = this.state.generationRequests.length + 1
+      this.state.generationRequests.push({
+        id, request_uid: JSON.parse(job.payload_json).request_uid, batch_uid: job.batch_uid,
+        style_id: Number(styleId), source_asset_uid: String(sourceId), reference_asset_uids_json: String(refs),
+        prompt_template_version_id: numberOrNull(templateId), prompt_text: String(prompt), status: 'queued',
+        dispatch_job_uid: job.job_uid, created_by: job.requested_by, created_at: job.created_at, updated_at: String(now),
+      })
+      return result(1, id)
     }
     if (sql.startsWith('insert into ai_generation_requests')) {
       const id = this.state.generationRequests.length + 1
@@ -345,6 +387,15 @@ class FakeD1Statement {
       request.result_asset_uids_json = String(this.params[2])
       request.error_message = String(this.params[3])
       request.updated_at = String(this.params[4])
+      return result(1)
+    }
+    if (sql.startsWith("update ai_generation_requests set status = 'queued'")) {
+      const [now, key] = this.params
+      const job = this.state.dispatchJobs.find(row => row.job_type === 'generate_ai_image' && row.idempotency_key === key)
+      const receipt = this.state.generationRequests.find(row => row.dispatch_job_uid === job?.job_uid)
+      if (!receipt || job?.status !== 'queued' || receipt.status === 'queued') return result(0)
+      receipt.status = 'queued'
+      receipt.updated_at = String(now)
       return result(1)
     }
     if (sql.startsWith('update ai_generation_requests set status')) {
@@ -1361,6 +1412,7 @@ describe('review routes', () => {
       idempotency_key: 'submit_tmall_material_test:batch-1',
       payload_json: JSON.stringify({
         submit_plan: {
+          checkpoint_version: 1,
           batch_uid: 'batch-1',
           assets: [{ asset_uid: 'asset-ai-1', style_id: 1, kind: 'ai' }],
         },

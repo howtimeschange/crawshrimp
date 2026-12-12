@@ -2858,11 +2858,20 @@ async function startTaskRun(params, pendingMessage, precheck = null) {
   if (!r.ok) throw new Error(r.message || JSON.stringify(r))
   if (token !== runAbortToken) return { status: 'cancelled' }
   if (precheck && !r.run_id) throw new Error('未收到本次运行编号，请重新预检')
+  const queuedRequestId = String(r.queued_request_id || '').trim()
+  if ((r.queued || r.status === 'queued') && !queuedRequestId) throw new Error('未收到本次排队编号，请核对任务状态')
   currentRunId = r.run_id ?? null
   logs.value.push(`[${now()}] ${pendingMessage}`)
-  applyLocalLiveStatus({ status: 'running', run_id: currentRunId })
-  emit('status-change', { status: 'running', run_id: currentRunId })
-  if (precheck) return waitForRunResult(token, { runId: currentRunId, instanceUid: runInstanceUid })
+  const initialLive = {
+    status: queuedRequestId ? 'queued' : 'running',
+    run_id: currentRunId,
+    queued_request_id: queuedRequestId,
+  }
+  applyLocalLiveStatus(initialLive)
+  emit('status-change', initialLive)
+  if (queuedRequestId || currentRunId) {
+    return waitForRunResult(token, { runId: currentRunId, instanceUid: runInstanceUid, queuedRequestId })
+  }
   await new Promise(res => setTimeout(res, 600))
   const initStatus = await window.cs.getTaskStatus(props.adapterId, props.task.task_id, runInstanceUid)
   if (token !== runAbortToken) return { status: 'cancelled' }
@@ -2886,10 +2895,19 @@ async function waitForRunResult(token, expected = null) {
 
 async function pollStatusOnce(token, expected = null) {
   const instanceUid = expected?.instanceUid ?? effectiveInstanceUid.value
-  const r = await window.cs.getTaskStatus(props.adapterId, props.task.task_id, instanceUid)
-  const live = expected && r.live?.run_id !== expected.runId ? null : r.live
-  const logR = await window.cs.getTaskLogs(props.adapterId, props.task.task_id, instanceUid)
+  const queuedRequestId = expected?.queuedRequestId || ''
+  const r = await window.cs.getTaskStatus(props.adapterId, props.task.task_id, instanceUid, queuedRequestId)
+  const last = queuedRequestId && r.last_run?.queued_request_id !== queuedRequestId ? null : r.last_run
+  let live = r.live
+  if (queuedRequestId) {
+    if (live?.queued_request_id !== queuedRequestId || (last?.id && live.run_id !== last.id)) live = null
+    if (!live && !last) return null
+  } else if (expected && live?.run_id !== expected.runId) {
+    live = null
+  }
+  const logR = queuedRequestId && !live ? {} : await window.cs.getTaskLogs(props.adapterId, props.task.task_id, instanceUid)
   if (token !== runAbortToken) return null
+  if (queuedRequestId) currentRunId = live?.run_id ?? last?.id ?? null
 
   if (logR.logs) logs.value = logR.logs
   const latestLogText = Array.isArray(logR.logs) ? logR.logs.slice(-30).join('\n') : ''
@@ -2912,16 +2930,16 @@ async function pollStatusOnce(token, expected = null) {
 
   // live 为 null 时：检查 last_run 是否是我们触发的这次（匹配 run_id）
   if (!live) {
-    const last = r.last_run
     // 还没有 run_id（任务刚提交还没写入）→ 继续等
     const runId = expected?.runId ?? currentRunId
     if (!runId) return null
     // last_run 不是当前任务 → 继续等
     if (!last || last.id !== runId) return null
-    // last_run 是当前任务但还在跑 → 继续等
-    if (isTaskActiveStatus(last.status)) return null
-    // last_run 是当前任务且已完成 → 用 last 作为结果
-    const syntheticLive = { status: last.status, records: last.records_count, error: last.error, run_id: last.id, instance_uid: instanceUid }
+    const syntheticLive = { status: last.status, records: last.records_count, error: last.error, run_id: last.id, instance_uid: instanceUid, queued_request_id: queuedRequestId }
+    if (isTaskActiveStatus(last.status)) {
+      if (queuedRequestId) applyLocalLiveStatus(syntheticLive)
+      return null
+    }
     applyLocalLiveStatus(syntheticLive)
     return syntheticLive
   }

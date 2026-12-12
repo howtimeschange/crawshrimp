@@ -437,7 +437,7 @@ class CloudJobExecutorTests(unittest.TestCase):
 
         captured = {}
 
-        async def upload_batch(batch):
+        async def upload_batch(batch, *, submit_checkpoint):
             captured["batch"] = batch
             result_path = Path(batch["artifact_dir"]) / "submit-result.json"
             result_path.write_text("{}", encoding="utf-8")
@@ -454,6 +454,7 @@ class CloudJobExecutorTests(unittest.TestCase):
             "lease_id": "lease-submit",
             "payload": {
                 "submit_plan": {
+                    "checkpoint_version": 1,
                     "batch_uid": "batch-submit",
                     "styles": [{"id": 7, "style_uid": "style-7", "style_code": "208326100202", "item_id": "1001"}],
                     "assets": [
@@ -516,14 +517,14 @@ class CloudJobExecutorTests(unittest.TestCase):
                 executor = CloudJobExecutor(client, Path(self.tmp.name) / "cloud-jobs", tmall_module=module, lease_renew_interval=0.01)
                 job = {
                     "job_uid": "slow-download", "lease_id": "local-lease", "job_type": "submit_tmall_material_test",
-                    "payload": {"submit_plan": {"batch_uid": "slow-batch", "styles": [{"id": 1, "item_id": "1001"}], "assets": [
+                    "payload": {"submit_plan": {"checkpoint_version": 1, "batch_uid": "slow-batch", "styles": [{"id": 1, "item_id": "1001"}], "assets": [
                         {"asset_uid": "source", "style_id": 1, "kind": "source", "status": "uploaded"},
                         {"asset_uid": "ai-1", "style_id": 1, "kind": "ai", "status": "approved"},
                         {"asset_uid": "ai-2", "style_id": 1, "kind": "ai", "status": "approved"},
                     ]}},
                 }
 
-                async def submit(batch):
+                async def submit(batch, *, submit_checkpoint):
                     plan = module.selected_upload_plan_from_approval_batch(batch)
                     self.assertEqual(len(plan[0]["generated_paths"]), 2)
                     return {"status": "created", "submitted": 2}
@@ -577,7 +578,7 @@ class CloudJobExecutorTests(unittest.TestCase):
 
         captured = {}
 
-        async def upload_batch(batch):
+        async def upload_batch(batch, *, submit_checkpoint):
             captured["batch"] = batch
             result_path = Path(batch["artifact_dir"]) / "submit-result.json"
             result_path.write_text("{}", encoding="utf-8")
@@ -594,6 +595,7 @@ class CloudJobExecutorTests(unittest.TestCase):
             "lease_id": "lease-submit",
             "payload": {
                 "submit_plan": {
+                    "checkpoint_version": 1,
                     "batch_uid": "batch-submit",
                     "styles": [{"id": 7, "style_uid": "style-7"}],
                     "assets": [
@@ -614,7 +616,7 @@ class CloudJobExecutorTests(unittest.TestCase):
     def test_submit_tmall_material_test_raises_when_approved_style_has_no_source(self):
         from core.cloud_job_executors import CloudJobExecutor
 
-        async def upload_batch(_batch):
+        async def upload_batch(_batch, *, submit_checkpoint):
             self.fail("submit should not run without a source origin")
 
         client = FakeCloudClient()
@@ -628,6 +630,7 @@ class CloudJobExecutorTests(unittest.TestCase):
             "lease_id": "lease-submit",
             "payload": {
                 "submit_plan": {
+                    "checkpoint_version": 1,
                     "batch_uid": "batch-submit",
                     "styles": [{"id": 7, "style_uid": "style-7"}],
                     "assets": [
@@ -646,7 +649,7 @@ class CloudJobExecutorTests(unittest.TestCase):
     def test_submit_tmall_material_test_treats_real_uploader_create_failed_result_as_terminal_failure(self):
         from core.cloud_job_executors import CloudJobExecutor, CloudJobTerminalFailure
 
-        async def upload_batch(_batch):
+        async def upload_batch(_batch, *, submit_checkpoint):
             return {"ok": False, "status": "create_failed", "attempted": 1, "failed": 1}
 
         client = FakeCloudClient()
@@ -660,6 +663,7 @@ class CloudJobExecutorTests(unittest.TestCase):
             "lease_id": "lease-submit",
             "payload": {
                 "submit_plan": {
+                    "checkpoint_version": 1,
                     "batch_uid": "batch-submit",
                     "styles": [{"id": 7, "style_uid": "style-7"}],
                     "assets": [
@@ -675,6 +679,63 @@ class CloudJobExecutorTests(unittest.TestCase):
 
         self.assertIn("create_failed", str(raised.exception))
         self.assertIn("failed=1", str(raised.exception))
+
+    def test_submit_progress_is_lease_bound_before_the_unfinished_style_is_processed(self):
+        from core.cloud_job_executors import CloudJobExecutor
+
+        class CheckpointClient(FakeCloudClient):
+            def request_json(self, method, path, body=None, **kwargs):
+                response = super().request_json(method, path, body, **kwargs)
+                if (body or {}).get("result", {}).get("tmall_submit_checkpoint"):
+                    return {"checkpoint_saved": True}
+                return response
+
+        evidence = {"material_urls": ["https://img.example.test/letter-b.png"], "previous_task_ids": ["prior"]}
+        progress = {"status": "unknown", "task_id": "task-b", "evidence": evidence}
+
+        async def submit(batch, *, submit_checkpoint):
+            only = batch["items"][0]
+            self.assertEqual([item["style_code"] for item in batch["items"]], ["B"])
+            self.assertEqual(only["cloud_submit_checkpoint"], progress)
+            submit_checkpoint(only["cloud_style_id"], "succeeded", "task-b", evidence)
+            return {"status": "created", "submitted": 1, "succeeded": 1, "attempted": 1}
+
+        client = CheckpointClient()
+        executor = CloudJobExecutor(client, Path(self.tmp.name), tmall_module=SimpleNamespace(upload_approved_tmall_batch=submit))
+        job = {
+            "job_uid": "resumed-job",
+            "job_type": "submit_tmall_material_test",
+            "lease_id": "new-machine-lease",
+            "payload": {"submit_plan": {
+                "checkpoint_version": 1,
+                "styles": [{"id": 2, "style_code": "B", "item_id": "1002", "submit_checkpoint": progress}],
+                "assets": [
+                    {"asset_uid": "source-b", "style_id": 2, "kind": "source", "status": "uploaded"},
+                    {"asset_uid": "approved-b", "style_id": 2, "kind": "ai", "status": "approved"},
+                ],
+                "completed_styles": [{"id": 1, "style_code": "A"}],
+            }},
+        }
+        self.assertEqual(executor.execute(job)["result"]["submitted"], 2)
+        self.assertEqual([asset["asset_uid"] for asset in client.downloads], ["approved-b", "source-b"])
+        checkpoint = next(call for call in client.calls if call["body"].get("result", {}).get("tmall_submit_checkpoint"))
+        self.assertEqual(checkpoint["body"]["lease_id"], "new-machine-lease")
+        self.assertEqual(checkpoint["body"]["result"]["tmall_submit_checkpoint"], {
+            "style_id": 2, "status": "succeeded", "task_id": "task-b", "evidence": evidence,
+        })
+
+    def test_submit_rejects_legacy_worker_before_any_platform_activity(self):
+        from core.cloud_job_executors import CloudJobExecutor, CloudJobTerminalFailure
+
+        client = FakeCloudClient()
+        executor = CloudJobExecutor(client, Path(self.tmp.name))
+        with self.assertRaisesRegex(CloudJobTerminalFailure, "请升级审批工作台"):
+            executor.execute({
+                "job_uid": "legacy-job", "job_type": "submit_tmall_material_test", "lease_id": "lease",
+                "payload": {"submit_plan": {"batch_uid": "batch-1"}},
+            })
+        self.assertEqual(client.calls, [])
+        self.assertEqual(client.downloads, [])
 
     def test_crawl_tmall_material_test_data_uploads_workbook_and_imports_rows(self):
         from core.cloud_job_executors import CloudJobExecutor

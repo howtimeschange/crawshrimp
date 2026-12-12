@@ -1540,6 +1540,9 @@ class TmallAiImageChainScriptTests(unittest.TestCase):
             return [str(Path(artifact_dir) / "gemini.jpg")]
 
         with tempfile.TemporaryDirectory() as temp_dir:
+            from PIL import Image
+            main_image = str(Path(temp_dir) / "main.jpg")
+            Image.new("RGB", (8, 8)).save(main_image)
             batch = {
                 "batch_id": "batch-gemini",
                 "task_run_uid": "run-gemini",
@@ -1554,7 +1557,7 @@ class TmallAiImageChainScriptTests(unittest.TestCase):
                     "id": "item-1",
                     "style_code": "208326100202",
                     "item_id": "1002178235142",
-                    "origin_path": "/tmp/main.jpg",
+                    "origin_path": main_image,
                     "workflow": {
                         "row_no": 2,
                         "style_code": "208326100202",
@@ -1562,7 +1565,7 @@ class TmallAiImageChainScriptTests(unittest.TestCase):
                         "category": "长袖T恤",
                         "gender": "中性",
                     },
-                    "assets": [{"id": "origin-1", "kind": "origin", "path": "/tmp/main.jpg"}],
+                    "assets": [{"id": "origin-1", "kind": "origin", "path": main_image}],
                 }],
             }
             settings = {
@@ -1580,7 +1583,7 @@ class TmallAiImageChainScriptTests(unittest.TestCase):
                     batch,
                     item_id="item-1",
                     prompt="manual prompt",
-                    main_image_path="/tmp/main.jpg",
+                    main_image_path=main_image,
                 )
 
         self.assertEqual(captured["api_key"], "gemini-pro-key")
@@ -2075,6 +2078,8 @@ class TmallAiImageChainScriptTests(unittest.TestCase):
         code = module.js_call(module.TMALL_SUBMISSION_READBACK_JS, {
             "item_id": "1002178235142",
             "expected_test_images": 1,
+            "task_id": "41716301",
+            "material_urls": ["https://img.example/ai-1.jpg"],
             "reason": "unit-test",
         })
         node_script = f"""

@@ -201,10 +201,28 @@ class PhaseRunnerTest(unittest.IsolatedAsyncioTestCase):
         backend = RecoverBackend()
         runner = WebPhaseRunner(backend=backend, max_pages=1, max_phases=3)
 
-        result = await runner.run_script("return true")
+        result = await runner.run_script("return true", read_only_phases=frozenset({"main"}))
 
         self.assertEqual(result.data, [])
         self.assertIn("reload", [action.kind for action in backend.actions])
+
+    async def test_ambiguous_writes_are_not_replayed_even_after_a_read_only_phase(self):
+        for error in ("timeout", "Execution context was destroyed"):
+            with self.subTest(error=error):
+                class WriteBackend(PhaseBackend):
+                    attempts = 0
+
+                    def execute(self, action):
+                        if action.kind == "eval" and "mockWrite()" in action.script:
+                            self.attempts += 1
+                            return BrowserResult(ok=False, action="eval", error=error)
+                        return BrowserResult(ok=True, action=action.kind, data={})
+
+                backend = WriteBackend()
+                runner = WebPhaseRunner(backend=backend)
+                with self.assertRaisesRegex(RuntimeError, "结果未知"):
+                    await runner.run_script("mockWrite()", read_only_phases=frozenset({"lookup"}))
+                self.assertEqual(backend.attempts, 1)
 
     async def test_phase_runner_abort_preserves_partial_data(self):
         class AbortBackend(PhaseBackend):

@@ -45,9 +45,14 @@ async function main() {
     console.log(JSON.stringify(created, null, 2));
 
     if (command === "submit" && (options.wait || options.download)) {
-      const task = await waitForTask(client, getBailianTaskId(created), options);
-      console.log(JSON.stringify(task, null, 2));
-      await maybeDownload(task, options.download);
+      const taskId = getBailianTaskId(created);
+      try {
+          const task = await waitForTask(client, taskId, options);
+          console.log(JSON.stringify(task, null, 2));
+          await maybeDownload(task, options.download);
+      } catch (error) {
+        throw new Error(`Task ${taskId} was created. Check it with get ${taskId} before resubmitting. ${error.message}`);
+      }
     }
     return;
   }
@@ -74,8 +79,8 @@ async function main() {
 
 async function waitForTask(client, taskId, options) {
   return client.pollVideoTask(taskId, {
-    intervalMs: secondsToMs(options.interval ?? 5),
-    timeoutMs: secondsToMs(options.timeout ?? 30 * 60),
+    intervalMs: options.intervalMs ?? 5000,
+    timeoutMs: options.timeoutMs ?? 30 * 60 * 1000,
     onUpdate: (task) => {
       const output = task.output ?? {};
       console.error(
@@ -109,8 +114,8 @@ function parseOptions(args) {
     if (arg === "--download" || arg === "--interval" || arg === "--timeout") {
       const value = requireValue(args, index, arg);
       if (arg === "--download") options.download = value;
-      if (arg === "--interval") options.interval = Number(value);
-      if (arg === "--timeout") options.timeout = Number(value);
+      if (arg === "--interval") options.intervalMs = secondsToMs(Number(value));
+      if (arg === "--timeout") options.timeoutMs = secondsToMs(Number(value));
       index += 1;
       continue;
     }
@@ -126,7 +131,7 @@ function requireValue(args, index, name) {
 }
 
 function secondsToMs(seconds) {
-  if (!Number.isFinite(seconds) || seconds <= 0) {
+  if (!Number.isFinite(seconds * 1000) || seconds <= 0) {
     throw new Error("interval and timeout must be positive numbers.");
   }
   return seconds * 1000;

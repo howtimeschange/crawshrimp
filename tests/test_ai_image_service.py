@@ -32,6 +32,81 @@ class AiImageServiceTests(unittest.TestCase):
         self.addCleanup(home_patcher.stop)
         data_sink.init_db()
 
+    def test_batch_validation_keeps_draft_editable_and_preserves_existing_runs(self):
+        draft = data_sink.create_ai_image_job({"title": "Draft"})
+        active = {"run_uid": "active", "status": "running", "task_id": "provider-active"}
+        running = data_sink.create_ai_image_job({"status": "running", "summary": {"runs": [active]}})
+        for job in (draft, running):
+            with self.assertRaises(ai_image_service.MissingModelKeyError):
+                ai_image_service.submit_workbench_batch(
+                    job["job_uid"], ["draw"], request_uid="rejected",
+                    settings={"2k": "", "4k": ""}, input_snapshot={"title": "Rejected title"},
+                )
+            self.assertEqual(data_sink.get_ai_image_job(job["job_uid"]), job)
+        self.assertEqual(data_sink.update_ai_image_job(draft["job_uid"], {"title": "Edited"})["title"], "Edited")
+        self.assertTrue(ai_image_service.delete_workbench_job(draft["job_uid"])["ok"])
+        with self.assertRaises(ai_image_service.ActiveAiImageJobError):
+            ai_image_service.delete_workbench_job(running["job_uid"])
+
+    def test_batch_with_late_results_queries_original_handle_and_deduplicates_request(self):
+        class Provider:
+            api_key = "fixture"
+
+            def __init__(self):
+                self.creates = 0
+                self.queries = []
+
+            def create_task(self, *_args, **_kwargs):
+                self.creates += 1
+                return {"id": "late-task", "status": "succeeded", "data": []}
+
+            def get_task(self, handle):
+                self.queries.append(handle)
+                # Polls may omit the ID because it was included in the request path.
+                return {"status": "succeeded", **(
+                    {"result_url": "https://example.invalid/late.jpg"} if len(self.queries) == 2 else {}
+                )}
+
+        provider = Provider()
+        polls = []
+        options = {"settings": {"2k": "fixture"}, "client_factory": lambda *_args, **_kwargs: provider}
+        uid = data_sink.create_ai_image_job({"title": "Draft"})["job_uid"]
+        first = ai_image_service.submit_workbench_batch(
+            uid, ["draw"], request_uid="original", input_snapshot={"title": "Batch title"},
+            poll_submitter=lambda *args: polls.append(args), **options,
+        )
+        second = ai_image_service.submit_workbench_batch(
+            uid, ["draw"], request_uid="original", settings={"2k": ""},
+        )
+        run_uid = first["runs"][0]["run_uid"]
+        self.assertEqual((first["job"]["title"], first["job"]["status"]), ("Batch title", "running"))
+        self.assertEqual((first["runs"][0]["status"], first["job"]["summary"]["completed_runs"]), ("running", 0))
+        self.assertEqual(second["runs"][0]["run_uid"], run_uid)
+        self.assertTrue(second["deduplicated"])
+        self.assertEqual(len(polls), 1)
+        self.assertEqual(ai_image_service.refresh_workbench_run_once(uid, run_uid, **options)["status"], "running")
+        recovered = ai_image_service.poll_workbench_run(uid, run_uid, provider, sleep_fn=lambda _: None)
+        self.assertEqual(recovered["job"]["summary"]["image_urls"], ["https://example.invalid/late.jpg"])
+        self.assertEqual(provider.creates, 1)
+        self.assertEqual(provider.queries, ["/images/tasks/late-task"] * 2)
+
+    def test_success_with_neither_images_nor_handle_is_uncertain(self):
+        class Provider:
+            api_key = "fixture"
+
+            def create_task(self, *_args, **_kwargs):
+                return {"status": "succeeded", "data": []}
+
+        uid = data_sink.create_ai_image_job({})["job_uid"]
+        result = ai_image_service.submit_workbench_batch(
+            uid, ["draw"], settings={"2k": "fixture"},
+            client_factory=lambda *_args, **_kwargs: Provider(),
+            poll_submitter=lambda *_args: self.fail("a receipt without a handle cannot be queried"),
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["runs"][0]["error_code"], "UNKNOWN_SUBMIT_RESULT")
+        self.assertIn("没有图片或任务句柄", result["runs"][0]["error"])
+
     def test_default_output_dir_uses_user_visible_downloads_folder(self):
         job = {"job_uid": "job-123"}
         home = self.root.parent / f"home-{self.root.name}"

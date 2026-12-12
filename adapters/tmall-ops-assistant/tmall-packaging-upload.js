@@ -3077,21 +3077,26 @@
   }
 
   function clickSubmitPublishButton() {
-    return clickVisibleActionByText(['提交发布', '提交并发布', '立即发布'], {
+    const button = findVisibleActionByText(['提交发布', '提交并发布', '立即发布'], {
       allowContains: false,
       maxTextLength: 16,
       preferBottom: true,
       preferRight: true,
       exclude: ['保存草稿', '仅保存', '预览', '取消'],
-    }).ok
-      ? { ok: true, text: '提交发布' }
-      : clickVisibleActionByText(['提交发布', '提交并发布', '立即发布', '发布', '提交'], {
+    }) || findVisibleActionByText(['提交发布', '提交并发布', '立即发布', '发布', '提交'], {
         allowContains: true,
         maxTextLength: 24,
         preferBottom: true,
         preferRight: true,
         exclude: ['保存草稿', '仅保存', '预览', '取消'],
-      })
+    })
+    if (typeof button?.click !== 'function') return { ok: false }
+    try {
+      button.click()
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, unknown: true, method: 'dom_click', reason: String(error?.message || error) }
+    }
   }
 
   function clickPublishConfirmIfPresent() {
@@ -3749,8 +3754,19 @@
     )
   }
 
-  function mobileEditorSaveExpression() {
+  function mobileEditorWriteGuard(itemId) {
+    return `
+  const editorUrl = new URL(location.href)
+  const editorItemIds = editorUrl.searchParams.getAll('itemId')
+  if (editorUrl.origin !== 'https://sell.xiangqing.taobao.com' || editorUrl.pathname !== '/new_user_panel.htm'
+      || editorItemIds.length !== 1 || editorItemIds[0] !== ${JSON.stringify(itemId)}) {
+    return { ok: false, targetMismatch: true, reason: '手机端详情编辑器商品 ID 不一致' }
+  }`
+  }
+
+  function mobileEditorSaveExpression(itemId) {
     return String.raw`(async () => {
+  ${mobileEditorWriteGuard(itemId)}
   const compact = value => String(value || '').trim().replace(/\s+/g, ' ')
   const visible = element => {
     if (!element || typeof element.getBoundingClientRect !== 'function') return false
@@ -3836,12 +3852,15 @@
   }
 
   function saveMobileEditorViaTarget(newShared = shared) {
+    const target = tmallWriteTarget(newShared.current_job?.item_id)
+    if (!target.ok) return failCurrentJob(target.reason, '手机端同步失败')
     return cdpTargetEval(
-      mobileEditorSaveExpression(),
+      mobileEditorSaveExpression(target.itemId),
       'verify_mobile_editor_saved',
       1000,
       {
         ...newShared,
+        mobile_save_snapshot: tmallPublishSnapshot(target, 'mobile_save'),
         current_store: '保存手机端详情编辑',
       },
       {
@@ -3853,8 +3872,9 @@
     )
   }
 
-  function mobileEditorFinishExpression() {
+  function mobileEditorFinishExpression(itemId) {
     return String.raw`(async () => {
+  ${mobileEditorWriteGuard(itemId)}
   const compact = value => String(value || '').trim().replace(/\s+/g, ' ')
   const visible = element => {
     if (!element || typeof element.getBoundingClientRect !== 'function') return false
@@ -3884,8 +3904,10 @@
   }
 
   function finishMobileEditorViaTarget(newShared = shared) {
+    const target = tmallWriteTarget(newShared.current_job?.item_id)
+    if (!target.ok) return failCurrentJob(target.reason, '手机端同步失败')
     return cdpTargetEval(
-      mobileEditorFinishExpression(),
+      mobileEditorFinishExpression(target.itemId),
       'wait_after_mobile_finish',
       1200,
       {
@@ -5527,6 +5549,67 @@
     return models.formValues && typeof models.formValues === 'object' ? models.formValues : {}
   }
 
+  function tmallPublishPageItemId(href = location.href) {
+    const match = String(href).match(/^https:\/\/(?:sell\.publish\.tmall\.com\/tmall\/publish\.htm|upload\.taobao\.com\/auction\/publish\/edit\.htm)\?([^#]*)/)
+    if (!match) return ''
+    const query = new URLSearchParams(match[1])
+    const ids = [...query.getAll('id'), ...query.getAll('item_num_id'), ...query.getAll('itemId')]
+    return ids.length && /^\d{8,}$/.test(ids[0]) && ids.every(id => id === ids[0]) ? ids[0] : ''
+  }
+
+  function tmallWriteTarget(itemId = shared.current_job?.item_id) {
+    const expected = compact(itemId)
+    const models = getTmallModels()
+    const globals = [getTmallGlobal(), models.global]
+    const modelIds = globals.flatMap(global => [global?.itemId, global?.requestItemId, global?.id])
+      .map(compact).filter(Boolean)
+    const model = models.formValues
+    const ok = /^\d{8,}$/.test(expected) && tmallPublishPageItemId() === expected
+      && !!model && typeof model === 'object' && !Array.isArray(model)
+      && modelIds.length > 0 && modelIds.every(id => id === expected)
+    return { ok, itemId: expected, formValues: model, global: globals[0],
+      reason: '任务、编辑页 URL 与表单商品 ID 未一致，未保存或提交' }
+  }
+
+  function tmallPublishSnapshot(target, stage) {
+    const names = ['mainImagesGroup', 'threeToFourImages', 'guideImageGroup', 'descType',
+      'descRepublicOfSell', 'descForShenbiPc', 'modularDesc', 'tmDescription', 'descForShenbiMobile']
+    const fields = Object.fromEntries(names.flatMap(name => {
+      const value = target.formValues?.[name]
+      if (value === undefined) return []
+      if (name === 'descRepublicOfSell') {
+        const template = value?.descPageCommitParam?.templateContent
+        return template ? [[name, template]] : []
+      }
+      return [[name, jsonClone(value)]]
+    }))
+    return { itemId: target.itemId, stage, fields }
+  }
+
+  function readbackUnknownTmallPublish(snapshot, receipt) {
+    return nextPhase('reopen_after_final_publish', 0, {
+      ...shared,
+      publish_stage: snapshot.stage,
+      unknown_publish: { ...snapshot, reason: receipt.reason, method: receipt.method },
+      last_submit_method: receipt.method,
+      publish_wait_attempts: 0,
+      current_store: '提交回执未知，重新打开原商品只读核对',
+    })
+  }
+
+  function finishUnknownTmallPublish(target, snapshot) {
+    const mismatches = Object.entries(snapshot.fields).filter(([name, expected]) => {
+      const actual = target.formValues?.[name]
+      const value = name === 'descRepublicOfSell' ? actual?.descPageCommitParam?.templateContent : actual
+      return JSON.stringify(value) !== JSON.stringify(expected)
+    }).map(([name]) => name)
+    const note = !target.ok
+      ? target.reason
+      : mismatches.length ? `商品内容回读未确认：${mismatches.join('、')}`
+        : Object.keys(snapshot.fields).length ? '原商品表单内容已回读一致，平台提交回执仍待确认' : '缺少可核对的表单内容'
+    return failCurrentJob(`商品 ${snapshot.itemId} 提交回执未知；${note}；${snapshot.reason || '请人工核对平台状态'}`, '提交待确认')
+  }
+
   function firstScalarValue(value, seen = new Set()) {
     if (value == null || value === '') return ''
     if (typeof value === 'number' || typeof value === 'bigint') return String(value)
@@ -5584,7 +5667,7 @@
 
   function buildTmallSubmitPayload(formValues = getTmallFormValues(), globalValue = getTmallGlobal(), options = {}) {
     const global = globalValue && typeof globalValue === 'object' ? globalValue : {}
-    const itemId = normalizeItemId(global.id || global.itemId || global.requestItemId || options.itemId || location.href)
+    const itemId = normalizeItemId(options.itemId || global.id || global.itemId || global.requestItemId)
     const catId = resolveTmallCatId(global, formValues)
     const payload = {
       isLightCombine: global.isLightCombine,
@@ -5627,13 +5710,18 @@
     if (!commitParam.templateContent) {
       return { ok: false, method: 'new_desc_commit', reason: '新版详情模板缺少 templateContent，已阻止提交发布' }
     }
+    const target = tmallWriteTarget()
+    const commitIds = [commitParam.itemId, commitParam.itemNumId, commitParam.item_num_id].map(compact).filter(Boolean)
+    if (!target.ok || commitIds.some(id => id !== target.itemId)) {
+      return { ok: false, targetMismatch: true, reason: target.reason }
+    }
     const endpoint = newDescCommitEndpoint(value)
     const payload = { ...commitParam, changed: true }
     const global = getTmallGlobal()
     const token = getCookieValue('_tb_token_') || compact(global._tb_token_ || global.value?._tb_token_)
     if (token && !payload._tb_token_) payload._tb_token_ = token
     const result = await postTmallForm(endpoint, payload, timeoutMs)
-    if (result.ok || result.successful) {
+    if (result.ok && result.successful) {
       return {
         ...result,
         ok: true,
@@ -5647,6 +5735,7 @@
       ok: false,
       method: 'new_desc_commit',
       endpoint,
+      unknown: result.unknown || (result.ok && !result.successful),
       reason: result.reason || `新版详情接口保存失败${result.status ? ` HTTP ${result.status}` : ''}`,
     }
   }
@@ -5713,7 +5802,7 @@
     const body = new URLSearchParams()
     Object.entries(payload || {}).forEach(([key, value]) => body.set(key, stringifyFieldValue(value)))
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
-    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
+    let timer
     const originFromUrl = (value, base = '') => {
       const text = String(value || '')
       const baseText = String(base || '')
@@ -5736,30 +5825,39 @@
     }
     if (sameOrigin) headers['x-requested-with'] = 'XMLHttpRequest'
     try {
-      const response = await Promise.race([
-        fetch(action, {
-          method: 'POST',
-          credentials: 'include',
-          headers,
-          body,
-          signal: controller?.signal,
-        }),
-        new Promise(resolve => setTimeout(() => resolve({ __timeout: true }), timeoutMs + 500)),
+      const timeout = new Promise((resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`API 请求超时 ${timeoutMs}ms`))
+          controller?.abort()
+        }, timeoutMs)
+      })
+      const { response, text } = await Promise.race([
+        (async () => {
+          const response = await fetch(action, {
+            method: 'POST',
+            credentials: 'include',
+            headers,
+            body,
+            signal: controller?.signal,
+          })
+          return { response, text: await response.text() }
+        })(),
+        timeout,
       ])
-      if (response?.__timeout) return { ok: false, method: 'http_post', reason: `API 请求超时 ${timeoutMs}ms` }
-      const text = await response.text()
       const payloadJson = parseTmallApiPayload(text)
       const errors = apiResponseHasErrors(payloadJson)
       return {
         ok: response.ok && !errors.length,
         method: 'http_post',
+        sent: true,
+        unknown: response.status >= 500 || response.status === 408,
         status: response.status,
         payload: payloadJson,
         reason: errors.join('；') || (!response.ok ? `HTTP ${response.status}` : ''),
         successful: apiResponseLooksSuccessful(payloadJson),
       }
     } catch (error) {
-      return { ok: false, method: 'http_post', reason: String(error?.message || error) }
+      return { ok: false, method: 'http_post', sent: true, unknown: true, reason: String(error?.message || error) }
     } finally {
       if (timer) clearTimeout(timer)
     }
@@ -5771,8 +5869,12 @@
     try {
       const component = engine.getComponent(name)
       if (!component || typeof component.emit !== 'function') return { ok: false, reason: `未找到组件事件：${name}` }
-      component.emit(eventName)
-      return { ok: true, method: 'icmp_event', component: name, eventName }
+      try {
+        component.emit(eventName)
+        return { ok: true, method: 'icmp_event', component: name, eventName }
+      } catch (error) {
+        return { ok: false, sent: true, unknown: true, method: 'icmp_event', reason: String(error?.message || error) }
+      }
     } catch (error) {
       return { ok: false, reason: String(error?.message || error) }
     }
@@ -5793,10 +5895,13 @@
   }
 
   async function submitTmallPublishByApi(options = {}) {
+    const target = tmallWriteTarget(options.itemId)
+    if (!target.ok) return { ok: false, targetMismatch: true, reason: target.reason }
     const submitComponent = visibleSubmitComponentNames()[0]
     if (submitComponent && !options.forceHttpPost) {
       const emitted = emitComponentEvent(submitComponent, 'click')
       if (emitted.ok) return { ...emitted, ok: true, note: `已通过天猫发布页 API 触发 ${submitComponent}` }
+      if (emitted.sent) return emitted
     }
     if (options.allowHttpPost === false) {
       return {
@@ -5806,7 +5911,7 @@
       }
     }
 
-    const payload = buildTmallSubmitPayload(getTmallFormValues(), getTmallGlobal(), options)
+    const payload = buildTmallSubmitPayload(target.formValues, target.global, options)
     if (!compact(payload.catId)) {
       return {
         ok: false,
@@ -5816,7 +5921,7 @@
       }
     }
     const direct = await postTmallForm('submit.htm', payload, options.timeoutMs || 15000)
-    if (direct.ok || direct.successful) {
+    if (direct.ok && direct.successful) {
       return {
         ...direct,
         ok: true,
@@ -5826,7 +5931,9 @@
     }
     return {
       ok: false,
-      method: 'api',
+      method: direct.method,
+      sent: direct.sent,
+      unknown: direct.unknown || (direct.ok && !direct.successful),
       reason: direct.reason || '未能通过 API 提交',
       direct,
     }
@@ -7209,6 +7316,12 @@
       semir_login_wait_attempts: 0,
       semir_login_wait_error: '',
       publish_stage: '',
+      publish_snapshot: null,
+      mobile_save_snapshot: null,
+      unknown_publish: null,
+      unknown_publish_history: state.unknown_publish
+        ? [...(state.unknown_publish_history || []), state.unknown_publish]
+        : state.unknown_publish_history,
       pc_publish_note: '',
       mobile_sync_note: '',
       mobile_sync_api_result: null,
@@ -7971,6 +8084,8 @@
     }
 
 	    if (phase === 'apply_tmall_draft') {
+        const target = tmallWriteTarget()
+        if (!target.ok) return failCurrentJob(target.reason, '预检阻止')
 	      const uploadedByCategory = shared.uploaded_by_category || {}
 	      const currentDraftValues = {
 	        mainImagesGroup: getComponentValue('mainImagesGroup'),
@@ -8059,7 +8174,14 @@
       }
       const fullPublishMode = isFullPublishMode(shared.current_job?.execute_mode)
       if (fullPublishMode && componentValues.descRepublicOfSell !== undefined) {
+        const snapshot = tmallPublishSnapshot(tmallWriteTarget(), 'new_desc_commit')
         applied.descRepublicOfSellCommit = await commitNewDescByApi(componentValues.descRepublicOfSell, 15000)
+        if (applied.descRepublicOfSellCommit.targetMismatch) {
+          return failCurrentJob(applied.descRepublicOfSellCommit.reason, '预检阻止')
+        }
+        if (applied.descRepublicOfSellCommit.unknown) {
+          return readbackUnknownTmallPublish(snapshot, applied.descRepublicOfSellCommit)
+        }
         if (!applied.descRepublicOfSellCommit.ok) {
           const returnOldSwitch = findReturnOldDescriptionSwitch()
           const attempts = Number(shared.legacy_switch_attempts || 0)
@@ -8151,6 +8273,10 @@
 
     if (phase === 'submit_pc_publish' || phase === 'submit_final_publish') {
       const stage = phase === 'submit_final_publish' ? 'final' : 'pc'
+      const target = tmallWriteTarget()
+      if (!target.ok) return failCurrentJob(target.reason, '发布失败')
+      if (shared.unknown_publish) return nextPhase('reopen_after_final_publish', 0, shared)
+      const snapshot = tmallPublishSnapshot(target, stage)
       const oldDetailMobileEditorFlow = shouldUseVisualMobileEditorSync(shared)
       const shouldPreferPayloadSubmit = !oldDetailMobileEditorFlow && (
         uploadedPcDetailUrlsFromShared(shared).length > 0 ||
@@ -8166,9 +8292,12 @@
           forceHttpPost: TMALL_SUBMIT_MODE === 'api' || (!oldDetailMobileEditorFlow && (stage === 'final' || shouldPreferPayloadSubmit)),
           allowHttpPost: !(oldDetailMobileEditorFlow && stage === 'pc' && TMALL_SUBMIT_MODE !== 'api'),
         })
+        if (apiSubmit.unknown) return readbackUnknownTmallPublish(snapshot, apiSubmit)
+        if (!apiSubmit.ok && (apiSubmit.sent || apiSubmit.targetMismatch)) return failCurrentJob(apiSubmit.reason, '发布失败')
         if (apiSubmit.ok) {
           return nextPhase('wait_publish_result', TMALL_PUBLISH_WAIT_MS, {
             ...shared,
+            publish_snapshot: snapshot,
             publish_stage: stage,
             submit_click_attempts: 0,
             publish_wait_attempts: 0,
@@ -8180,10 +8309,13 @@
         }
       }
 
+      if (!tmallWriteTarget(target.itemId).ok) return failCurrentJob(target.reason, '发布失败')
       const clicked = clickSubmitPublishButton()
+      if (clicked.unknown) return readbackUnknownTmallPublish(snapshot, clicked)
       if (clicked.ok) {
         return nextPhase('wait_publish_result', TMALL_PUBLISH_WAIT_MS, {
           ...shared,
+          publish_snapshot: snapshot,
           publish_stage: stage,
           submit_click_attempts: 0,
           publish_wait_attempts: 0,
@@ -8192,16 +8324,19 @@
         })
       }
 
-      if (TMALL_ALLOW_API_SUBMIT_FALLBACK) {
+      if (TMALL_ALLOW_API_SUBMIT_FALLBACK && !shouldTryApiBeforeDom) {
         const apiSubmit = await submitTmallPublishByApi({
           itemId: shared.current_job?.item_id || '',
           timeoutMs: 15000,
           forceHttpPost: stage === 'final',
           allowHttpPost: !(oldDetailMobileEditorFlow && stage === 'pc'),
         })
+        if (apiSubmit.unknown) return readbackUnknownTmallPublish(snapshot, apiSubmit)
+        if (!apiSubmit.ok && (apiSubmit.sent || apiSubmit.targetMismatch)) return failCurrentJob(apiSubmit.reason, '发布失败')
         if (apiSubmit.ok) {
           return nextPhase('wait_publish_result', TMALL_PUBLISH_WAIT_MS, {
             ...shared,
+            publish_snapshot: snapshot,
             publish_stage: stage,
             submit_click_attempts: 0,
             publish_wait_attempts: 0,
@@ -8232,6 +8367,11 @@
       const stage = shared.publish_stage || 'pc'
       const publishStatus = extractPublishStatus(shared.current_job || {})
       const publishText = compact([bodyText(), publishStatus.dialogText].filter(Boolean).join(' '))
+      if (shared.publish_snapshot && !publishStatus.success && !tmallWriteTarget().ok) {
+        return readbackUnknownTmallPublish(shared.publish_snapshot, {
+          method: shared.last_submit_method, reason: '提交后编辑页已切换或目标模型已变化',
+        })
+      }
       if (detectTmallCaptchaWarning(publishText)) {
         return failCurrentJob(
           `${stage === 'pc' ? 'PC端' : '最终'}提交发布触发淘宝安全验证/验证码，已停止自动重试，请人工处理后再运行`,
@@ -8371,6 +8511,11 @@
           current_store: `${stage === 'pc' ? 'PC端' : '最终'}提交发布等待 ${attempts + 1}/12`,
         })
       }
+      if (shared.publish_snapshot) {
+        return readbackUnknownTmallPublish(shared.publish_snapshot, {
+          method: shared.last_submit_method, reason: '等待平台提交回执超时',
+        })
+      }
       if (stage === 'pc') {
         if (isNewDescPcDetailTarget(shared)) {
           const finalNote = compact([
@@ -8407,9 +8552,9 @@
     }
 
     if (phase === 'reopen_after_final_publish') {
-      const itemId = shared.current_job?.item_id || ''
+      const itemId = shared.unknown_publish?.itemId || shared.current_job?.item_id || ''
       const targetUrl = `${TMALL_PUBLISH_URL}?id=${encodeURIComponent(itemId)}`
-      if (isTmallSubmitSuccessPage() || !location.href.startsWith(TMALL_PUBLISH_URL) || !location.href.includes(`id=${itemId}`)) {
+      if (isTmallSubmitSuccessPage() || tmallPublishPageItemId() !== itemId) {
         location.href = targetUrl
       } else {
         try {
@@ -8426,8 +8571,17 @@
     }
 
     if (phase === 'wait_final_readback_tmall_ready') {
+      if (shared.unknown_publish) {
+        const snapshot = shared.unknown_publish
+        const target = tmallWriteTarget(snapshot.itemId)
+        const attempts = Number(shared.tmall_wait_attempts || 0)
+        if (!target.ok && attempts < 30) {
+          return nextPhase(phase, TMALL_PAGE_WAIT_MS, { ...shared, tmall_wait_attempts: attempts + 1 })
+        }
+        return finishUnknownTmallPublish(target, snapshot)
+      }
       const status = extractTmallStatus(shared.current_job || {})
-      if (!status.ready) {
+      if (!status.ready || (shared.publish_snapshot && !tmallWriteTarget().ok)) {
         if (isTmallSubmitSuccessPage()) {
           const itemId = shared.current_job?.item_id || normalizeItemId(location.href)
           if (itemId) location.href = `${TMALL_PUBLISH_URL}?id=${encodeURIComponent(itemId)}`
@@ -8514,10 +8668,15 @@
     }
 
     if (phase === 'submit_after_final_readback_exit') {
+      const target = tmallWriteTarget()
+      if (!target.ok) return failCurrentJob(target.reason, '发布失败')
+      const snapshot = tmallPublishSnapshot(target, 'final')
       const clicked = clickSubmitPublishButton()
+      if (clicked.unknown) return readbackUnknownTmallPublish(snapshot, clicked)
       if (clicked.ok) {
         return nextPhase('wait_publish_result', TMALL_PUBLISH_WAIT_MS, {
           ...shared,
+          publish_snapshot: snapshot,
           after_final_readback_exit_submit: true,
           publish_stage: 'final',
           submit_click_attempts: 0,
@@ -9121,6 +9280,12 @@
           current_store: '手机端详情保存成功，准备完成编辑',
         })
       }
+      if (saveValue.targetMismatch) return failCurrentJob(saveValue.reason, '手机端同步失败')
+      if (shared.mobile_save_snapshot && (!saveEval.ok || saveValue.calls?.length)) {
+        return readbackUnknownTmallPublish(shared.mobile_save_snapshot, {
+          method: 'mobile_editor_save', reason: saveValue.reason || saveEval.error || '未确认手机端详情保存回执',
+        })
+      }
       const attempts = Number(shared.mobile_save_attempts || 0)
       if (attempts < 2) {
         return nextPhase('save_mobile_editor', 1200, {
@@ -9146,6 +9311,9 @@
     }
 
     if (phase === 'wait_after_mobile_finish') {
+      if (shared.mobile_editor_finish_result?.value?.targetMismatch) {
+        return failCurrentJob(shared.mobile_editor_finish_result.value.reason, '手机端同步失败')
+      }
       clickDialogConfirm(['确认', '确定'])
       if (visibleCrossOriginMobileEditor()) {
         const attempts = Number(shared.mobile_wait_attempts || 0)

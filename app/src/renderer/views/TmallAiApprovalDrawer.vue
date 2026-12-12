@@ -39,6 +39,12 @@
               确认提交生图任务
             </StatefulButton>
           </template>
+          <template v-else-if="effectiveStatus === 'generation_pending'">
+            <span>有 {{ batch.generation_summary?.pending }} 条生图结果待核对</span>
+            <StatefulButton v-if="!batch.manual_generation_checks?.length || batch.manual_generation_checks.length < batch.generation_summary?.pending" :state="generationSubmitting ? 'pending' : 'idle'" pending-label="查询中" class="primary-btn" :disabled="generationSubmitting" @click="queryPendingGeneration">
+              查询原生图任务
+            </StatefulButton>
+          </template>
           <template v-else>
             <button type="button" class="ghost-btn" @click="markAllPending('approved')">待定全确认</button>
             <button type="button" class="ghost-btn danger" @click="markAllPending('rejected')">待定全舍弃</button>
@@ -60,6 +66,10 @@
         </template></ApprovalCard>
       </div>
 
+      <section v-if="(!collapsed || embedded) && effectiveStatus === 'generation_pending' && batch.manual_generation_checks?.length" class="approval-submit-progress manual-generation-checks">
+        <strong>以下请求缺少平台任务号，请人工核对，勿重复提交。</strong>
+        <div v-for="(check, index) in batch.manual_generation_checks" :key="index">{{ check }}</div>
+      </section>
       <section v-if="(!collapsed || embedded) && showSubmitProgress" class="approval-submit-progress">
         <div class="submit-progress-head">
           <div>
@@ -732,6 +742,7 @@ const createStageLabel = computed(() => {
   return '确认后触发'
 })
 const batchStatusLabel = computed(() => {
+  if (effectiveStatus.value === 'generation_pending') return '生图结果待核对'
   if (effectiveStatus.value === 'generating') return '生图中'
   if (effectiveStatus.value === 'submitting') return '提交中'
   if (effectiveStatus.value === 'created') return '创建成功'
@@ -1315,6 +1326,22 @@ function optimisticGenerationBatch(sourceBatch, payload, submitProgress) {
   }
 }
 
+async function queryPendingGeneration() {
+  const { batchId, token } = approvalRef.value
+  generationSubmitting.value = true
+  try {
+    const result = await window.cs.submitTmallApprovalGeneration(batchId, token, { query_pending: true })
+    if (result?.detail || result?.error) throw new Error(result.detail || result.error)
+    await reload()
+    startSubmitProgressPolling()
+    showToast('正在核对原生图任务，未重新提交')
+  } catch (err) {
+    showToast(err?.message || String(err), true)
+  } finally {
+    generationSubmitting.value = false
+  }
+}
+
 async function submitGenerationConfirmation() {
   const ref = approvalRef.value
   const previousBatch = batch.value
@@ -1347,7 +1374,7 @@ async function submitGenerationConfirmation() {
       await reload()
     }
     emit('generation-started', batch.value)
-    showToast(result?.accepted ? '已提交后台生图任务，可在看板中查看生成中图片' : `生图完成：${result?.generated || summary.value.aiTotal || 0} 张`)
+    showToast(result?.duplicate ? '本批次已提交，已同步最新进度' : result?.accepted ? '已提交后台生图任务，可在看板中查看生成中图片' : `生图完成：${result?.generated || summary.value.aiTotal || 0} 张`)
   } catch (err) {
     batch.value = previousBatch
     emit('batch-updated', previousBatch)
@@ -2142,6 +2169,13 @@ function showToast(message, isError = false) {
 }
 .approval-drawer.embedded .approval-submit-progress {
   padding: 10px 14px;
+}
+.manual-generation-checks {
+  max-height: 130px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  user-select: text;
+  font-size: 12px;
 }
 .submit-progress-head {
   display: flex;

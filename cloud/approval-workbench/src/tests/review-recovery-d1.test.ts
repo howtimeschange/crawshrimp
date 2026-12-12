@@ -570,16 +570,17 @@ describe('approval workflow recovery on D1 and R2', () => {
     expect(await db.prepare('SELECT status, attempt_count, cancel_requested, lease_id FROM dispatch_jobs').first()).toMatchObject({
       status: 'queued', attempt_count: 0, cancel_requested: 0, lease_id: null,
     })
-    const claimed = await machineRequest('/api/machines/jobs/claim', {})
+    const claimed = await machineRequest('/api/machines/jobs/claim', { submit_checkpoint_version: 1 })
     const { job: leased } = await claimed.json<{ job: { job_uid: string; lease_id: string } }>()
     expect(leased.job_uid).toBe(job.job_uid)
     expect(await (await request(`/api/jobs/${job.job_uid}/cancel`, {})).json()).toMatchObject({ status: 'cancel_requested' })
     expect((await enqueue()).status).toBe(200)
     expect((await machineRequest(`/api/jobs/${job.job_uid}/fail`, { lease_id: leased.lease_id, status: 'cancelled' })).status).toBe(200)
     expect((await enqueue()).status).toBe(201)
-    const { job: renewed } = await (await machineRequest('/api/machines/jobs/claim', {})).json<{ job: { job_uid: string; lease_id: string } }>()
+    const { job: renewed } = await (await machineRequest('/api/machines/jobs/claim', { submit_checkpoint_version: 1 })).json<{ job: { job_uid: string; lease_id: string } }>()
     expect(renewed.job_uid).toBe(job.job_uid)
     expect(renewed.lease_id).not.toBe(leased.lease_id)
+    expect((await reportCheckpoint(renewed, 1, 'succeeded', 'platform-1')).status).toBe(200)
     expect((await machineRequest(`/api/jobs/${job.job_uid}/complete`, { lease_id: renewed.lease_id, result: { submitted: 1 } })).status).toBe(200)
     expect(await db.prepare("SELECT status FROM ai_image_batches WHERE batch_uid = 'batch-1'").first('status')).toBe('submitted')
   })
@@ -634,9 +635,9 @@ function bufferTestUploads() {
   } as R2Bucket
 }
 
-function machineRequest(path: string, data: object | string, method = 'POST') {
+function machineRequest(path: string, data: object | string, method = 'POST', machineId = 'submit-machine') {
   return fetchWorker(new Request(`https://review.test${path}`, {
-    method, headers: { authorization: 'Bearer submit-machine-token', 'content-type': method === 'PUT' ? 'image/png' : 'application/json' },
+    method, headers: { authorization: `Bearer ${machineId}-token`, 'content-type': method === 'PUT' ? 'image/png' : 'application/json' },
     body: typeof data === 'string' ? data : JSON.stringify(data),
   }), env)
 }
@@ -648,13 +649,13 @@ function decision(uid: string, value: string, content_version?: number) {
   }), env)
 }
 
-async function seedMachine() {
+async function seedMachine(machineId = 'submit-machine') {
   await db.batch([
     db.prepare(`INSERT INTO task_machines (machine_id, machine_name, fingerprint_hash, auth_status, health, capabilities_json, last_seen_at, registered_at, updated_at)
-      VALUES ('submit-machine', 'Submit', 'submit-fingerprint', 'active', 'online_idle', '["submit_tmall_material_test"]', ?, ?, ?)`)
-      .bind(new Date().toISOString(), oldTime, oldTime),
-    db.prepare("INSERT INTO machine_tokens (machine_id, token_hash, issued_at) VALUES ('submit-machine', ?, ?)")
-      .bind(await sha256Hex('submit-machine-token'), oldTime),
+      VALUES (?, 'Submit', ?, 'active', 'online_idle', '["submit_tmall_material_test"]', ?, ?, ?)`)
+      .bind(machineId, `${machineId}-fingerprint`, new Date().toISOString(), oldTime, oldTime),
+    db.prepare("INSERT INTO machine_tokens (machine_id, token_hash, issued_at) VALUES (?, ?, ?)")
+      .bind(machineId, await sha256Hex(`${machineId}-token`), oldTime),
   ])
 }
 
@@ -664,3 +665,375 @@ async function upload(asset: object, contents: string) {
   const { upload_url } = await planned.json<{ upload_url: string }>()
   return machineRequest(upload_url, contents, 'PUT')
 }
+
+interface SubmitLease {
+  job_uid: string
+  lease_id: string
+  payload: { submit_plan: { assets: Array<{ kind: string; asset_uid: string }>; styles: unknown[]; completed_styles: unknown[] } }
+}
+
+const enqueueSubmit = (machineId = 'submit-machine') => request(batchPath + '/submit', { machine_id: machineId })
+const claimSubmit = async (machineId = 'submit-machine') =>
+  (await (await machineRequest('/api/machines/jobs/claim', { submit_checkpoint_version: 1 }, 'POST', machineId)).json<{ job: SubmitLease }>()).job
+
+function reportCheckpoint(lease: Pick<SubmitLease, 'job_uid' | 'lease_id'>, style_id: number, status: string, task_id = '', evidence = {}, machineId = 'submit-machine') {
+  return machineRequest(`/api/jobs/${lease.job_uid}/progress`, {
+    lease_id: lease.lease_id, result: { tmall_submit_checkpoint: { style_id, status, task_id, evidence } },
+  }, 'POST', machineId)
+}
+
+async function seedApprovedStyle(styleId: number) {
+  if (styleId === 1) {
+    await db.prepare("UPDATE ai_image_styles SET item_id = '1001' WHERE id = 1").run()
+  } else {
+    await db.prepare("INSERT INTO ai_image_styles (id,batch_uid,style_code,item_id) VALUES (?, 'batch-1', ?, ?)")
+      .bind(styleId, `style-${styleId}`, String(1000 + styleId)).run()
+    await db.prepare(`INSERT INTO ai_image_assets (asset_uid,batch_uid,style_id,kind,status,object_key,filename,created_at,updated_at)
+      VALUES (?, 'batch-1', ?, 'source', 'uploaded', ?, 'source.png', ?, ?)`)
+      .bind(`source-${styleId}`, styleId, `source-${styleId}`, oldTime, oldTime).run()
+    await env.ASSETS.put(`source-${styleId}`, 'source')
+  }
+  const uid = `approved-${styleId}`
+  await db.prepare(`INSERT INTO ai_image_assets (asset_uid,batch_uid,style_id,kind,status,object_key,filename,created_at,updated_at)
+    VALUES (?, 'batch-1', ?, 'ai', 'approved', ?, 'approved.png', ?, ?)`)
+    .bind(uid, styleId, uid, oldTime, oldTime).run()
+  await env.ASSETS.put(uid, 'approved')
+}
+
+it.each([
+  { nextMachine: 'submit-machine', secondStatus: 'failed' },
+  { nextMachine: 'submit-machine', secondStatus: 'unknown' },
+  { nextMachine: 'replacement-machine', secondStatus: 'unknown' },
+])('resumes a partial Tmall batch on $nextMachine with $secondStatus work without replaying successes', async ({ nextMachine, secondStatus }) => {
+  await seedMachine()
+  if (nextMachine !== 'submit-machine') await seedMachine(nextMachine)
+  await seedApprovedStyle(1)
+  await seedApprovedStyle(2)
+  expect((await enqueueSubmit()).status).toBe(201)
+  expect(await (await machineRequest('/api/machines/jobs/claim', {})).json()).toMatchObject({ job: null })
+  const first = await claimSubmit()
+  expect(first.payload.submit_plan.assets.filter(asset => asset.kind === 'ai').map(asset => asset.asset_uid)).toEqual(['approved-1', 'approved-2'])
+  expect((await reportCheckpoint(first, 1, 'unknown')).status).toBe(200)
+  expect((await reportCheckpoint(first, 1, 'succeeded', 'platform-a')).status).toBe(200)
+  const evidence = secondStatus === 'unknown'
+    ? { material_urls: ['https://img.example.com/second.png'], previous_task_ids: ['unrelated'] } : {}
+  const taskId = secondStatus === 'unknown' ? 'platform-b' : ''
+  expect((await reportCheckpoint(first, 2, 'unknown', '', evidence)).status).toBe(200)
+  expect((await reportCheckpoint(first, 2, secondStatus, taskId)).status).toBe(200)
+  expect((await machineRequest(`/api/jobs/${first.job_uid}/fail`, { lease_id: first.lease_id, terminal: true })).status).toBe(200)
+  expect((await enqueueSubmit(nextMachine)).status).toBe(201)
+  const next = await claimSubmit(nextMachine)
+  expect(next.job_uid).toBe(first.job_uid)
+  expect(next.lease_id).not.toBe(first.lease_id)
+  const plan = next.payload.submit_plan
+  expect(plan.assets.map(asset => asset.asset_uid)).toEqual(['source-2', 'approved-2'])
+  expect(plan.completed_styles).toMatchObject([{ id: 1, submit_checkpoint: { status: 'succeeded', task_id: 'platform-a' } }])
+  expect(plan.styles).toMatchObject([{ id: 2, submit_checkpoint: { status: secondStatus, task_id: taskId, evidence } }])
+  expect((await reportCheckpoint(first, 2, 'failed')).status).toBe(403)
+  const complete = () => machineRequest(`/api/jobs/${next.job_uid}/complete`, { lease_id: next.lease_id, result: { submitted: 2 } }, 'POST', nextMachine)
+  expect((await complete()).status).toBe(409)
+  expect((await reportCheckpoint(next, 2, 'succeeded', 'platform-b', {}, nextMachine)).status).toBe(200)
+  expect((await complete()).status).toBe(200)
+  expect(await db.prepare("SELECT COUNT(*) AS n FROM ai_image_assets WHERE status = 'submitted'").first('n')).toBe(2)
+  expect(await db.prepare("SELECT status FROM ai_image_batches WHERE batch_uid = 'batch-1'").first('status')).toBe('submitted')
+  expect(await db.prepare("SELECT json_extract(submit_summary_json, '$.platform_task_id') AS task_id FROM ai_image_styles WHERE id = 1").first('task_id'))
+    .toBe('platform-a')
+  expect(await (await request(batchPath + '/submit-result')).json()).toMatchObject({
+    checkpoints: [
+      { style_id: 1, item_id: '1001', status: 'succeeded', task_id: 'platform-a' },
+      { style_id: 2, item_id: '1002', status: 'succeeded', task_id: 'platform-b' },
+    ],
+  })
+})
+
+it('refuses to replay historical partial submissions without individual receipts', async () => {
+  await seedMachine()
+  await seedApprovedStyle(1)
+  await db.prepare(`INSERT INTO dispatch_jobs (job_uid, batch_uid, job_type, status, attempt_count, idempotency_key, created_at, updated_at)
+    VALUES ('legacy', 'batch-1', 'submit_tmall_material_test', 'terminal_failed', 1, 'submit_tmall_material_test:batch-1:old-machine', ?, ?)`)
+    .bind(oldTime, oldTime).run()
+  const retry = await enqueueSubmit()
+  expect(retry.status).toBe(409)
+  expect(await retry.json()).toMatchObject({ code: 'legacy_submit_receipts_missing' })
+  expect(await db.prepare('SELECT job_uid FROM dispatch_jobs').first('job_uid')).toBe('legacy')
+})
+
+it('binds Tmall receipts to the reviewed asset version and blocks changing an unresolved version', async () => {
+  await seedMachine()
+  await seedApprovedStyle(1)
+  await seedApprovedStyle(2)
+  expect((await enqueueSubmit()).status).toBe(201)
+  const first = await claimSubmit()
+  expect((await reportCheckpoint(first, 1, 'succeeded', 'platform-a')).status).toBe(200)
+  expect((await reportCheckpoint(first, 2, 'unknown', 'platform-b')).status).toBe(200)
+  expect((await machineRequest(`/api/jobs/${first.job_uid}/fail`, { lease_id: first.lease_id, terminal: true })).status).toBe(200)
+  const setVersion = (id: number, version: number) => db.prepare('UPDATE ai_image_assets SET content_version = ? WHERE asset_uid = ?')
+    .bind(version, `approved-${id}`).run()
+  await setVersion(2, 2)
+  const refused = await enqueueSubmit()
+  expect(refused.status).toBe(409)
+  expect(await refused.json()).toMatchObject({ code: 'submit_previous_asset_version_unknown' })
+  await setVersion(2, 1)
+  await setVersion(1, 2)
+  expect((await enqueueSubmit()).status).toBe(201)
+  const next = await claimSubmit()
+  expect(next.payload.submit_plan.completed_styles).toHaveLength(0)
+  expect(next.payload.submit_plan.styles).toMatchObject([
+    { id: 1 },
+    { id: 2, submit_checkpoint: { status: 'unknown', task_id: 'platform-b' } },
+  ])
+})
+
+it('starts a fresh crawl after completion and dedupes concurrent deliveries of one operation', async () => {
+  const crawl = (idempotency_key?: string) => request('/api/material-test/crawl-jobs', {
+    machine_id: '', run_params: { statistic_type: 'ACCUMULATE_30_DAYS' }, idempotency_key,
+  })
+  const pair = await Promise.all([crawl('operation-1'), crawl('operation-1')])
+  expect(pair.map(response => response.status).sort()).toEqual([200, 201])
+  const [first, duplicate] = await Promise.all(pair.map(response => response.json<{ job: { job_uid: string } }>()))
+  expect(first.job.job_uid).toBe(duplicate.job.job_uid)
+  expect((await request('/api/material-test/crawl-jobs', {
+    idempotency_key: 'operation-1', run_params: { statistic_type: 'TODAY' },
+  })).status).toBe(409)
+  await db.prepare("UPDATE dispatch_jobs SET status = 'succeeded' WHERE job_uid = ?").bind(first.job.job_uid).run()
+  const second = await crawl('operation-2')
+  expect(second.status).toBe(201)
+  expect(await second.json()).toMatchObject({ job: { status: 'queued', job_uid: expect.not.stringMatching(first.job.job_uid) } })
+  expect((await crawl()).status).toBe(201)
+  expect((await crawl()).status).toBe(201)
+  expect(await db.prepare('SELECT COUNT(*) AS n FROM dispatch_jobs').first('n')).toBe(4)
+
+  const scheduleKey = 'crawl_tmall_material_test_data:schedule:schedule-1:2026-07-08:09:30'
+  await db.prepare(`INSERT INTO dispatch_jobs (job_uid, job_type, status, idempotency_key, created_at, updated_at)
+    VALUES ('scheduled', 'crawl_tmall_material_test_data', 'queued', ?, ?, ?)`).bind(scheduleKey, oldTime, oldTime).run()
+  const manual = await crawl(scheduleKey)
+  expect(manual.status).toBe(201)
+  expect((await manual.json<{ job: { job_uid: string } }>()).job.job_uid).not.toBe('scheduled')
+})
+
+it('does not release a new lease when an older recovery resumes', async () => {
+  await seedMachine()
+  await seedApprovedStyle(1)
+  expect((await enqueueSubmit()).status).toBe(201)
+  const first = await claimSubmit()
+  await db.prepare('UPDATE dispatch_jobs SET lease_expires_at = ? WHERE job_uid = ?').bind(oldTime, first.job_uid).run()
+  const real = env.DB
+  const started = deferred<void>()
+  const release = deferred<void>()
+  let pause = true
+  env.DB = {
+    prepare: real.prepare.bind(real),
+    async batch(statements: D1PreparedStatement[]) {
+      if (pause) {
+        pause = false
+        started.resolve()
+        await release.promise
+      }
+      return real.batch(statements)
+    },
+  } as D1Database
+  const recovery = request('/api/admin/machines')
+  await started.promise
+  try {
+    expect((await request('/api/admin/machines')).status).toBe(200)
+    expect((await enqueueSubmit()).status).toBe(201)
+    const next = await claimSubmit()
+    expect(next.job_uid).toBe(first.job_uid)
+    expect(next.lease_id).not.toBe(first.lease_id)
+    release.resolve()
+    expect((await recovery).status).toBe(200)
+    expect(await db.prepare("SELECT health, current_job_id FROM task_machines WHERE machine_id = 'submit-machine'").first())
+      .toMatchObject({ health: 'online_busy', current_job_id: next.job_uid })
+    expect(await db.prepare('SELECT lease_id FROM dispatch_jobs').first('lease_id')).toBe(next.lease_id)
+    expect(await claimSubmit()).toBeNull()
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM dispatch_job_events WHERE event_type = 'lease_expired_terminal'").first('n')).toBe(1)
+  } finally {
+    release.resolve()
+    await recovery
+  }
+})
+
+it.each([99, 100, 101])('atomically recovers %i exhausted leases within the parameter limit', async (count) => {
+  const statements = Array.from({ length: count }, (_, index) => {
+    const suffix = String(index)
+    return [
+      db.prepare(`INSERT INTO task_machines (machine_id, machine_name, fingerprint_hash, auth_status, health, current_job_id, registered_at, updated_at)
+        VALUES (?, 'Expired', ?, 'active', 'online_busy', ?, ?, ?)`).bind(suffix, suffix, suffix, oldTime, oldTime),
+      db.prepare(`INSERT INTO dispatch_jobs (job_uid, job_type, status, assigned_machine_id, lease_id, lease_expires_at, attempt_count, max_attempts, idempotency_key, created_at, updated_at)
+        VALUES (?, 'generate_ai_image', 'running', ?, ?, ?, 1, 1, ?, ?, ?)`).bind(suffix, suffix, suffix, oldTime, suffix, oldTime, oldTime),
+      db.prepare(`INSERT INTO ai_generation_requests (request_uid, batch_uid, style_id, prompt_text, status, dispatch_job_uid, created_at, updated_at)
+        VALUES (?, 'batch-1', 1, 'prompt', 'queued', ?, ?, ?)`).bind(suffix, suffix, oldTime, oldTime),
+    ]
+  }).flat()
+  await db.batch(statements)
+  const real = env.DB
+  env.DB = { batch: real.batch.bind(real), prepare(sql: string) {
+    const statement = real.prepare(sql)
+    return {
+      ...statement,
+      all: statement.all.bind(statement),
+      run: statement.run.bind(statement),
+      bind(...values: unknown[]) {
+        expect(values.length).toBeLessThanOrEqual(100)
+        return statement.bind(...values)
+      },
+    }
+  } } as D1Database
+  expect((await request('/api/admin/machines')).status).toBe(200)
+  expect((await request('/api/admin/machines')).status).toBe(200)
+  for (const sql of [
+    "SELECT COUNT(*) AS n FROM dispatch_jobs WHERE status = 'terminal_failed' AND lease_id IS NULL AND assigned_machine_id IS NULL",
+    "SELECT COUNT(*) AS n FROM task_machines WHERE health = 'online_idle' AND current_job_id IS NULL",
+    "SELECT COUNT(*) AS n FROM dispatch_job_events WHERE event_type = 'lease_expired_terminal' AND job_uid = lease_id AND job_uid = machine_id",
+    "SELECT COUNT(*) AS n FROM ai_generation_requests WHERE status = 'failed'",
+  ]) expect(await db.prepare(sql).first('n')).toBe(count)
+})
+
+it('returns the winning device generation receipt to both concurrent callers', async () => {
+  let waiting = 0
+  const ready = deferred<void>()
+  const original = env.DB
+  env.DB = {
+    prepare: original.prepare.bind(original),
+    async batch(statements: D1PreparedStatement[]) {
+      waiting += 1
+      if (waiting === 2) ready.resolve()
+      await ready.promise
+      return original.batch(statements)
+    },
+  } as D1Database
+  const generate = () => request(batchPath + '/generate', {
+    style_id: 1, source_asset_uid: 'source', prompt_text: 'hello', request_nonce: 'same-intent',
+  })
+  const pair = await Promise.all([generate(), generate()])
+  expect(pair.map(response => response.status).sort()).toEqual([200, 201])
+  const results = await Promise.all(pair.map(response => response.json<{ job: { job_uid: string; payload_json: string }; request_uid: string }>()))
+  expect(results[0]).toEqual(results[1])
+  expect(JSON.parse(results[0].job.payload_json).request_uid).toBe(results[0].request_uid)
+  expect(await db.prepare('SELECT COUNT(*) AS n FROM dispatch_jobs').first('n')).toBe(1)
+  expect(await db.prepare('SELECT request_uid, dispatch_job_uid FROM ai_generation_requests').first()).toEqual({
+    request_uid: results[0].request_uid, dispatch_job_uid: results[0].job.job_uid,
+  })
+  env.DB = original
+  await db.prepare(`INSERT INTO ai_generation_requests (request_uid, batch_uid, style_id, prompt_text,
+    dispatch_job_uid, created_at, updated_at) VALUES ('legacy-duplicate', 'batch-1', 1, 'hello', ?, ?, ?)`)
+    .bind(results[0].job.job_uid, oldTime, oldTime).run()
+  const detail = await (await request(batchPath)).json<{ batch: { generation_requests: Array<{ request_uid: string }> } }>()
+  expect(detail.batch.generation_requests.map(receipt => receipt.request_uid)).toEqual([results[0].request_uid])
+})
+
+it('keeps generation intents distinct when machine IDs and request nonces contain colons', async () => {
+  await seedMachine('a')
+  await seedMachine('a:b')
+  await db.prepare('UPDATE task_machines SET capabilities_json = ?').bind('["generate_ai_image"]').run()
+  const generate = (machine_id: string, request_nonce: string) => request(batchPath + '/generate', {
+    style_id: 1, source_asset_uid: 'source', prompt_text: 'hello', machine_id, request_nonce,
+  })
+  const first = await generate('a', 'b:c')
+  const second = await generate('a:b', 'c')
+  expect([first.status, second.status]).toEqual([201, 201])
+  const firstJob = await first.json<{ job: { job_uid: string }; request_uid: string }>()
+  const secondJob = await second.json<{ job: { job_uid: string }; request_uid: string }>()
+  expect(firstJob.request_uid).not.toBe(secondJob.request_uid)
+  expect(firstJob.job.job_uid).not.toBe(secondJob.job.job_uid)
+})
+
+it('keeps machine and generation receipt changes with the lease that triggered them', async () => {
+  await seedMachine()
+  await db.prepare('UPDATE task_machines SET capabilities_json = ?').bind('["generate_ai_image"]').run()
+  const generate = (request_nonce: string) => request(batchPath + '/generate', {
+    style_id: 1, source_asset_uid: 'source', prompt_text: 'hello', request_nonce,
+  })
+  const first = await (await generate('old-fail')).json<{ job: { job_uid: string }; request_uid: string }>()
+  const oldLease = await claimSubmit()
+  const real = env.DB
+  const started = deferred<void>()
+  const release = deferred<void>()
+  let pause = true
+  env.DB = {
+    prepare: real.prepare.bind(real),
+    async batch(statements: D1PreparedStatement[]) {
+      if (pause) {
+        pause = false
+        started.resolve()
+        await release.promise
+      }
+      return real.batch(statements)
+    },
+  } as D1Database
+  const oldFailure = machineRequest(`/api/jobs/${first.job.job_uid}/fail`, { lease_id: oldLease.lease_id })
+  await started.promise
+  try {
+    await db.prepare('UPDATE dispatch_jobs SET lease_expires_at = ?, max_attempts = 2 WHERE job_uid = ?')
+      .bind(oldTime, first.job.job_uid).run()
+    expect((await request('/api/admin/machines')).status).toBe(200)
+    const next = await claimSubmit()
+    expect(next.job_uid).toBe(oldLease.job_uid)
+    expect(next.lease_id).not.toBe(oldLease.lease_id)
+    release.resolve()
+    expect((await oldFailure).status).toBe(403)
+    expect(await generation(first.request_uid)).toMatchObject({ status: 'queued' })
+    expect(await db.prepare("SELECT health, current_job_id FROM task_machines WHERE machine_id = 'submit-machine'").first())
+      .toMatchObject({ health: 'online_busy', current_job_id: next.job_uid })
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM dispatch_job_events WHERE event_type = 'failed'").first('n')).toBe(0)
+
+    expect((await request(`/api/jobs/${next.job_uid}/cancel`, {})).status).toBe(200)
+    await db.prepare('UPDATE dispatch_jobs SET lease_expires_at = ? WHERE job_uid = ?').bind(oldTime, next.job_uid).run()
+    expect((await request('/api/admin/machines')).status).toBe(200)
+    expect(await generation(first.request_uid)).toMatchObject({ status: 'cancelled' })
+    const queued = await (await generate('queued-cancel')).json<{ job: { job_uid: string }; request_uid: string }>()
+    expect((await request(`/api/jobs/${queued.job.job_uid}/cancel`, {})).status).toBe(200)
+    expect(await generation(queued.request_uid)).toMatchObject({ status: 'cancelled' })
+  } finally {
+    release.resolve()
+    await oldFailure
+  }
+})
+
+it.each([
+  { pauseBeforeCommit: true, renewStatus: 403, renewEvents: 0 },
+  { pauseBeforeCommit: false, renewStatus: 200, renewEvents: 1 },
+])('does not overwrite a machine’s newer claim when an old renewal pauses before commit=$pauseBeforeCommit', async ({
+  pauseBeforeCommit, renewStatus, renewEvents,
+}) => {
+  await seedMachine()
+  await db.prepare('UPDATE task_machines SET capabilities_json = ?').bind('["generate_ai_image"]').run()
+  const generate = (request_nonce: string) => request(batchPath + '/generate', {
+    style_id: 1, source_asset_uid: 'source', prompt_text: 'hello', request_nonce,
+  })
+  expect((await generate('first')).status).toBe(201)
+  const oldLease = await claimSubmit()
+  const nextQueued = await (await generate('next')).json<{ job: { job_uid: string } }>()
+  const real = env.DB
+  const started = deferred<void>()
+  const release = deferred<void>()
+  let pause = true
+  env.DB = {
+    prepare: real.prepare.bind(real),
+    async batch(statements: D1PreparedStatement[]) {
+      if (!pause) return real.batch(statements)
+      pause = false
+      const committed = pauseBeforeCommit ? undefined : await real.batch(statements)
+      started.resolve()
+      await release.promise
+      return committed ?? real.batch(statements)
+    },
+  } as D1Database
+  const renewing = machineRequest(`/api/jobs/${oldLease.job_uid}/renew`, { lease_id: oldLease.lease_id })
+  await started.promise
+  try {
+    const completed = await machineRequest(`/api/jobs/${oldLease.job_uid}/complete`, { lease_id: oldLease.lease_id })
+    expect(completed.status).toBe(200)
+    const nextLease = await claimSubmit()
+    expect(nextLease.job_uid).toBe(nextQueued.job.job_uid)
+    release.resolve()
+    expect((await renewing).status).toBe(renewStatus)
+    expect(await db.prepare("SELECT health, current_job_id FROM task_machines WHERE machine_id = 'submit-machine'").first())
+      .toMatchObject({ health: 'online_busy', current_job_id: nextLease.job_uid })
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM dispatch_job_events WHERE job_uid = ? AND lease_id = ? AND event_type = 'lease_renewed'")
+      .bind(oldLease.job_uid, oldLease.lease_id).first('n')).toBe(renewEvents)
+  } finally {
+    release.resolve()
+    await renewing
+  }
+})

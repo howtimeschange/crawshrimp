@@ -19,6 +19,7 @@ import {
 } from './one-xm-image'
 import { redactSensitiveJson, redactSensitiveText } from './security/redact'
 import { randomToken, sha256Hex } from './security/tokens'
+import { submitPlanForClaim, TMALL_SUBMIT_CHECKPOINT_VERSION } from './tmall-submit-checkpoints'
 
 interface BatchRow {
   id: number
@@ -295,7 +296,14 @@ export async function getBatch(request: Request, env: Env): Promise<Response> {
     `SELECT r.*,
         (SELECT COUNT(*) FROM ai_generation_slots s WHERE s.request_uid = r.request_uid AND s.status IN ('failed','queued')) AS retryable_count,
         (SELECT COUNT(*) FROM ai_generation_slots s WHERE s.request_uid = r.request_uid AND s.status = 'unknown') AS unknown_count
-     FROM ai_generation_requests r WHERE r.batch_uid = ? ORDER BY r.id DESC`).bind(batchUid).all<GenerationRequestRow>()
+     FROM ai_generation_requests r
+     LEFT JOIN dispatch_jobs j ON j.job_uid = r.dispatch_job_uid AND j.job_type = 'generate_ai_image'
+     WHERE r.batch_uid = ? AND (j.job_uid IS NULL OR r.id = COALESCE(
+       (SELECT candidate.id FROM ai_generation_requests candidate WHERE candidate.dispatch_job_uid = j.job_uid
+         AND candidate.request_uid = json_extract(j.payload_json, '$.request_uid')),
+       (SELECT candidate.id FROM ai_generation_requests candidate WHERE candidate.dispatch_job_uid = j.job_uid
+         ORDER BY candidate.id LIMIT 1)
+     )) ORDER BY r.id DESC`).bind(batchUid).all<GenerationRequestRow>()
   const uploadReady = await readyBatchAssetUids(env, batchUid, assets)
   const reviewableStyles = new Set(styles.filter(style => style.status !== 'skipped').map(style => style.id))
   const missingApproved = assets.some(asset => reviewableStyles.has(asset.style_id) && asset.kind === 'ai'
@@ -576,13 +584,17 @@ export async function createGenerationJob(request: Request, env: Env): Promise<R
   const refsHash = await sha256Hex(JSON.stringify(referenceAssetUids))
   const promptTemplateVersionKey = promptTemplateVersionId ?? ''
   const settingsHash = await sha256Hex(JSON.stringify({ model, size, quality, output_format: outputFormat, count }))
-  const idempotencyKey = `generate_ai_image:${batchUid}:${styleId}:${sourceAssetUid}:${promptHash}:${refsHash}:${promptTemplateVersionKey}:${settingsHash}:${machineId}:${requestNonce}`
-  const existing = await findDispatchJob(env, 'generate_ai_image', idempotencyKey)
-  const requeueExisting = shouldRequeueExistingJob(existing)
-  const requestUid = existing ? await generationRequestUidForJob(env, existing) : randomToken('gen')
+  const intent = [batchUid, styleId, sourceAssetUid, promptHash, refsHash, promptTemplateVersionKey, settingsHash, machineId, requestNonce]
+  const legacyKey = `generate_ai_image:${intent.join(':')}`
+  const legacyJob = await findDispatchJob(env, 'generate_ai_image', legacyKey)
+  const legacyPayload = fromJsonObject(legacyJob?.payload_json)
+  const matchesLegacy = legacyJob && legacyJob.batch_uid === batchUid && Number(legacyPayload.style_id) === styleId
+    && legacyPayload.source_asset_uid === sourceAssetUid && stringValue(legacyPayload.machine_id) === machineId
+    && stringValue(legacyPayload.request_nonce) === requestNonce
+  const idempotencyKey = matchesLegacy ? legacyKey : `generate_ai_image:v2:${await sha256Hex(toJson(intent))}`
   const resultAssetUids = Array.from({ length: count }, (_, index) => `gen-result-${randomToken('job').replace(/^job-/, '')}-${index + 1}`)
   const payload = {
-    request_uid: requestUid,
+    request_uid: randomToken('gen'),
     batch_uid: batchUid,
     style_id: styleId,
     style_code: style.style_code,
@@ -603,38 +615,54 @@ export async function createGenerationJob(request: Request, env: Env): Promise<R
     result_asset_uids: resultAssetUids,
     request_nonce: requestNonce,
   }
-  const jobSpec = {
-    batchUid,
-    jobType: 'generate_ai_image',
-    requestedBy: actor.user.id,
-    assignedMachineId: machineId || null,
-    requiredCapabilities: ['generate_ai_image'],
-    priority: 50,
-    maxAttempts: 1,
-    idempotencyKey,
-    payload,
-  }
-  const job = existing
-    ? requeueExisting
-      ? await requeueDispatchJob(env, existing, jobSpec)
-      : existing
-    : await insertDispatchJob(env, jobSpec)
-  if (!existing) {
-    await env.DB.prepare(
+  const now = nowIso()
+  const [dispatchWrite] = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO dispatch_jobs
+         (job_uid, batch_uid, job_type, status, requested_by, assigned_machine_id, required_capabilities_json,
+          priority, max_attempts, idempotency_key, payload_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(job_type, idempotency_key) DO UPDATE SET
+         status = 'queued', assigned_machine_id = excluded.assigned_machine_id,
+         required_capabilities_json = excluded.required_capabilities_json,
+         priority = excluded.priority, attempt_count = 0, max_attempts = excluded.max_attempts,
+         cancel_requested = 0, lease_id = NULL, lease_expires_at = NULL, result_json = '{}',
+         payload_json = json_set(excluded.payload_json, '$.request_uid', COALESCE(
+           NULLIF(json_extract(dispatch_jobs.payload_json, '$.request_uid'), ''),
+           (SELECT request_uid FROM ai_generation_requests WHERE dispatch_job_uid = dispatch_jobs.job_uid ORDER BY id LIMIT 1),
+           json_extract(excluded.payload_json, '$.request_uid'))),
+         updated_at = excluded.updated_at
+       WHERE dispatch_jobs.status IN ('cancelled','retryable_failed','terminal_failed','lease_expired',
+         'blocked_needs_login','blocked_config_missing','created')`,
+    ).bind(randomToken('job'), batchUid, 'generate_ai_image', 'queued', actor.user.id, machineId || null,
+      toJson(['generate_ai_image']), 50, 1, idempotencyKey, toJson(payload), now, now),
+    env.DB.prepare(
       `INSERT INTO ai_generation_requests
          (request_uid, batch_uid, style_id, source_asset_uid, reference_asset_uids_json,
           prompt_template_version_id, prompt_text, status, dispatch_job_uid, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(requestUid, batchUid, styleId, sourceAssetUid, toJson(referenceAssetUids), promptTemplateVersionId, promptText, 'queued', job.job_uid, actor.user.id, nowIso(), nowIso())
-      .run()
-  } else if (requeueExisting) {
-    await env.DB.prepare('UPDATE ai_generation_requests SET status = ?, updated_at = ? WHERE dispatch_job_uid = ?')
-      .bind('queued', nowIso(), job.job_uid)
-      .run()
+       SELECT json_extract(j.payload_json, '$.request_uid'), j.batch_uid, ?, ?, ?, ?, ?,
+         CASE j.status WHEN 'succeeded' THEN 'completed' WHEN 'cancelled' THEN 'cancelled'
+           WHEN 'terminal_failed' THEN 'failed' WHEN 'blocked_needs_login' THEN 'failed' ELSE 'queued' END,
+         j.job_uid, j.requested_by, j.created_at, ?
+       FROM dispatch_jobs j
+       WHERE j.job_type = 'generate_ai_image' AND j.idempotency_key = ?
+         AND NULLIF(json_extract(j.payload_json, '$.request_uid'), '') IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM ai_generation_requests WHERE dispatch_job_uid = j.job_uid)`,
+    ).bind(styleId, sourceAssetUid, toJson(referenceAssetUids), promptTemplateVersionId, promptText, now, idempotencyKey),
+    env.DB.prepare(
+      `UPDATE ai_generation_requests SET status = 'queued', updated_at = ?
+       WHERE status != 'queued' AND dispatch_job_uid IN (
+         SELECT job_uid FROM dispatch_jobs WHERE job_type = 'generate_ai_image' AND idempotency_key = ? AND status = 'queued')`,
+    ).bind(now, idempotencyKey),
+  ])
+  const job = await findDispatchJob(env, 'generate_ai_image', idempotencyKey)
+  if (!job) throw new Error('generate_ai_image dispatch job was not created')
+  const requestUid = await generationRequestUidForJob(env, job)
+  const created = Number(dispatchWrite.meta.changes ?? 0) > 0
+  if (created) {
+    await recordAudit(env, { userId: actor.user.id }, 'jobs.generate_ai_image.create', 'ai_image_batch', batchUid, { style_id: styleId, source_asset_uid: sourceAssetUid, machine_id: machineId }, request)
   }
-  await recordAudit(env, { userId: actor.user.id }, 'jobs.generate_ai_image.create', 'ai_image_batch', batchUid, { style_id: styleId, source_asset_uid: sourceAssetUid, machine_id: machineId }, request)
-  return json({ job, request_uid: requestUid }, { status: !existing || requeueExisting ? 201 : 200 })
+  return json({ job, request_uid: requestUid }, { status: created ? 201 : 200 })
 }
 
 export async function createDirectGeneration(request: Request, env: Env): Promise<Response> {
@@ -938,6 +966,12 @@ export async function createSubmitJob(request: Request, env: Env): Promise<Respo
   if (batch.status === 'submitted' || existing?.status === 'succeeded' || await hasSucceededSubmitJob(env, batchUid)) {
     return json({ error: 'batch has already been submitted' }, { status: 409 })
   }
+  if (await hasAmbiguousLegacySubmit(env, batchUid)) {
+    return json({
+      error: '历史任务缺少逐款回执。请先在天猫测图后台核对商品和平台任务编号，再仅对确认未提交的款建立新批次。',
+      code: 'legacy_submit_receipts_missing',
+    }, { status: 409 })
+  }
   if (!existing && await hasActiveSubmitJob(env, batchUid)) {
     return json({ error: 'batch already has an active submit job', code: 'batch_submit_active' }, { status: 409 })
   }
@@ -953,6 +987,13 @@ export async function createSubmitJob(request: Request, env: Env): Promise<Respo
   if (!parseArray(machine.capabilities_json).includes('submit_tmall_material_test')) return badRequest('selected machine lacks submit_tmall_material_test capability')
   const submitPlan = await buildSubmitPlan(env, batchUid, revision)
   if (!submitPlan.ready) return json({ error: 'every non-skipped style must have at least one approved AI asset before submit' }, { status: 409 })
+  const versionedPlan = { ...submitPlan, checkpoint_version: TMALL_SUBMIT_CHECKPOINT_VERSION }
+  if ((await submitPlanForClaim(env, versionedPlan)).has_unknown_previous_version) {
+    return json({
+      error: '这批商品的早前素材版本仍有待核对的天猫任务。请先核对原任务，或按原审核素材续跑。',
+      code: 'submit_previous_asset_version_unknown',
+    }, { status: 409 })
+  }
   const now = nowIso()
   const jobUid = randomToken('job')
   const queued = await env.DB.prepare(
@@ -971,7 +1012,7 @@ export async function createSubmitJob(request: Request, env: Env): Promise<Respo
        updated_at = excluded.updated_at
      WHERE dispatch_jobs.status IN ('cancelled','retryable_failed','terminal_failed','lease_expired','blocked_needs_login','blocked_config_missing')`,
   ).bind(jobUid, batchUid, actor.user.id, machineId, toJson(['submit_tmall_material_test']), idempotencyKey,
-    toJson({ submit_plan: submitPlan }), now, now, batchUid, revision, batchUid).run()
+    toJson({ submit_plan: versionedPlan }), now, now, batchUid, revision, batchUid).run()
   const job = await findDispatchJob(env, 'submit_tmall_material_test', idempotencyKey)
   if (!Number(queued.meta.changes ?? 0)) {
     if (job && activeDispatchStatuses.has(job.status)) {
@@ -989,7 +1030,11 @@ export async function getSubmitResult(request: Request, env: Env): Promise<Respo
   const batchUid = batchUidFromSubmitResultPath(request)
   if (!batchUid) return badRequest('batch_uid is required')
   const { results: jobs } = await env.DB.prepare("SELECT * FROM dispatch_jobs WHERE batch_uid = ? AND job_type = 'submit_tmall_material_test' ORDER BY id DESC").bind(batchUid).all<DispatchJobRow>()
-  return json({ jobs: jobs.map(safeJobResponse) })
+  const { results: checkpoints } = await env.DB.prepare(
+    `SELECT style_id, item_id, asset_version, status, task_id, job_uid, updated_at
+     FROM tmall_submit_checkpoints WHERE batch_uid = ? ORDER BY style_id, updated_at DESC`,
+  ).bind(batchUid).all()
+  return json({ jobs: jobs.map(safeJobResponse), checkpoints })
 }
 
 async function syncActor(request: Request, env: Env, body: Record<string, unknown>): Promise<{ machine?: MachineRow; user?: CurrentUser; sourceMachineId: string | null; createdBy: number | null } | Response> {
@@ -2124,11 +2169,25 @@ function mimeFromFilename(filename: string): string {
 async function generationRequestUidForJob(env: Env, job: DispatchJobRow): Promise<string> {
   const payload = fromJsonObject(job.payload_json)
   const payloadRequestUid = typeof payload.request_uid === 'string' ? payload.request_uid : ''
-  if (payloadRequestUid) return payloadRequestUid
-  const row = await env.DB.prepare('SELECT request_uid FROM ai_generation_requests WHERE dispatch_job_uid = ? LIMIT 1')
-    .bind(job.job_uid)
+  const row = await env.DB.prepare(`SELECT request_uid FROM ai_generation_requests WHERE dispatch_job_uid = ?
+    ORDER BY CASE WHEN request_uid = ? THEN 0 ELSE 1 END, id LIMIT 1`)
+    .bind(job.job_uid, payloadRequestUid)
     .first<{ request_uid: string }>()
-  return typeof row?.request_uid === 'string' ? row.request_uid : ''
+  return row?.request_uid || payloadRequestUid
+}
+
+async function hasAmbiguousLegacySubmit(env: Env, batchUid: string): Promise<boolean> {
+  const job = await env.DB.prepare(
+    `SELECT id FROM dispatch_jobs
+     WHERE batch_uid = ? AND job_type = 'submit_tmall_material_test'
+       AND json_extract(payload_json, '$.submit_plan.checkpoint_version') IS NOT ?
+       AND (attempt_count > 0 OR status = 'queued' OR EXISTS (
+         SELECT 1 FROM dispatch_job_events e WHERE e.job_uid = dispatch_jobs.job_uid
+           AND e.event_type IN ('leased', 'progress', 'lease_renewed', 'failed', 'completed', 'lease_expired_terminal')
+       ))
+     LIMIT 1`,
+  ).bind(batchUid, TMALL_SUBMIT_CHECKPOINT_VERSION).first()
+  return Boolean(job)
 }
 
 async function hasActiveSubmitJob(env: Env, batchUid: string): Promise<boolean> {

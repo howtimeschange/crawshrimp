@@ -92,7 +92,10 @@ async function apiCall(method, requestPath, body) {
   const payload = await parseResponse(response)
   if (!response.ok) {
     const detail = payload?.detail || payload?.error || payload?.message || String(payload || response.statusText || '请求失败')
-    throw new Error(detail)
+    const error = new Error(detail?.error?.message || detail?.message || detail)
+    error.code = detail?.error?.code || detail?.code
+    error.statusCode = response.status
+    throw error
   }
   return payload
 }
@@ -314,7 +317,16 @@ contextBridge.exposeInMainWorld('cs', {
   runAiImageJob: (uid, snapshot) => invokeWithApiFallback('run-ai-image-job', [uid, snapshot],
     () => apiCall('POST', `/ai-image/jobs/${encodePathPart(uid)}/run`, snapshot || null)),
   batchRunAiImageJob: (uid, payload) => invokeWithApiFallback('batch-run-ai-image-job', [uid, payload],
-    () => apiCall('POST', `/ai-image/jobs/${encodePathPart(uid)}/batch-run`, payload || {})),
+    async () => {
+      try {
+        return await apiCall('POST', `/ai-image/jobs/${encodePathPart(uid)}/batch-run`, payload || {})
+      } catch (error) {
+        if ([400, 404, 422].includes(error.statusCode)) {
+          return { accepted: false, rejected: true, message: error.message }
+        }
+        throw error
+      }
+    }),
   retryAiImageRun: (uid, runUid) => invokeWithApiFallback('retry-ai-image-run', [uid, runUid],
     () => apiCall('POST', `/ai-image/jobs/${encodePathPart(uid)}/runs/${encodePathPart(runUid)}/retry`, {})),
   saveAsAiImageJob: (uid, payload) => invokeWithApiFallback('save-as-ai-image-job', [uid, payload],
@@ -351,6 +363,8 @@ contextBridge.exposeInMainWorld('cs', {
     }),
   getAiVideoJob: (jobId) => invokeWithApiFallback('ai-video:get-job', [jobId],
     () => apiCall('GET', `/ai-video/jobs/${encodePathPart(jobId)}`)),
+  lookupAiVideoSubmission: (requestUid) => invokeWithApiFallback('ai-video:lookup-submission', [requestUid],
+    () => apiCall('GET', `/ai-video/jobs/by-request/${encodePathPart(requestUid)}`)),
   updateAiVideoJob: (jobId, payload) => invokeWithApiFallback('ai-video:update-job', [jobId, payload],
     () => apiCall('PATCH', `/ai-video/jobs/${encodePathPart(jobId)}`, payload || {})),
   retryAiVideoJob: (jobId, payload) => invokeWithApiFallback('ai-video:retry-job', [jobId, payload],
@@ -366,7 +380,7 @@ contextBridge.exposeInMainWorld('cs', {
   pauseTask:       (aid, tid, instanceUid = '') => ipcRenderer.invoke('pause-task', aid, tid, instanceUid),
   resumeTask:      (aid, tid, instanceUid = '') => ipcRenderer.invoke('resume-task', aid, tid, instanceUid),
   stopTask:        (aid, tid, instanceUid = '') => ipcRenderer.invoke('stop-task', aid, tid, instanceUid),
-  getTaskStatus:   (aid, tid, instanceUid = '') => ipcRenderer.invoke('get-task-status', aid, tid, instanceUid),
+  getTaskStatus:   (aid, tid, instanceUid = '', queuedRequestId = '') => ipcRenderer.invoke('get-task-status', aid, tid, instanceUid, queuedRequestId),
   getTaskLogs:     (aid, tid, instanceUid = '') => ipcRenderer.invoke('get-task-logs', aid, tid, instanceUid),
   clearTaskLogs:   (aid, tid, instanceUid = '') => ipcRenderer.invoke('clear-task-logs', aid, tid, instanceUid),
 

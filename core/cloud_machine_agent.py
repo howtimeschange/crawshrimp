@@ -101,7 +101,7 @@ class CloudMachineAgent:
             self.heartbeat_callback(str(response.get("health") or health or ""))
         return response
 
-    def claim_once(self, *, flush_pending: bool = True) -> dict:
+    def claim_once(self, *, flush_pending: bool = True, stop_event=None) -> dict:
         operation_token = ""
         if self.begin_job_operation is not None:
             operation_token = str(self.begin_job_operation() or "")
@@ -115,7 +115,10 @@ class CloudMachineAgent:
         try:
             if flush_pending:
                 self.flush_pending_completions()
-            response = self._request_machine_json("POST", "/api/machines/jobs/claim", {})
+            # Finish a claim already on the wire, but never start one after stop.
+            if stop_event is not None and stop_event.is_set():
+                return {"job": None, "job_result": None}
+            response = self._request_machine_json("POST", "/api/machines/jobs/claim", {"submit_checkpoint_version": 1})
             job = response.get("job")
             next_poll = self._coerce_sleep_seconds(response.get("next_poll_after_seconds"), DEFAULT_IDLE_SECONDS)
             job_result = None
@@ -139,19 +142,24 @@ class CloudMachineAgent:
 
     def run_forever(self, stop_event) -> None:
         failure_count = 0
+        wait = getattr(stop_event, "wait", self.sleep)
         while not stop_event.is_set():
             try:
                 self.flush_pending_completions()
+                if stop_event.is_set():
+                    break
                 self.heartbeat("online_idle")
-                result = self.claim_once(flush_pending=False)
+                if stop_event.is_set():
+                    break
+                result = self.claim_once(flush_pending=False, stop_event=stop_event)
             except CloudApprovalError as exc:
                 self._clear_credentials_if_revoked(exc)
                 sleep_seconds = self._failure_backoff_seconds(failure_count)
                 failure_count += 1
-                self.sleep(sleep_seconds)
+                wait(sleep_seconds)
                 continue
             failure_count = 0
-            self.sleep(float(result.get("idle_sleep_seconds") or DEFAULT_IDLE_SECONDS))
+            wait(float(result.get("idle_sleep_seconds") or DEFAULT_IDLE_SECONDS))
 
     def flush_pending_completions(self, limit: int = 20) -> dict:
         summary = {"completed": 0, "stale": 0, "rescheduled": 0, "discarded": 0}

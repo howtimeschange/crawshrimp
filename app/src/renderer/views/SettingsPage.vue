@@ -563,7 +563,7 @@
 </template>
 
 <script setup>
-import { computed, defineComponent, h, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineComponent, h, onMounted, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import LlmProviderSettings from '../components/LlmProviderSettings.vue'
 import VideoProviderSettings from '../components/VideoProviderSettings.vue'
 import ImageProviderSettings from '../components/ImageProviderSettings.vue'
@@ -1098,12 +1098,47 @@ async function startCloudMachine() {
   }
 }
 
+let stopPollTimer
+let stopPollVersion = 0
+onBeforeUnmount(() => {
+  stopPollVersion++
+  clearTimeout(stopPollTimer)
+})
+
+async function refreshStoppingMachine(version) {
+  try {
+    const status = await window.cs.getCloudApprovalStatus()
+    if (version !== stopPollVersion) return
+    applyCloudStatus(status)
+    if (status.running && !status.machine_enabled) {
+      stopPollTimer = setTimeout(() => refreshStoppingMachine(version), 1500)
+      return
+    }
+    cloudMsg.value = status.running ? '任务机运行中' : '任务机已停止'
+    cloudMsgOk.value = true
+  } catch (e) {
+    if (version !== stopPollVersion) return
+    cloudMsg.value = e?.message || '无法确认任务机是否已停止，请刷新状态'
+    cloudMsgOk.value = false
+  }
+}
+
 async function stopCloudMachine() {
+  const version = ++stopPollVersion
+  clearTimeout(stopPollTimer)
   cloudBusy.stop = true
   cloudMsg.value = ''
   try {
     const result = await window.cs.stopCloudMachine()
+    if (version !== stopPollVersion) return
     applyCloudStatus(result?.status)
+    if (result?.stopping || result?.status?.running) {
+      cloudMsg.value = '任务机正在停止，等待当前操作结束'
+      cloudMsgOk.value = true
+      stopPollTimer = setTimeout(() => refreshStoppingMachine(version), 1500)
+      return
+    }
+    if (!result?.ok || result?.status?.running !== false) throw new Error('无法确认任务机是否已停止')
     cloudMsg.value = '任务机已停止'
     cloudMsgOk.value = true
   } catch (e) {

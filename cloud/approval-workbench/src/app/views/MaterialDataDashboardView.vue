@@ -54,6 +54,14 @@ interface StyleReport {
   best_image: ImageMetric | null
 }
 
+interface CrawlRequest {
+  machine_id: string
+  run_params: { statistic_type: string }
+  idempotency_key: string
+}
+
+const props = defineProps<{ userId: number }>()
+const pendingCrawlKey = `material-test.pending-crawl.${props.userId}`
 const summary = ref<Summary | null>(null)
 const images = ref<ImageMetric[]>([])
 const loading = ref(false)
@@ -61,6 +69,8 @@ const actionMessage = ref('')
 const error = ref('')
 const filters = ref({ statistic_type: '', date: '', image_type: '', q: '' })
 const crawlMachineId = ref('')
+const crawlSubmitting = ref(false)
+const pendingCrawl = ref<CrawlRequest | null>(readPendingCrawl())
 const scheduleTime = ref('09:30')
 const selectedMaterialImage = ref<ImageMetric | null>(null)
 const DETAIL_IMPORT_CHUNK_SIZE = 800
@@ -181,17 +191,47 @@ function chunkRows<T>(rows: T[], size: number): T[][] {
   return chunks
 }
 
-async function triggerCrawl() {
+async function triggerCrawl(event: MouseEvent) {
+  if (event.detail > 1 || crawlSubmitting.value) return
+  crawlSubmitting.value = true
   actionMessage.value = ''
   error.value = ''
   try {
-    const body = await apiPost<{ job: { job_uid: string } }>('/api/material-test/crawl-jobs', {
-      machine_id: crawlMachineId.value.trim(),
-      run_params: { statistic_type: filters.value.statistic_type || 'ACCUMULATE_30_DAYS' },
-    })
-    actionMessage.value = `抓取任务已创建：${body.job.job_uid}`
+    if (!pendingCrawl.value) {
+      savePendingCrawl({
+        machine_id: crawlMachineId.value.trim(),
+        run_params: { statistic_type: filters.value.statistic_type || 'ACCUMULATE_30_DAYS' },
+        idempotency_key: `crawl:${crypto.randomUUID()}`,
+      })
+    }
+    const body = await apiPost<{ job: { job_uid: string } }>('/api/material-test/crawl-jobs', pendingCrawl.value)
+    const jobUid = body.job.job_uid
+    savePendingCrawl(null)
+    actionMessage.value = `抓取任务已下发：${jobUid}`
   } catch (err) {
-    error.value = (err as ApiError).message
+    const failure = err as ApiError
+    if (failure.status >= 400 && failure.status < 500 && ![401, 403, 408, 429].includes(failure.status)) savePendingCrawl(null)
+    error.value = pendingCrawl.value ? '暂未收到抓取回执，请核对上次抓取。' : failure.message
+  } finally {
+    crawlSubmitting.value = false
+  }
+}
+
+function readPendingCrawl(): CrawlRequest | null {
+  try {
+    return JSON.parse(sessionStorage.getItem(pendingCrawlKey) || 'null') as CrawlRequest | null
+  } catch {
+    return null
+  }
+}
+
+function savePendingCrawl(body: CrawlRequest | null) {
+  pendingCrawl.value = body
+  try {
+    if (body) sessionStorage.setItem(pendingCrawlKey, JSON.stringify(body))
+    else sessionStorage.removeItem(pendingCrawlKey)
+  } catch {
+    // The current view can continue to retry when browser storage is unavailable.
   }
 }
 
@@ -297,7 +337,9 @@ onMounted(refresh)
             <span>导入测图数据</span>
           </label>
           <input v-model="crawlMachineId" class="machine-input" placeholder="任务机 ID（可选）">
-          <button class="secondary-button" type="button" @click="triggerCrawl">下发立即抓取</button>
+          <button class="secondary-button" type="button" :disabled="crawlSubmitting" @click="triggerCrawl">
+            {{ pendingCrawl ? '核对上次抓取' : '下发立即抓取' }}
+          </button>
           <input v-model="scheduleTime" class="time-input" type="time">
           <button class="secondary-button" type="button" @click="createSchedule">保存定时</button>
         </div>

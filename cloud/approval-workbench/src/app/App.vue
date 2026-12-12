@@ -22,6 +22,7 @@ type PageKey =
 
 interface CurrentUser {
   user: {
+    id: number
     email: string
     name: string
     status: string
@@ -158,7 +159,7 @@ onMounted(loadMe)
       <BatchListView v-else-if="activePage === 'batches'" @review="openReview" />
       <BatchReviewView v-else-if="activePage === 'review'" :initial-batch-uid="selectedBatchUid" />
       <PromptLibraryView v-else-if="activePage === 'prompts'" :permissions="me.permissions" />
-      <MaterialDataDashboardView v-else-if="activePage === 'materialData'" />
+      <MaterialDataDashboardView v-else-if="activePage === 'materialData'" :user-id="me.user.id" />
       <MachinesView v-else-if="activePage === 'machines'" />
       <AdminUsersView v-else-if="activePage === 'users'" />
     </section>

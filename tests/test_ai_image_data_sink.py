@@ -1,9 +1,10 @@
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from core import data_sink
+from core import ai_image_service, data_sink
 
 
 class AiImageDataSinkTests(unittest.TestCase):
@@ -15,6 +16,47 @@ class AiImageDataSinkTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         data_sink.init_db()
+
+    def test_active_jobs_include_nested_and_legacy_empty_runs_older_than_history_page(self):
+        nested = data_sink.create_ai_image_job({
+            "status": "completed", "summary": {"runs": [{
+                "run_uid": "nested-run", "status": "running", "task_id": "nested-task",
+            }]},
+        })
+        empty_result = data_sink.create_ai_image_job({
+            "status": "completed", "summary": {"runs": [{
+                "run_uid": "legacy-run", "status": "completed", "task_id": "can-query",
+                "image_urls": [], "output_files": [],
+            }]},
+        })
+        for _ in range(501):
+            data_sink.create_ai_image_job({"status": "completed"})
+        self.assertNotIn(nested["job_uid"], {job["job_uid"] for job in data_sink.list_ai_image_jobs(500)})
+        self.assertEqual(
+            {job["job_uid"] for job in data_sink.list_active_ai_image_jobs()},
+            {nested["job_uid"], empty_result["job_uid"]},
+        )
+        scheduled = []
+        ai_image_service.recover_workbench_runs(
+            settings={"2k": "fixture"}, client_factory=lambda *_args, **_kwargs: object(),
+            poll_submitter=lambda _fn, job_uid, run_uid, _client: scheduled.append((job_uid, run_uid)),
+            stop_event=threading.Event(),
+        )
+        self.assertCountEqual(scheduled, [(nested["job_uid"], "nested-run"), (empty_result["job_uid"], "legacy-run")])
+
+    def test_startup_recovery_only_marks_running_jobs_without_receipts(self):
+        orphan = data_sink.create_ai_image_job({"status": "running"})
+        active = data_sink.create_ai_image_job({
+            "status": "running", "summary": {"runs": [{"status": "running", "task_id": "keep"}]},
+        })
+        buyer_show = data_sink.create_ai_image_job({
+            "status": "running", "summary": {"buyer_show_submission": {"status": "submitting"}},
+        })
+        data_sink.mark_orphaned_ai_image_jobs_for_review()
+        reviewed = data_sink.get_ai_image_job(orphan["job_uid"])
+        self.assertEqual((reviewed["status"], reviewed["summary"]["error_code"]), ("pending_review", "UNKNOWN_SUBMIT_RESULT"))
+        self.assertEqual(data_sink.get_ai_image_job(active["job_uid"]), active)
+        self.assertEqual(data_sink.get_ai_image_job(buyer_show["job_uid"]), buyer_show)
 
     def test_job_crud_round_trips_structured_fields(self):
         output_dir = str(self.root / "exports")

@@ -443,7 +443,7 @@
           </button>
         </header>
 
-        <div class="aiw-batch-board">
+        <div v-if="!pendingBatchConfirmation" class="aiw-batch-board">
           <aside class="aiw-batch-source-column">
             <label class="aiw-field">
               <span>当前任务名称</span>
@@ -605,22 +605,24 @@
         </div>
 
         <footer class="aiw-batch-footer">
-          <small v-if="batchConfigMessage" class="aiw-generation-config" role="alert"><AiwIcon name="alert-circle" /><strong>{{ batchConfigMessage }}</strong></small>
-          <small v-else-if="batchGenerationDialog.error" role="alert">{{ batchGenerationDialog.error }}</small>
+          <small v-if="batchGenerationDialog.error" role="alert">{{ batchGenerationDialog.error }}</small>
+          <span v-else-if="pendingBatchConfirmation">待确认批次「{{ pendingBatchConfirmation.payload.input_snapshot.title }}」包含 {{ pendingBatchConfirmation.payload.prompts.length }} 条 Prompt。继续确认会使用原请求号。</span>
+          <small v-else-if="batchConfigMessage" class="aiw-generation-config" role="alert"><AiwIcon name="alert-circle" /><strong>{{ batchConfigMessage }}</strong></small>
           <span v-else>将在当前任务下提交 {{ batchPromptStats.promptCount }} 条生成记录，预计 {{ batchPromptStats.totalImages }} 张图；最多添加 20 条 Prompt。</span>
           <div>
             <button type="button" :disabled="batchGenerationDialog.submitting" @click="closeBatchGenerationDialog">取消</button>
-            <button v-if="batchConfigMessage" type="button" class="aiw-primary-action aiw-config-action" @click="openSettings"><span class="aiw-icon-button-content"><AiwIcon name="settings" />去配置</span></button>
+            <button v-if="pendingBatchConfirmation" type="button" :disabled="batchGenerationDialog.submitting" @click="startNewBatchSubmission">改开新批次</button>
+            <button v-if="batchConfigMessage && !pendingBatchConfirmation" type="button" class="aiw-primary-action aiw-config-action" @click="openSettings"><span class="aiw-icon-button-content"><AiwIcon name="settings" />去配置</span></button>
             <button v-else
               type="button"
               class="aiw-primary-action"
               :class="{ loading: batchGenerationDialog.submitting }"
-              :disabled="batchGenerationDialog.submitting || !batchPromptCount"
+              :disabled="batchGenerationDialog.submitting || (!pendingBatchConfirmation && !batchPromptCount)"
               @click="submitBatchGeneration"
             >
               <span class="aiw-icon-button-content">
                 <span v-if="batchGenerationDialog.submitting" class="aiw-edit-spinner" aria-hidden="true"></span>
-                <AiwIcon v-else name="wand" />{{ batchGenerationDialog.submitting ? '提交批量任务...' : '开始批量生成' }}
+                <AiwIcon v-else name="wand" />{{ batchGenerationDialog.submitting ? '确认批量任务…' : pendingBatchConfirmation ? '继续确认原批次' : '开始批量生成' }}
               </span>
             </button>
           </div>
@@ -909,6 +911,7 @@ import PromptLibraryPickerModal from '../components/PromptLibraryPickerModal.vue
 const emit = defineEmits(['open-settings'])
 
 const STORAGE_KEY = 'crawshrimp.aiImageWorkbench.state.v2'
+const BATCH_SUBMISSION_STORAGE_KEY = 'crawshrimp.aiImageWorkbench.pendingBatch.v1'
 const AUTOSAVE_DELAY_MS = 700
 const MAX_BATCH_PROMPTS = 20
 const AIW_ANNOTATION_PROMPT_GUIDANCE = '标注参考图仅用于定位需要修改的区域；请不要在结果中保留或复刻任何彩色标注线、框、箭头或文字。'
@@ -1051,6 +1054,9 @@ const lightboxAnnotationColor = ref('red')
 const lightboxAnnotationClearNonce = ref(0)
 const lightboxAnnotationExportNonce = ref(0)
 const promptDialogQueue = ref(null)
+const pendingBatchSubmission = ref(readPendingBatchSubmission())
+const pendingBatchConfirmation = computed(() => pendingBatchSubmission.value?.rejectionMessage ? null : pendingBatchSubmission.value)
+let restoredBatchDraftUid = ''
 const batchGenerationDialog = reactive({
   open: false,
   submitting: false,
@@ -1238,7 +1244,7 @@ onMounted(async () => {
   await Promise.all([loadSettings(), loadJobs()])
   await restoreInitialTask()
   if (hasActiveRuns(currentJob.value)) startJobPolling(currentJob.value?.job_uid)
-
+  await resumePendingBatchSubmission()
 })
 
 onActivated(() => {
@@ -1817,7 +1823,11 @@ async function loadJobs() {
 function hasActiveRuns(job) {
   if (['queued', 'running'].includes(String(job?.status || '').toLowerCase())) return true
   const runs = Array.isArray(job?.summary?.runs) ? job.summary.runs : []
-  return runs.some((run) => ['queued', 'running'].includes(String(run?.status || '').toLowerCase()))
+  return runs.some((run) => {
+    const status = String(run?.status || '').toLowerCase()
+    return ['queued', 'running'].includes(status) || (status === 'completed'
+      && (run.task_id || run.poll_url) && !run.image_urls?.length && !run.output_files?.length)
+  })
 }
 
 function stopJobPolling() {
@@ -1969,8 +1979,7 @@ async function autosaveCurrentTask(options = {}) {
   if (!options.force && hasGeneratedResults(persistedCurrentJob.value)) return null
   try {
     const payload = buildJobPayload({ silentAdvanced: true })
-    const status = currentJob.value?.status || 'draft'
-    const updated = await window.cs.updateAiImageJob(jobUid, { ...payload, status })
+    const updated = await window.cs.updateAiImageJob(jobUid, payload)
     if (updated?.job_uid === jobUid) {
       if (activeJobUid.value === jobUid) {
         currentJob.value = {
@@ -2001,10 +2010,12 @@ function upsertJob(job) {
   else jobs.value.unshift(job)
 }
 
-async function ensureCurrentTask() {
+async function ensureCurrentTask({ saveDraft = true } = {}) {
   if (currentJob.value?.job_uid) {
-    const saved = await autosaveCurrentTask({ force: true, allowDuringGeneration: true })
-    if (saved) return saved
+    if (saveDraft) {
+      const saved = await autosaveCurrentTask({ force: true, allowDuringGeneration: true })
+      if (saved) return saved
+    }
     try {
       const existing = await window.cs.getAiImageJob(currentJob.value.job_uid)
       if (existing?.job_uid) return existing
@@ -2080,6 +2091,12 @@ function createBatchPromptCard(values = {}) {
 
 function openBatchGenerationDialog() {
   if (generating.value) return
+  const pending = pendingBatchSubmission.value
+  if (pending) {
+    batchGenerationDialog.open = true
+    if (pending.rejectionMessage && restoredBatchDraftUid !== pending.payload.request_uid) restoreBatchSubmissionDraft(pending)
+    return
+  }
   try {
     assertAdvancedJsonValid()
   } catch (error) {
@@ -2190,6 +2207,11 @@ function selectPromptLibraryTemplate(template) {
 }
 
 async function submitBatchGeneration() {
+  if (generating.value || batchGenerationDialog.submitting || inputImportBusy.value) return
+  if (pendingBatchConfirmation.value) {
+    await confirmBatchSubmission(pendingBatchConfirmation.value)
+    return
+  }
   batchGenerationDialog.error = ''
   try {
     assertAdvancedJsonValid()
@@ -2201,7 +2223,6 @@ async function submitBatchGeneration() {
     batchGenerationDialog.error = batchConfigMessage.value
     return
   }
-  if (generating.value || batchGenerationDialog.submitting || inputImportBusy.value) return
   if (connectionNotice.value) { batchGenerationDialog.error = connectionNotice.value; return }
   const promptCards = batchPromptCards.value
     .map((card) => ({
@@ -2210,7 +2231,6 @@ async function submitBatchGeneration() {
       title: String(card.title || '').trim(),
     }))
     .filter((card) => card.prompt)
-  const promptStats = { ...batchPromptStats.value }
   if (!promptCards.length) {
     batchGenerationDialog.error = '请至少填写一条 Prompt'
     return
@@ -2233,7 +2253,7 @@ async function submitBatchGeneration() {
   generating.value = true
   selectedResults.clear()
   try {
-    const activeTask = await ensureCurrentTask()
+    const activeTask = await ensureCurrentTask({ saveDraft: false })
     const jobUid = activeTask?.job_uid
     if (!jobUid) throw new Error('后端未返回 job_uid')
     generatingJobUid.value = jobUid
@@ -2243,34 +2263,25 @@ async function submitBatchGeneration() {
       ...firstPayload,
       title: batchSnapshot.titlePrefix || activeTask.title || form.title || 'AI 生图任务',
       prompt: activeTask.prompt || snapshot.prompt || '',
-      status: 'running',
     }
-    const updated = await window.cs.updateAiImageJob(jobUid, sharedPayload)
-    const submittedJob = updated || activeTask
-    if (activeJobUid.value === jobUid) currentJob.value = submittedJob
-    upsertJob(submittedJob)
     const requestUid = globalThis.crypto?.randomUUID?.()
       || `batch-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-    logs.value.push(`提交批量生成：${promptStats.promptCount} 条 Prompt，预计 ${promptStats.totalImages} 张图`)
-    const batchResult = await window.cs.batchRunAiImageJob(jobUid, {
-      request_uid: requestUid,
-      input_snapshot: sharedPayload,
-      prompts: promptCards.map((card, index) => ({
-        title: card.title || `Prompt ${index + 1}`,
-        prompt: card.prompt,
-        count: normalizeBatchPromptCount(card.count, { forceSingle: batchNanoBanana.value }),
-      })),
-    })
-    if (!batchResult?.accepted) throw new Error('后端未接受批量生成任务')
-    const acceptedJob = batchResult.job || submittedJob
-    if (activeJobUid.value === jobUid) currentJob.value = acceptedJob
-    upsertJob(acceptedJob)
-    compactPane.value = 'results'
-    retainSubmittedTaskInputs(snapshot, jobUid)
-    batchGenerationDialog.open = false
-    closeBatchPromptLibraryPicker()
-    logs.value.push(`批量任务已提交：${promptStats.promptCount} 条 Prompt，预计 ${promptStats.totalImages} 张图`)
-    if (hasActiveRuns(currentJob.value)) startJobPolling(jobUid)
+    const intent = {
+      jobUid,
+      formSnapshot: snapshot,
+      batchSnapshot,
+      payload: {
+        request_uid: requestUid,
+        input_snapshot: sharedPayload,
+        prompts: promptCards.map((card, index) => ({
+          title: card.title || `Prompt ${index + 1}`,
+          prompt: card.prompt,
+          count: normalizeBatchPromptCount(card.count, { forceSingle: batchNanoBanana.value }),
+        })),
+      },
+    }
+    savePendingBatchSubmission(intent)
+    await sendBatchSubmission(intent)
   } catch (error) {
     const message = normalizeGenerateError(error)
     batchGenerationDialog.error = message
@@ -2283,6 +2294,124 @@ async function submitBatchGeneration() {
     generatingSnapshot.value = null
     persistWorkbenchState()
   }
+}
+
+function readPendingBatchSubmission() {
+  try {
+    const intent = JSON.parse(window.localStorage.getItem(BATCH_SUBMISSION_STORAGE_KEY) || 'null')
+    return intent?.jobUid && intent.payload?.request_uid && intent.payload?.input_snapshot
+      && Array.isArray(intent.payload?.prompts) ? intent : null
+  } catch {
+    return null
+  }
+}
+
+function savePendingBatchSubmission(intent) {
+  if (intent) window.localStorage.setItem(BATCH_SUBMISSION_STORAGE_KEY, JSON.stringify(intent))
+  else window.localStorage.removeItem(BATCH_SUBMISSION_STORAGE_KEY)
+  pendingBatchSubmission.value = intent
+}
+
+async function readBatchSubmissionReceipt(intent) {
+  const job = await window.cs.getAiImageJob(intent.jobUid)
+  return job?.summary?.runs?.some(run => run?.request_uid === intent.payload.request_uid) ? job : null
+}
+
+async function resumePendingBatchSubmission() {
+  const pending = pendingBatchSubmission.value
+  if (!pending) return
+  if (pending.rejectionMessage) {
+    restoreBatchSubmissionDraft(pending)
+    return
+  }
+  try {
+    const receipt = await readBatchSubmissionReceipt(pending)
+    if (receipt && pendingBatchSubmission.value === pending) acceptBatchSubmission(pending, receipt)
+  } catch {
+    // Keep the original request available if the backend is still starting.
+  }
+  if (pendingBatchSubmission.value === pending) openBatchGenerationDialog()
+}
+
+function acceptBatchSubmission(intent, job) {
+  savePendingBatchSubmission(null)
+  upsertJob(job)
+  if (activeJobUid.value === intent.jobUid) {
+    currentJob.value = job
+    compactPane.value = 'results'
+    retainSubmittedTaskInputs(intent.formSnapshot, intent.jobUid)
+    if (hasActiveRuns(job)) startJobPolling(intent.jobUid)
+  }
+  batchGenerationDialog.open = false
+  closeBatchPromptLibraryPicker()
+  logs.value.push(`批量任务已提交：${intent.payload.prompts.length} 条 Prompt`)
+}
+
+async function sendBatchSubmission(intent) {
+  const result = await window.cs.batchRunAiImageJob(intent.jobUid, intent.payload)
+  if (result?.rejected) {
+    const rejected = { ...intent, rejectionMessage: result.message || '批量任务未通过校验' }
+    savePendingBatchSubmission(rejected)
+    restoreBatchSubmissionDraft(rejected)
+    return
+  }
+  if (!result?.accepted || !result.job?.job_uid) throw new Error('尚未收到批量任务回执')
+  acceptBatchSubmission(intent, result.job)
+}
+
+async function confirmBatchSubmission(intent) {
+  batchGenerationDialog.submitting = true
+  generating.value = true
+  batchGenerationDialog.error = ''
+  try {
+    const receipt = await readBatchSubmissionReceipt(intent)
+    if (receipt) acceptBatchSubmission(intent, receipt)
+    else await sendBatchSubmission(intent)
+  } catch (error) {
+    batchGenerationDialog.error = normalizeGenerateError(error)
+  } finally {
+    batchGenerationDialog.submitting = false
+    generating.value = false
+    persistWorkbenchState()
+  }
+}
+
+function startNewBatchSubmission() {
+  if (batchGenerationDialog.submitting) return
+  const intent = pendingBatchSubmission.value
+  if (!intent) return
+  try {
+    savePendingBatchSubmission(null)
+    restoreBatchSubmissionDraft(intent)
+  } catch (error) {
+    batchGenerationDialog.error = normalizeGenerateError(error)
+  }
+}
+
+function restoreBatchSubmissionDraft(intent) {
+  const { input_snapshot: input, prompts, request_uid: uid } = intent.payload
+  const params = input.params || {}
+  const snapshot = intent.batchSnapshot || {
+    ...intent.formSnapshot,
+    ...inputStateFromParams(params),
+    titlePrefix: input.title,
+    modelId: modelIdForJob(input),
+    ratio: params.ratio,
+    size: params.size,
+    quality: params.quality,
+    format: params.response_format,
+    expectedConnectionVersion: params.expected_connection_version,
+  }
+  Object.assign(batchGenerationDialog, inputStateFromParams(params), batchSettingsFromForm(snapshot), {
+    open: true,
+    error: intent.rejectionMessage || '',
+    titlePrefix: snapshot.titlePrefix || input.title,
+    expectedConnectionVersion: intent.rejectionMessage ? '' : snapshot.expectedConnectionVersion || '',
+  })
+  batchGenerationDialog.prompts = prompts.map(createBatchPromptCard)
+  restoredBatchDraftUid = uid
+  mainPaths(batchGenerationDialog).forEach(path => void refreshImagePreview(path))
+  batchGenerationDialog.referenceImagePaths.forEach(path => void refreshImagePreview(path))
 }
 
 async function generate() {
@@ -2520,7 +2649,7 @@ function latestTaskFailure(job = {}) {
     if (!status) continue
     return status === 'failed' && String(run.error || '').trim() ? run : null
   }
-  if (String(job.status || '').toLowerCase() === 'failed' && String(summary.error || '').trim()) {
+  if (['failed', 'pending_review'].includes(String(job.status || '').toLowerCase()) && String(summary.error || '').trim()) {
     return { error: summary.error }
   }
   return null
@@ -3663,6 +3792,7 @@ function resetToEmptyTaskAfterDeletion() {
 async function removeDeletedTaskState(job) {
   const uid = String(job?.job_uid || '').trim()
   if (!uid) return
+  if (pendingBatchSubmission.value?.jobUid === uid) savePendingBatchSubmission(null)
   const deletedCurrentTask = activeJobUid.value === uid
   if (jobPollingUid === uid) stopJobPolling()
   if (autosaveTimer && deletedCurrentTask) clearTimeout(autosaveTimer)

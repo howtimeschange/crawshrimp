@@ -568,6 +568,7 @@ test('a lost create receipt survives reopening and only an acknowledged next gen
     setItem: (key, value) => stored.set(key, value),
   }
   const payloads = []
+  const lookups = []
   const providerJobs = new Map()
   const cs = {
     async createAiVideoJob(payload) {
@@ -579,6 +580,10 @@ test('a lost create receipt survives reopening and only an acknowledged next gen
       }
       if (payloads.length === 1) throw new Error('connection lost before response')
       return { data: { job: providerJobs.get(payload.requestUid) } }
+    },
+    async lookupAiVideoSubmission(requestUid) {
+      lookups.push(requestUid)
+      return { ok: true, data: { job: providerJobs.get(requestUid) || null } }
     },
     async listAiVideoJobs() { return { data: { jobs: [...providerJobs.values()] } } },
   }
@@ -593,15 +598,80 @@ test('a lost create receipt survives reopening and only an acknowledged next gen
   assert.equal(reopened.pendingSubmission.value.requestUid, payloads[0].requestUid)
   assert.equal(reopened.form.prompt, '')
   await reopened.submitJob()
-  assert.deepEqual(payloads[1], payloads[0])
+  assert.deepEqual(lookups, [payloads[0].requestUid])
+  assert.equal(payloads.length, 1)
   assert.equal(providerJobs.size, 1)
   assert.equal(reopened.pendingSubmission.value, null)
 
   reopened.form.prompt = '明确发起第二次视频生成'
   reopened.form.outputDirToken = 'another-directory-token'
   await reopened.submitJob()
-  assert.notEqual(payloads[2].requestUid, payloads[0].requestUid)
+  assert.notEqual(payloads[1].requestUid, payloads[0].requestUid)
   assert.equal(providerJobs.size, 2)
+})
+
+test('reauthorizing a restarted video confirms the original directory and ordered assets before submitting the same request', async () => {
+  const stored = new Map()
+  const localStorage = {
+    getItem: key => stored.get(key),
+    setItem: (key, value) => stored.set(key, value),
+  }
+  const calls = []
+  const recoveryLabels = []
+  const original = [
+    { fileToken: 'old-first', name: '前景.png', kind: 'image', size: 1024, mtimeMs: 100 },
+    { fileToken: 'old-second', name: '背景.png', kind: 'image', size: 2048, mtimeMs: 200 },
+  ]
+  let directoryName = '错误目录'
+  let wrongAsset = true
+  const cs = {
+    async lookupAiVideoSubmission() { return { ok: true, data: { job: null } } },
+    async createAiVideoJob(payload) {
+      calls.push(payload)
+      if (calls.length === 1) throw new Error('connection lost before reaching the backend')
+      if (payload.outputDirToken === 'old-dir') {
+        return { ok: false, error: { code: 'PATH_CAPABILITY_INVALID', message: '路径授权无效' } }
+      }
+      return { data: { job: { id: 'accepted', requestUid: payload.requestUid } } }
+    },
+    async selectAiVideoDirectory({ title }) {
+      recoveryLabels.push(title)
+      return { directoryToken: 'new-dir', name: directoryName }
+    },
+    async selectAiVideoMedia({ title, mediaKind }) {
+      recoveryLabels.push(title)
+      assert.equal(mediaKind, 'image')
+      const index = title.includes('背景.png') ? 1 : 0
+      const source = original[wrongAsset ? 1 - index : index]
+      return { items: [{ ...source, fileToken: `new-${index}` }] }
+    },
+    async listAiVideoJobs() { return { data: { jobs: [] } } },
+  }
+  const beforeRestart = await setupWorkbench(cs, { localStorage })
+  beforeRestart.form.prompt = '两张参考图的原任务'
+  beforeRestart.form.assets = original
+  beforeRestart.form.outputDirToken = 'old-dir'
+  beforeRestart.outputDirectoryName.value = '原输出目录'
+  await beforeRestart.submitJob()
+
+  const afterRestart = await setupWorkbench(cs, { localStorage })
+  await afterRestart.submitJob()
+  assert.equal(afterRestart.pendingSubmission.value.reauthorize, true)
+  await afterRestart.submitJob()
+  assert.match(afterRestart.formError.value, /请选择原输出目录/)
+  directoryName = '原输出目录'
+  await afterRestart.submitJob()
+  assert.match(afterRestart.formError.value, /第 1 项与原素材「前景.png」不一致/)
+  assert.equal(calls.length, 2)
+
+  wrongAsset = false
+  await afterRestart.submitJob()
+  assert.equal(calls.length, 3)
+  assert.equal(calls[2].requestUid, calls[0].requestUid)
+  assert.equal(calls[2].outputDirToken, 'new-dir')
+  assert.deepEqual(calls[2].assets, calls[0].assets.map((asset, index) => ({ ...asset, fileToken: `new-${index}` })))
+  assert.deepEqual(recoveryLabels.slice(-2), ['重新选择原素材 1 · 前景.png', '重新选择原素材 2 · 背景.png'])
+  assert.equal(afterRestart.pendingSubmission.value, null)
 })
 
 test('image selection stores opaque file tokens and sends no local paths', async () => {

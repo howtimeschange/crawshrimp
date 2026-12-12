@@ -99,6 +99,15 @@ async function runScript({ phase, shared = {}, params = {}, documentOverride = {
   return { result, location }
 }
 
+function loadedTmallForm(itemId, formValues = {}) {
+  const models = { global: { itemId, catId: '50012487' }, formValues }
+  return {
+    __SELL_STATE__: {
+      getState: () => ({ getGlobal: () => models.global, engine: { getModels: () => models } }),
+    },
+  }
+}
+
 function fakeElement(text, { left = 80, top = 120, scrollTop = top, className = '', onClick = () => {} } = {}) {
   let currentTop = top
   return {
@@ -1266,6 +1275,8 @@ test('cross-origin mobile detail full-image and confirm use coordinates', async 
 test('mobile detail save runs inside editor target and waits for success evidence', async () => {
   const { result } = await runScript({
     phase: 'save_mobile_editor',
+    locationOverride: { href: 'https://sell.publish.tmall.com/tmall/publish.htm?id=736290773760' },
+    windowOverride: loadedTmallForm('736290773760'),
     shared: {
       current_job: { item_id: '736290773760', style_code: '208425107212' },
     },
@@ -1331,6 +1342,8 @@ test('verified mobile editor import proceeds after success dialog is confirmed',
 test('mobile detail finish runs inside editor target instead of top-toolbar coordinates', async () => {
   const save = await runScript({
     phase: 'save_mobile_editor',
+    locationOverride: { href: 'https://sell.publish.tmall.com/tmall/publish.htm?id=1004440515770' },
+    windowOverride: loadedTmallForm('1004440515770'),
     shared: {
       current_job: { item_id: '1004440515770', style_code: '208126104202' },
       mobile_generate_mode: '全图生成',
@@ -1344,6 +1357,8 @@ test('mobile detail finish runs inside editor target instead of top-toolbar coor
 
   const finish = await runScript({
     phase: 'finish_mobile_editor',
+    locationOverride: { href: 'https://sell.publish.tmall.com/tmall/publish.htm?id=1004440515770' },
+    windowOverride: loadedTmallForm('1004440515770'),
     shared: {
       ...save.result.meta.shared,
       mobile_editor_save_result: { ok: true, value: { ok: true } },
@@ -3657,7 +3672,7 @@ test('apply_tmall_draft commits new desc template before full publish submit', a
     '//img.alicdn.com/old-2.jpg',
     '//img.alicdn.com/size.jpg',
   ])
-  const models = { formValues: { descRepublicOfSell: newDesc } }
+  const models = { global: { itemId: '999412782684' }, formValues: { descRepublicOfSell: newDesc } }
   const state = {
     getComponentValue(name) {
       if (name === 'mainImagesGroup') return { images: [] }
@@ -3758,7 +3773,7 @@ test('apply_tmall_draft skips PC detail replacement when existing replacement ra
       custom: false,
     }],
   }
-  const models = { formValues: {} }
+  const models = { global: { itemId: '999412782684' }, formValues: {} }
   const emitted = []
   const state = {
     getComponentValue(name) {
@@ -4430,6 +4445,7 @@ test('submit_after_final_readback_exit clicks submit before waiting for next-job
         { '执行结果': '更新完成', '备注': '发布后读回校验通过' },
       ],
     },
+    windowOverride: loadedTmallForm('1065477260163'),
     locationOverride: {
       href: 'https://sell.publish.tmall.com/tmall/publish.htm?id=1065477260163',
     },
@@ -5234,6 +5250,7 @@ test('submit_pc_publish clicks DOM submit before trying API submit', async () =>
       },
       current_result_rows: [],
     },
+    windowOverride: loadedTmallForm('999412782684'),
     locationOverride: {
       href: 'https://sell.publish.tmall.com/tmall/publish.htm?id=999412782684',
     },
@@ -5350,6 +5367,7 @@ test('submit_pc_publish api_first still avoids raw submit.htm for legacy PC firs
       },
       pc_detail_target: 'modularDesc',
     },
+    windowOverride: loadedTmallForm('1004440515770'),
     locationOverride: {
       href: 'https://sell.publish.tmall.com/tmall/publish.htm?id=1004440515770',
     },
@@ -5522,6 +5540,105 @@ test('submit_final_publish posts raw payload for new desc before DOM click', asy
   assert.equal(result.meta.next_phase, 'wait_publish_result')
   assert.equal(result.meta.shared.publish_stage, 'final')
   assert.equal(result.meta.shared.last_submit_method, 'http_post')
+})
+
+test('Tmall blocks saving and publishing when task, URL and loaded form identify different products', async () => {
+  const itemId = '1065477260163'
+  const href = `https://sell.publish.tmall.com/tmall/publish.htm?id=${itemId}`
+  const model = { descRepublicOfSell: { descPageCommitParam: { templateContent: '{"groups":[]}' } } }
+  let clicks = 0
+  let writes = 0
+  let modelUpdates = 0
+  const submit = fakeElement('提交发布', { onClick: () => { clicks += 1 } })
+  submit.tagName = 'BUTTON'
+  for (const [badHref, modelId] of [
+    [href, '999412782684'],
+    [href, ''],
+    [`${href}9`, itemId],
+    [`https://sell.publish.tmall.com/tmall/publish.htm?ref=${itemId}`, itemId],
+  ]) {
+    const windowOverride = loadedTmallForm(modelId, model)
+    const state = windowOverride.__SELL_STATE__.getState()
+    state.engine.updateModels = () => { modelUpdates += 1 }
+    windowOverride.__SELL_STATE__.getState = () => state
+    for (const phase of ['apply_tmall_draft', 'submit_pc_publish', 'submit_final_publish', 'submit_after_final_readback_exit']) {
+      const { result } = await runScript({
+        phase,
+        shared: {
+          current_job: { item_id: itemId, execute_mode: 'publish_and_sync_mobile' },
+          current_result_rows: [{}],
+          uploaded_by_category: { main_1x1: [{ url: 'https://img.alicdn.com/new.jpg' }] },
+        },
+        locationOverride: { href: badHref },
+        documentOverride: { body: { innerText: '商品编辑' }, querySelectorAll: () => [submit] },
+        windowOverride,
+        fetchImpl: async () => { writes += 1; return jsonResponse({ success: true }) },
+      })
+      assert.match(result.data[0].备注, /表单商品 ID 未一致/)
+    }
+  }
+  assert.equal(writes, 0)
+  assert.equal(clicks, 0)
+  assert.equal(modelUpdates, 0)
+})
+
+test('Tmall reads the original product after losing an accepted POST without clicking or retrying submit', async () => {
+  const itemId = '1065477260163'
+  const href = `https://sell.publish.tmall.com/tmall/publish.htm?id=${itemId}`
+  const templateContent = '{"groups":[{"images":["https://img.alicdn.com/new.jpg"]}]}'
+  const values = { descRepublicOfSell: { descPageCommitParam: { templateContent } } }
+  let clicks = 0
+  const submit = fakeElement('提交发布', { onClick: () => { clicks += 1 } })
+  submit.tagName = 'BUTTON'
+  const writes = []
+  let persistedValues
+  const doc = { body: { innerText: '商品编辑' }, querySelectorAll: () => [submit] }
+  const fetchImpl = async (url, init) => {
+    writes.push([url, init.body.get('itemId')])
+    persistedValues = JSON.parse(init.body.get('jsonBody'))
+    throw new Error('response lost after acceptance')
+  }
+  const { result: lost } = await runScript({
+    phase: 'submit_final_publish',
+    shared: {
+      current_job: { item_id: itemId },
+      current_result_rows: [{}],
+      pc_detail_target: 'descRepublicOfSell',
+    },
+    locationOverride: { href },
+    documentOverride: doc,
+    windowOverride: loadedTmallForm(itemId, values),
+    fetchImpl,
+  })
+  assert.equal(lost.meta.next_phase, 'reopen_after_final_publish')
+  assert.equal(lost.meta.shared.unknown_publish.itemId, itemId)
+  assert.equal(lost.meta.shared.unknown_publish.fields.descRepublicOfSell, templateContent)
+  const { result: reopened, location } = await runScript({
+    phase: lost.meta.next_phase,
+    shared: lost.meta.shared,
+    locationOverride: { href: `${href}9` }, documentOverride: doc, fetchImpl,
+  })
+  assert.equal(location.href, href)
+  const { result: readback } = await runScript({
+    phase: reopened.meta.next_phase,
+    shared: reopened.meta.shared,
+    locationOverride: { href }, documentOverride: doc,
+    windowOverride: loadedTmallForm(itemId, persistedValues), fetchImpl,
+  })
+  assert.equal(readback.data[0].执行结果, '提交待确认')
+  assert.match(readback.data[0].备注, /表单内容已回读一致/)
+  assert.deepEqual(writes, [['submit.htm', itemId]])
+  assert.equal(clicks, 0)
+  const { result: resumed } = await runScript({
+    phase: 'submit_final_publish',
+    shared: lost.meta.shared,
+    locationOverride: { href },
+    documentOverride: { body: { innerText: '商品编辑' }, querySelectorAll: () => [] },
+    windowOverride: loadedTmallForm(itemId, values),
+    fetchImpl,
+  })
+  assert.equal(resumed.meta.next_phase, 'reopen_after_final_publish')
+  assert.deepEqual(writes, [['submit.htm', itemId]])
 })
 
 test('submit_final_publish keeps API-first when new desc replacement was skipped as already matching', async () => {
@@ -6062,6 +6179,7 @@ test('apply_tmall_draft mirrors component replacements into Tmall formValues mod
     }],
   }
   const models = {
+    global: { itemId: '736290773760' },
     formValues: {
       title: '保留原字段',
     },

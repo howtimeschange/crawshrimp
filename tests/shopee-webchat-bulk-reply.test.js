@@ -39,8 +39,8 @@ function message(id, { direction = 'outgoing', status = 'sent', text = row.发�
   } })
 }
 
-async function run(phase, { rows = [row], cards = [], headers = [], messages = [], composer = row.发送话术, shared = {} } = {}) {
-  const textarea = element({ y: 680, width: 400, value: composer })
+async function run(phase, { rows = [row], cards = [], headers = [], messages = [], composer = row.发送话术, input, mode = 'send', shared = {} } = {}) {
+  const textarea = input || element({ y: 680, width: 400, value: composer })
   const sendIcon = element({ x: 790, y: 719, width: 30, height: 20 })
   sendIcon.__reactProps$fixture = { onClick() {} }
   const document = {
@@ -58,12 +58,36 @@ async function run(phase, { rows = [row], cards = [], headers = [], messages = [
     getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
     window: {
       innerHeight: 940,
-      __CRAWSHRIMP_PARAMS__: { input_file: { rows }, run_mode: 'send' },
+      __CRAWSHRIMP_PARAMS__: { input_file: { rows }, run_mode: mode },
       __CRAWSHRIMP_PHASE__: phase,
       __CRAWSHRIMP_SHARED__: shared,
     },
   })
 }
+
+test('Shopee preview leaves both an existing draft and text typed while inspecting the composer intact', async () => {
+  for (const initial of ['已有未发送草稿', '']) {
+    const input = element({ y: 680, width: 400 })
+    let current = initial
+    let edits = 0
+    Object.defineProperty(input, 'value', {
+      get: () => current,
+      set: value => { current = value; edits += 1 },
+    })
+    input.getClientRects = () => {
+      if (!initial) current = '客服刚刚输入的新草稿'
+      return [input.getBoundingClientRect()]
+    }
+    input.focus = () => { throw new Error('Preview must not focus the composer') }
+    const result = await run('prepare_message', {
+      mode: 'preview', headers: [header()], input,
+      shared: { matched_conversation: { site_code: 'VN', store: row.店铺, name: row.买家ID } },
+    })
+    assert.equal(result.data[0].状态, 'success')
+    assert.equal(input.value, initial || '客服刚刚输入的新草稿')
+    assert.equal(edits, 0)
+  }
+})
 
 test('Shopee card selection stops on prefixes, punctuation differences, wrong shop/site and duplicate exact cards', async () => {
   for (const cards of [

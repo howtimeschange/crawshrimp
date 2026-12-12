@@ -847,62 +847,79 @@ test('recover_submit_task phase finds new task ID from page attributes when body
   assert.deepEqual(result.meta.shared.results, [])
 })
 
-test('recover_submit_task phase downloads visible completed video at recovery timeout', async () => {
+test('recovery reads and downloads only the new task at timeout', async () => {
   const job = directVideoJob({ index: 52, outputDir: '/tmp/qn-video' })
-  const video = makeDomElement({
+  const oldTaskId = '163470662368'
+  const newTaskId = '163470662369'
+  const oldVideo = makeDomElement({
     tagName: 'video',
-    attrs: { src: 'https://cdn.example/video/163470662368.mp4' },
+    attrs: { src: `https://cdn.example/video/${oldTaskId}.mp4` },
   })
-  const card = makeDomElement({
-    text: '任务ID 163470662368 展示视频 视频分镜',
-    children: [video],
+  const newVideo = makeDomElement({
+    tagName: 'video',
+    attrs: { src: `https://cdn.example/video/${newTaskId}.mp4` },
   })
-  const body = makeDomElement({
-    text: '任务ID 163470662368 展示视频 视频分镜',
-    children: [card],
+  const oldCard = makeDomElement({
+    text: `任务ID ${oldTaskId} 已生成`,
+    children: [oldVideo],
   })
 
-  const result = await runScript({
-    phase: 'recover_submit_task',
-    shared: {
-      jobs: [job],
-      job_index: 0,
-      results: [],
-      active_job: {
-        ...job,
-        resolvedMaterials: job.materialRefs,
-        submitApi: 'mtop.taobao.qn.copilot.image.generate.video.submit',
-        taskId: '',
-        preSubmitTaskIds: ['163470662368'],
-        submitError: 'mtop.taobao.qn.copilot.image.generate.video.submit 返回失败：FAIL_SYS_SERVICE_TIMEOUT::请求服务超时',
-        submitWarning: '提交接口超时，正在从页面任务列表找回任务ID',
+  const recover = newCard => {
+    const cards = newCard ? [newCard, oldCard] : [oldCard]
+    const body = makeDomElement({
+      text: cards.map(card => card.innerText).join('\n'),
+      children: cards,
+    })
+    return runScript({
+      phase: 'recover_submit_task',
+      shared: {
+        jobs: [job],
+        job_index: 0,
+        results: [],
+        active_job: {
+          ...job,
+          resolvedMaterials: job.materialRefs,
+          submitApi: 'mtop.taobao.qn.copilot.image.generate.video.submit',
+          taskId: '',
+          preSubmitTaskIds: [oldTaskId],
+          submitError: 'mtop.taobao.qn.copilot.image.generate.video.submit 返回失败：FAIL_SYS_SERVICE_TIMEOUT::请求服务超时',
+          submitWarning: '提交接口超时，正在从页面任务列表找回任务ID',
+        },
+        submit_recovery_started_at: Date.now() - 70000,
+        submit_recovery_attempts: 1,
+        submit_recovery_timeout_ms: 60000,
+        submit_recovery_interval_ms: 3000,
+        poll_interval_ms: 5000,
+        download_videos: true,
+        download_concurrency: 2,
+        output_dir: '/tmp/qn-video',
       },
-      submit_recovery_started_at: Date.now() - 70000,
-      submit_recovery_attempts: 1,
-      submit_recovery_timeout_ms: 60000,
-      submit_recovery_interval_ms: 3000,
-      poll_interval_ms: 5000,
-      download_videos: true,
-      download_concurrency: 2,
-      output_dir: '/tmp/qn-video',
-    },
-    windowOverrides: {
-      document: {
-        body,
-        querySelectorAll() {
-          return [body, card, video]
+      windowOverrides: {
+        document: {
+          body,
+          querySelectorAll() {
+            return [body, ...domDescendants(body)]
+          },
         },
       },
-    },
-  })
+    })
+  }
 
-  assert.equal(result.success, true)
-  assert.equal(result.meta.action, 'download_urls')
-  assert.equal(result.meta.next_phase, 'finalize_video_download')
-  assert.equal(result.meta.items[0].url, 'https://cdn.example/video/163470662368.mp4')
-  assert.equal(result.meta.shared.active_job.taskId, '163470662368')
-  assert.equal(result.meta.shared.active_job.taskState.statusText, '页面已生成')
-  assert.match(result.meta.shared.active_job.submitWarning, /未发现新的任务ID|页面可见已生成视频/)
+  const historicalOnly = await recover()
+  assert.equal(historicalOnly.meta.next_phase, 'process_row')
+  assert.equal(historicalOnly.meta.shared.results[0].执行结果, '待核对')
+  assert.equal(historicalOnly.meta.items, undefined)
+
+  const generating = await recover(makeDomElement({ text: `任务ID ${newTaskId} 生成中` }))
+  assert.equal(generating.meta.next_phase, 'poll_job')
+  assert.equal(generating.meta.shared.active_job.taskId, newTaskId)
+  assert.equal(generating.meta.items, undefined)
+
+  const completed = await recover(makeDomElement({ text: `任务ID ${newTaskId} 已生成`, children: [newVideo] }))
+  assert.equal(completed.meta.next_phase, 'finalize_video_download')
+  assert.equal(completed.meta.items[0].url, newVideo.src)
+  assert.equal(completed.meta.shared.active_job.taskId, newTaskId)
+  assert.equal(completed.meta.shared.active_job.taskState.task.id, newTaskId)
 })
 
 test('buildTemplatePayload uses action template generate API with uploaded image', async () => {

@@ -7,6 +7,7 @@ import { requireAnyPermission, requirePermission } from './auth-routes'
 import type { Permission } from './security/rbac'
 import { redactSensitiveJson, redactSensitiveText } from './security/redact'
 import { randomToken, sha256Hex } from './security/tokens'
+import { recordSubmitCheckpoint, submitPlanForClaim, submitPlanForPayload, TMALL_SUBMIT_CHECKPOINT_VERSION } from './tmall-submit-checkpoints'
 
 interface EnrollmentTokenRow {
   id: number
@@ -376,6 +377,7 @@ export async function claimJob(request: Request, env: Env): Promise<Response> {
   const machine = await requireActiveMachine(request, env)
   if (machine instanceof Response) return machine
   if (machine.health !== 'online_idle' || machine.current_job_id) return json({ job: null, next_poll_after_seconds: CLAIM_POLL_AFTER_SECONDS })
+  const body = await readJsonObject(request)
   const machineCapabilities = parseStringArray(machine.capabilities_json)
   await recoverClaimableJobs(env)
   const { results } = await env.DB.prepare(
@@ -391,15 +393,22 @@ export async function claimJob(request: Request, env: Env): Promise<Response> {
   )
     .bind(machine.machine_id)
     .all<DispatchJobRow>()
-  const selected = results.find((job) => canClaimJob({
-    jobStatus: job.status,
-    assignedMachineId: job.assigned_machine_id || '',
-    requiredCapabilities: parseStringArray(job.required_capabilities_json),
-    machineId: machine.machine_id,
-    machineAuthStatus: machine.auth_status,
-    machineHealth: machine.health,
-    machineCapabilities,
-  }))
+  const selected = results.find((job) => {
+    if (job.job_type === 'submit_tmall_material_test') {
+      const plan = submitPlanForPayload(fromJsonObject(job.payload_json))
+      if (body.submit_checkpoint_version !== TMALL_SUBMIT_CHECKPOINT_VERSION
+        || plan.checkpoint_version !== TMALL_SUBMIT_CHECKPOINT_VERSION) return false
+    }
+    return canClaimJob({
+      jobStatus: job.status,
+      assignedMachineId: job.assigned_machine_id || '',
+      requiredCapabilities: parseStringArray(job.required_capabilities_json),
+      machineId: machine.machine_id,
+      machineAuthStatus: machine.auth_status,
+      machineHealth: machine.health,
+      machineCapabilities,
+    })
+  })
   if (!selected) return json({ job: null, next_poll_after_seconds: CLAIM_POLL_AFTER_SECONDS })
 
   const leaseId = randomToken('lease')
@@ -459,6 +468,10 @@ export async function claimJob(request: Request, env: Env): Promise<Response> {
     return json({ job: null, next_poll_after_seconds: CLAIM_POLL_AFTER_SECONDS })
   }
   await recordJobEvent(env, selected.job_uid, machine.machine_id, leaseId, 'leased', '', { attempt_count: selected.attempt_count + 1 })
+  const payload = fromJsonObject(selected.payload_json)
+  if (selected.job_type === 'submit_tmall_material_test') {
+    payload.submit_plan = await submitPlanForClaim(env, submitPlanForPayload(payload))
+  }
   return json({
     job: {
       job_uid: selected.job_uid,
@@ -466,7 +479,7 @@ export async function claimJob(request: Request, env: Env): Promise<Response> {
       job_type: selected.job_type,
       lease_id: leaseId,
       lease_expires_at: leaseExpiresAt,
-      payload: fromJsonObject(selected.payload_json),
+      payload,
       required_capabilities: parseStringArray(selected.required_capabilities_json),
       attempt_count: selected.attempt_count + 1,
     },
@@ -476,157 +489,61 @@ export async function claimJob(request: Request, env: Env): Promise<Response> {
 
 async function recoverClaimableJobs(env: Env): Promise<void> {
   const now = nowIso()
-  const { results: cancelledJobs } = await env.DB.prepare(
-    `SELECT job_uid, status, assigned_machine_id, lease_id
-     FROM dispatch_jobs
-     WHERE cancel_requested = 1
-       AND status IN ('leased', 'running', 'uploading_results', 'cancel_requested')
-       AND lease_expires_at IS NOT NULL
-       AND lease_expires_at < ?`,
-  )
-    .bind(now)
-    .all<Pick<DispatchJobRow, 'job_uid' | 'status' | 'assigned_machine_id' | 'lease_id'>>()
-  if (cancelledJobs.length > 0) {
-    await env.DB.prepare(
+  const expiredLease = `status IN ('leased', 'running', 'uploading_results', 'cancel_requested')
+    AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`
+  const expired = `${expiredLease} AND cancel_requested != 1`
+  const exhausted = 'attempt_count >= max_attempts'
+  const pending = 'attempt_count < max_attempts'
+  const retryable = "status = 'retryable_failed'"
+
+  // Read the machine and lease from the rows transitioning in this transaction.
+  // A concurrent renewal or a later lease cannot be affected by a stale scan.
+  const statements: D1PreparedStatement[] = []
+  const transitions = [
+    { where: `${expiredLease} AND cancel_requested = 1`, args: [now], status: 'cancelled',
+      event: 'cancelled', reason: 'lease_expired_after_cancel_requested' },
+    { where: `${expired} AND ${pending}`, args: [now], status: 'queued' },
+    { where: `${expired} AND ${exhausted}`, args: [now], status: 'terminal_failed',
+      event: 'lease_expired_terminal', reason: 'lease_expired_attempts_exhausted' },
+    { where: `${retryable} AND ${exhausted}`, args: [], status: 'terminal_failed',
+      event: 'attempts_exhausted_terminal', reason: 'attempts_exhausted' },
+    { where: `${retryable} AND ${pending}`, args: [], status: 'queued' },
+  ]
+  for (const { where, args, status, event, reason } of transitions) {
+    statements.push(env.DB.prepare(
+      `UPDATE task_machines SET current_job_id = NULL, health = 'online_idle', updated_at = ?
+       WHERE EXISTS (SELECT 1 FROM dispatch_jobs
+         WHERE job_uid = task_machines.current_job_id AND assigned_machine_id = task_machines.machine_id
+           AND ${where})`,
+    ).bind(now, ...args))
+    if (event) {
+      const eventPayload = status === 'cancelled'
+        ? "json_object('previous_status', status, 'status', 'cancelled', 'reason', ?)"
+        : "json_object('previous_status', status, 'reason', ?, 'attempt_count', attempt_count, 'max_attempts', max_attempts)"
+      statements.push(env.DB.prepare(
+        `INSERT INTO dispatch_job_events (job_uid, machine_id, lease_id, event_type, message, payload_json, created_at)
+         SELECT job_uid, COALESCE(assigned_machine_id, ''), COALESCE(lease_id, ''), ?, '', ${eventPayload}, ?
+         FROM dispatch_jobs WHERE ${where}`,
+      ).bind(event, reason, now, ...args))
+    }
+    if (status === 'terminal_failed' || status === 'cancelled') {
+      const requestStatus = status === 'cancelled' ? 'cancelled' : 'failed'
+      statements.push(env.DB.prepare(
+        `UPDATE ai_generation_requests SET status = '${requestStatus}', updated_at = ?
+         WHERE dispatch_job_uid IN (SELECT job_uid FROM dispatch_jobs
+           WHERE job_type = 'generate_ai_image' AND ${where})`,
+      ).bind(now, ...args))
+    }
+    const resultAssignment = status === 'terminal_failed' ? 'result_json = ?,' : ''
+    const resultArgs = status === 'terminal_failed' ? [toJson({ reason })] : []
+    statements.push(env.DB.prepare(
       `UPDATE dispatch_jobs
-       SET status = 'cancelled',
-           assigned_machine_id = NULL,
-           lease_id = NULL,
-           lease_expires_at = NULL,
-           updated_at = ?
-       WHERE cancel_requested = 1
-         AND status IN ('leased', 'running', 'uploading_results', 'cancel_requested')
-         AND lease_expires_at IS NOT NULL
-         AND lease_expires_at < ?`,
-    )
-      .bind(now, now)
-      .run()
-    await Promise.all(cancelledJobs.map((job) => recordJobEvent(
-      env,
-      job.job_uid,
-      job.assigned_machine_id || '',
-      job.lease_id || '',
-      'cancelled',
-      '',
-      { previous_status: job.status, status: 'cancelled', reason: 'lease_expired_after_cancel_requested' },
-    )))
-    await releaseMachinesForJobs(env, cancelledJobs.map((job) => job.job_uid), now)
+       SET status = '${status}', assigned_machine_id = NULL, lease_id = NULL, lease_expires_at = NULL,
+           ${resultAssignment} updated_at = ?
+       WHERE ${where}`,
+    ).bind(...resultArgs, now, ...args))
   }
-  const { results: expiredJobs } = await env.DB.prepare(
-    `SELECT job_uid, status, assigned_machine_id, lease_id
-     FROM dispatch_jobs
-     WHERE status IN ('leased', 'running', 'uploading_results', 'cancel_requested')
-       AND cancel_requested != 1
-       AND lease_expires_at IS NOT NULL
-       AND lease_expires_at < ?
-       AND attempt_count < max_attempts`,
-  )
-    .bind(now)
-    .all<Pick<DispatchJobRow, 'job_uid' | 'status' | 'assigned_machine_id' | 'lease_id'>>()
-  await env.DB.prepare(
-    `UPDATE dispatch_jobs
-     SET status = 'queued',
-         assigned_machine_id = NULL,
-         lease_id = NULL,
-         lease_expires_at = NULL,
-         updated_at = ?
-     WHERE status IN ('leased', 'running', 'uploading_results', 'cancel_requested')
-       AND cancel_requested != 1
-       AND lease_expires_at IS NOT NULL
-       AND lease_expires_at < ?
-       AND attempt_count < max_attempts`,
-  )
-    .bind(now, now)
-    .run()
-  await releaseMachinesForJobs(env, expiredJobs.map((job) => job.job_uid), now)
-  const { results: exhaustedJobs } = await env.DB.prepare(
-    `SELECT id, job_uid, batch_uid, job_type, status, requested_by, assigned_machine_id,
-            required_capabilities_json, priority, attempt_count, max_attempts, idempotency_key,
-            lease_id, lease_expires_at, cancel_requested, payload_json, result_json, created_at, updated_at
-     FROM dispatch_jobs
-     WHERE status IN ('leased', 'running', 'uploading_results', 'cancel_requested')
-       AND cancel_requested != 1
-       AND lease_expires_at IS NOT NULL
-       AND lease_expires_at < ?
-       AND attempt_count >= max_attempts`,
-  )
-    .bind(now)
-    .all<DispatchJobRow>()
-  if (exhaustedJobs.length > 0) {
-    const exhaustedResult = toJson({ reason: 'lease_expired_attempts_exhausted' })
-    await env.DB.prepare(
-      `UPDATE dispatch_jobs
-       SET status = 'terminal_failed',
-           assigned_machine_id = NULL,
-           lease_id = NULL,
-           lease_expires_at = NULL,
-           result_json = ?,
-           updated_at = ?
-       WHERE status IN ('leased', 'running', 'uploading_results', 'cancel_requested')
-         AND cancel_requested != 1
-         AND lease_expires_at IS NOT NULL
-         AND lease_expires_at < ?
-         AND attempt_count >= max_attempts`,
-    )
-      .bind(exhaustedResult, now, now)
-      .run()
-    await releaseMachinesForJobs(env, exhaustedJobs.map((job) => job.job_uid), now)
-    await Promise.all(exhaustedJobs.map(async (job) => {
-      if (job.job_type === 'generate_ai_image') await updateGenerationRequestStatus(env, job.job_uid, 'terminal_failed')
-      await recordJobEvent(env, job.job_uid, job.assigned_machine_id || '', job.lease_id || '', 'lease_expired_terminal', '', {
-        previous_status: job.status,
-        reason: 'lease_expired_attempts_exhausted',
-        attempt_count: job.attempt_count,
-        max_attempts: job.max_attempts,
-      })
-    }))
-  }
-  const { results: exhaustedFailures } = await env.DB.prepare(
-    `SELECT id, job_uid, batch_uid, job_type, status, requested_by, assigned_machine_id,
-            required_capabilities_json, priority, attempt_count, max_attempts, idempotency_key,
-            lease_id, lease_expires_at, cancel_requested, payload_json, result_json, created_at, updated_at
-     FROM dispatch_jobs
-     WHERE status = 'retryable_failed'
-       AND attempt_count >= max_attempts`,
-  ).all<DispatchJobRow>()
-  if (exhaustedFailures.length > 0) {
-    const exhaustedResult = toJson({ reason: 'attempts_exhausted' })
-    await env.DB.prepare(
-      `UPDATE dispatch_jobs
-       SET status = 'terminal_failed',
-           assigned_machine_id = NULL,
-           lease_id = NULL,
-           lease_expires_at = NULL,
-           result_json = ?,
-           updated_at = ?
-       WHERE status = 'retryable_failed'
-         AND attempt_count >= max_attempts`,
-    )
-      .bind(exhaustedResult, now)
-      .run()
-    await releaseMachinesForJobs(env, exhaustedFailures.map((job) => job.job_uid), now)
-    await Promise.all(exhaustedFailures.map(async (job) => {
-      if (job.job_type === 'generate_ai_image') await updateGenerationRequestStatus(env, job.job_uid, 'terminal_failed')
-      await recordJobEvent(env, job.job_uid, job.assigned_machine_id || '', job.lease_id || '', 'attempts_exhausted_terminal', '', {
-        previous_status: job.status,
-        reason: 'attempts_exhausted',
-        attempt_count: job.attempt_count,
-        max_attempts: job.max_attempts,
-      })
-    }))
-  }
-  await env.DB.prepare(
-    `UPDATE dispatch_jobs
-     SET status = 'queued',
-         assigned_machine_id = NULL,
-         lease_id = NULL,
-         lease_expires_at = NULL,
-         updated_at = ?
-     WHERE status = 'retryable_failed'
-       AND attempt_count < max_attempts`,
-  )
-    .bind(now)
-    .run()
+  await env.DB.batch(statements)
 }
 
 export async function renewJob(request: Request, env: Env): Promise<Response> {
@@ -638,21 +555,26 @@ export async function renewJob(request: Request, env: Env): Promise<Response> {
   if (!jobUid || !leaseId) return badRequest('job_uid and lease_id are required')
   const now = nowIso()
   const leaseExpiresAt = new Date(Date.now() + JOB_LEASE_SECONDS * 1000).toISOString()
-  const update = await env.DB.prepare(
-    `UPDATE dispatch_jobs
-     SET lease_expires_at = ?, updated_at = ?
-     WHERE job_uid = ?
-       AND lease_id = ?
-       AND assigned_machine_id = ?
-       AND status IN ('leased', 'running', 'uploading_results', 'cancel_requested')
-       AND lease_expires_at > ?`,
-  )
-    .bind(leaseExpiresAt, now, jobUid, leaseId, machine.machine_id, now)
-    .run()
+  const statusPlaceholders = ACTIVE_LEASE_STATUSES.map(() => '?').join(', ')
+  const eligibleLease = `job_uid = ? AND lease_id = ? AND assigned_machine_id = ?
+    AND status IN (${statusPlaceholders}) AND lease_expires_at > ?`
+  const expected = [jobUid, leaseId, machine.machine_id, ...ACTIVE_LEASE_STATUSES, now]
+  const [, , update] = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE task_machines SET health = 'online_busy', last_seen_at = ?, updated_at = ?
+       WHERE machine_id = ? AND current_job_id = ?
+         AND EXISTS (SELECT 1 FROM dispatch_jobs WHERE ${eligibleLease})`,
+    ).bind(now, now, machine.machine_id, jobUid, ...expected),
+    env.DB.prepare(
+      `INSERT INTO dispatch_job_events (job_uid, machine_id, lease_id, event_type, message, payload_json, created_at)
+       SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM dispatch_jobs WHERE ${eligibleLease})`,
+    ).bind(jobUid, machine.machine_id, leaseId, 'lease_renewed', '', toJson({ lease_expires_at: leaseExpiresAt }), now, ...expected),
+    env.DB.prepare(
+      `UPDATE dispatch_jobs SET lease_expires_at = ?, updated_at = ? WHERE ${eligibleLease}`,
+    ).bind(leaseExpiresAt, now, ...expected),
+  ])
   if (Number(update.meta.changes ?? 0) === 0) return forbidden('Stale lease')
-  await touchMachineRuntime(env, machine.machine_id, 'online_busy', jobUid)
   const job = await jobForLease(env, jobUid, leaseId, machine.machine_id)
-  await recordJobEvent(env, jobUid, machine.machine_id, leaseId, 'lease_renewed', '', { lease_expires_at: leaseExpiresAt })
   return json({ ok: true, lease_expires_at: leaseExpiresAt, cancel_requested: Boolean(job?.cancel_requested) })
 }
 
@@ -696,25 +618,36 @@ export async function cancelJob(request: Request, env: Env): Promise<Response> {
   }
   const now = nowIso()
   const nextStatus: DispatchStatus = job.status === 'queued' ? 'cancelled' : 'cancel_requested'
-  const update = await env.DB.prepare(
-    `UPDATE dispatch_jobs
-     SET cancel_requested = 1, status = ?, updated_at = ?
-     WHERE job_uid = ?
-       AND status = ?
-       AND status IN ('queued', 'leased', 'running', 'uploading_results', 'cancel_requested')`,
+  const matching = "job_uid = ? AND status = ? AND lease_id IS ?"
+  const expected = [jobUid, job.status, job.lease_id]
+  const statements = []
+  if (nextStatus === 'cancelled') {
+    statements.push(
+      env.DB.prepare(
+        `UPDATE task_machines SET current_job_id = NULL, health = ?, updated_at = ?
+         WHERE current_job_id = ? AND EXISTS (SELECT 1 FROM dispatch_jobs WHERE ${matching})`,
+      ).bind('online_idle', now, jobUid, ...expected),
+      env.DB.prepare(
+        `UPDATE ai_generation_requests SET status = ?, updated_at = ? WHERE dispatch_job_uid = ?
+         AND EXISTS (SELECT 1 FROM dispatch_jobs WHERE ${matching} AND job_type = 'generate_ai_image')`,
+      ).bind('cancelled', now, jobUid, ...expected),
+    )
+  }
+  statements.push(
+    env.DB.prepare(
+      `INSERT INTO dispatch_job_events (job_uid, machine_id, lease_id, event_type, message, payload_json, created_at)
+       SELECT job_uid, COALESCE(assigned_machine_id, ''), COALESCE(lease_id, ''), 'cancel_requested', '', ?, ?
+       FROM dispatch_jobs WHERE ${matching}`,
+    ).bind(toJson({ previous_status: job.status, status: nextStatus }), now, ...expected),
+    env.DB.prepare(
+      `UPDATE dispatch_jobs SET cancel_requested = 1, status = ?, updated_at = ? WHERE ${matching}`,
+    ).bind(nextStatus, now, ...expected),
   )
-    .bind(nextStatus, now, jobUid, job.status)
-    .run()
-  if (Number(update.meta.changes ?? 0) === 0) {
+  const update = (await env.DB.batch(statements)).at(-1)
+  if (!Number(update?.meta.changes ?? 0)) {
     return json({ error: 'job status changed while cancelling' }, { status: 409 })
   }
-  if (nextStatus === 'cancelled') {
-    await env.DB.prepare('UPDATE task_machines SET current_job_id = NULL, health = ?, updated_at = ? WHERE current_job_id = ?')
-      .bind('online_idle', now, jobUid)
-      .run()
-  }
   await recordAudit(env, { userId: actor.user.id }, 'jobs.cancel.request', 'dispatch_job', jobUid, { status: nextStatus, previous_status: job.status }, request)
-  await recordJobEvent(env, jobUid, job.assigned_machine_id || '', job.lease_id || '', 'cancel_requested', '', { previous_status: job.status, status: nextStatus })
   return json({ ok: true, job_uid: jobUid, status: nextStatus, cancel_requested: true })
 }
 
@@ -740,57 +673,68 @@ async function updateJobWithLease(request: Request, env: Env, status: DispatchSt
   if (activeJob?.cancel_requested && status !== 'cancelled') {
     return json({ error: 'job cancellation has been requested' }, { status: 409 })
   }
+  if (status === 'running' && Object.hasOwn(result, 'tmall_submit_checkpoint')) {
+    if (!activeJob) return forbidden('Stale lease')
+    if (activeJob.job_type !== 'submit_tmall_material_test') return badRequest('Tmall checkpoint requires a Tmall submission job')
+    return recordSubmitCheckpoint(env, submitPlanForPayload(fromJsonObject(activeJob.payload_json)),
+      jobUid, leaseId, machine.machine_id, objectValue(result.tmall_submit_checkpoint))
+  }
   if (status === 'succeeded') {
     if (activeJob?.job_type === 'submit_tmall_material_test') {
       return completeSubmitJobWithLease(env, machine, activeJob, leaseId, body, result, eventType)
     }
     if (!activeJob) return completedSubmitReceipt(env, jobUid, leaseId, machine.machine_id)
   }
+  const now = nowIso()
+  const isReleased = ['succeeded', 'retryable_failed', 'terminal_failed', 'blocked_needs_login', 'cancelled'].includes(status)
+  const health = isReleased ? (status === 'blocked_needs_login' ? 'needs_login' : 'online_idle') : 'online_busy'
   const allowedStatuses = status === 'cancelled'
     ? ['leased', 'running', 'uploading_results', 'cancel_requested']
     : ['leased', 'running', 'uploading_results']
   const statusPlaceholders = allowedStatuses.map(() => '?').join(', ')
-  const update = await env.DB.prepare(
-    `UPDATE dispatch_jobs
-     SET status = ?, result_json = ?, updated_at = ?
-     WHERE job_uid = ?
-       AND lease_id = ?
-       AND assigned_machine_id = ?
-       AND status IN (${statusPlaceholders})
-       AND lease_expires_at > ?`,
+  const cancellationGuard = status === 'cancelled' ? '' : 'AND cancel_requested = 0'
+  const eligibleLease = `job_uid = ? AND lease_id = ? AND assigned_machine_id = ?
+    AND status IN (${statusPlaceholders}) ${cancellationGuard} AND lease_expires_at > ?`
+  const expected = [jobUid, leaseId, machine.machine_id, ...allowedStatuses, now]
+  const statements = [
+    env.DB.prepare(
+      `UPDATE task_machines SET current_job_id = ?, health = ?,
+         last_seen_at = CASE WHEN ? = 'online_busy' THEN ? ELSE last_seen_at END, updated_at = ?
+       WHERE machine_id = ? AND (current_job_id IS NULL OR current_job_id = ?)
+         AND EXISTS (SELECT 1 FROM dispatch_jobs WHERE ${eligibleLease})`,
+    ).bind(isReleased ? null : jobUid, health, health, now, now, machine.machine_id, jobUid, ...expected),
+  ]
+  const requestStatus = generationRequestStatus(status)
+  if (requestStatus) {
+    statements.push(env.DB.prepare(
+      `UPDATE ai_generation_requests SET status = ?, updated_at = ? WHERE dispatch_job_uid = ?
+       AND EXISTS (SELECT 1 FROM dispatch_jobs WHERE ${eligibleLease} AND job_type = 'generate_ai_image')`,
+    ).bind(requestStatus, now, jobUid, ...expected))
+  }
+  statements.push(
+    env.DB.prepare(
+      `INSERT INTO dispatch_job_events (job_uid, machine_id, lease_id, event_type, message, payload_json, created_at)
+       SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM dispatch_jobs WHERE ${eligibleLease})`,
+    ).bind(jobUid, machine.machine_id, leaseId, eventType, message, toJson({ status, result }), now, ...expected),
+    env.DB.prepare(
+      `UPDATE dispatch_jobs SET status = ?, result_json = ?, updated_at = ? WHERE ${eligibleLease}`,
+    ).bind(status, toJson(result), now, ...expected),
   )
-    .bind(status, toJson(result), nowIso(), jobUid, leaseId, machine.machine_id, ...allowedStatuses, nowIso())
-    .run()
-  if (Number(update.meta.changes ?? 0) === 0) return forbidden('Stale lease')
-  if (['succeeded', 'retryable_failed', 'terminal_failed', 'blocked_needs_login', 'cancelled'].includes(status)) {
-    const nextHealth = status === 'blocked_needs_login' ? 'needs_login' : 'online_idle'
-    await env.DB.prepare('UPDATE task_machines SET current_job_id = NULL, health = ?, updated_at = ? WHERE machine_id = ?')
-      .bind(nextHealth, nowIso(), machine.machine_id)
-      .run()
-  } else {
-    await touchMachineRuntime(env, machine.machine_id, 'online_busy', jobUid)
-  }
-  if (activeJob?.job_type === 'generate_ai_image') {
-    await updateGenerationRequestStatus(env, jobUid, status)
-  }
-  await recordJobEvent(env, jobUid, machine.machine_id, leaseId, eventType, message, { status, result })
+  const update = (await env.DB.batch(statements)).at(-1)
+  if (!Number(update?.meta.changes ?? 0)) return forbidden('Stale lease')
   const nextJob = await jobForLease(env, jobUid, leaseId, machine.machine_id)
   return json({ ok: true, status, cancel_requested: Boolean(nextJob?.cancel_requested) })
 }
 
-async function updateGenerationRequestStatus(env: Env, jobUid: string, status: DispatchStatus): Promise<void> {
-  const terminalRequestStatuses: Partial<Record<DispatchStatus, string>> = {
+function generationRequestStatus(status: DispatchStatus): string | undefined {
+  const terminal: Partial<Record<DispatchStatus, string>> = {
     succeeded: 'completed',
     retryable_failed: 'failed',
     terminal_failed: 'failed',
     blocked_needs_login: 'failed',
     cancelled: 'cancelled',
   }
-  const requestStatus = terminalRequestStatuses[status]
-  if (!requestStatus) return
-  await env.DB.prepare('UPDATE ai_generation_requests SET status = ?, updated_at = ? WHERE dispatch_job_uid = ?')
-    .bind(requestStatus, nowIso(), jobUid)
-    .run()
+  return terminal[status]
 }
 
 async function activeJobForLease(env: Env, jobUid: string, leaseId: string, machineId: string): Promise<DispatchJobRow | null> {
@@ -835,6 +779,16 @@ async function completeSubmitJobWithLease(
   eventType: string,
 ): Promise<Response> {
   const plan = objectValue(fromJsonObject(job.payload_json).submit_plan)
+  const taskIds = new Map<number, string>()
+  if (plan.checkpoint_version === TMALL_SUBMIT_CHECKPOINT_VERSION) {
+    const remaining = await submitPlanForClaim(env, plan)
+    if (remaining.has_unknown_previous_version || remaining.styles.length > 0) {
+      return json({ error: 'Tmall submission still has unconfirmed styles' }, { status: 409 })
+    }
+    for (const style of remaining.completed_styles) {
+      taskIds.set(Number(style.id), stringValue(objectValue(style.submit_checkpoint).task_id))
+    }
+  }
   const planAssets = Array.isArray(plan.assets) ? plan.assets.map(objectValue) : []
   const byStyle = new Map<number, string[]>()
   const plannedAssets = planAssets
@@ -894,10 +848,11 @@ async function completeSubmitJobWithLease(
     statements.push(env.DB.prepare(
       `UPDATE ai_image_styles SET status = 'submitted',
          submit_summary_json = json_object('job_uid', ?, 'submitted_at', ?,
-           'submitted_asset_uids', json_extract(planned.value, '$.uids'), 'result', json(?))
+           'submitted_asset_uids', json_extract(planned.value, '$.uids'),
+           'platform_task_id', json_extract(planned.value, '$.taskId'), 'result', json(?))
        FROM json_each(?) AS planned
        WHERE batch_uid = ? AND ai_image_styles.id = json_extract(planned.value, '$.styleId') AND ${claimed}`,
-    ).bind(job.job_uid, now, toJson(result), toJson([...byStyle].map(([styleId, uids]) => ({ styleId, uids }))),
+    ).bind(job.job_uid, now, toJson(result), toJson([...byStyle].map(([styleId, uids]) => ({ styleId, uids, taskId: taskIds.get(styleId) }))),
       job.batch_uid, job.job_uid, completionMarker))
   }
 
@@ -970,20 +925,6 @@ async function dispatchQueueSummary(env: Env): Promise<{ queued: number; active:
   }
 }
 
-async function touchMachineRuntime(env: Env, machineId: string, health: MachineHealth, currentJobId: string | null): Promise<void> {
-  const now = nowIso()
-  await env.DB.prepare(
-    `UPDATE task_machines
-     SET current_job_id = ?,
-         health = ?,
-         last_seen_at = ?,
-         updated_at = ?
-     WHERE machine_id = ?`,
-  )
-    .bind(currentJobId, health, now, now, machineId)
-    .run()
-}
-
 async function releaseMachineReservation(env: Env, machineId: string, jobUid: string, now: string): Promise<void> {
   await env.DB.prepare(
     `UPDATE task_machines
@@ -994,21 +935,6 @@ async function releaseMachineReservation(env: Env, machineId: string, jobUid: st
        AND current_job_id = ?`,
   )
     .bind(now, machineId, jobUid)
-    .run()
-}
-
-async function releaseMachinesForJobs(env: Env, jobUids: string[], now: string): Promise<void> {
-  const uniqueJobUids = Array.from(new Set(jobUids.filter(Boolean)))
-  if (uniqueJobUids.length === 0) return
-  const placeholders = uniqueJobUids.map(() => '?').join(', ')
-  await env.DB.prepare(
-    `UPDATE task_machines
-     SET current_job_id = NULL,
-         health = 'online_idle',
-         updated_at = ?
-     WHERE current_job_id IN (${placeholders})`,
-  )
-    .bind(now, ...uniqueJobUids)
     .run()
 }
 

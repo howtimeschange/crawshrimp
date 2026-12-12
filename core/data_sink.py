@@ -781,13 +781,6 @@ def get_ai_image_job(job_uid: str) -> Optional[dict]:
     return _ai_image_job_from_row(row)
 
 
-def list_active_ai_image_jobs() -> list[dict]:
-    """Recovery must not be limited to the most recent UI history page."""
-    with _get_conn() as conn:
-        rows = conn.execute("SELECT * FROM ai_image_jobs WHERE status IN ('queued', 'running')").fetchall()
-    return [_ai_image_job_from_row(row) for row in rows]
-
-
 def list_ai_image_jobs(limit: int = 100) -> list[dict]:
     try:
         safe_limit = max(1, min(int(limit), 500))
@@ -859,20 +852,51 @@ def find_buyer_show_ai_image_job_for_resume(
 
 
 def list_active_ai_image_jobs() -> list[dict]:
+    """Find jobs with active state in the job or its summary, across all history."""
     with _get_conn() as conn:
         rows = conn.execute(
             """
             SELECT *
             FROM ai_image_jobs
             WHERE lower(status) IN ('queued', 'running')
-               OR summary_json LIKE '%"status": "queued"%'
-               OR summary_json LIKE '%"status": "running"%'
-               OR summary_json LIKE '%"status":"queued"%'
-               OR summary_json LIKE '%"status":"running"%'
+               OR EXISTS (
+                    SELECT 1 FROM json_tree(CASE WHEN json_valid(summary_json) THEN summary_json ELSE '{}' END)
+                    WHERE key='status' AND value IN ('queued', 'running')
+               )
+               OR EXISTS (
+                    SELECT 1 FROM json_each(
+                        CASE WHEN json_valid(summary_json) THEN summary_json ELSE '{}' END, '$.runs'
+                    ) AS run
+                    WHERE run.type='object'
+                      AND json_extract(run.value, '$.status')='completed'
+                      AND (COALESCE(json_extract(run.value, '$.task_id'), '') <> ''
+                           OR COALESCE(json_extract(run.value, '$.poll_url'), '') <> '')
+                      AND COALESCE(json_array_length(run.value, '$.image_urls'), 0)=0
+                      AND COALESCE(json_array_length(run.value, '$.output_files'), 0)=0
+               )
             ORDER BY updated_at DESC, id DESC
             """
         ).fetchall()
     return [item for row in rows if (item := _ai_image_job_from_row(row))]
+
+
+def mark_orphaned_ai_image_jobs_for_review() -> None:
+    """Run at backend startup, before any current process can submit a job."""
+    with _get_conn() as conn:
+        conn.execute("""
+            UPDATE ai_image_jobs
+            SET status='pending_review', summary_json=json_patch(
+                    CASE WHEN json_valid(summary_json) THEN summary_json ELSE '{}' END, ?
+                ), updated_at=?
+            WHERE lower(status) IN ('queued', 'running')
+              AND NOT EXISTS (
+                  SELECT 1 FROM json_each(CASE WHEN json_valid(summary_json) THEN summary_json ELSE '{}' END)
+                  WHERE key <> 'result_cache'
+              )
+        """, (_json_dumps({
+            "error": "后台启动时未找到该任务的提交回执，请核对原任务",
+            "error_code": "UNKNOWN_SUBMIT_RESULT",
+        }), _now_iso()))
 
 
 def update_ai_image_job(job_uid: str, payload: Optional[Mapping[str, Any]] = None) -> dict:
@@ -2535,6 +2559,19 @@ def get_latest_task_instance_run(instance_uid: str) -> Optional[dict]:
             ORDER BY tir.id DESC
             LIMIT 1
         """, (uid,)).fetchone()
+        return dict(row) if row else None
+
+
+def get_task_instance_run_for_request(instance_uid: str, request_id: str) -> Optional[dict]:
+    """Resolve a queued receipt within the instance that owns it."""
+    with _get_conn() as conn:
+        row = conn.execute("""
+            SELECT tr.*, tir.purpose, tir.created_at AS linked_at
+            FROM task_instance_runs tir
+            JOIN task_runs tr ON tr.id = tir.run_id
+            WHERE tir.instance_uid=? AND tr.queued_request_id=?
+            ORDER BY tir.id DESC LIMIT 1
+        """, (instance_uid, request_id)).fetchone()
         return dict(row) if row else None
 
 

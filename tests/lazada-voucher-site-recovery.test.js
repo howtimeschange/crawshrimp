@@ -301,3 +301,67 @@ test('ID live rows stop immediately with an account-health redirect warning', as
   assert.equal(result.data[0].执行状态, '失败')
   assert.match(result.data[0].错误原因, /account health/i)
 })
+
+test('post submit rejects login redirects and negative creation notifications even with a success fragment', async () => {
+  const origin = 'https://sellercenter.lazada.co.th'
+  const create = '/apps/voucher/create?action=create&moduleType=REGULAR_VOUCHER'
+  for (const [pathname, message, expected] of [
+    ['/login', 'Session expired', /登录状态失效/],
+    [create, 'Creation unsuccessful. Promotion ID: 7000000001', /unsuccessful/],
+    [create, 'Promotion was not successful', /not successful/],
+  ]) {
+    const document = new FakeDocument({ bodyText: message })
+    document.querySelectorAll = selector => selector.includes('.next-message') ? [new FakeElement({ text: message })] : []
+    const result = await runScript({
+      phase: 'post_submit', params: buildParams(), shared: { submit_clicked: 1 },
+      document, href: origin + pathname,
+    })
+    assert.equal(result.data[0].执行状态, '失败')
+    assert.match(result.data[0].错误原因, expected)
+    assert.equal(result.data[0].活动ID, '')
+  }
+})
+
+test('post submit requires a newly issued ID or the new matching promotion on the target seller list', async () => {
+  const origin = 'https://sellercenter.lazada.co.th'
+  const create = `${origin}/apps/voucher/create?action=create&moduleType=REGULAR_VOUCHER`
+  const list = `${origin}/apps/promotion/voucher/list?moduleType=REGULAR_VOUCHER`
+  const document = new FakeDocument()
+  const previous = '7000000001'
+  const newId = '7000000002'
+  const shared = { submit_clicked: 1, previous_promotion_ids: [previous] }
+  document.querySelectorAll = selector => selector.includes('.next-message')
+    ? [new FakeElement({ text: `Promotion created successfully. Promotion ID: ${newId}` })] : []
+  const explicit = await runScript({ phase: 'post_submit', params: buildParams(), shared, document, href: create })
+  assert.equal(explicit.data[0].执行状态, '成功')
+  assert.equal(explicit.data[0].活动ID, newId)
+
+  const listed = new FakeDocument()
+  const entry = (id, ends = '2026-04-26 23:59:00') => new FakeElement({
+    text: `TH Regular Voucher 20% ID: ${id} From 2026-04-25 00:00:00 To ${ends} Regular Voucher Not Started`,
+  })
+  let rows = [entry(previous), entry('7000000003', '2026-04-26 22:59:00')]
+  listed.querySelectorAll = selector => selector.includes('role="row"') ? rows : []
+  const redirected = await runScript({ phase: 'post_submit', params: buildParams(), shared, document: listed, href: list })
+  assert.equal(redirected.meta.next_phase, 'verify_created_promotion')
+  const stale = await runScript({
+    phase: redirected.meta.next_phase, params: buildParams(), shared: { ...redirected.meta.shared, verify_promotion_retry: 5 },
+    document: listed, href: list,
+  })
+  assert.equal(stale.data[0].执行状态, '待核对')
+  rows.push(entry(newId))
+  const readback = await runScript({
+    phase: redirected.meta.next_phase, params: buildParams(), shared: redirected.meta.shared, document: listed, href: list,
+  })
+  assert.equal(readback.data[0].执行状态, '成功')
+  assert.equal(readback.data[0].活动ID, newId)
+
+  listed.body.dataset = { sellerId: 'another-seller' }
+  const differentSeller = await runScript({
+    phase: redirected.meta.next_phase, params: buildParams(),
+    shared: { ...redirected.meta.shared, submit_seller_id: 'original-seller' },
+    document: listed, href: list,
+  })
+  assert.equal(differentSeller.data[0].执行状态, '失败')
+  assert.match(differentSeller.data[0].错误原因, /店铺身份已变化/)
+})

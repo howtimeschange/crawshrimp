@@ -2579,8 +2579,16 @@ secureHandle('delete-ai-image-job', async (_, jobUid) =>
   apiCall('DELETE', `/ai-image/jobs/${encodeURIComponent(String(jobUid || ''))}`))
 secureHandle('run-ai-image-job', async (_, jobUid, snapshot) =>
   apiCall('POST', `/ai-image/jobs/${encodeURIComponent(String(jobUid || ''))}/run`, snapshot || null, { timeoutMs: 20 * 60 * 1000 }))
-secureHandle('batch-run-ai-image-job', async (_, jobUid, payload) =>
-  apiCall('POST', `/ai-image/jobs/${encodeURIComponent(String(jobUid || ''))}/batch-run`, payload || {}, { timeoutMs: 20 * 60 * 1000 }))
+secureHandle('batch-run-ai-image-job', async (_, jobUid, payload) => {
+  try {
+    return await apiCall('POST', `/ai-image/jobs/${encodeURIComponent(String(jobUid || ''))}/batch-run`, payload || {}, { timeoutMs: 20 * 60 * 1000 })
+  } catch (error) {
+    if ([400, 404, 422].includes(error.statusCode)) {
+      return { accepted: false, rejected: true, message: error.message }
+    }
+    throw error
+  }
+})
 secureHandle('retry-ai-image-run', async (_, jobUid, runUid) =>
   apiCall('POST', `/ai-image/jobs/${encodeURIComponent(String(jobUid || ''))}/runs/${encodeURIComponent(String(runUid || ''))}/retry`, {}, { timeoutMs: 20 * 60 * 1000 }))
 secureHandle('save-as-ai-image-job', async (_, jobUid, payload) =>
@@ -2630,6 +2638,8 @@ secureHandle('ai-video:list-jobs', async (_, query = {}) => {
 })
 secureHandle('ai-video:get-job', async (_, jobId) =>
   apiCall('GET', `/ai-video/jobs/${encodeURIComponent(String(jobId || ''))}`))
+secureHandle('ai-video:lookup-submission', async (_, requestUid) =>
+  apiCall('GET', `/ai-video/jobs/by-request/${encodeURIComponent(String(requestUid || ''))}`))
 secureHandle('ai-video:update-job', async (_, jobId, payload) =>
   apiCall('PATCH', `/ai-video/jobs/${encodeURIComponent(String(jobId || ''))}`, payload || {}))
 secureHandle('ai-video:retry-job', async (_, jobId, payload) =>
@@ -2668,10 +2678,12 @@ secureHandle('stop-task', async (_, aid, tid, instanceUid = '') => {
     ? apiCall('POST', `/task-instances/${encodeURIComponent(uid)}/stop`)
     : apiCall('POST', `/tasks/${aid}/${tid}/stop`)
 })
-secureHandle('get-task-status', async (_, aid, tid, instanceUid = '') => {
+secureHandle('get-task-status', async (_, aid, tid, instanceUid = '', queuedRequestId = '') => {
   const uid = String(instanceUid || '').trim()
+  const request = String(queuedRequestId || '').trim()
+  const query = request ? `?queued_request_id=${encodeURIComponent(request)}` : ''
   return apiCall('GET', uid
-    ? `/task-instances/${encodeURIComponent(uid)}/run-status`
+    ? `/task-instances/${encodeURIComponent(uid)}/run-status${query}`
     : `/tasks/${aid}/${tid}/status`, null, {
   ensureReady: false,
   })

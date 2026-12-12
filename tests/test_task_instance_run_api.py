@@ -216,6 +216,38 @@ class TaskInstanceRunApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((detail["status"], detail["last_run_id"], detail["runs"][0]["status"]), ("stopped", old, "done"))
         self.assertIn("核对原任务", detail["summary"]["interruption_reason"])
 
+    def test_queued_status_ignores_old_completion_and_reads_the_exact_persisted_run(self):
+        adapter, task = api_server.BALA_AI_VIDEO_ADAPTER_ID, api_server.BALA_AI_FACE_BACKGROUND_TASK_ID
+        uid = data_sink.create_task_instance(adapter, task, "复用实例")["instance_uid"]
+        previous = data_sink.begin_run(adapter, task)
+        data_sink.link_task_instance_run(uid, previous)
+        data_sink.finish_run(previous, 12, [])
+        jid = api_server._instance_jid(uid)
+        api_server._run_status[jid] = {"status": "done", "run_id": previous, "records": 12}
+        params = {"__task_instance_uid": uid}
+        receipt = api_server._enqueue_task_run(adapter, task, params, {})
+        request_id = receipt["queued_request_id"]
+
+        queued = api_server.task_instance_run_status(uid, request_id)
+        self.assertIsNone(queued["live"])
+        self.assertIsNone(queued["last_run"])
+        self.assertEqual(queued["queue"][0]["request_id"], request_id)
+
+        started = data_sink.begin_run(adapter, task, queued_request_id=request_id)
+        self.assertEqual(api_server.task_instance_run_status(uid, request_id)["last_run"]["id"], started)
+        self.assertEqual(api_server.task_instance_run_status(uid, request_id)["last_run"]["status"], "running")
+        data_sink.finish_run(started, 3, [])
+        next_receipt = api_server._enqueue_task_run(adapter, task, params, {})
+        next_id = data_sink.begin_run(adapter, task, queued_request_id=next_receipt["queued_request_id"])
+        api_server._run_status[jid] = {"status": "running", "run_id": next_id,
+                                       "queued_request_id": next_receipt["queued_request_id"]}
+
+        finished = api_server.task_instance_run_status(uid, request_id)
+        self.assertIsNone(finished["live"])
+        self.assertEqual((finished["last_run"]["id"], finished["last_run"]["records_count"]), (started, 3))
+        other = data_sink.create_task_instance(adapter, task, "其他实例")["instance_uid"]
+        self.assertIsNone(api_server.task_instance_run_status(other, request_id)["last_run"])
+
     async def test_bala_qn_video_task_queues_while_previous_run_is_active(self):
         fake_adapter = type("FakeAdapter", (), {
             "tasks": [type("FakeTask", (), {"id": api_server.BALA_QN_VIDEO_TASK_ID})()],

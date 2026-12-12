@@ -1053,25 +1053,17 @@
     }
   }
 
-  function firstVideoUrlInElement(element) {
-    const seen = new Set()
-    for (const node of descendantsForVideoSearch(element)) {
-      const url = videoUrlFromElement(node)
-      if (!url || seen.has(url)) continue
-      return url
-    }
-    return ''
-  }
-
   function taskCandidateElements(taskId) {
     const id = cleanText(taskId)
     if (!id) return []
     const elements = []
-    for (const doc of accessibleDocuments()) elements.push(...documentElementsForTaskSearch(doc))
+    const docs = accessibleDocuments()
+    const roots = new Set(docs.flatMap(doc => [doc.body, doc.documentElement]))
+    for (const doc of docs) elements.push(...documentElementsForTaskSearch(doc))
     const seen = new Set()
     const candidates = []
     const add = (element) => {
-      if (!element || seen.has(element)) return
+      if (!element || roots.has(element) || seen.has(element)) return
       seen.add(element)
       candidates.push(element)
     }
@@ -1092,8 +1084,12 @@
     if (!id) return null
     for (const element of taskCandidateElements(id)) {
       if (!elementOnlyReferencesTaskId(element, id)) continue
-      const videoUrl = firstVideoUrlInElement(element)
-      if (!videoUrl) continue
+      if (/正在生成|生成中|排队中|生成失败/.test(elementText(element))) continue
+      const descendants = Array.from(element.querySelectorAll?.('*') || [])
+      if (descendants.some(node => taskIdsFromElement(node, true).some(candidateId => candidateId !== id))) continue
+      const urls = [...new Set(descendantsForVideoSearch(element).map(videoUrlFromElement).filter(Boolean))]
+      if (urls.length !== 1) continue
+      const [videoUrl] = urls
       return {
         task: { id, status: 1 },
         status: 1,
@@ -1112,93 +1108,10 @@
     return null
   }
 
-  function visibleTaskStatesFromPage() {
-    const states = []
-    const seen = new Set()
-    const addState = (taskId, videoUrl, sourceElement) => {
-      const id = cleanText(taskId)
-      const url = usableVideoUrl(videoUrl)
-      if (!id && !url) return
-      const key = `${id || 'no-id'}\n${url || 'no-video'}`
-      if (seen.has(key)) return
-      seen.add(key)
-      states.push({
-        task: { id, status: url ? 1 : 0 },
-        status: url ? 1 : 0,
-        statusText: url ? '页面已生成' : '页面可见',
-        parsedResult: {},
-        videoUrl: url,
-        coverUrl: '',
-        contentId: '',
-        fileId: '',
-        errorNotice: '',
-        done: !!url,
-        failed: false,
-        source: 'page',
-        sourceText: elementText(sourceElement).slice(0, 200),
-      })
-    }
-
-    for (const doc of accessibleDocuments()) {
-      let videoNodes = []
-      try {
-        videoNodes = Array.from(doc?.querySelectorAll?.([
-          'video',
-          'source',
-          'a[href]',
-          '[data-video-url]',
-          '[data-video-src]',
-          '[data-play-url]',
-          '[data-download-url]',
-          '[data-url]',
-          '[data-src]',
-        ].join(',')) || [])
-      } catch {
-        videoNodes = []
-      }
-      if (doc?.body) videoNodes.push(doc.body)
-      for (const node of videoNodes) {
-        const videoUrl = firstVideoUrlInElement(node)
-        if (!videoUrl) continue
-        let current = node
-        let addedWithId = false
-        for (let depth = 0; current && depth < 8; depth += 1) {
-          const ids = distinctTaskIdsFromElement(current, true)
-          if (ids.length > 1) {
-            current = current.parentElement || current.parentNode
-            continue
-          }
-          for (const id of ids) {
-            addState(id, videoUrl, current)
-            addedWithId = true
-          }
-          current = current.parentElement || current.parentNode
-        }
-        if (!addedWithId) addState('', videoUrl, node)
-      }
-    }
-    return states
-  }
-
-  function findRecoverableVisibleTaskState(beforeIds = [], options = {}) {
-    const before = new Set((beforeIds || []).map(cleanText).filter(Boolean))
-    const states = visibleTaskStatesFromPage()
-    const newest = states.find(state => {
-      const id = cleanText(state?.task?.id)
-      return id && !before.has(id)
-    })
-    if (newest) return newest
-    if (options.allowKnownIds) {
-      const known = states.find(state => cleanText(state?.task?.id))
-      if (known) return known
-    }
-    if (options.allowIdlessVideo) return states.find(state => state?.videoUrl) || null
-    return null
-  }
-
   function findNewTaskId(beforeIds = [], afterIds = collectVisibleTaskIds()) {
     const before = new Set((beforeIds || []).map(cleanText).filter(Boolean))
-    return (afterIds || []).map(cleanText).find(id => id && !before.has(id)) || ''
+    const candidates = [...new Set((afterIds || []).map(cleanText).filter(id => id && !before.has(id)))]
+    return candidates.length === 1 ? candidates[0] : ''
   }
 
   function isSubmitServiceTimeoutError(error) {
@@ -1556,26 +1469,21 @@
     })
   }
 
-  function recoveredSubmitTaskId(pageState, recoveredTaskId = '') {
-    return cleanText(recoveredTaskId || pageState?.task?.id || pageState?.taskId)
-  }
-
-  function recoverSubmitWarning(pageState, recoveredTaskId = '', isFallback = false) {
+  function recoverSubmitWarning(pageState, recoveredTaskId = '') {
     if (pageState?.done && pageState?.videoUrl) {
-      return isFallback
-        ? '提交接口超时，未发现新的任务ID；已按页面可见已生成视频恢复'
-        : '提交接口超时，但已从页面已生成视频恢复'
+      return '提交接口超时，但已从页面找回新任务生成的视频'
     }
     if (recoveredTaskId) return '提交接口超时，但已从页面找回任务ID'
     return '提交接口超时，正在从页面任务列表找回任务ID'
   }
 
-  function continueRecoveredSubmit(activeJob, pageState, recoveredTaskId, attempts, visibleTaskIds, isFallback = false, baseShared = shared) {
-    const taskId = recoveredSubmitTaskId(pageState, recoveredTaskId)
+  function continueRecoveredSubmit(activeJob, taskId, attempts, visibleTaskIds, baseShared = shared) {
+    if (!taskId) return null
+    const pageState = visibleTaskStateFromPage(taskId)
     const nextActiveJob = {
       ...activeJob,
       taskId,
-      submitWarning: recoverSubmitWarning(pageState, taskId, isFallback),
+      submitWarning: recoverSubmitWarning(pageState, taskId),
     }
     if (pageState?.done && pageState.videoUrl) {
       const completedJob = {
@@ -1610,18 +1518,15 @@
         last_visible_submit_recovery_state: pageState,
       })
     }
-    if (taskId) {
-      return nextPhase('poll_job', 0, {
-        ...baseShared,
-        active_job: nextActiveJob,
-        active_poll_started_at: Date.now(),
-        active_poll_attempts: 0,
-        submit_recovery_attempts: attempts,
-        last_submit_recovery_task_ids: visibleTaskIds,
-        last_visible_submit_recovery_state: pageState || null,
-      })
-    }
-    return null
+    return nextPhase('poll_job', 0, {
+      ...baseShared,
+      active_job: nextActiveJob,
+      active_poll_started_at: Date.now(),
+      active_poll_attempts: 0,
+      submit_recovery_attempts: attempts,
+      last_submit_recovery_task_ids: visibleTaskIds,
+      last_visible_submit_recovery_state: pageState || null,
+    })
   }
 
   async function runProcessRowPhase() {
@@ -1690,8 +1595,7 @@
     } catch (error) {
       if (payload && isSubmitServiceTimeoutError(error)) {
         const visibleTaskIds = collectVisibleTaskIds()
-        const visiblePageState = findRecoverableVisibleTaskState(preSubmitTaskIds)
-        const recoveredTaskId = recoveredSubmitTaskId(visiblePageState, findNewTaskId(preSubmitTaskIds, visibleTaskIds))
+        const recoveredTaskId = findNewTaskId(preSubmitTaskIds, visibleTaskIds)
         const now = Date.now()
         const activeJob = {
           ...job,
@@ -1701,16 +1605,14 @@
           submitTaskId: '',
           preSubmitTaskIds,
           submitError: error?.message || String(error),
-          submitWarning: recoverSubmitWarning(visiblePageState, recoveredTaskId),
+          submitWarning: recoverSubmitWarning(null, recoveredTaskId),
         }
-        if (visiblePageState?.done || recoveredTaskId) {
-          const recovered = continueRecoveredSubmit(activeJob, visiblePageState, recoveredTaskId, 1, visibleTaskIds, false, activeBase)
-          if (recovered) return recovered
-        }
-        return nextPhase(recoveredTaskId ? 'poll_job' : 'recover_submit_task', recoveredTaskId ? 0 : (shared.submit_recovery_interval_ms || 8000), {
+        const recovered = continueRecoveredSubmit(activeJob, recoveredTaskId, 1, visibleTaskIds, activeBase)
+        if (recovered) return recovered
+        return nextPhase('recover_submit_task', shared.submit_recovery_interval_ms || 8000, {
           ...activeBase,
           active_job: activeJob,
-          active_poll_started_at: recoveredTaskId ? now : 0,
+          active_poll_started_at: 0,
           active_poll_attempts: 0,
           submit_recovery_started_at: now,
           submit_recovery_attempts: 1,
@@ -1744,11 +1646,8 @@
     const startedAt = Number(shared.submit_recovery_started_at || Date.now())
     const visibleTaskIds = collectVisibleTaskIds()
     const timedOut = Date.now() - startedAt >= Number(shared.submit_recovery_timeout_ms || 180000)
-    const visiblePageState = findRecoverableVisibleTaskState(activeJob.preSubmitTaskIds || [], {
-      allowKnownIds: timedOut,
-    })
-    const recoveredTaskId = recoveredSubmitTaskId(visiblePageState, findNewTaskId(activeJob.preSubmitTaskIds || [], visibleTaskIds))
-    const recovered = continueRecoveredSubmit(activeJob, visiblePageState, recoveredTaskId, attempts, visibleTaskIds, timedOut && !!visiblePageState, shared)
+    const recoveredTaskId = findNewTaskId(activeJob.preSubmitTaskIds || [], visibleTaskIds)
+    const recovered = continueRecoveredSubmit(activeJob, recoveredTaskId, attempts, visibleTaskIds)
     if (recovered) {
       return recovered
     }
@@ -1761,8 +1660,8 @@
             submitWarning: '提交接口超时，页面未出现可识别的新任务ID',
           },
           state,
-          '提交失败',
-          '失败',
+          '提交待核对',
+          '待核对',
           activeJob.submitError || '提交接口超时，未能找回任务ID',
         ),
         submit_recovery_attempts: attempts,
@@ -1784,6 +1683,10 @@
     try {
       const payload = await callMtop('mtop.taobao.qn.copilot.quick.task.get', { id: activeJob.taskId })
       const polledState = normalizeTaskState(payload)
+      const returnedId = cleanText(polledState.task?.id || polledState.task?.taskId)
+      if (returnedId && returnedId !== cleanText(activeJob.taskId)) {
+        throw new Error('千牛查询回执的任务 ID 与当前任务不一致')
+      }
       const pageState = !polledState.videoUrl ? visibleTaskStateFromPage(activeJob.taskId) : null
       const state = pageState?.done ? {
         ...polledState,
@@ -1950,8 +1853,6 @@
       taskIdsFromText,
       collectVisibleTaskIds,
       usableVideoUrl,
-      visibleTaskStatesFromPage,
-      findRecoverableVisibleTaskState,
       visibleTaskStateFromPage,
       findNewTaskId,
       isSubmitServiceTimeoutError,

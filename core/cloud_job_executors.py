@@ -15,6 +15,7 @@ from core.cloud_approval_client import CloudApprovalClient, CloudApprovalError
 
 MATERIAL_IMPORT_DETAIL_CHUNK_SIZE = 1000
 LEASE_RENEW_INTERVAL_SECONDS = 60.0
+TMALL_SUBMIT_CHECKPOINT_VERSION = 1
 
 
 class CloudJobBlocked(RuntimeError):
@@ -229,6 +230,15 @@ class CloudJobExecutor:
         submit_plan = payload.get("submit_plan") if isinstance(payload.get("submit_plan"), Mapping) else None
         if not submit_plan:
             raise ValueError("submit_tmall_material_test payload is missing")
+        if submit_plan.get("checkpoint_version") != TMALL_SUBMIT_CHECKPOINT_VERSION:
+            raise CloudJobTerminalFailure("云端未提供天猫逐款回执。请升级审批工作台，并在重提历史批次前核对天猫任务。")
+        if submit_plan.get("has_unknown_previous_version"):
+            raise CloudJobTerminalFailure("早前素材版本仍有待核对的天猫任务，请先核对原任务或按原审核素材续跑。")
+        completed = len(submit_plan.get("completed_styles") or [])
+        if completed and not submit_plan.get("styles"):
+            return {"status": "succeeded", "result": {
+                "status": "created", "submitted": completed, "attempted": completed, "succeeded": completed, "failed": 0,
+            }}
         task_dir = self._task_dir(job)
         self._progress(job, "downloading_assets", "下载已确认图片")
         batch = self._run_with_lease_keeper(job, lambda: self._submit_batch(job, submit_plan, task_dir))
@@ -239,7 +249,11 @@ class CloudJobExecutor:
         try:
             result = self._run_with_lease_keeper(
                 job,
-                lambda: _run_maybe_async(module.upload_approved_tmall_batch(batch)),
+                lambda: _run_maybe_async(module.upload_approved_tmall_batch(
+                    batch, submit_checkpoint=lambda style_id, status, task_id="", evidence=None: self._submit_checkpoint(
+                        job, style_id, status, task_id, evidence,
+                    ),
+                )),
             )
         except (CloudApprovalError, CloudJobCancelled):
             raise
@@ -255,9 +269,9 @@ class CloudJobExecutor:
             "result": {
                 "status": str(result.get("status") or ""),
                 "result_path": _safe_result_path(result.get("result_path"), task_dir),
-                "submitted": result.get("submitted", result.get("succeeded", 0)),
-                "attempted": result.get("attempted", 0),
-                "succeeded": result.get("succeeded", 0),
+                "submitted": completed + int(result.get("submitted", result.get("succeeded", 0)) or 0),
+                "attempted": completed + int(result.get("attempted", 0) or 0),
+                "succeeded": completed + int(result.get("succeeded", 0) or 0),
                 "failed": result.get("failed", 0),
             },
         }
@@ -416,6 +430,24 @@ class CloudJobExecutor:
         _raise_if_cancel_requested(response)
         return response
 
+    def _submit_checkpoint(
+        self, job: Mapping[str, Any], style_id: int, status: str, task_id: str, evidence: Mapping[str, Any] | None,
+    ) -> None:
+        check_execution()
+        response = self.client.request_json("POST", f"/api/jobs/{_job_uid(job)}/progress", {
+            "job_uid": _job_uid(job),
+            "lease_id": _lease_id(job),
+            "result": {"tmall_submit_checkpoint": {
+                "style_id": style_id,
+                "status": status,
+                "task_id": task_id,
+                "evidence": dict(evidence or {}),
+            }},
+        })
+        _raise_if_cancel_requested(response)
+        if response.get("checkpoint_saved") is not True:
+            raise CloudApprovalError("审批工作台未确认保存天猫逐款回执")
+
     def _renew(self, job: Mapping[str, Any]) -> dict:
         response = self.client.request_json("POST", f"/api/jobs/{_job_uid(job)}/renew", {
             "job_uid": _job_uid(job),
@@ -533,6 +565,8 @@ class CloudJobExecutor:
                 item = items_by_style[style_id] = {
                     "id": str(style.get("style_uid") or style_id),
                     "style_id": style_id,
+                    "cloud_style_id": style_id,
+                    "cloud_submit_checkpoint": dict(style.get("submit_checkpoint") or {}),
                     "style_code": str(style.get("style_code") or ""),
                     "item_id": str(style.get("item_id") or ""),
                     "origin_path": origin_path,

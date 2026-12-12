@@ -269,24 +269,50 @@ export async function createMaterialTestCrawlJob(request: Request, env: Env): Pr
   if (actor instanceof Response) return actor
   const body = await readJsonObject(request)
   const machineId = stringValue(body.machine_id ?? body.machineId)
-  const machineValidation = await validateMaterialTestMachine(env, machineId || null)
-  if (machineValidation instanceof Response) return machineValidation
-  const payload = {
+  const inputs = {
     run_params: objectValue(body.run_params ?? body.runParams),
     source: objectValue(body.source),
   }
-  const explicitIdempotencyKey = stringValue(body.idempotency_key ?? body.idempotencyKey)
-  const keySource = JSON.stringify({ machineId, payload, schedule_uid: stringValue(body.schedule_uid ?? body.scheduleUid) })
-  const idempotencyKey = explicitIdempotencyKey || `crawl_tmall_material_test_data:${await sha256Hex(keySource)}`
-  const existing = await findDispatchJob(env, idempotencyKey)
-  const job = existing ?? await insertDispatchJob(env, {
+  const operationId = stringValue(body.idempotency_key ?? body.idempotencyKey)
+  const requestFingerprint = await sha256Hex(canonicalJson({ machineId, ...inputs }))
+  const idempotencyKey = `crawl_tmall_material_test_data:manual:${await sha256Hex(toJson([actor.user.id, operationId || randomToken('crawl')]))}`
+  const replay = (job: DispatchJobRow) => fromJsonObject(job.payload_json).request_fingerprint === requestFingerprint
+    ? json({ job: publicJob(job) })
+    : json({ error: '该抓取请求号对应不同的机器或统计参数，请发起新操作。' }, { status: 409 })
+  if (operationId) {
+    const existing = await findDispatchJob(env, idempotencyKey)
+    if (existing) return replay(existing)
+    // Older clients used the supplied key verbatim. Keep their receipt if it
+    // belongs to this user and cannot be confused with a scheduled occurrence.
+    if (!operationId.startsWith('crawl_tmall_material_test_data:')) {
+      const prior = await findDispatchJob(env, operationId)
+      if (prior?.requested_by === actor.user.id) {
+        const savedInputs = fromJsonObject(prior.payload_json)
+        const differentMachine = prior.status === 'queued' && (prior.assigned_machine_id || '') !== machineId
+        return differentMachine || canonicalJson(savedInputs) !== canonicalJson(inputs)
+          ? json({ error: '该抓取请求号对应不同的机器或统计参数，请发起新操作。' }, { status: 409 })
+          : json({ job: publicJob(prior) })
+      }
+    }
+  }
+  const machineValidation = await validateMaterialTestMachine(env, machineId || null)
+  if (machineValidation instanceof Response) return machineValidation
+  const { job, created } = await insertDispatchJob(env, {
     requestedBy: actor.user.id,
     assignedMachineId: machineId || null,
     idempotencyKey,
-    payload,
+    payload: { ...inputs, request_fingerprint: requestFingerprint },
   })
+  if (!created) return replay(job)
   await recordAudit(env, { userId: actor.user.id }, 'jobs.crawl_tmall_material_test_data.create', 'dispatch_job', job.job_uid, { machine_id: machineId }, request)
-  return json({ job: publicJob(job) }, { status: existing ? 200 : 201 })
+  return json({ job: publicJob(job) }, { status: 201 })
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_, current) => {
+    if (!current || typeof current !== 'object' || Array.isArray(current)) return current
+    return Object.fromEntries(Object.keys(current).sort().map(key => [key, current[key]]))
+  })
 }
 
 export async function createMaterialTestSchedule(request: Request, env: Env): Promise<Response> {
@@ -345,15 +371,13 @@ export async function dispatchDueMaterialTestSchedules(env: Env, scheduledAt = n
       schedule_time: schedule.schedule_time,
       timezone: schedule.timezone,
     }
-    const before = await findDispatchJob(env, occurrence.idempotencyKey)
-    if (before) continue
-    await insertDispatchJob(env, {
+    const { created } = await insertDispatchJob(env, {
       requestedBy: schedule.created_by,
       assignedMachineId: schedule.target_machine_id || null,
       idempotencyKey: occurrence.idempotencyKey,
       payload,
     })
-    enqueued += 1
+    if (created) enqueued += 1
   }
   return { checked: results.length, enqueued }
 }
@@ -432,7 +456,7 @@ function normalizeDetail(row: DetailRow, sourceUid: string, sourceFilename: stri
   }
 }
 
-async function insertDispatchJob(env: Env, job: { requestedBy: number | null; assignedMachineId: string | null; idempotencyKey: string; payload: unknown }): Promise<DispatchJobRow> {
+async function insertDispatchJob(env: Env, job: { requestedBy: number | null; assignedMachineId: string | null; idempotencyKey: string; payload: unknown }): Promise<{ job: DispatchJobRow; created: boolean }> {
   const now = nowIso()
   const jobUid = randomToken('job')
   await env.DB.prepare(
@@ -446,7 +470,7 @@ async function insertDispatchJob(env: Env, job: { requestedBy: number | null; as
     .run()
   const row = await findDispatchJob(env, job.idempotencyKey)
   if (!row) throw new Error('crawl_tmall_material_test_data dispatch job was not created')
-  return row
+  return { job: row, created: row.job_uid === jobUid }
 }
 
 async function validateMaterialTestMachine(env: Env, machineId: string | null): Promise<null | Response> {

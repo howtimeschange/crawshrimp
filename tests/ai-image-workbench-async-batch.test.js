@@ -23,12 +23,13 @@ test('batch dialog caps Prompt cards at 20', () => {
 
 test('batch submission reuses current job and calls the async endpoint once', () => {
   const body = functionBody('submitBatchGeneration', 'generate')
-  assert.match(body, /ensureCurrentTask\(\)/)
-  assert.match(body, /window\.cs\.updateAiImageJob\(jobUid,/)
-  assert.match(body, /window\.cs\.batchRunAiImageJob\(jobUid,/)
-  assert.match(body, /request_uid:/)
+  assert.match(body, /ensureCurrentTask\(\{ saveDraft: false \}\)/)
+  assert.doesNotMatch(body, /window\.cs\.updateAiImageJob|status: 'running'/)
+  assert.equal((body.match(/window\.cs\.batchRunAiImageJob\(/g) || []).length, 1)
+  assert.match(body, /request_uid: requestUid,[\s\S]*input_snapshot: sharedPayload,[\s\S]*prompts: promptCards\.map/)
+  assert.match(body, /savePendingBatchSubmission\(intent\)\s*await sendBatchSubmission\(intent\)/)
   assert.match(body, /batchGenerationDialog\.open = false/)
-  assert.match(body, /startJobPolling\(jobUid\)/)
+  assert.match(body, /startJobPolling\(intent\.jobUid\)/)
   assert.doesNotMatch(body, /for \(const \[index, card\]/)
   assert.doesNotMatch(body, /window\.cs\.createAiImageJob/)
   assert.doesNotMatch(body, /window\.cs\.runAiImageJob/)

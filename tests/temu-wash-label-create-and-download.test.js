@@ -2172,6 +2172,94 @@ test('an interrupted save receipt queries the original SKU without automatically
   assert.deepEqual(calls, ['create', 'pageQuery', 'query'])
 })
 
+test('style lookup keeps the original pending SKU when another SKU with the same enterprise code is already made', async () => {
+  const target = { inputMode: 'style_code', style: PENDING_TARGET.skcExtCode, status: 'ready' }
+  const sibling = { ...READY_TARGET, skuExtCode: PENDING_TARGET.skuExtCode, skcExtCode: '999999999999' }
+  const params = { execute_mode: 'create_and_download', allow_save: true, scm_lookup: false }
+  const writes = []
+  const postImpl = async ({ requestPath, payload }) => {
+    if (requestPath.endsWith('/pageQuery')) {
+      return { res: { pageItems: payload.skcExtCodes
+        ? [makePageItem(PENDING_TARGET)]
+        : [makePageItem(PENDING_TARGET), makePageItem(sibling)] } }
+    }
+    if (requestPath.endsWith('/query')) {
+      assert.equal(payload.productSkuId, PENDING_TARGET.productSkuId)
+      return careQueryResponse()
+    }
+    writes.push({ requestPath, payload })
+    return { res: { success: true } }
+  }
+  let shared = { excelTarget: target, excelTargets: [target], currentExcelTargetIndex: 0 }
+  let phase = 'api_lookup_excel_target'
+  for (let index = 0; index < 5; index += 1) {
+    const result = await runAdapter({ phase, shared, params, postImpl })
+    phase = result.meta.next_phase
+    shared = result.meta.shared
+  }
+  assert.equal(phase, 'post_save_lookup')
+  assert.equal(shared.postSaveIdentity.labelCode, PENDING_TARGET.labelCode)
+  assert.equal(writes.length, 1)
+  assert.match(writes[0].requestPath, /\/care\/create$/)
+  assert.equal(writes[0].payload.productSkuId, PENDING_TARGET.productSkuId)
+  assert.equal(writes[0].payload.productSkcId, PENDING_TARGET.productSkcId)
+
+  const unpinned = { ...ENTERPRISE_TARGET, skuNo: PENDING_TARGET.skuExtCode }
+  const ambiguous = await runAdapter({
+    phase: 'api_lookup_excel_target', params, postImpl,
+    shared: { excelTarget: unpinned, excelTargets: [unpinned] },
+  })
+  assert.equal(ambiguous.data[0].结果, 'temu_sku_not_unique')
+  assert.equal(writes.length, 1)
+})
+
+test('lost TEMU edit receipt requires matching care symbols, composition and submitted label fields', async () => {
+  const params = { execute_mode: 'create_and_download', allow_save: true, scm_lookup: false }
+  const target = { ...READY_TARGET, excelStyle: EXCEL_TARGET.style }
+  for (const [scenario, mutate] of [
+    ['accepted', () => {}],
+    ['stale washing', value => { value.washing = 5 }],
+    ['missing ironing', value => { delete value.ironing }],
+    ['stale composition', value => { value.materialInfoList = [{ name: '棉', proportion: '95' }] }],
+    ['missing zero padding', value => { delete value.padding }],
+  ]) {
+    let committed
+    const calls = []
+    const postImpl = async ({ requestPath, payload }) => {
+      calls.push(requestPath.split('/').pop())
+      if (requestPath.endsWith('/edit')) {
+        assert.equal(payload.washing, 13)
+        committed = JSON.parse(JSON.stringify(payload))
+        mutate(committed)
+        throw new Error('edit response lost')
+      }
+      if (requestPath.endsWith('/pageQuery')) return { res: { pageItems: [makePageItem(target)] } }
+      return { res: committed }
+    }
+    const prepared = await runAdapter({
+      phase: 'prepare_care_payload', params, postImpl,
+      shared: {
+        apiTarget: { ...target, excelLabelPaddingMm: 0 },
+        excelTarget: ENTERPRISE_TARGET, excelTargets: [ENTERPRISE_TARGET], resaveExistingWashLabel: true,
+        careInitial: { materialInfoList: [{ name: '棉', proportion: '100' }] },
+      },
+    })
+    const saved = await runAdapter({ phase: prepared.meta.next_phase, params, shared: prepared.meta.shared, postImpl })
+    assert.equal(saved.meta.shared.saveResult.unknown, true, scenario)
+    const queried = await runAdapter({ phase: saved.meta.next_phase, params, shared: saved.meta.shared, postImpl })
+    const readback = await runAdapter({ phase: queried.meta.next_phase, params, shared: queried.meta.shared, postImpl })
+    assert.deepEqual(calls, ['edit', 'pageQuery', 'query'], scenario)
+    if (scenario === 'accepted') {
+      assert.equal(readback.meta.next_phase, 'prepare_search')
+      assert.equal(readback.meta.shared.saveResult.verifiedByReadback, true)
+    } else {
+      assert.equal(readback.data[0].结果, 'save_readback_failed', scenario)
+      assert.equal(readback.data[0].TEMU行状态, '保存后待核对', scenario)
+      assert.notEqual(readback.meta.next_phase, 'prepare_search')
+    }
+  }
+})
+
 test('saved template fields must match TEMU care query before download', async () => {
   const apiTarget = {
     ...READY_TARGET,

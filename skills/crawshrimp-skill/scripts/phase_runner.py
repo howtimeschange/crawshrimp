@@ -234,10 +234,10 @@ class WebPhaseRunner:
     def _is_navigation_error(self, error: str) -> bool:
         return any(marker in (error or "") for marker in NAVIGATION_ERROR_MARKERS)
 
-    async def _eval_with_reconnect(self, script: str, *, timeout_ms: int = 8000) -> BrowserResult:
+    async def _eval_with_reconnect(self, script: str, *, timeout_ms: int = 8000, read_only: bool = False) -> BrowserResult:
         result = await self._execute(BrowserAction(kind="eval", script=script, user_gesture=True, timeout_ms=timeout_ms))
         retry = 0
-        while not result.ok and self._is_navigation_error(result.error) and retry < 4:
+        while read_only and not result.ok and self._is_navigation_error(result.error) and retry < 4:
             retry += 1
             await self._sleep(min(0.8 * retry + 0.4, 3.0))
             result = await self._execute(BrowserAction(kind="eval", script=script, user_gesture=True, timeout_ms=timeout_ms))
@@ -261,6 +261,7 @@ class WebPhaseRunner:
         script: str,
         *,
         params: dict[str, Any] | None = None,
+        read_only_phases: frozenset[str] = frozenset(),
         control_hook: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> PhaseRunResult:
         params_json = json.dumps(params or {}, ensure_ascii=False)
@@ -297,12 +298,15 @@ class WebPhaseRunner:
                     phase_count += 1
                     await cooperate("before_phase", page, phase, shared)
                     payload = self._build_phase_preamble(page, phase, run_token, shared, params_json) + script
+                    read_only = phase in read_only_phases
                     timeout_retry = False
                     while True:
-                        raw_result = await self._eval_with_reconnect(payload, timeout_ms=eval_timeout_ms)
+                        raw_result = await self._eval_with_reconnect(payload, timeout_ms=eval_timeout_ms, read_only=read_only)
                         success, rows, meta, error = self._coerce_js_result(raw_result)
                         if success:
                             break
+                        if not read_only and (error == "timeout" or self._is_navigation_error(error)):
+                            raise RuntimeError(f"阶段 {phase} 执行结果未知，请核对后再操作，未自动重试。{error}")
                         if error != "timeout" or timeout_retry:
                             raise RuntimeError(error or "script execution failed")
                         timeout_retry = True
@@ -491,6 +495,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--url-prefix", default="")
     parser.add_argument("--file", required=True)
     parser.add_argument("--params-json", default="{}")
+    parser.add_argument("--read-only-phase", action="append", default=[],
+                        help="Explicitly allow retry of an idempotent read-only phase (repeatable).")
     parser.add_argument("--artifact-dir", default="artifacts")
     return parser
 
@@ -500,7 +506,9 @@ def main(argv: list[str] | None = None) -> int:
     params = json.loads(args.params_json)
     backend = ChromeCDPBackend(cdp_url=args.cdp_url, tab_id=args.tab_id, url_prefix=args.url_prefix)
     runner = WebPhaseRunner(backend=backend, artifact_dir=args.artifact_dir)
-    result = asyncio.run(runner.run_script(Path(args.file).read_text(encoding="utf-8"), params=params))
+    result = asyncio.run(runner.run_script(
+        Path(args.file).read_text(encoding="utf-8"), params=params, read_only_phases=frozenset(args.read_only_phase),
+    ))
     print(json.dumps({"data": result.data, "shared": result.shared, "output_files": result.output_files}, ensure_ascii=False, indent=2))
     return 0
 

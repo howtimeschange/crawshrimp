@@ -451,7 +451,7 @@ describe('material test data import', () => {
     expect(wrongType.status).toBe(403)
   })
 
-  it('dedupes immediate crawl jobs by stable input unless an explicit idempotency key is supplied', async () => {
+  it('allocates immediate crawl jobs per operation and reuses an explicit idempotency key', async () => {
     const state = await baseState()
     const env = { DB: new FakeD1Database(state) as unknown as D1Database, ASSETS: {} as R2Bucket, SESSION_TTL_SECONDS: '604800' }
     const requestBody = { machine_id: 'machine-1', run_params: { statistic_type: 'ACCUMULATE_30_DAYS' } }
@@ -466,8 +466,8 @@ describe('material test data import', () => {
       body: JSON.stringify(requestBody),
     }), env)
     expect(first.status).toBe(201)
-    expect(second.status).toBe(200)
-    expect(state.jobs.filter((job) => job.status === 'queued')).toHaveLength(1)
+    expect(second.status).toBe(201)
+    expect(state.jobs.filter((job) => job.status === 'queued')).toHaveLength(2)
 
     const explicitA = await createMaterialTestCrawlJob(new Request('https://example.test/api/material-test/crawl-jobs', {
       method: 'POST',
@@ -481,7 +481,7 @@ describe('material test data import', () => {
     }), env)
     expect(explicitA.status).toBe(201)
     expect(explicitB.status).toBe(200)
-    expect(state.jobs.filter((job) => job.idempotency_key === 'crawl:dedupe')).toHaveLength(1)
+    expect(state.jobs).toHaveLength(3)
   })
 
   it('validates schedule time and dispatches due schedule occurrences once per bucket', async () => {

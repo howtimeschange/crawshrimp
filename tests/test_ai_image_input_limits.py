@@ -37,7 +37,7 @@ def test_preview_rejects_above_same_20mb_input_limit(tmp_path):
 
 
 def test_script_row_builder_keeps_ten_and_rejects_eleven(monkeypatch):
-    reader = Mock(side_effect=lambda path: 'data:' + path)
+    reader = Mock(side_effect=lambda path, **kwargs: 'data:' + path)
     monkeypatch.setattr(api_server, 'file_to_data_url', reader)
     row = {'__1xm_reference_paths': [f'{i}.png' for i in range(10)]}
     assert api_server._prepare_one_xm_payload(row)['image'] == [f'data:{i}.png' for i in range(10)]

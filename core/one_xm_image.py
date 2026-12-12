@@ -124,7 +124,7 @@ def _route_default_poll_url_through_base(base_url: str, poll_url: str) -> str:
     return target
 
 
-def file_to_data_url(path: str, *, max_bytes: int = 20 * 1024 * 1024) -> str:
+def file_to_data_url(path: str, *, max_bytes: int = 20 * 1024 * 1024, verify_image: bool = False) -> str:
     file_path = Path(path).expanduser()
     if not file_path.is_file():
         raise FileNotFoundError(f"Reference image not found: {path}")
@@ -139,7 +139,16 @@ def file_to_data_url(path: str, *, max_bytes: int = 20 * 1024 * 1024) -> str:
             mime = "image/png"
         elif file_path.suffix.lower() == ".webp":
             mime = "image/webp"
-    data = base64.b64encode(file_path.read_bytes()).decode("ascii")
+    content = file_path.read_bytes()
+    if verify_image:
+        from io import BytesIO
+        from PIL import Image
+        try:
+            with Image.open(BytesIO(content)) as image:
+                image.load()
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise OneXMImageError(f"参考图无法解码：{file_path.name}") from exc
+    data = base64.b64encode(content).decode("ascii")
     return f"data:{mime};base64,{data}"
 
 
@@ -297,6 +306,7 @@ def run_image_task_until_done(
     monotonic_fn: Callable[[], float] = time.monotonic,
     receipt: Optional[Mapping[str, Any]] = None,
     on_receipt: Optional[Callable[[Mapping[str, Any]], None]] = None,
+    on_compensation: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
     max_attempts = max(1, int(task_attempts or 1))
     base_key = _compact(idempotency_key)
@@ -312,6 +322,8 @@ def run_image_task_until_done(
         if receipt is not None:
             task = receipt
         else:
+            if attempt > 1 and on_compensation is not None:
+                on_compensation(task_key)
             create_attempts += 1
             task = client.create_task(
                 payload,

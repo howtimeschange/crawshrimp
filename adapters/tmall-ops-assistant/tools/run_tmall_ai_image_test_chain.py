@@ -16,6 +16,8 @@ import os
 import re
 import secrets
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -321,6 +323,8 @@ def apply_fresh_approval_generation_key(
         stable_hash(generation_row.get("完整Prompt") or generation_row.get("最终提示词") or ""),
         safe_token(nonce),
     ]
+    for field in ("__1xm_receipt", "1XM任务ID", "1XM轮询URL", "生成图URL", "生成图数量", "本地生成图文件"):
+        generation_row.pop(field, None)
     generation_row["__1xm_idempotency_key"] = "_".join(key_parts)[:180]
     generation_row["__1xm_output_token"] = safe_token(nonce)
     if batch_run_uid:
@@ -610,6 +614,16 @@ def render_approval_board_html(batch: Mapping[str, Any]) -> str:
     is_generation_confirmation = compact(batch.get("status")) == GENERATION_CONFIRMATION_STATUS
     title = "天猫AI测图确认提交看板" if is_generation_confirmation else "天猫AI测图审批看板"
     submit_label = "确认提交生图任务" if is_generation_confirmation else "提交已确认图片并创建测图任务"
+    manual_checks = batch.get("manual_generation_checks") or []
+    manual_notice = ""
+    if batch.get("status") == "generation_pending":
+        submit_label = "查询原生图任务"
+        if manual_checks:
+            manual_notice = "以下请求缺少平台任务号，请人工核对，勿重复提交。" + "、".join(manual_checks)
+            if len(manual_checks) == (batch.get("generation_summary") or {}).get("pending"):
+                submit_label = "刷新核对状态"
+    elif batch.get("status") == "generating":
+        submit_label = "刷新生图进度"
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -674,6 +688,7 @@ def render_approval_board_html(batch: Mapping[str, Any]) -> str:
       <button id="save">保存审批状态</button>
       <span id="message" class="meta"></span>
     </div>
+    <div class="meta" style="overflow-wrap:anywhere">{html.escape(manual_notice)}</div>
     <section id="items"></section>
   </main>
   <dialog id="detail">
@@ -813,6 +828,14 @@ def render_approval_board_html(batch: Mapping[str, Any]) -> str:
     }}
     document.getElementById('save').onclick = saveDecisions;
     document.getElementById('submit').onclick = async () => {{
+      if (batch.status === 'generating') return location.reload();
+      if (batch.status === 'generation_pending') {{
+        if (batch.manual_generation_checks?.length === batch.generation_summary?.pending) return location.reload();
+        const res = await fetch(api('/submit-generation'), {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{ query_pending: true }}) }});
+        if (!res.ok) return setMessage('暂时无法查询，请刷新后重试', true);
+        setMessage('正在查询原生图任务，未重新提交');
+        return setTimeout(() => location.reload(), 2000);
+      }}
       if (isGenerationConfirmation) {{
         if (!confirm('确认提交当前主图、参考图和 Prompt，开始批量生图？')) return;
         setMessage('正在提交批量生图任务...');
@@ -822,7 +845,7 @@ def render_approval_board_html(batch: Mapping[str, Any]) -> str:
         if (!res.ok || payload.error) return setMessage(payload.error || '提交生图失败', true);
         Object.assign(batch, payload.batch || {{}});
         document.getElementById('batch-status').textContent = batch.status || payload.status || 'pending_approval';
-        setMessage(`生图完成：${{payload.generated || 0}} 张`);
+        setMessage(payload.status === 'generating' ? '生图任务已提交，请刷新查看进度' : `当前已生成 ${{payload.generated || 0}} 张`);
         render();
         return;
       }}
@@ -903,10 +926,16 @@ def save_approval_batch(batch: Mapping[str, Any]) -> None:
         return
     json_path = Path(json_path_raw)
     json_path.parent.mkdir(parents=True, exist_ok=True)
-    json_path.write_text(json.dumps(json_safe(batch), ensure_ascii=False, indent=2), encoding="utf-8")
-    board_path = Path(compact(batch.get("board_path")))
-    if board_path:
-        board_path.write_text(render_approval_board_html(batch), encoding="utf-8")
+    # Readers poll during generation. Never expose a partially written JSON file.
+    tmp = tempfile.NamedTemporaryFile(dir=json_path.parent, mode="w", encoding="utf-8", delete=False)
+    try:
+        with tmp:
+            json.dump(json_safe(batch), tmp, ensure_ascii=False, indent=2)
+        os.replace(tmp.name, json_path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    if compact(batch.get("board_path")):
+        Path(batch["board_path"]).write_text(render_approval_board_html(batch), encoding="utf-8")
 
 
 def update_approval_decisions(batch: dict[str, Any], decisions: Mapping[str, Any]) -> dict[str, Any]:
@@ -1137,8 +1166,9 @@ def generation_confirmation_prompt_to_row(
 
 
 def prepare_generation_confirmation_placeholders(batch: dict[str, Any]) -> dict[str, Any]:
-    if compact(batch.get("status")) not in {GENERATION_CONFIRMATION_STATUS, "generating"}:
+    if compact(batch.get("status")) != GENERATION_CONFIRMATION_STATUS:
         raise ValueError("当前批次不在确认提交生图状态")
+    batch["generation_run_uid"] = fresh_approval_nonce(batch, "confirm")
     run_params = batch.get("run_params") if isinstance(batch.get("run_params"), Mapping) else {}
     prompt_total = 0
     requested_images = 0
@@ -1287,10 +1317,13 @@ def submit_generation_confirmation_batch(batch: dict[str, Any], *, log=print) ->
 
     jobs: list[tuple[dict[str, Any], dict[str, Any], int, dict[str, Any]]] = []
     keep_placeholders = compact(batch.get("status")) == "generating"
+    query_only = bool(batch.pop("generation_query_only", False))
+    progress_lock = threading.RLock()
     for item in batch.get("items") or []:
         if not isinstance(item, dict):
             continue
-        _prune_generation_ai_assets(item, keep_placeholders=keep_placeholders)
+        if not query_only:
+            _prune_generation_ai_assets(item, keep_placeholders=keep_placeholders)
         prompts = item.get("generation_prompts") if isinstance(item.get("generation_prompts"), list) else []
         item_rows = []
         for index, prompt in enumerate(prompts, start=1):
@@ -1299,7 +1332,16 @@ def submit_generation_confirmation_batch(batch: dict[str, Any], *, log=print) ->
             status = compact(prompt.get("status")).lower()
             if status in {"removed", "deleted", "disabled", "skip", "skipped"}:
                 continue
-            row = generation_confirmation_prompt_to_row(batch, item, prompt, index=index)
+            saved = dict(prompt.get("generation_row") or {})
+            if query_only and status == "pending_query" and not saved.get("__1xm_receipt"):
+                raise ValueError("缺少原生图回执，禁止重新创建任务")
+            if query_only and status != "pending_query":
+                item_rows.append(saved)
+                continue
+            if query_only or (keep_placeholders and saved.get("__1xm_idempotency_key")):
+                row = saved
+            else:
+                row = generation_confirmation_prompt_to_row(batch, item, prompt, index=index)
             item_rows.append(row)
             jobs.append((item, prompt, index, row))
         item["generation_rows"] = json_safe(item_rows)
@@ -1314,20 +1356,38 @@ def submit_generation_confirmation_batch(batch: dict[str, Any], *, log=print) ->
 
     def generate(job: tuple[dict[str, Any], dict[str, Any], int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any], int, dict[str, Any], list[str]]:
         item, prompt, index, row = job
-        patched = run_one_xm_generation_row(row, options, settings)
+        def save_receipt(receipt):
+            with progress_lock:
+                prompt["generation_row"] = json_safe({**row, "__1xm_receipt": receipt,
+                    "__1xm_idempotency_key": receipt["idempotency_key"],
+                    "1XM任务ID": receipt["task_id"], "1XM轮询URL": receipt["poll_url"]})
+                save_approval_batch(batch)
+
+        patched = run_one_xm_generation_row(row, {**options, "_on_tmall_receipt": save_receipt}, settings)
         paths = download_generated_images(patched, artifact_dir)
+        if not paths and patched.get("生成图URL") and patched.get("执行结果") == "已生成":
+            saved = (prompt.get("generation_row") or {}).get("__1xm_receipt")
+            if saved:
+                patched.update({"__1xm_receipt": saved, "执行结果": "待查询", "备注": "图片下载未完成，请查询原任务"})
         patched["本地生成图文件"] = "\n".join(paths)
         return item, prompt, index, patched, paths
 
-    generated = 0
-    failures = 0
-    succeeded_prompts = 0
-    requested_images = sum(generation_count_from_row(row, 1) for _item, _prompt, _index, row in jobs)
+    previous = (batch.get("generation_summary") or {}) if query_only else {}
+    generated = int(previous.get("generated") or 0)
+    failures = int(previous.get("failed") or 0)
+    prompt_total = int(previous.get("requested_prompts") or len(jobs))
+    pending = 0
+    succeeded_prompts = max(0, prompt_total - failures - len(jobs))
+    requested_images = int(previous.get("requested") or sum(generation_count_from_row(row, 1) for _item, _prompt, _index, row in jobs))
     if jobs:
         log(f"[approval] 确认提交生图任务 {len(jobs)} 条 Prompt / {requested_images} 张，并发 {concurrency}")
 
-    def persist_generation_progress(*, status: str = "running", current_style: str = "", message: str = "") -> None:
-        completed = succeeded_prompts + failures
+    remaining = len(jobs)
+
+    def persist_generation_progress(*, current_style: str = "", message: str = "") -> None:
+        completed = succeeded_prompts + failures + pending
+        # The last prompt and its terminal batch status must be saved together.
+        status = "running" if remaining else ("completed" if generated else "failed")
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         batch["status"] = "generating" if status == "running" else ("pending_approval" if generated else "generation_failed")
         batch["generation_status"] = (
@@ -1341,25 +1401,31 @@ def submit_generation_confirmation_batch(batch: dict[str, Any], *, log=print) ->
             batch["approval_status"] = "pending" if generated and execution_mode == "approval_then_create" else "not_required"
         batch["generation_summary"] = {
             "requested": requested_images,
-            "requested_prompts": len(jobs),
+            "requested_prompts": prompt_total,
             "generated": generated,
             "failed": failures,
         }
         batch["submit_progress"] = {
             "status": status,
-            "total": len(jobs),
-            "completed": completed if status == "running" else len(jobs),
-            "attempted": completed if status == "running" else len(jobs),
+            "total": prompt_total,
+            "completed": completed if status == "running" else prompt_total,
+            "attempted": completed if status == "running" else prompt_total,
             "succeeded": succeeded_prompts,
             "failed": failures,
             "image_total": requested_images,
             "current_style": current_style,
             "message": message or (
-                f"生图进行中：已生成 {generated}/{requested_images} 张，完成 {completed}/{len(jobs)} 条 Prompt"
+                f"生图进行中：已生成 {generated}/{requested_images} 张，完成 {completed}/{prompt_total} 条 Prompt"
                 if status == "running"
                 else (f"生图完成：{generated} 张" if generated else "生图失败，请检查失败原因")
             ),
         }
+        if pending:
+            batch["generation_summary"]["pending"] = pending
+            if status != "running":
+                batch["status"] = "generation_pending"
+                batch["generation_status"] = "pending_query"
+                batch["submit_progress"].update(status="pending_query", message=f"{pending} 条生图结果待核对，未重复提交")
         batch["updated_at"] = now
         batch["approval_message"] = render_approval_message_template(
             str(run_params.get("approval_message_template") or ""),
@@ -1370,65 +1436,75 @@ def submit_generation_confirmation_batch(batch: dict[str, Any], *, log=print) ->
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         future_map = {executor.submit(generate, job): job for job in jobs}
         for future in as_completed(future_map):
-            item, prompt, index, row = future_map[future]
-            try:
-                _item, _prompt, prompt_index, patched, paths = future.result()
-            except Exception as exc:
-                failures += 1
-                prompt["status"] = "failed"
-                prompt["error"] = str(exc)
-                _remove_generation_prompt_placeholders(item, index)
-                persist_generation_progress(
-                    current_style=compact(item.get("style_code")),
-                    message=f"{compact(item.get('style_code')) or '当前款'} / Prompt {index} 生图失败：{exc}",
-                )
-                continue
-            if not paths:
-                failures += 1
-                prompt["status"] = "failed"
+            with progress_lock:
+                remaining -= 1
+                item, prompt, index, row = future_map[future]
+                try:
+                    _item, _prompt, prompt_index, patched, paths = future.result()
+                except Exception as exc:
+                    failures += 1
+                    prompt["status"] = "failed"
+                    prompt["error"] = str(exc)
+                    _remove_generation_prompt_placeholders(item, index)
+                    persist_generation_progress(
+                        current_style=compact(item.get("style_code")),
+                        message=f"{compact(item.get('style_code')) or '当前款'} / Prompt {index} 生图失败：{exc}",
+                    )
+                    continue
+                if not paths and patched.get("__1xm_receipt"):
+                    pending += 1
+                    prompt.update(status="pending_query", generation_row=json_safe(patched), error=compact(patched.get("备注")))
+                    _remove_generation_prompt_placeholders(item, prompt_index)
+                    persist_generation_progress(current_style=compact(item.get("style_code")), message=prompt["error"])
+                    continue
+                if not paths:
+                    failures += 1
+                    prompt["status"] = "failed"
+                    prompt["generation_row"] = json_safe(patched)
+                    prompt["error"] = compact(patched.get("备注")) or "未下载到生成图片"
+                    _remove_generation_prompt_placeholders(item, prompt_index)
+                    persist_generation_progress(
+                        current_style=compact(item.get("style_code")),
+                        message=f"{compact(item.get('style_code')) or '当前款'} / Prompt {prompt_index} 未下载到生成图片",
+                    )
+                    continue
+                prompt.pop("error", None)
+                prompt["status"] = "generated"
                 prompt["generation_row"] = json_safe(patched)
-                prompt["error"] = compact(patched.get("备注")) or "未下载到生成图片"
-                _remove_generation_prompt_placeholders(item, prompt_index)
-                persist_generation_progress(
-                    current_style=compact(item.get("style_code")),
-                    message=f"{compact(item.get('style_code')) or '当前款'} / Prompt {prompt_index} 未下载到生成图片",
-                )
-                continue
-            prompt["status"] = "generated"
-            prompt["generation_row"] = json_safe(patched)
-            generated += len(paths)
-            succeeded_prompts += 1
-            prompt_assets: list[dict[str, Any]] = []
-            for image_offset, path in enumerate(paths, start=1):
-                display_index = prompt_index if len(paths) == 1 else f"{prompt_index}-{image_offset}"
-                asset = _image_asset(
-                    path,
-                    style_code=compact(item.get("style_code")),
-                    kind="ai",
-                    label=f"AI 图 {display_index}",
-                    index=display_index,
-                    status="pending",
-                    extra={
-                        "prompt_index": prompt_index,
-                        "prompt_name": compact(prompt.get("prompt_name")),
-                        "prompt_group": compact(prompt.get("prompt_group")),
-                        "prompt": compact(patched.get("完整Prompt") or patched.get("最终提示词")),
-                        "generation_row": json_safe(patched),
-                        "reference_paths": parse_list(patched.get("参考图文件")),
-                        "reference_labels": [Path(ref).name for ref in parse_list(patched.get("参考图文件"))],
-                        "task_run_uid": compact(patched.get("__task_run_uid")) or approval_batch_run_uid(batch),
-                        "custom_prompt": "",
-                        "review_note": "",
-                        "generated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
-                    },
-                )
-                prompt_assets.append(asset)
-            _replace_generation_prompt_assets(item, prompt_index, prompt_assets)
-            persist_generation_progress(current_style=compact(item.get("style_code")))
+                generated += len(paths)
+                succeeded_prompts += 1
+                prompt_assets: list[dict[str, Any]] = []
+                for image_offset, path in enumerate(paths, start=1):
+                    display_index = prompt_index if len(paths) == 1 else f"{prompt_index}-{image_offset}"
+                    asset = _image_asset(
+                        path,
+                        style_code=compact(item.get("style_code")),
+                        kind="ai",
+                        label=f"AI 图 {display_index}",
+                        index=display_index,
+                        status="pending",
+                        extra={
+                            "prompt_index": prompt_index,
+                            "prompt_name": compact(prompt.get("prompt_name")),
+                            "prompt_group": compact(prompt.get("prompt_group")),
+                            "prompt": compact(patched.get("完整Prompt") or patched.get("最终提示词")),
+                            "generation_row": json_safe(patched),
+                            "reference_paths": parse_list(patched.get("参考图文件")),
+                            "reference_labels": [Path(ref).name for ref in parse_list(patched.get("参考图文件"))],
+                            "task_run_uid": compact(patched.get("__task_run_uid")) or approval_batch_run_uid(batch),
+                            "custom_prompt": "",
+                            "review_note": "",
+                            "generated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+                        },
+                    )
+                    prompt_assets.append(asset)
+                _replace_generation_prompt_assets(item, prompt_index, prompt_assets)
+                persist_generation_progress(current_style=compact(item.get("style_code")))
 
-    persist_generation_progress(status="completed" if generated else "failed")
+    if not jobs:
+        persist_generation_progress()
     notify_channel = compact(run_params.get("approval_notify_channel") or "dingtalk").lower()
-    if generated and notify_channel and notify_channel != "none":
+    if generated and not pending and notify_channel and notify_channel != "none":
         notify_approval_batch(batch, channel=notify_channel, log=log)
     maybe_sync_approval_batch_to_cloud(batch, log=log)
     return {"ok": generated > 0, "generated": generated, "failed": failures, "status": batch.get("status"), "batch": batch}
@@ -1936,6 +2012,38 @@ def approval_generation_defaults(batch: Mapping[str, Any], item: Mapping[str, An
     }
 
 
+def _run_approval_image_request(batch, owner, row, defaults, settings):
+    # The pending row belongs to this specific asset (or new-image form).
+    # A repeated action resumes its previous receipt instead of minting a new order.
+    pending = owner.get("pending_image_request") or {}
+    if pending:
+        fields = ("最终提示词", "__1xm_reference_paths", "模型", "尺寸", "生成数量")
+        if any(row.get(field) != pending.get(field) for field in fields):
+            raise ValueError("原生图请求仍待核对，请先用原提示词和参考图查询结果")
+        row = dict(pending)
+
+    def save_receipt(receipt):
+        owner["pending_image_request"] = json_safe({
+            **row, "__1xm_receipt": receipt, "__1xm_idempotency_key": receipt["idempotency_key"],
+        })
+        save_approval_batch(batch)
+
+    patched = run_one_xm_generation_row(row, {
+        "one_xm_key_tier": defaults["one_xm_key_tier"],
+        "retry_attempts": defaults["retry_attempts"],
+        "compensate_attempts": defaults["compensate_attempts"],
+        "poll_timeout_minutes": defaults["poll_timeout_minutes"],
+        "_on_tmall_receipt": save_receipt,
+    }, settings)
+    if patched.get("__1xm_receipt"):
+        owner["pending_image_request"] = json_safe(patched)
+        save_approval_batch(batch)
+        raise RuntimeError(compact(patched.get("备注")) or "生图结果待核对")
+    if patched.get("执行结果") == "生成失败" and owner.pop("pending_image_request", None):
+        save_approval_batch(batch)
+    return patched
+
+
 def regenerate_approval_asset(
     batch: dict[str, Any],
     asset_id: str,
@@ -1985,16 +2093,12 @@ def regenerate_approval_asset(
         image_size=defaults["image_size"],
         key_tier=defaults["one_xm_key_tier"],
     )
-    patched = run_one_xm_generation_row(generation_row, {
-        "one_xm_key_tier": defaults["one_xm_key_tier"],
-        "retry_attempts": defaults["retry_attempts"],
-        "compensate_attempts": defaults["compensate_attempts"],
-        "poll_timeout_minutes": defaults["poll_timeout_minutes"],
-    }, settings)
+    patched = _run_approval_image_request(batch, asset, generation_row, defaults, settings)
     artifact_dir = Path(compact(batch.get("artifact_dir")) or ".")
     paths = download_generated_images(patched, artifact_dir)
     if not paths:
         raise RuntimeError(compact(patched.get("备注")) or "重新生图没有下载到本地图片")
+    asset.pop("pending_image_request", None)
     regenerated_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     asset.update({
         "path": paths[0],
@@ -2088,16 +2192,12 @@ def generate_approval_asset_for_item(
         image_size=defaults["image_size"],
         key_tier=defaults["one_xm_key_tier"],
     )
-    patched = run_one_xm_generation_row(generation_row, {
-        "one_xm_key_tier": defaults["one_xm_key_tier"],
-        "retry_attempts": defaults["retry_attempts"],
-        "compensate_attempts": defaults["compensate_attempts"],
-        "poll_timeout_minutes": defaults["poll_timeout_minutes"],
-    }, settings)
+    patched = _run_approval_image_request(batch, item, generation_row, defaults, settings)
     artifact_dir = Path(compact(batch.get("artifact_dir")) or ".")
     paths = download_generated_images(patched, artifact_dir)
     if not paths:
         raise RuntimeError(compact(patched.get("备注")) or "新增生图没有下载到本地图片")
+    item.pop("pending_image_request", None)
     created_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     asset = _image_asset(
         paths[0],
@@ -3562,7 +3662,8 @@ TMALL_UPLOAD_CREATE_JS = r"""
         const source = compact(item?.imageTestSource || item?.source || item?.testChannel).toLowerCase();
         const currentTaskId = compact(item?.experimentTaskId || item?.taskId || item?.id);
         if (source !== target) continue;
-        if (targetTaskId && currentTaskId && targetTaskId !== currentTaskId) continue;
+        if (compact(row?.domainId || row?.itemId || row?.id) !== compact(__payload.item_id)) continue;
+        if (!targetTaskId || targetTaskId !== currentTaskId) continue;
         const origin = countMetrics(item?.originImageMetrics || {});
         const test = countMetrics(item?.testImageMetrics || {});
         return {
@@ -3638,8 +3739,8 @@ TMALL_UPLOAD_CREATE_JS = r"""
       skipStatusFallback: true,
     });
     const tasks = taskDataItems(readback, targetSource)
-      .filter((task) => compact(task.itemId) === compact(itemId) || !task.itemId);
-    const reusable = tasks.find((task) => task.status === '-1') || tasks[0] || null;
+      .filter((task) => compact(task.itemId) === compact(itemId) && ['-1', '0'].includes(task.status));
+    const reusable = tasks.length === 1 ? tasks[0] : null;
     if (!reusable) return null;
     return {
       ...reusable,
@@ -3700,6 +3801,7 @@ TMALL_UPLOAD_CREATE_JS = r"""
     const createDelayMs = Number(__payload.create_delay_ms || 0);
     const batchDelayMs = Number(__payload.batch_delay_ms || 0);
     const readbackDelayMs = Number(__payload.readback_delay_ms || 0);
+    if (Array.isArray(__payload.prepared_uploads)) result.uploaded = __payload.prepared_uploads;
     for (const file of (__payload.files || [])) {
       if (!__payload.live_upload) {
         result.uploaded.push({ name: file.name, role: file.role, localPath: file.localPath, url: '', skipped: true });
@@ -3712,6 +3814,12 @@ TMALL_UPLOAD_CREATE_JS = r"""
     result.materials = result.uploaded
       .filter((item) => item.url)
       .map((item) => ({ sourceType: 4, picUrl: item.url, size: inferMaterialSize(item) }));
+    if (__payload.prepare_submission) {
+      const snapshot = await searchTasks(__payload.item_id, { testChannel: 'common_search' });
+      result.previousTaskIds = taskDataItems(snapshot)
+        .filter(task => task.itemId === compact(__payload.item_id)).map(task => task.experimentTaskId);
+      return { success: true, data: [result], meta: { has_more: false } };
+    }
     if (!__payload.live_create) {
       result.batchPayload = {
         experimentTaskId: '<experimentTaskId>',
@@ -3778,7 +3886,16 @@ TMALL_UPLOAD_CREATE_JS = r"""
     result.readbackTaskSummary = summarizeTask(result.readback, task.experimentTaskId, 'common_search');
     const expectedTestImages = result.materials.length;
     const actualTestImages = Number(result.readbackTaskSummary?.testImageCount || 0);
-    if (result.batchAddErrors.length && actualTestImages < expectedTestImages) {
+    function matchesSubmittedImages() {
+      const taskRow = taskDataItems(result.readback).find(row =>
+        row.itemId === compact(__payload.item_id) && row.experimentTaskId === compact(task.experimentTaskId));
+      const actual = metricItems(taskRow?.raw?.testImageMetrics).map(item =>
+        normalizeUrl(item?.imageUrl || item?.picUrl || item?.url || item?.materialUrl)).sort();
+      const submitted = result.materials.map(item => normalizeUrl(item.picUrl)).sort();
+      return submitted.length > 0 && submitted.length === actual.length &&
+        submitted.every((url, index) => url && url === actual[index]);
+    }
+    if (result.batchAddErrors.length && (actualTestImages !== expectedTestImages || !matchesSubmittedImages())) {
       throw new Error(`天猫 batch.add 返回失败且回读素材不足：${actualTestImages}/${expectedTestImages}；${result.batchAddErrors[0].error}`);
     }
     if (result.batchAddErrors.length) {
@@ -3798,7 +3915,7 @@ TMALL_UPLOAD_CREATE_JS = r"""
       if (readbackDelayMs > 0) await sleep(readbackDelayMs);
       result.readback = await searchTasks(__payload.item_id);
       result.readbackTaskSummary = summarizeTask(result.readback, task.experimentTaskId, 'common_search');
-      if (!result.onlineResult && result.readbackTaskSummary?.online) {
+      if (!result.onlineResult && result.readbackTaskSummary?.online && matchesSubmittedImages()) {
         result.onlineResult = { recoveredByReadback: true, warning: result.onlineError || '' };
       }
       if (!result.onlineResult) {
@@ -4018,18 +4135,21 @@ TMALL_SUBMISSION_READBACK_JS = r"""
   try {
     result.readback = await searchTasks(__payload.item_id, { testChannel: 'common_search' });
     const expected = Number(__payload.expected_test_images || 0);
-    const tasks = taskDataItems(result.readback, 'common_search')
-      .filter((task) => compact(task.itemId) === compact(__payload.item_id) || !task.itemId)
-      .sort((left, right) => {
-        const leftOnline = String(left.status) === '1' ? 1 : 0;
-        const rightOnline = String(right.status) === '1' ? 1 : 0;
-        if (leftOnline !== rightOnline) return rightOnline - leftOnline;
-        return Number(right.testImageCount || 0) - Number(left.testImageCount || 0);
-      });
-    const task = tasks.find((item) =>
-      String(item.status) === '1' && (!expected || Number(item.testImageCount || 0) >= Math.min(expected, 1))
-    ) || tasks[0] || null;
-    if (!task) throw new Error(`未回读到商品 ${__payload.item_id} 的搜索测图任务`);
+    const wantedId = compact(__payload.task_id);
+    const before = Array.isArray(__payload.previous_task_ids) ? new Set(__payload.previous_task_ids.map(compact)) : null;
+    const urls = (__payload.material_urls || []).map(normalizeUrl).sort();
+    if (!expected || urls.length !== expected || urls.some(url => !url) || (!wantedId && !before)) {
+      throw new Error('缺少本次提交的任务或素材凭据，请人工核对，未重复提交');
+    }
+    const matches = taskDataItems(result.readback, 'common_search').filter(task => {
+      if (task.itemId !== compact(__payload.item_id) || task.status !== '1') return false;
+      if (wantedId ? task.experimentTaskId !== wantedId : before.has(task.experimentTaskId)) return false;
+      if (task.testImageCount !== expected || task.testMaterialUrls.length !== expected) return false;
+      const actual = task.testMaterialUrls.map(normalizeUrl).sort();
+      return urls.every((url, index) => actual[index] === url);
+    });
+    if (matches.length !== 1) throw new Error('尚未唯一确认本次测图任务及全部素材，请稍后核对');
+    const task = matches[0];
     result.batchPayload = {
       experimentTaskId: task.experimentTaskId,
       itemId: String(__payload.item_id || ''),
@@ -4360,6 +4480,7 @@ async def upload_and_create_tmall_task(
     create_delay_seconds: float = 5.0,
     batch_delay_seconds: float = 12.0,
     readback_delay_seconds: float = 5.0,
+    on_prepared=None,
 ) -> dict[str, Any]:
     files = []
     if origin_path:
@@ -4380,8 +4501,23 @@ async def upload_and_create_tmall_task(
         "batch_delay_ms": max(0, int(float(batch_delay_seconds or 0) * 1000)),
         "readback_delay_ms": max(0, int(float(readback_delay_seconds or 0) * 1000)),
     }
+    if live_upload and live_create:
+        # Obtain immutable material identities and the pre-write task set before
+        # creating/reusing a test. A lost CDP reply must not replay either call.
+        prepared = await runner.evaluate_with_reconnect(
+            '/* crawshrimp:checkpoints */' + js_call(TMALL_UPLOAD_CREATE_JS, {**payload, "prepare_submission": True}),
+            allow_navigation_retry=False,
+        )
+        data = prepared.data[0] if prepared.success and isinstance(prepared.data, list) and prepared.data else {}
+        uploads = data.get("uploaded") or []
+        urls = [compact(entry.get("url")) for entry in uploads]
+        if data.get("error") or not urls or not all(urls) or len(urls) != len(files) or not isinstance(data.get("previousTaskIds"), list):
+            raise ValueError(data.get("error") or prepared.error or "无法核实测图素材及已有任务，未创建测图任务")
+        payload.update(files=[], prepared_uploads=uploads)
+        if on_prepared:
+            on_prepared({"material_urls": urls, "previous_task_ids": data["previousTaskIds"]})
     result = await runner.evaluate_with_reconnect(
-        '/* crawshrimp:checkpoints */' + js_call(TMALL_UPLOAD_CREATE_JS, payload), allow_navigation_retry=True,
+        '/* crawshrimp:checkpoints */' + js_call(TMALL_UPLOAD_CREATE_JS, payload), allow_navigation_retry=False,
     )
     if not result.success:
         raise RuntimeError(result.error or "天猫上传/创建测图任务失败")
@@ -4393,6 +4529,8 @@ async def recover_tmall_submission_by_readback(
     workflow: WorkflowItem,
     *,
     expected_test_images: int = 0,
+    task_id: str = "",
+    evidence: Mapping[str, Any] | None = None,
     reason: str = "",
     attempts: int = 4,
     delay_seconds: float = 2.0,
@@ -4401,6 +4539,9 @@ async def recover_tmall_submission_by_readback(
         "item_id": workflow.item_id,
         "style_code": workflow.style_code,
         "expected_test_images": max(0, int(expected_test_images or 0)),
+        "task_id": compact(task_id),
+        "previous_task_ids": (evidence or {}).get("previous_task_ids"),
+        "material_urls": (evidence or {}).get("material_urls") or [],
         "reason": compact(reason),
     }
     latest: dict[str, Any] | None = None
@@ -4494,7 +4635,7 @@ def submit_progress_message_for_plan(plan: Mapping[str, Any], workflow: Workflow
     return f"{label}：{workflow.style_code}"
 
 
-async def upload_approved_tmall_batch(batch: dict[str, Any], log=None) -> dict[str, Any]:
+async def upload_approved_tmall_batch(batch: dict[str, Any], log=None, *, submit_checkpoint=None) -> dict[str, Any]:
     from core.execution_checkpoint import check_execution
     check_execution()
     log = log or (lambda _message: None)
@@ -4614,69 +4755,91 @@ async def upload_approved_tmall_batch(batch: dict[str, Any], log=None) -> dict[s
             })
             persist_submit_progress("running", current_style=workflow.style_code, message="缺少商品 ID，已跳过")
             continue
-        if existing_row and not tmall_submit_row_is_online_success(existing_row):
-            persist_submit_progress("running", current_style=workflow.style_code, message=f"正在回读 {workflow.style_code} 的后台最新状态")
-            recovered_result = await recover_tmall_submission_by_readback(
-                runner,
-                workflow,
-                expected_test_images=len(plan.get("generated_paths") or []),
-                reason="历史提交显示 timeout，已通过天猫后台回读纠偏，未重复上传",
+        item = plan["item"]
+        state = item.get("cloud_submit_checkpoint") or item.get("submit_checkpoint") or {}
+        evidence = dict(state.get("evidence") or {})
+        known_id = compact(state.get("task_id"))
+        unknown = state.get("status") == "unknown"
+        if not state and existing_row and not tmall_submit_row_is_online_success(existing_row):
+            # Legacy timeouts without a task/material identity remain unresolved.
+            note = compact(existing_row.get("备注"))
+            unknown = should_recover_tmall_submit_error(note) or "待核对" in note
+            if compact(existing_row.get("商品ID")) == workflow.item_id:
+                known_id = compact(existing_row.get("任务ID"))
+                evidence["material_urls"] = str(existing_row.get("素材URL") or "").splitlines()
+        expected = len(plan.get("generated_paths") or []) + int(bool(plan.get("origin_path")))
+
+        def checkpoint(status, task_id="", details=None):
+            receipt = {"status": status, "task_id": task_id, "evidence": dict(details or {})}
+            if submit_checkpoint:
+                submit_checkpoint(item["cloud_style_id"], status, task_id, receipt["evidence"])
+            item["submit_checkpoint"] = receipt
+            save_approval_batch(batch)
+
+        async def read_original(reason):
+            persist_submit_progress("running", current_style=workflow.style_code, message=f"正在核对 {workflow.style_code} 的原测图任务")
+            return await recover_tmall_submission_by_readback(
+                runner, workflow, expected_test_images=expected, task_id=known_id, evidence=evidence, reason=reason,
             )
-            recovered_ok, _recovered_task_id, _recovered_error = tmall_submission_success(recovered_result)
-            if recovered_ok:
-                attempted += 1
-                succeeded += 1
-                log(f"[approval] {workflow.style_code} 历史 timeout 已通过天猫后台回读确认上线")
-                result_rows.extend(result_rows_for_workflow(
-                    workflow,
-                    (plan.get("item") or {}).get("semir_data") or {},
-                    compact(plan.get("origin_path")),
-                    compact(plan.get("detail_reference_path")),
-                    [
-                        asset.get("generation_row") or {}
-                        for asset in (plan.get("item") or {}).get("assets", [])
-                        if asset.get("kind") == "ai" and compact(asset.get("path")) in set(plan.get("generated_paths") or [])
-                    ],
-                    list(plan.get("generated_paths") or []),
-                    recovered_result,
-                    reference_mode=compact((plan.get("item") or {}).get("reference_mode")) or "main_only",
-                    submit_mode=plan.get("submit_mode"),
-                ))
-                persist_submit_progress("running", current_style=workflow.style_code, message="后台回读确认已上线，跳过重复提交")
-                continue
-        persist_submit_progress("running", current_style=workflow.style_code, message=plan_message)
-        log(f"[approval] {workflow.style_code} 上传 {len(plan.get('generated_paths') or [])} 张已确认 AI 图并创建测图任务")
-        try:
-            tmall_result = await upload_and_create_tmall_task(
-                runner,
-                workflow,
-                compact(plan.get("origin_path")),
-                list(plan.get("generated_paths") or []),
-                live_upload=True,
-                live_create=True,
-                live_online=True,
-                upload_delay_seconds=float(run_params.get("tmall_upload_delay_seconds") or 1.5),
-                create_delay_seconds=float(run_params.get("tmall_create_delay_seconds") or 5.0),
-                batch_delay_seconds=float(run_params.get("tmall_batch_delay_seconds") or 12.0),
-                readback_delay_seconds=float(run_params.get("tmall_readback_delay_seconds") or 5.0),
-            )
-        except Exception as exc:
-            submit_exception = str(exc)
-            recovered_result = None
-            if should_recover_tmall_submit_error(submit_exception, existing_row):
-                recovered_result = await recover_tmall_submission_by_readback(
-                    runner,
-                    workflow,
-                    expected_test_images=len(plan.get("generated_paths") or []),
-                    reason=f"提交调用返回 {submit_exception}，已通过天猫后台回读确认",
+
+        if unknown:
+            tmall_result = await read_original("已通过天猫后台回读确认本次任务，未重复上传") or {}
+        else:
+            # Do not inherit a previous attempt's identity for a deliberate new submission.
+            evidence = {}
+            known_id = ""
+            persist_submit_progress("running", current_style=workflow.style_code, message=plan_message)
+            log(f"[approval] {workflow.style_code} 上传 {len(plan.get('generated_paths') or [])} 张已确认 AI 图并创建测图任务")
+            checkpoint("unknown")
+            writing_task = False
+
+            def prepared(details):
+                nonlocal writing_task
+                evidence.update(details)
+                checkpoint("unknown", details=evidence)
+                writing_task = True
+
+            try:
+                tmall_result = await upload_and_create_tmall_task(
+                    runner, workflow, compact(plan.get("origin_path")), list(plan.get("generated_paths") or []),
+                    live_upload=True, live_create=True, live_online=True, on_prepared=prepared,
+                    upload_delay_seconds=float(run_params.get("tmall_upload_delay_seconds") or 1.5),
+                    create_delay_seconds=float(run_params.get("tmall_create_delay_seconds") or 5.0),
+                    batch_delay_seconds=float(run_params.get("tmall_batch_delay_seconds") or 12.0),
+                    readback_delay_seconds=float(run_params.get("tmall_readback_delay_seconds") or 5.0),
                 )
-            recovered_ok, _recovered_task_id, _recovered_error = tmall_submission_success(recovered_result)
-            if recovered_ok:
-                tmall_result = recovered_result or {}
-            else:
-                tmall_result = {"uploaded": [], "materials": [], "batchPayload": {}, "onlineResult": None, "error": submit_exception}
+            except Exception as exc:
+                check_execution()
+                # Checkpoint persistence failures must propagate to the lease owner.
+                if evidence and not writing_task:
+                    raise
+                tmall_result = {"error": str(exc)}
+                unknown = writing_task or should_recover_tmall_submit_error(exc)
+            known_id = compact((tmall_result.get("batchPayload") or tmall_result.get("reusedExistingTask") or {}).get("experimentTaskId"))
+            if known_id == "<experimentTaskId>":
+                known_id = ""
+            if not tmall_submission_success(tmall_result)[0]:
+                # Once a page write has begun, even a malformed response or a
+                # partially cleared stopped task must be reconciled, never replayed.
+                unknown = unknown or writing_task or bool(
+                    tmall_result.get("onlinePayload") or tmall_result.get("batchAddErrors")
+                    or tmall_result.get("createResult") or tmall_result.get("reusedExistingTask")
+                ) or should_recover_tmall_submit_error(tmall_result.get("error"))
+                if unknown and evidence:
+                    checkpoint("unknown", known_id, evidence)
+                    recovered = await read_original("已通过天猫后台回读确认本次任务，未重复上传")
+                    if tmall_submission_success(recovered)[0]:
+                        tmall_result = recovered
+
         attempted += 1
         success, _task_id, submit_error = tmall_submission_success(tmall_result)
+        if success:
+            checkpoint("succeeded", _task_id, evidence)
+        else:
+            checkpoint("unknown" if unknown else "failed", known_id, evidence)
+            if unknown:
+                submit_error = f"待核对，未重复提交。{submit_error}"
+                tmall_result = {**tmall_result, "error": submit_error}
         if success:
             succeeded += 1
             log(f"[approval] {workflow.style_code} 测图任务已提交成功")

@@ -48,9 +48,14 @@ async function main() {
     console.log(JSON.stringify(created, null, 2));
 
     if (command === "submit" && (options.wait || options.download)) {
-      const task = await waitForTask(client, created.id, options);
-      console.log(JSON.stringify(task, null, 2));
-      await maybeDownload(task, options.download);
+      const taskId = created.id;
+      try {
+          const task = await waitForTask(client, taskId, options);
+          console.log(JSON.stringify(task, null, 2));
+          await maybeDownload(task, options.download);
+      } catch (error) {
+        throw new Error(`Task ${taskId} was created. Check it with get ${taskId} before resubmitting. ${error.message}`);
+      }
     }
 
     return;
@@ -85,8 +90,8 @@ async function main() {
 
 async function waitForTask(client, taskId, options) {
   return client.pollVideoTask(taskId, {
-    intervalMs: secondsToMs(options.interval ?? 5),
-    timeoutMs: secondsToMs(options.timeout ?? 30 * 60),
+    intervalMs: options.intervalMs ?? 5000,
+    timeoutMs: options.timeoutMs ?? 30 * 60 * 1000,
     onUpdate: (task) => {
       const updatedAt = task.updated_at ? new Date(task.updated_at * 1000).toISOString() : "";
       console.error(`[${new Date().toISOString()}] ${task.id} ${task.status} ${updatedAt}`);
@@ -132,13 +137,13 @@ function parseOptions(args) {
     }
 
     if (arg === "--interval") {
-      options.interval = Number(requireValue(args, index, arg));
+      options.intervalMs = secondsToMs(Number(requireValue(args, index, arg)));
       index += 1;
       continue;
     }
 
     if (arg === "--timeout") {
-      options.timeout = Number(requireValue(args, index, arg));
+      options.timeoutMs = secondsToMs(Number(requireValue(args, index, arg)));
       index += 1;
       continue;
     }
@@ -159,7 +164,7 @@ function requireValue(args, index, name) {
 }
 
 function secondsToMs(seconds) {
-  if (!Number.isFinite(seconds) || seconds <= 0) {
+  if (!Number.isFinite(seconds * 1000) || seconds <= 0) {
     throw new Error("interval and timeout must be positive numbers.");
   }
 
