@@ -6,6 +6,7 @@ This checklist is the required evidence record before claiming desktop updater r
 
 - 版本等级为 `PATCH`，从 `v2.5.19` 升至 `v2.5.20`。本次修复已有平台操作、AI 生成、云端审批与桌面更新流程，保持现有产品功能边界。
 - 修复提交为 `4cc6d7a8` 和 `f42586ac`。本地回归通过 4,255 项，另有 235 个子测试通过，1 项因缺少样本跳过。[复测报告](../artifacts/code-review-retest-2026-12-12.md)
+- 发布验收中复现 macOS 客户端启动后写入 Python 字节码并破坏应用签名。正式构建禁止内置 Python 写入字节码缓存，应用启动后重新校验签名。
 - 使用云端天猫测图时，先按顺序应用尚未执行的 D1 迁移至 [0013](../cloud/approval-workbench/migrations/0013_tmall_submit_checkpoints.sql)，再配套升级审批 Worker 和任务机。历史批次缺少逐款回执时先核对平台任务。
 - 已安装客户端升级验收为 `PENDING`。
 

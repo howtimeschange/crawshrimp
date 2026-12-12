@@ -4,6 +4,10 @@
 delete process.env.ELECTRON_RUN_AS_NODE
 
 const { app, BrowserWindow, Menu, ipcMain, shell, dialog, session, powerMonitor, protocol } = require('electron')
+if (app.isPackaged && process.platform === 'darwin') {
+  // Python runs from the signed app bundle, including in preview workers and child adapters.
+  process.env.PYTHONDONTWRITEBYTECODE = '1'
+}
 const { Notification, clipboard, nativeImage } = require('electron')
 const { assertImageInputSize, importImageInput, rememberImageInputDirectory, imageInputDirectory } = require('./aiImageInputFiles')
 const { autoUpdater } = require('electron-updater')
