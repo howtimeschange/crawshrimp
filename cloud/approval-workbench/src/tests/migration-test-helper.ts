@@ -39,7 +39,9 @@ export async function applyWorkflowMigrations(db: D1MigrationTestDatabase): Prom
     '0008_task_machine_uniqueness_and_runtime', '0009_asset_upload_and_review_revision', '0010_direct_generation_slots',
     '0011_prompt_draft_revision', '0012_direct_generation_worker_lease', '0013_tmall_submit_checkpoints',
   ]) {
-    await executeD1SqlScript(db, fs.readFileSync(`migrations/${migration}.sql`, 'utf8'))
+    // Keep migration order, but avoid a separate Miniflare round trip per statement.
+    const sql = fs.readFileSync(`migrations/${migration}.sql`, 'utf8')
+    await db.batch(splitSqlStatements(sql).map(statement => db.prepare(statement)))
   }
 }
 

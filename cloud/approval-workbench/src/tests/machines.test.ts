@@ -1917,7 +1917,8 @@ describe('machine routes', () => {
     })
   })
 
-  it.each([98, 99, 201])('atomically finalizes %i approved assets and replays a lost completion receipt', async count => {
+  // Includes a fresh Miniflare database, rollback injection and two competing completions.
+  it.each([98, 99, 201])('atomically finalizes %i approved assets and replays a lost completion receipt', { timeout: 15_000 }, async count => {
     const state = await emptyState()
     const token = await seedEnrollmentToken(state, { allowed_capabilities_json: '["submit_tmall_material_test"]' })
     const machineToken = await enrollMachine(state, token, ['submit_tmall_material_test'])
