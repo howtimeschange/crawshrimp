@@ -2,6 +2,13 @@
 
 This checklist is the required evidence record before claiming desktop updater release readiness. Keep blank values as `PENDING`; do not fill them from assumptions or DMG-only manual installs.
 
+## Release Identity · v2.5.20
+
+- 版本等级为 `PATCH`，从 `v2.5.19` 升至 `v2.5.20`。本次修复已有平台操作、AI 生成、云端审批与桌面更新流程，保持现有产品功能边界。
+- 修复提交为 `4cc6d7a8` 和 `f42586ac`。本地回归通过 4,255 项，另有 235 个子测试通过，1 项因缺少样本跳过。[复测报告](../artifacts/code-review-retest-2026-12-12.md)
+- 使用云端天猫测图时，先按顺序应用尚未执行的 D1 迁移至 [0013](../cloud/approval-workbench/migrations/0013_tmall_submit_checkpoints.sql)，再配套升级审批 Worker 和任务机。历史批次缺少逐款回执时先核对平台任务。
+- 已安装客户端升级验收为 `PENDING`。
+
 ## Release Identity · v2.5.19
 
 - 版本等级为 `PATCH`。森马上新助手增加静物图包整理与核验，视频模型限制及 R2 镜像调整均沿用现有功能。
