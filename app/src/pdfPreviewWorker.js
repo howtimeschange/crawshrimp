@@ -75,20 +75,22 @@ try:
 finally:
     doc.close()
 
-print(json.dumps({"pages": pages}, ensure_ascii=False))
+(output_dir / "pages.json").write_text(json.dumps({"pages": pages}, ensure_ascii=False), encoding="utf-8")
 `.trim()
 
   try {
     const env = { ...process.env, PYTHONIOENCODING: 'utf-8' }
     delete env.ELECTRON_RUN_AS_NODE
-    const stdout = execFileSync(pythonBin, ['-c', script, pdfPath, outputDir], {
+    // PyMuPDF can print diagnostics to stdout. Read only the manifest in this
+    // request's private directory, which is removed along with its page images.
+    execFileSync(pythonBin, ['-c', script, pdfPath, outputDir], {
       encoding: 'utf8',
       env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'ignore', 'pipe'],
       timeout: 60000,
       maxBuffer: 1024 * 1024,
     })
-    const parsed = JSON.parse(String(stdout || '').trim() || '{}')
+    const parsed = JSON.parse(fs.readFileSync(path.join(outputDir, 'pages.json'), 'utf8'))
     const pages = Array.isArray(parsed.pages)
       ? parsed.pages
         .filter(page => page?.preview_path && fs.existsSync(page.preview_path))

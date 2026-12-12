@@ -35,6 +35,30 @@ for ext in ['png','jpg','webp','gif']: image.save(p/('portrait.'+ext))
   assert.equal(result.ok, true)
 })
 
+test('PDF worker keeps preview metadata separate from Python stdout warnings', async t => {
+  const dir = fixture(t); if (!dir) return
+  const pdfPath = path.join(dir, 'warning.pdf')
+  execFileSync(pythonBin, ['-c', 'import fitz, sys; doc = fitz.open(); doc.new_page(); doc.save(sys.argv[1])', pdfPath])
+  fs.writeFileSync(path.join(dir, 'sitecustomize.py'), 'print("warning: PDF library diagnostic")\n')
+  const oldPath = process.env.PYTHONPATH
+  const worker = createPdfPreviewWorker()
+  t.after(() => worker.close())
+  let preview
+  try {
+    process.env.PYTHONPATH = [dir, oldPath].filter(Boolean).join(path.delimiter)
+    // Worker threads copy the parent environment when run() creates the worker.
+    preview = worker.run({ pdfPath, pythonBin, dataDir: dir })
+  } finally {
+    if (oldPath === undefined) delete process.env.PYTHONPATH
+    else process.env.PYTHONPATH = oldPath
+  }
+  const result = await preview
+  assert.equal(result.ok, true, result.error)
+  assert.equal(result.engine, 'pymupdf')
+  assert.equal(result.page_count, 1)
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'pdf-previews')), [])
+})
+
 test('PDF worker keeps the event loop responsive, isolates outputs, and rejects excess pages', async t => {
   const dir = fixture(t); if (!dir) return
   execFileSync(pythonBin, ['-c', `import fitz,sys
